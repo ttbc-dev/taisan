@@ -126,8 +126,8 @@ Remote Workers, broader resource protection, and expanded automatic halt recover
 | [v0.4](https://github.com/ttbc-dev/taisan/milestone/9) | Remote Worker execution, starting with PR review |
 | [v0.5](https://github.com/ttbc-dev/taisan/milestone/10) | Memory and disk protection, credential renewal |
 | [v0.6](https://github.com/ttbc-dev/taisan/milestone/11) | Bounded automatic halt recovery with human escalation |
-| v0.7 (planned) | End-to-end tracing across Ship, Review, and Converge |
-| [v0.8 (planned)](docs/v0.8-work-continuation.md) | Continue interrupted Ship and Converge work from verified inputs |
+| [v0.7 (planned)](https://github.com/ttbc-dev/taisan/milestone/12) | End-to-end tracing across the `ship` and `converge` paths |
+| [v0.8 (planned)](docs/v0.8-work-continuation.md) | Continue interrupted `ship` and `converge` work from verified inputs |
 
 Per-PR cost accounting can build on the v0.7 traces. Follow [GitHub Issues](https://github.com/ttbc-dev/taisan/issues) for current plans.
 
