@@ -3706,6 +3706,21 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
         "a review_discharged settle schedules no retry intent"
     );
 
+    // And it mints no `confirmed_failure` Attention: the discharge is
+    // terminal for the arm's obligation, so the derivation's
+    // "eligible retry or repair decision" condition cannot hold — the
+    // bound ship's own lane already carries the actionable failure.
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a discharged arm owes no retry/repair decision: {views:?}"
+    );
+
     // The generic failed-execution retry path refuses the discharged
     // Execution: this acceptance is what minted the churn's successors.
     // The evidence pins the discharge-terminal admission, not the

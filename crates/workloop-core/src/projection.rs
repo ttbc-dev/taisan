@@ -394,18 +394,29 @@ fn attention_views(
             );
         }
         ExecutionState::Failed => {
-            let anchor = execution
-                .outcome
-                .as_ref()
-                .map(|o| o.recorded_seq.to_string())
-                .unwrap_or_else(|| execution.id.0.clone());
-            push(
-                "confirmed_failure",
-                anchor,
-                None,
-                "decide retry or repair for the failed Execution",
-                outcome_evidence.clone(),
-            );
+            // A `review_discharged` settle only carries the bound
+            // ship's class — the arm's obligation is already closed on
+            // the sealed round, retry on it is always `Ineligible`
+            // (#622), and no repair Command exists, so no decision the
+            // derivation contract requires ("a confirmed failure with
+            // an eligible retry or repair decision") is available.
+            // Minting `confirmed_failure` here would name a decision
+            // nobody owes; the bound ship's own lane already surfaces
+            // its failure with an actionable retry.
+            if execution.terminal_code.as_deref() != Some("review_discharged") {
+                let anchor = execution
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.recorded_seq.to_string())
+                    .unwrap_or_else(|| execution.id.0.clone());
+                push(
+                    "confirmed_failure",
+                    anchor,
+                    None,
+                    "decide retry or repair for the failed Execution",
+                    outcome_evidence.clone(),
+                );
+            }
         }
         ExecutionState::Uncertain => {
             let threshold = execution.budget.uncertain_threshold_seconds;
