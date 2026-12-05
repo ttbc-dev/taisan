@@ -5646,15 +5646,14 @@ mod tests {
                     .action_intents()?
                     .into_iter()
                     .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
-                    .map(|i| i.status)
+                    .map(|i| i.action_id)
                     .collect::<Vec<_>>())
             })
             .unwrap();
-        assert!(
-            pushes
-                .iter()
-                .all(|s| !matches!(s, HostActionStatus::Pending | HostActionStatus::Applied)),
-            "no new push_ref intent started between the cancel and the settle: {pushes:?}"
+        assert_eq!(
+            pushes,
+            [push_id.as_str()],
+            "no replacement push_ref intent was minted between the cancel and the settle"
         );
 
         // Settle completes on the stop proof; the remote stays
