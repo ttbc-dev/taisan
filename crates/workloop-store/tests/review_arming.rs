@@ -2457,3 +2457,477 @@ fn an_arm_bound_works_unarmed_requeue_mints_review() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0].role, InvocationRole::Review);
 }
+
+// --- #618: a review-arm successor settles on the arm's review evidence ----
+//
+// The r6b wedge: a `kind: review_arm` successor minted over a terminal
+// bound Execution owns no producing writer, so the completion gate's
+// execution-scoped `Coding|Fix & Done` read could never fire and the
+// successor parked `waiting|reconciliation` after its review round
+// sealed. The discharge is the review lane's own evidence: a sealed
+// complete round on the Work's current target.
+
+/// The r6b produce lane durable state: a `Done` coding writer with its
+/// artifact evidence, the satisfied invariant check, the applied
+/// publish intents, and the opened-change receipt plus live head —
+/// everything `maybe_publish`'s `invariant_unproven` settle reads but
+/// the deciding assessment.
+fn seed_prior_ship(store: &SqliteStore, w: &WorkId, eid: &ExecutionId, head: &str) {
+    set_execution_state(store, eid, ExecutionState::Queued, ExecutionState::Waiting);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-1".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: Some("artifact-digest".into()),
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("check-1".into()),
+                    request_id: format!("{}:inv:1", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            // The check's proven `Exited{0}` and the artifact evidence,
+            // both execution-scoped.
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::ProcessState {
+                        invocation_id: InvocationId("check-1".into()),
+                        process_identity: String::new(),
+                        state: ProcessStateFact::Exited,
+                        exit_code: Some(0),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("coding-1".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "artifact-digest".into(),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            // The applied publish intents and the opened-change receipt
+            // `current_target` derives from.
+            for (action_id, action) in [
+                (
+                    "act-push".to_string(),
+                    HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("artifact-digest"),
+                        expected_prior: None,
+                    },
+                ),
+                (
+                    "act-open".to_string(),
+                    HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", w.0),
+                        target_branch: "main".into(),
+                        title: w.0.clone(),
+                        body: String::new(),
+                    },
+                ),
+            ] {
+                tx.apply(&Effect::InsertHostActionIntent {
+                    intent: HostActionIntent {
+                        action_id,
+                        work_id: w.clone(),
+                        host: host(),
+                        repository: repo(),
+                        role: ActorRole::Publication,
+                        actor: publisher(),
+                        action,
+                        payload_digest: "test".into(),
+                        status: HostActionStatus::Applied,
+                        authenticated_actor: None,
+                        effects: vec![],
+                        created_seq: 0,
+                    },
+                })?;
+            }
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(w.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change(),
+                            head: rev(head),
+                            source_branch: format!("work/{}", w.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(w.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change(),
+                        head: rev(head),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// A work-scoped fact delivery through the real ingest path — the
+/// observation tail resolves the current Execution and runs
+/// `maybe_publish` / `assess_completion` against it.
+fn emit_fact(store: &SqliteStore, w: &WorkId, fact: ObservationFact, at: i64) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact,
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
+fn lane_target(head: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: None,
+    }
+}
+
+/// Drive the armed review vehicle to its `waiting` terminal-input
+/// state through the harness's established transition: the request
+/// consumed, the Review Invocation `Done`, the Execution back to
+/// `waiting` on evidence.
+fn resolve_armed_review(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    id: &str,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.to_string(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(id.into()),
+                    request_id: request_id.to_string(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    let current = store
+        .transact(|tx| tx.execution(execution_id))
+        .unwrap()
+        .unwrap()
+        .state;
+    set_execution_state(store, execution_id, current, ExecutionState::Waiting);
+}
+
+fn review_fact(head: &str) -> ObservationFact {
+    ObservationFact::Review {
+        target: lane_target(head),
+        source: "reviewer".into(),
+        source_revision: None,
+        completeness: Completeness::Complete,
+        occurrences: vec![],
+    }
+}
+
+/// The wedge itself: the prior ship settles `invariant_unproven`, the
+//  arm gate mints the review-only successor on the same lane Work, its
+//  review seals a complete round on the arm's claimed head — and the
+//  successor must settle instead of parking on a producing `Done` it
+//  can never own.
+#[test]
+fn a_sealed_round_discharges_the_review_arm_successor() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+
+    // The prior ship fails the way r6b's did: a complete assessment
+    // with an inconclusive item settles `invariant_unproven`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    // The level-triggered settle: `maybe_publish`'s invariant gate —
+    // not the ingest tail — owns the `invariant_unproven` terminal.
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    let ship = store
+        .transact(|tx| tx.execution(&e1))
+        .unwrap()
+        .expect("ship execution");
+    assert_eq!(ship.state, ExecutionState::Failed, "{ship:?}");
+    assert_eq!(ship.terminal_code.as_deref(), Some("invariant_unproven"));
+
+    // The arm gate mints the review-only successor on the same lane
+    // Work, carrying the failed ship's outcome forward.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm
+        .armed_execution_id
+        .clone()
+        .expect("the arm bound a vehicle");
+    assert_ne!(e2, e1, "the vehicle is a successor, not the dead ship");
+    let successor = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .expect("successor execution");
+    assert_eq!(
+        successor.input.input.get("kind").and_then(|k| k.as_str()),
+        Some("review_arm")
+    );
+    assert_eq!(
+        successor
+            .input
+            .previous_execution_outcome
+            .as_ref()
+            .and_then(|o| o.code.as_deref()),
+        Some("invariant_unproven"),
+        "the successor carries the prior ship's outcome: {successor:?}"
+    );
+
+    // The review resolves and its round seals on the arm's claimed
+    // head — the r6b shape, minus the wedge.
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    // The discharge: the successor settles terminally on the sealed
+    // round — never `succeeded`, which would mark the failed ship's
+    // lane complete.
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .expect("successor execution");
+    assert_eq!(
+        settled.state,
+        ExecutionState::Failed,
+        "the discharged successor settles terminally, not `waiting` forever: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        settled.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("review_discharged")
+    );
+    assert!(
+        settled
+            .outcome
+            .as_ref()
+            .is_some_and(|o| o.evidence_refs.iter().any(|r| r.id.starts_with("round:"))),
+        "the discharge records the sealed round as evidence: {:?}",
+        settled.outcome
+    );
+    assert!(settled.waiting_reason.is_none(), "{settled:?}");
+
+    // Requirement 2: the prior ship's outcome is untouched, and no
+    // Execution on the Work is `Succeeded`.
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(executions.len(), 2);
+    assert_eq!(
+        executions[0].terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "the prior ship's failed outcome is preserved: {executions:?}"
+    );
+    assert!(
+        executions
+            .iter()
+            .all(|e| e.state != ExecutionState::Succeeded),
+        "the Work as a whole is never marked succeeded: {executions:?}"
+    );
+    // The discharged vehicle frees the head: the arm's recorded
+    // `armed` row is ledger history — coverage no longer counts it,
+    // so a moved head arms fresh under a new successor.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 40,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 50).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the discharged arm must not cover the moved head: {outcome:?}"
+    );
+    service(&store, NOW + 50 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let e3 = rearmed.armed_execution_id.clone().unwrap();
+    assert_ne!(e3, e2, "the moved head re-arms under a fresh vehicle");
+}
+
+/// Requirement 3: a sealed review on the stale head never satisfies
+/// the arm once the change head moved — the successor waits for the
+/// current target's own round.
+#[test]
+fn a_stale_head_round_does_not_discharge_the_review_arm_successor() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-stale");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+
+    // The head moves before the review reports: the round seals on
+    // the stale head, but the claim follows the current target.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 15,
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Waiting,
+        "a stale-head round must not discharge the moved claim: {parked:?} {report:?}"
+    );
+
+    // A fresh arm on the moved head binds the live successor — the
+    // `waiting` vehicle admits its review — and that head's round
+    // discharges the Execution.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 40).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(
+        rearmed.armed_execution_id.as_ref(),
+        Some(&e2),
+        "the waiting successor admits the moved head's review"
+    );
+    resolve_armed_review(
+        &store,
+        &e2,
+        &rearmed.armed_request_id.clone().unwrap(),
+        "review-2",
+    );
+    emit_fact(&store, &work, review_fact("sha-2"), NOW + 60);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Failed,
+        "the current target's own round discharges: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
