@@ -7380,12 +7380,14 @@ fn assess_completion(
 /// satisfies nothing and the successor waits for the new head's own
 /// review — which a fresh arm admits under the same waiting vehicle.
 ///
-/// The settle is `failed` under the `review_discharged` terminal
-/// code, never `succeeded`: the arm's obligation is discharged, but
-/// the Work's own ship outcome stays with the producing Execution —
-/// `succeeded` would mark the lane's failed ship `Completed`, while
-/// `failed` keeps the Work `Stopped` and still surfaces the
-/// `confirmed_failure` Attention the retry/repair decision is owed.
+/// The settle carries the bound ship's own terminal class under the
+/// shared `review_discharged` code: the arm's obligation is
+/// discharged, but the Work's own ship outcome stays with the
+/// producing Execution — recording `succeeded` over a failed ship
+/// would mark the lane's failed ship `Completed`, while recording
+/// `failed` over a succeeded or cancelled ship would flip the Work's
+/// phase and mint a `confirmed_failure` Attention nobody owes. An
+/// absent prior outcome stays conservative and settles `failed`.
 /// The release tail mirrors `fail_terminal` — retires unattempted
 /// intents, frees slot, reservations, and issue claims — but records
 /// no `budget` RecoveryDecision: nothing here spent a bound.
@@ -7436,12 +7438,25 @@ fn assess_review_arm_discharge(
         .get("arm_id")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
+    // The discharge closes the arm's evidence obligation only — it
+    // never manufactures a new lane verdict, so it settles in the
+    // bound ship's own terminal class (captured at mint time; a
+    // chained successor's `review_discharged` outcome carries the
+    // class forward). A missing or non-terminal prior settles
+    // `failed`: a surfaced Attention beats a hidden one.
+    let discharged = execution
+        .input
+        .previous_execution_outcome
+        .as_ref()
+        .map(|o| o.state.clone())
+        .filter(|s| s.is_terminal())
+        .unwrap_or(ExecutionState::Failed);
     let mut next = execution.clone();
-    next.state = ExecutionState::Failed;
+    next.state = discharged.clone();
     next.waiting_reason = None;
     next.terminal_code = Some("review_discharged".into());
     next.outcome = Some(Outcome {
-        state: ExecutionState::Failed,
+        state: discharged,
         code: Some("review_discharged".into()),
         detail: Some(format!(
             "review arm {arm_id} discharged on sealed round {} for {}",

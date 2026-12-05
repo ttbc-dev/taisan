@@ -3199,3 +3199,208 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
     );
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
 }
+
+/// The bound ship's terminal class carries forward: a successor minted
+/// over a `Succeeded` ship discharges `Succeeded` under
+/// `review_discharged` — the Work stays `Completed`, and no
+/// `confirmed_failure` Attention is manufactured for a ship that did
+/// not fail (#618).
+#[test]
+fn a_discharge_over_a_succeeded_ship_preserves_the_completion() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-succeeded");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: Some("ship completed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Succeeded,
+        "the discharge preserves the succeeded ship's outcome, never a manufactured failure: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        settled.outcome.as_ref().map(|o| o.state.clone()),
+        Some(ExecutionState::Succeeded)
+    );
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Completed,
+        "the Work's phase stays Completed"
+    );
+
+    // The release tail applies under every terminal class: the
+    // successor's slot is freed and no `budget` RecoveryDecision is
+    // recorded — nothing here spent a bound.
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert!(
+        holders.iter().all(|(id, _)| id != &e2),
+        "the discharged successor holds no slot: {holders:?}"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions.iter().all(|d| d.classification != "budget"),
+        "a discharge spends no bound: {decisions:?}"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a succeeded ship owes no retry/repair decision: {views:?}"
+    );
+
+    // The class propagates through a chain: a moved head arms a fresh
+    // successor bound to the discharged one — its carried outcome is
+    // `Succeeded/review_discharged`, so the second discharge preserves
+    // the same class instead of degrading to `Failed`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 50,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 60).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 60 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let e3 = rearmed.armed_execution_id.clone().unwrap();
+    assert_ne!(e3, e2, "the moved head arms a chained successor");
+    resolve_armed_review(
+        &store,
+        &e3,
+        &rearmed.armed_request_id.clone().unwrap(),
+        "review-2",
+    );
+    emit_fact(&store, &work, review_fact("sha-2"), NOW + 70);
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 80).unwrap();
+    let chained = store.transact(|tx| tx.execution(&e3)).unwrap().unwrap();
+    assert_eq!(
+        chained.state,
+        ExecutionState::Succeeded,
+        "the chained discharge preserves the inherited class: {chained:?} {report:?}"
+    );
+    assert_eq!(chained.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// The negative half on the stopped side: a successor minted over a
+/// `Cancelled` ship discharges `Cancelled` — the Work's stopped phase
+/// is preserved without upgrading the lane's verdict to a failure and
+/// its `confirmed_failure` Attention (#618).
+#[test]
+fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-cancelled");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Cancelled,
+                code: Some("cancelled".into()),
+                detail: Some("operator cancelled".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Cancelled,
+        "the discharge preserves the cancelled ship's outcome: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Stopped,
+        "the Work's stopped phase is preserved"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a cancelled ship owes no failure decision: {views:?}"
+    );
+}
