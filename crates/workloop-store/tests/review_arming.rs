@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use workloop_core::arm::*;
 use workloop_core::command::*;
+use workloop_core::coverage::{ObservedPull, ScanBounds, scan_repository_coverage};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
@@ -4507,11 +4508,11 @@ fn a_pending_arm_retargeted_to_a_moved_head_still_arms() {
 }
 
 /// The backstop the #626 re-check must never defeat: the reconciler
-/// enumerates the live head and arms it without a fresh `ChangeHead` —
-/// nothing polls a lane with no live Execution — so the arm's only
-/// head evidence is the enumerated head itself. A stale observation
-/// still naming the sealed revision must not resolve the arm back onto
-/// it and close `covered` on the wrong revision.
+/// enumerates the live head and arms it while recording the
+/// enumeration itself as the verified `ChangeHead` — nothing else
+/// polls a lane with no live Execution — so a stale observation still
+/// naming the sealed revision can pin neither the arm's resolved head
+/// nor the dispatch-side target onto the covered revision.
 #[test]
 fn a_reconciler_arm_past_a_stale_observation_still_arms() {
     let store = store();
@@ -4523,28 +4524,33 @@ fn a_reconciler_arm_past_a_stale_observation_still_arms() {
     // ChangeHead still names `sha-1` and nothing fresher lands.
     emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
 
-    // The reconciler enumerates the moved head `sha-2` and emits the
-    // same ArmRequest shape coverage.rs builds: scan-clock `emitted_at`
-    // — later than the stale observation — and no accompanying
-    // ChangeHead ingest.
-    arm_review(
-        &store,
-        &config(),
-        &ArmRequest {
-            change: change(),
-            event_head: rev("sha-2"),
-            source: ArmSource::Reconciler,
-            author: None,
-            delivery: None,
-            emitted_at_unix_seconds: Some(NOW + 30),
-            source_branch: None,
-            target_branch: Some("main".into()),
-            base: None,
-            target_revision: None,
-        },
-        NOW + 30,
-    )
-    .unwrap();
+    // The coverage scan enumerates the moved head `sha-2` — the emit
+    // branch records the enumeration as the verified observation and
+    // emits the arm it owes.
+    let report = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change(),
+                    head: rev("sha-2"),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 30,
+                None,
+                &mut || NOW + 30,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        report.armed, 1,
+        "the uncovered head emits an arm: {report:?}"
+    );
 
     service(&store, NOW + 30 + DEBOUNCE as i64);
     let arm = arms_for_change(&store).into_iter().last().unwrap();
@@ -4559,6 +4565,157 @@ fn a_reconciler_arm_past_a_stale_observation_still_arms() {
         requests.iter().any(|r| r.role == InvocationRole::Review),
         "the enumerated head mints its Review: {requests:?}"
     );
+
+    // The same evidence the arm resolved to drives the dispatch side:
+    // `current_target` derives the enumerated head, so the minted
+    // review binds it — never the stale, already-sealed revision.
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// The record-side companion: an emit that enumerates the head while
+/// the change is still unbound records it unattributed — a lane work's
+/// `current_target` reads only subject-bound observations, so the
+/// evidence must be re-recorded once the change gains its binding.
+/// The dedup key is therefore (head, subject), not head alone: a scan
+/// whose newest observation names the same head *for this work*
+/// records nothing.
+#[test]
+fn a_reconciler_emitted_head_is_resubjected_once_the_change_gains_a_lane_binding() {
+    let store = store();
+    let (work, _execution) = submit(&store, "r8-resubject");
+
+    let scan = |at: i64| {
+        store
+            .transact(|tx| {
+                scan_repository_coverage(
+                    tx,
+                    &config(),
+                    &repo(),
+                    &[ObservedPull {
+                        change: change(),
+                        head: rev("sha-2"),
+                    }],
+                    &ScanBounds {
+                        max_repositories_per_tick: 4,
+                        max_pulls_per_repository: 16,
+                    },
+                    at,
+                    None,
+                    &mut || at,
+                )
+            })
+            .unwrap()
+    };
+    let subject_heads = |store: &workloop_store::sqlite::SqliteStore| {
+        store
+            .transact(|tx| tx.observations_for_work(&work))
+            .unwrap()
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::ChangeHead { head, .. } => Some(head.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Unbound at emit time: the record lands unattributed and never
+    // reaches the work's subject-bound read.
+    scan(NOW + 30);
+    assert!(
+        subject_heads(&store).is_empty(),
+        "an unattributed record must not reach the work's read: {:?}",
+        subject_heads(&store)
+    );
+
+    // Still unbound past the revisit bound: the first eval stamps the
+    // deferral, the bound-elapsed pass drops the arm, and the head's
+    // coverage falls to recorded failure — the next emit for it is
+    // what re-runs the record.
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    service(&store, NOW + 30 + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(
+        arms_for_change(&store).into_iter().last().unwrap().state,
+        ArmState::Dropped
+    );
+
+    // The change gains its lane binding: the applied open receipt
+    // lands — the intent carries the normalized `ChangeOpened` effect
+    // `resolve_change_work` attributes on, and the work-scoped receipt
+    // observation proves the open for `applied_opened_change`.
+    bind_change(&store, &work);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", work.0),
+                        target_branch: "main".into(),
+                        title: work.0.clone(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::ChangeOpened {
+                        change: change(),
+                        head: rev("sha-1"),
+                        source_branch: format!("work/{}", work.0),
+                        target_branch: "main".into(),
+                    }],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change(),
+                            head: rev("sha-1"),
+                            source_branch: format!("work/{}", work.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW + 40,
+                },
+            })
+        })
+        .unwrap();
+
+    // The next emit for the same head re-records subject-bound — the
+    // earlier row's subject (None) differs from the resolved work.
+    let rescan = NOW + 30 + DEBOUNCE as i64 + REVISIT as i64 + 20;
+    scan(rescan);
+    assert_eq!(
+        subject_heads(&store),
+        vec![rev("sha-2")],
+        "the work's subject-bound read must see the enumerated head"
+    );
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+
+    // Bounded: a further emit on the same head and subject records
+    // nothing new.
+    scan(rescan + 60);
+    assert_eq!(subject_heads(&store).len(), 1);
 }
 
 /// The symmetric freshness case: a ChangeHead observation recorded

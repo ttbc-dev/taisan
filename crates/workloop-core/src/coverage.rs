@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::arm::{
     ArmOutcome, ArmRequest, ArmSource, ArmState, arm_review_tx, armed_review_outstanding,
+    latest_observed_head,
 };
 use crate::domain::{EventSequence, WorkId};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
-use crate::observation::{NormalizedEffectFact, ObservationFact};
-use crate::store::{HostAction, HostActionIntent, ReadView, StoreError, TxView};
+use crate::observation::{NormalizedEffectFact, Observation, ObservationFact};
+use crate::store::{Effect, HostAction, HostActionIntent, ReadView, StoreError, TxView};
 use crate::work::WorkloopConfig;
 
 /// The §6 coverage class for one observed `(change, head)` (#322).
@@ -325,7 +326,9 @@ pub fn order_repositories_by_service(
 /// deadline leave the tail as `deferred` for a later pass.
 ///
 /// The scan is read-only toward the host: enumeration happened before
-/// the call; the only writes are arm-ledger Effects and coverage rows.
+/// the call; the only writes are arm-ledger Effects, coverage rows,
+/// and the enumerated head's `ChangeHead` observation — the fresh-read
+/// evidence the emit itself saw.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_repository_coverage(
     tx: &mut dyn TxView,
@@ -422,10 +425,38 @@ pub fn scan_repository_coverage(
             | CoverageClass::InFlight
             | CoverageClass::Failed
             | CoverageClass::Incomplete => {
-                // The enumeration just observed this head live — the
-                // same `arm_review` entry every producer uses, shared
-                // inside this transaction so the arm writes and the
-                // coverage row commit together.
+                // The enumeration is the host's fresh read of this
+                // head — record it as the verified observation the
+                // arm emit does not carry, so the dispatch side's
+                // `current_target` (the newest `ChangeHead`) derives
+                // the same live head the arm resolves to; without it
+                // the minted review would bind the stale observed
+                // head and pay a second review on an already-covered
+                // revision. Bounded to one row per (head, subject)
+                // move: a scan whose newest observation already names
+                // the head *for this work* records nothing, while an
+                // unattributed or differently-bound record of the same
+                // head is re-recorded so the resolved work's
+                // subject-bound read sees it.
+                if !latest_observed_head(tx, &pull.change)?
+                    .is_some_and(|(_, head, subject)| head == pull.head && subject == work_id)
+                {
+                    tx.apply(&Effect::InsertObservation {
+                        observation: Observation {
+                            delivery: None,
+                            subject_work_id: work_id.clone(),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangeHead {
+                                change: pull.change.clone(),
+                                head: pull.head.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                    })?;
+                }
+                // The same `arm_review` entry every producer uses,
+                // shared inside this transaction so the arm writes
+                // and the coverage row commit together.
                 let outcome = arm_review_tx(
                     tx,
                     config,

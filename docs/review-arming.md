@@ -342,8 +342,12 @@ retry/defer policy.
   coverage evidence each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
-- **Read-only**: observes and emits arms; records no facts and writes
-  nothing to the PR or the host.
+- **Read-only toward the host**: writes nothing to the PR or the
+  host. An emit for an uncovered head additionally records the
+  enumerated head as a `ChangeHead` observation — the enumeration is
+  the fresh read that verified head evidence comes from — so the
+  dispatch-side target derivation sees the same live head the arm
+  resolves to.
 - **Retry bound**: `failed`/`incomplete` coverage re-arms against the
   Work-wide arm ledger (`review_arm.max_arms_per_change`, D7); a change
   past the bound records `dropped{bound}` + Attention rather than

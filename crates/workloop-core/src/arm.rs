@@ -154,8 +154,11 @@ pub struct ReviewArm {
     pub change: ChangeRequestRef,
     /// The head the triggering event named.
     pub event_head: CommitRevision,
-    /// The verified-live head at dispatch — the latest `ChangeHead`
-    /// observation when present, else the recorded `event_head`.
+    /// The verified-live head the arm resolved to — the newest head
+    /// evidence: the latest `ChangeHead` observation when its stamp is
+    /// at least as fresh as the arm's own head claim
+    /// (`last_head_update_unix_seconds`), else the recorded
+    /// `event_head`.
     pub resolved_head: Option<CommitRevision>,
     pub source: ArmSource,
     /// Host-reported head author. Recorded for telemetry; never a
@@ -885,7 +888,7 @@ fn gate(
     // revisions — the head a dispatch actually binds is `current_target`'s
     // independent derivation from the newest observation.
     arm.resolved_head = Some(match latest_observed_head(tx, &arm.change)? {
-        Some((observed_at, head)) if observed_at >= arm.last_head_update_unix_seconds => head,
+        Some((observed_at, head, _)) if observed_at >= arm.last_head_update_unix_seconds => head,
         _ => arm.event_head.clone(),
     });
 
@@ -1434,10 +1437,16 @@ fn current_bound_execution(
     Ok(tx.executions_for_work(work_id)?.into_iter().last())
 }
 
-fn latest_observed_head(
+/// The newest `ChangeHead` observation for the change, as `(observed
+/// stamp, head, subject_work_id)` — insertion order breaks stamp ties
+/// the same way `current_target`'s newest-observation read does. The
+/// subject rides along so callers recording a head can tell an
+/// unattributed observation of the same head from one already bound
+/// to the work that needs it.
+pub(crate) fn latest_observed_head(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
-) -> Result<Option<(i64, CommitRevision)>, StoreError> {
+) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
         .all_observations()?
         .iter()
@@ -1447,13 +1456,13 @@ fn latest_observed_head(
                 && c.change_request == change.change_request
                 && c.repository == change.repository
             {
-                Some((o.observed_unix_seconds, index, head))
+                Some((o.observed_unix_seconds, index, head, &o.subject_work_id))
             } else {
                 None
             }
         })
-        .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(t, _, h)| (t, h.clone())))
+        .max_by_key(|(t, i, _, _)| (*t, *i))
+        .map(|(t, _, h, s)| (t, h.clone(), s.clone())))
 }
 
 /// A sealed complete round or an armed arm whose review is still
