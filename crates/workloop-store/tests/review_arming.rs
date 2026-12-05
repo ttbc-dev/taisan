@@ -4505,3 +4505,100 @@ fn a_pending_arm_retargeted_to_a_moved_head_still_arms() {
         "the moved head mints its Review normally: {requests:?}"
     );
 }
+
+/// The backstop the #626 re-check must never defeat: the reconciler
+/// enumerates the live head and arms it without a fresh `ChangeHead` —
+/// nothing polls a lane with no live Execution — so the arm's only
+/// head evidence is the enumerated head itself. A stale observation
+/// still naming the sealed revision must not resolve the arm back onto
+/// it and close `covered` on the wrong revision.
+#[test]
+fn a_reconciler_arm_past_a_stale_observation_still_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-backstop");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    // A complete round seals `sha-1`; the lane then dies — the last
+    // ChangeHead still names `sha-1` and nothing fresher lands.
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The reconciler enumerates the moved head `sha-2` and emits the
+    // same ArmRequest shape coverage.rs builds: scan-clock `emitted_at`
+    // — later than the stale observation — and no accompanying
+    // ChangeHead ingest.
+    arm_review(
+        &store,
+        &config(),
+        &ArmRequest {
+            change: change(),
+            event_head: rev("sha-2"),
+            source: ArmSource::Reconciler,
+            author: None,
+            delivery: None,
+            emitted_at_unix_seconds: Some(NOW + 30),
+            source_branch: None,
+            target_branch: Some("main".into()),
+            base: None,
+            target_revision: None,
+        },
+        NOW + 30,
+    )
+    .unwrap();
+
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Armed,
+        "the enumerated head owes its review — old-head coverage must not suppress it: {arm:?}"
+    );
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests.iter().any(|r| r.role == InvocationRole::Review),
+        "the enumerated head mints its Review: {requests:?}"
+    );
+}
+
+/// The symmetric freshness case: a ChangeHead observation recorded
+/// *after* the arm's own head claim is genuinely newer evidence and
+/// resolves the arm — the event head only wins against observations
+/// that predate the claim.
+#[test]
+fn an_arm_resolves_to_an_observation_newer_than_its_head_claim() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-fresher-obs");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    let mut req = request(None, "aaa");
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+
+    // The host moves the head after the arm's claim: the observation
+    // stamped later than `last_head_update` outranks `event_head`.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("bbb"),
+        },
+        NOW + 20,
+    );
+
+    service(&store, NOW + 20 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.resolved_head,
+        Some(rev("bbb")),
+        "the newer observation resolves the arm: {arm:?}"
+    );
+}

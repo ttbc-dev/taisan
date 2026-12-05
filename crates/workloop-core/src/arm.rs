@@ -872,11 +872,22 @@ fn gate(
     arm: &mut ReviewArm,
     now_unix_seconds: i64,
 ) -> Result<Eval, StoreError> {
-    // The verified-live head the dispatch binds: the latest ChangeHead
-    // observation for the change when present, else the recorded event
-    // head.
-    arm.resolved_head =
-        Some(latest_observed_head(tx, &arm.change)?.unwrap_or_else(|| arm.event_head.clone()));
+    // The verified-live head the arm names: the newest head evidence
+    // the system holds. `last_head_update_unix_seconds` is the arm's
+    // head-claim time — the same anchor the supersede stale-guard and
+    // the quiet window compare against — so a ChangeHead observation
+    // wins only when it is at least as fresh as the claim itself; an
+    // older observation is evidence for a superseded revision and must
+    // not re-anchor the arm: on a dead lane no live Execution polls
+    // the moved head into an observation, and a coverage-enumerated
+    // head would resolve back onto the stale observation and close
+    // `covered` on the wrong revision. This orders *evidence*, not
+    // revisions — the head a dispatch actually binds is `current_target`'s
+    // independent derivation from the newest observation.
+    arm.resolved_head = Some(match latest_observed_head(tx, &arm.change)? {
+        Some((observed_at, head)) if observed_at >= arm.last_head_update_unix_seconds => head,
+        _ => arm.event_head.clone(),
+    });
 
     // Decision-time coverage re-check (#626): the record-time dedup in
     // `arm_review_tx` sees only what existed when the event landed.
@@ -1426,7 +1437,7 @@ fn current_bound_execution(
 fn latest_observed_head(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
-) -> Result<Option<CommitRevision>, StoreError> {
+) -> Result<Option<(i64, CommitRevision)>, StoreError> {
     Ok(tx
         .all_observations()?
         .iter()
@@ -1442,7 +1453,7 @@ fn latest_observed_head(
             }
         })
         .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, h)| h.clone()))
+        .map(|(t, _, h)| (t, h.clone())))
 }
 
 /// A sealed complete round or an armed arm whose review is still
