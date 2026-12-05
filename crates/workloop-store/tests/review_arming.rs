@@ -4072,3 +4072,146 @@ fn a_failed_discharge_without_a_resolvable_bound_ship_derives_no_confirmed_failu
         "no bound ship resolves, so the ship stays unreachable: {ship_retry:?}"
     );
 }
+
+/// A fresh arm binds `executions.last()` — a discharged vehicle while
+/// no producing Execution is active — so a chained discharge carries
+/// an intermediate review vehicle as its bound "ship". The retryable
+/// failure is the producing ship at the end of the bound chain:
+/// Attention anchors on it and `retry` naming it is admitted, while
+/// the intermediate vehicle stays terminal.
+#[test]
+fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
+    let store = store();
+    let (work, e1) = submit(&store, "d7");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Failed
+    );
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+    workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(settled.state, ExecutionState::Failed, "{settled:?}");
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+
+    // A fresh head re-arms while the lane is dead: the new arm binds
+    // the last execution — the discharged vehicle itself.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-2"),
+        NOW + 40,
+    )
+    .unwrap();
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let chained_arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(chained_arm.state, ArmState::Armed);
+    assert_eq!(
+        chained_arm.bound_execution_id.as_ref(),
+        Some(&e2),
+        "the fresh arm binds the discharged vehicle: {chained_arm:?}"
+    );
+    let e3 = chained_arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e3,
+        &chained_arm.armed_request_id.clone().unwrap(),
+        "review-2",
+    );
+    emit_fact(&store, &work, review_fact("sha-2"), NOW + 50);
+    workloop_core::work::sweep(&store, &config(), NOW + 60).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e3)).unwrap().unwrap();
+    assert_eq!(settled.state, ExecutionState::Failed, "{settled:?}");
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+
+    // The chained discharge surfaces the producing ship's confirmed
+    // failure, not the intermediate vehicle's — the ship is the
+    // retryable target at the end of the bound chain.
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 70))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    let ship_failure = views
+        .iter()
+        .find(|v| v.reason == "confirmed_failure")
+        .unwrap_or_else(|| panic!("the producing ship's confirmed failure surfaces: {views:?}"));
+    assert!(
+        ship_failure.next_action.contains(&e1.0),
+        "the attention names the producing ship, not the vehicle: {ship_failure:?}"
+    );
+
+    // The intermediate vehicle is itself discharged and stays
+    // terminal; retrying the Work names the producing ship and mints
+    // a producing successor.
+    let vehicle_retry = retry_command(&store, "d7-retry-vehicle", &work, &e2);
+    assert!(
+        matches!(
+            &vehicle_retry,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "an intermediate discharged vehicle is never the retry source: {vehicle_retry:?}"
+    );
+    let ship_retry = retry_command(&store, "d7-ship-retry", &work, &e1);
+    let CommandDecision::Accepted {
+        effect: CommandEffect::ExecutionCreated { execution_id },
+        ..
+    } = &ship_retry
+    else {
+        panic!("the producing ship's retry is admitted through the chain: {ship_retry:?}")
+    };
+    let ship = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    let retried = store
+        .transact(|tx| tx.execution(execution_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retried.input.input, ship.input.input,
+        "the successor carries the producing ship's input, not a vehicle's"
+    );
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(executions.len(), 4, "{executions:?}");
+}

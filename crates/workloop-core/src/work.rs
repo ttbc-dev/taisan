@@ -1744,15 +1744,17 @@ fn decide_retry(
     };
     // The retry source is normally the current Execution. When the
     // current Execution is a discharged review vehicle, the command
-    // may instead name the arm's bound ship — the producing attempt
-    // whose confirmed failure the discharged settle carried. Retrying
-    // the ship mints a producing successor: a fresh head earns a fresh
+    // may instead name the producing attempt its discharge carried —
+    // resolved through the arm ledger past any discharged vehicles a
+    // later arm bound (a fresh arm binds the last Execution, which is
+    // a vehicle when no producing attempt is active). Retrying the
+    // producer mints a producing successor: a fresh head earns a fresh
     // arm. The vehicle itself stays terminal (#622), and while it is
-    // live the ship is not reachable at all.
+    // live the producer is not reachable at all.
     let source = if &latest.id == expected_execution_id {
         latest
     } else if latest.terminal_code.as_deref() == Some("review_discharged") {
-        let bound = crate::arm::bound_ship_id(tx, work_id, latest)?;
+        let bound = crate::arm::bound_producer_id(tx, work_id, latest)?;
         match executions
             .iter()
             .find(|e| &e.id == expected_execution_id && bound.as_ref() == Some(&e.id))

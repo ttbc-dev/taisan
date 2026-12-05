@@ -398,14 +398,17 @@ fn attention_views(
             // ship's class — the arm's obligation is already closed on
             // the sealed round and retry on the vehicle is always
             // `Ineligible` (#622). The failure that still owes a
-            // decision is the bound ship's: `decide_retry` admits a
-            // retry naming the arm's bound ship, so when that ship is
-            // itself `failed` the derivation contract's "eligible
-            // retry" holds and the confirmed_failure anchors on the
-            // ship — the retry's target. An unresolvable or non-failed
-            // bound ship owes no decision and mints nothing.
+            // decision is the producing attempt's at the end of the
+            // arm-ledger bound chain — a fresh arm can bind a
+            // discharged vehicle, so the chain is followed past
+            // discharged hops to the first non-discharged ancestor.
+            // `decide_retry` admits a retry naming that producer, so
+            // when it is `failed` the derivation contract's "eligible
+            // retry" holds and the confirmed_failure anchors on it —
+            // the retry's target. An unresolvable or non-failed
+            // producer owes no decision and mints nothing.
             if execution.terminal_code.as_deref() == Some("review_discharged") {
-                if let Some(bound) = crate::arm::bound_ship_id(tx, work_id, execution)?
+                if let Some(bound) = crate::arm::bound_producer_id(tx, work_id, execution)?
                     && let Some(ship) = tx.execution(&bound)?
                     && ship.state == ExecutionState::Failed
                 {
