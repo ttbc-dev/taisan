@@ -4718,6 +4718,152 @@ fn a_reconciler_emitted_head_is_resubjected_once_the_change_gains_a_lane_binding
     assert_eq!(subject_heads(&store).len(), 1);
 }
 
+/// The webhook sibling of `a_reconciler_arm_past_a_stale_observation_still_arms`:
+/// `deliver_pull_request_event` emits the arm with the delivered head but
+/// records no `ChangeHead` of its own — the shared emit entry records the
+/// claimed head at its claim time so a dead lane's stale observation can
+/// pin neither the arm's resolved head nor the dispatch-side target onto
+/// the covered revision.
+#[test]
+fn a_webhook_arm_past_a_stale_observation_still_arms_the_delivered_head() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-webhook");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    // A complete round seals `sha-1`; the lane then dies — the last
+    // ChangeHead still names `sha-1` and nothing fresher lands.
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // GitHub delivers `pull_request.synchronize` for `sha-2`: the
+    // delivered head is host-attested evidence — the emit records it
+    // stamped at its claim time.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+
+    service(&store, NOW + 30 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Armed,
+        "the delivered head owes its review — old-head coverage must not suppress it: {arm:?}"
+    );
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+
+    // The same evidence the arm resolved to drives the dispatch side:
+    // `current_target` derives the delivered head, so the minted
+    // review binds it — never the stale, already-sealed revision.
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// Claim-time stamping keeps a delayed delivery from outranking fresher
+/// evidence: a stale `synchronize` for the already-covered `sha-1`
+/// records its claim at its emit time, so the newer `sha-2` observation
+/// stays the dispatch-side target — an ingest-time stamp would regress
+/// it onto the superseded revision.
+#[test]
+fn a_delayed_event_for_an_older_head_never_regresses_the_dispatch_target() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-delayed");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+    // The lane's newer head is already observed…
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 20,
+    );
+
+    // …then a delayed delivery for the old head lands, emitted before
+    // the sha-2 observation was recorded.
+    let mut req = request(None, "sha-1");
+    req.emitted_at_unix_seconds = Some(NOW + 15);
+    let outcome = arm_review(&store, &config(), &req, NOW + 50).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { .. }),
+        "the stale claim names covered evidence: {outcome:?}"
+    );
+
+    // The stale claim is still recorded — stamped at its claim time,
+    // so it stays evidence for its own revision without outranking
+    // sha-2.
+    let sha1_stamps = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .all_observations()?
+                    .iter()
+                    .filter(|o| {
+                        matches!(&o.fact, ObservationFact::ChangeHead { head, .. } if *head == rev("sha-1"))
+                            && o.subject_work_id.as_ref() == Some(&work)
+                    })
+                    .map(|o| o.observed_unix_seconds)
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(sha1_stamps(&store), vec![NOW, NOW + 15]);
+
+    // A redelivery of the same stale claim appends nothing — an
+    // equally-fresh (head, subject) record already attests it.
+    arm_review(&store, &config(), &req, NOW + 60).unwrap();
+    assert_eq!(sha1_stamps(&store), vec![NOW, NOW + 15]);
+
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(target.head, rev("sha-2"));
+}
+
+/// An open arm retargeted by a newer claim records the retargeted head
+/// as subject-bound evidence in the same entry — after the supersede,
+/// the dispatch side's `current_target` derives the head the arm now
+/// resolves to, not the claim it was first recorded on.
+#[test]
+fn a_superseded_arms_retargeted_head_reaches_the_dispatch_side() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-retarget");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The arm records on `sha-2`; a newer delivery retargets it to
+    // `sha-3` in place.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+    let mut req = request(None, "sha-3");
+    req.emitted_at_unix_seconds = Some(NOW + 40);
+    arm_review(&store, &config(), &req, NOW + 40).unwrap();
+
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.event_head, rev("sha-3"));
+    assert_eq!(arm.resolved_head, Some(rev("sha-3")));
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(
+        target.head,
+        rev("sha-3"),
+        "the retargeted head, not the superseded claim"
+    );
+}
+
 /// The symmetric freshness case: a ChangeHead observation recorded
 /// *after* the arm's own head claim is genuinely newer evidence and
 /// resolves the arm — the event head only wins against observations

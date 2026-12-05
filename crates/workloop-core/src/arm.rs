@@ -18,9 +18,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::coverage::resolve_change_work;
 use crate::domain::*;
 use crate::identity::*;
-use crate::observation::{DeliveryId, HostActionStatus, NormalizedEffectFact, ObservationFact};
+use crate::observation::{
+    DeliveryId, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact,
+};
 use crate::stage::Reviewer;
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::{WorkloopConfig, admit_queued_role, new_execution};
@@ -354,6 +357,62 @@ pub(crate) fn arm_review_tx(
         return Ok(ArmOutcome::Duplicate {
             arm_id: existing.arm_id,
         });
+    }
+    // The producer's head claim is host-attested evidence: record it
+    // at its claim time so the dispatch side's `current_target` (the
+    // newest `ChangeHead` observation) derives the same head this arm
+    // resolves to — an unrecorded claim leaves the minted review bound
+    // to older evidence while the arm names the claimed one (a dead
+    // lane with only a stale observation pays a second review on the
+    // covered revision). The record stamps the same ingest-clamped
+    // emit time the arm's `last_head_update` anchor uses, so a delayed
+    // delivery cannot outrank fresher evidence.
+    //
+    // Dedup writes nothing when either the newest observation already
+    // names (head, subject) — a replay or rescan of an unchanged claim
+    // — or a same-(head, subject) record at least as fresh as this
+    // claim exists — a redelivery of a superseded delivery re-asserts
+    // nothing. An *older* same-(head, subject) record does not
+    // suppress: a re-claimed head needs a fresh-stamped row so
+    // evidence ordering reflects the latest attestation, and an
+    // unattributed or differently-bound record of the same head is
+    // re-recorded so the resolved work's subject-bound read sees it.
+    let head_claim_unix_seconds = req
+        .emitted_at_unix_seconds
+        .map(|t| t.min(now_unix_seconds))
+        .unwrap_or(now_unix_seconds);
+    let claim_work = resolve_change_work(tx, &req.change)?;
+    let claim_seen_at = tx
+        .all_observations()?
+        .iter()
+        .filter(|o| {
+            matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
+                if c.change_request == req.change.change_request
+                    && c.repository == req.change.repository
+                    && *head == req.event_head)
+                && o.subject_work_id == claim_work
+        })
+        .map(|o| o.observed_unix_seconds)
+        .max();
+    if !latest_observed_head(tx, &req.change)?
+        .is_some_and(|(_, head, subject)| head == req.event_head && subject == claim_work)
+        && !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds)
+    {
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                // No delivery linkage: replay dedup already runs at
+                // the arm level, and `observations` keys a delivery to
+                // at most one row — the arm record carries it instead.
+                delivery: None,
+                subject_work_id: claim_work,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
     }
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its
