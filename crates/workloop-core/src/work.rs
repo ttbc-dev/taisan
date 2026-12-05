@@ -1747,17 +1747,6 @@ fn decide_retry(
         }
     }
     let current = current.expect("checked above");
-    if current.state != ExecutionState::Failed {
-        return Ok((
-            rejected_now(
-                tx,
-                RejectionCode::Ineligible,
-                Some(work_id.clone()),
-                vec!["retry requires a confirmed failed Execution".into()],
-            ),
-            vec![],
-        ));
-    }
     // A `review_discharged` settle is terminal for the arm's
     // obligation, not a retryable failure: the class only carries the
     // bound ship's outcome, and a successor minted here can only
@@ -1765,6 +1754,10 @@ fn decide_retry(
     // next retry — the r7-D1 churn (#622). The arm's ledger row is
     // already `armed` (terminal, never re-evaluated) and the sealed
     // round still covers the head, so nothing owes another vehicle.
+    // This admission precedes the confirmed-failed one so the refusal
+    // names the discharge regardless of the settle class — a discharge
+    // over a succeeded ship settles `Succeeded`/`review_discharged`
+    // and is just as terminal for the obligation.
     if current.terminal_code.as_deref() == Some("review_discharged") {
         return Ok((
             rejected_now(
@@ -1772,6 +1765,17 @@ fn decide_retry(
                 RejectionCode::Ineligible,
                 Some(work_id.clone()),
                 vec!["a review_discharged Execution is terminal for the arm's obligation".into()],
+            ),
+            vec![],
+        ));
+    }
+    if current.state != ExecutionState::Failed {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["retry requires a confirmed failed Execution".into()],
             ),
             vec![],
         ));

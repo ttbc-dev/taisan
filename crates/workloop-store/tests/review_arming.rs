@@ -3708,14 +3708,17 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
 
     // The generic failed-execution retry path refuses the discharged
     // Execution: this acceptance is what minted the churn's successors.
+    // The evidence pins the discharge-terminal admission, not the
+    // confirmed-failed one.
     let decision = retry_command(&store, "d4-retry", &work, &e2);
     assert!(
         matches!(
-            decision,
+            &decision,
             CommandDecision::Rejected {
                 reason: RejectionCode::Ineligible,
+                evidence,
                 ..
-            }
+            } if evidence.iter().any(|e| e.contains("review_discharged Execution is terminal"))
         ),
         "a review_discharged Execution is terminal for the arm's obligation: {decision:?}"
     );
@@ -3763,8 +3766,9 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
 }
 
 /// The e-41 shape: a discharge over a `succeeded` ship settles
-/// `Succeeded`/`review_discharged` — `decide_retry`'s confirmed-failed
-/// admission already refuses it, and repeated passes mint nothing
+/// `Succeeded`/`review_discharged` — `decide_retry`'s discharge-terminal
+/// admission refuses it ahead of the confirmed-failed one, so the
+/// refusal names the discharge, and repeated passes mint nothing
 /// (#622).
 #[test]
 fn a_review_discharged_successor_over_a_succeeded_ship_mints_no_retry_successor() {
@@ -3821,13 +3825,14 @@ fn a_review_discharged_successor_over_a_succeeded_ship_mints_no_retry_successor(
     let decision = retry_command(&store, "d5-retry", &work, &e2);
     assert!(
         matches!(
-            decision,
+            &decision,
             CommandDecision::Rejected {
                 reason: RejectionCode::Ineligible,
+                evidence,
                 ..
-            }
+            } if evidence.iter().any(|e| e.contains("review_discharged Execution is terminal"))
         ),
-        "a review_discharged Execution is never a retry source: {decision:?}"
+        "the discharge-terminal admission refuses a review_discharged Execution in any class: {decision:?}"
     );
 
     // Repeated passes over the discharged obligation mint nothing.
