@@ -2258,13 +2258,9 @@ pub fn gate_intent_write(
         let terminal = latest
             .as_ref()
             .is_some_and(|execution| execution.state.is_terminal());
-        let live = latest.as_ref().is_none_or(|execution| {
-            !execution.state.is_terminal()
-                && !matches!(
-                    execution.state,
-                    ExecutionState::Stopping | ExecutionState::Uncertain
-                )
-        });
+        let live = latest
+            .as_ref()
+            .is_none_or(|execution| execution.state.is_live());
         match intent.status {
             HostActionStatus::Pending => {
                 if terminal {
@@ -5911,10 +5907,11 @@ fn settle_after_writer_gone(
     // reconcile (lifecycle.md): a pending or unknown host write must
     // not be drained after a recorded cancellation/failure. A pending
     // intent counts only while the Work's latest Execution could still
-    // attempt it — under a denied `host_write` grant it can never
-    // deliver an effect, so deferring on it stalls the outcome
-    // forever. The `host_action_result` observation re-drives this
-    // settle once the intent is resolved.
+    // attempt it — under a denied `host_write` grant or a non-live
+    // (`stopping`/`uncertain`) parent it can never deliver an effect,
+    // so deferring on it stalls the outcome forever. The
+    // `host_action_result` observation re-drives this settle once the
+    // intent is resolved.
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
         && !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
     {
