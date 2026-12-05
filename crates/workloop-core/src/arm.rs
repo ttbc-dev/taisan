@@ -368,15 +368,18 @@ pub(crate) fn arm_review_tx(
     // emit time the arm's `last_head_update` anchor uses, so a delayed
     // delivery cannot outrank fresher evidence.
     //
-    // Dedup writes nothing when either the newest observation already
-    // names (head, subject) — a replay or rescan of an unchanged claim
-    // — or a same-(head, subject) record at least as fresh as this
-    // claim exists — a redelivery of a superseded delivery re-asserts
-    // nothing. An *older* same-(head, subject) record does not
-    // suppress: a re-claimed head needs a fresh-stamped row so
-    // evidence ordering reflects the latest attestation, and an
-    // unattributed or differently-bound record of the same head is
-    // re-recorded so the resolved work's subject-bound read sees it.
+    // Dedup writes nothing only when a same-(head, subject) record at
+    // least as fresh as this claim already attests it — a redelivery
+    // of a superseded delivery re-asserts nothing. Every fresher
+    // claim writes, even when the newest observation already names
+    // (head, subject): suppressing a fresh claim would leave the
+    // ledger behind the arm's head-claim anchor, and a delayed write
+    // for a different head stamped inside that gap would become the
+    // newest observation while the arm keeps resolving its own head —
+    // the same arm-vs-dispatch divergence this record exists to
+    // close. Subject stays part of the key: an unattributed or
+    // differently-bound record of the same head is re-recorded so the
+    // resolved work's subject-bound read sees it.
     let head_claim_unix_seconds = req
         .emitted_at_unix_seconds
         .map(|t| t.min(now_unix_seconds))
@@ -394,10 +397,7 @@ pub(crate) fn arm_review_tx(
         })
         .map(|o| o.observed_unix_seconds)
         .max();
-    if !latest_observed_head(tx, &req.change)?
-        .is_some_and(|(_, head, subject)| head == req.event_head && subject == claim_work)
-        && !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds)
-    {
+    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
         tx.apply(&Effect::InsertObservation {
             observation: Observation {
                 // No delivery linkage: replay dedup already runs at

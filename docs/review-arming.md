@@ -249,10 +249,11 @@ coverage scan ──(reconciler)───────────────┤
   not the arm's `event_head` field — is what the dispatch-side target
   derivation reads, so the arm and the minted request resolve the same
   live head; claim-time stamping keeps a delayed delivery from
-  outranking fresher evidence. Dedup keys `(head, subject)`: nothing is
-  written when the newest observation already names the claim for the
-  resolved work, or when an equally-fresh same-(head, subject) record
-  already attests it.
+  outranking fresher evidence. Dedup writes nothing only when a
+  same-(head, subject) record at least as fresh as the claim already
+  attests it — every fresher claim writes, so the ledger always holds
+  the arm's claimed head at the arm's own anchor time and a delayed
+  write for an older head cannot slide between the two.
 - **The arm becomes a dispatch through the single admission seam** —
   `admit_queued_role(…, Review, …)` — so capacity, placement binding,
   review-round budget, and adapter binding behave identically for

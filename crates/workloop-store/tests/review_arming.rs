@@ -4712,10 +4712,79 @@ fn a_reconciler_emitted_head_is_resubjected_once_the_change_gains_a_lane_binding
         .expect("the lane work has a diff target");
     assert_eq!(target.head, rev("sha-2"));
 
-    // Bounded: a further emit on the same head and subject records
-    // nothing new.
-    scan(rescan + 60);
-    assert_eq!(subject_heads(&store).len(), 1);
+    // Boundedness lives in the entry's dedup: a claim at the same
+    // stamp is a replay and writes nothing — the scan path is covered
+    // here only through the open arm, so drive the entry directly.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(rescan);
+    arm_review(&store, &config(), &req, rescan + 60).unwrap();
+    assert_eq!(
+        subject_heads(&store),
+        vec![rev("sha-2")],
+        "a same-stamp replay of the claim appends nothing"
+    );
+
+    // A fresher claim of the same head is new attestation and records
+    // again — an older row must not stand in for a fresh claim, or a
+    // delayed write for another head could slide into the gap.
+    req.emitted_at_unix_seconds = Some(rescan + 60);
+    arm_review(&store, &config(), &req, rescan + 60).unwrap();
+    assert_eq!(subject_heads(&store).len(), 2);
+}
+
+/// The dedup must never suppress a *fresher* claim for the arm's own
+/// head: a same-(head, subject) observation older than the claim is
+/// stale attestation, not coverage for it. Suppressing it leaves the
+/// ledger behind the arm's head-claim anchor — a delayed delivery for
+/// a different head stamped inside the gap then becomes the newest
+/// observation while the arm keeps resolving its own head, and the
+/// minted review binds the covered revision.
+#[test]
+fn a_fresher_claim_is_never_suppressed_by_an_older_same_head_observation() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-gap");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &execution, "sha-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 10);
+
+    // The head moves to sha-2 — the lane's poll records it while the
+    // Execution is still live, then the lane dies.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 20,
+    );
+
+    // A webhook emit re-asserts sha-2 at a newer claim time: the arm
+    // opens on it, and the claim must record even though the newest
+    // observation already names (sha-2, work) — that row is older.
+    let mut req = request(None, "sha-2");
+    req.emitted_at_unix_seconds = Some(NOW + 30);
+    arm_review(&store, &config(), &req, NOW + 30).unwrap();
+
+    // A delayed delivery for the covered sha-1 lands, emitted between
+    // the stale observation and the fresh claim.
+    let mut req = request(None, "sha-1");
+    req.emitted_at_unix_seconds = Some(NOW + 25);
+    arm_review(&store, &config(), &req, NOW + 50).unwrap();
+
+    service(&store, NOW + 50 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(arm.resolved_head, Some(rev("sha-2")));
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &work))
+        .unwrap()
+        .expect("the lane work has a diff target");
+    assert_eq!(
+        target.head,
+        rev("sha-2"),
+        "the delayed sha-1 claim must not slide past the arm's recorded head"
+    );
 }
 
 /// The webhook sibling of `a_reconciler_arm_past_a_stale_observation_still_arms`:
