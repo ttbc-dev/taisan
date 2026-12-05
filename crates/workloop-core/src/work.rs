@@ -1758,6 +1758,24 @@ fn decide_retry(
             vec![],
         ));
     }
+    // A `review_discharged` settle is terminal for the arm's
+    // obligation, not a retryable failure: the class only carries the
+    // bound ship's outcome, and a successor minted here can only
+    // re-dispatch, re-discharge on the still-sealed round, and feed the
+    // next retry — the r7-D1 churn (#622). The arm's ledger row is
+    // already `armed` (terminal, never re-evaluated) and the sealed
+    // round still covers the head, so nothing owes another vehicle.
+    if current.terminal_code.as_deref() == Some("review_discharged") {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["a review_discharged Execution is terminal for the arm's obligation".into()],
+            ),
+            vec![],
+        ));
+    }
     // The successor Execution re-acquires the Work's source claims;
     // they were released at terminal settlement. A newer Work owning
     // any of them blocks the retry.
