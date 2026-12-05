@@ -2197,7 +2197,9 @@ pub enum IntentWriteGate {
     /// `unknown`, for a reconciled re-attempt).
     Proceed,
     /// No remote write may run: the intent is settled, tombstoned, or
-    /// owned by a terminal Execution — the drain is done with it.
+    /// owned by a terminal or non-live (`stopping`/`uncertain`)
+    /// Execution — the drain is done with it for this pass; a held row
+    /// stays `pending` for a later one.
     Resolve,
 }
 
@@ -2221,14 +2223,20 @@ pub enum IntentWriteGate {
 ///   landed (lifecycle.md rule 6).
 ///
 /// `unknown` intents are never tombstoned here — an effect that may
-/// have landed stays reconcilable; a terminal Execution merely refuses
+/// have landed stays reconcilable; a non-live Execution merely refuses
 /// the re-attempt.
 ///
-/// The gate resolves silently in two shapes production drains never
-/// reach: an intent row absent from the store (drains only ever pass
-/// intents they just read from `action_intents`), and any settled
-/// status (`applied`/`failed`/`unsupported`/`retired`, or `unknown`
-/// under a terminal Execution) — the row's owner already resolved it.
+/// A non-live latest Execution — `stopping` or `uncertain`, the
+/// cancel-request→terminal-settle or repair-stop window — refuses the
+/// attempt without tombstoning: the row holds `pending` for the
+/// settle-side retire (#586) or a resumed parent (#453).
+///
+/// The gate resolves silently in three shapes: an intent row absent
+/// from the store (drains only ever pass intents they just read from
+/// `action_intents`), a `pending` or `unknown` row under a non-live
+/// latest Execution (held, never fired), and any settled status
+/// (`applied`/`failed`/`unsupported`/`retired`, or `unknown` under a
+/// terminal Execution) — the row's owner already resolved it.
 pub fn gate_intent_write(
     store: &impl Store,
     work_id: &WorkId,
@@ -2243,11 +2251,20 @@ pub fn gate_intent_write(
         else {
             return Ok(IntentWriteGate::Resolve);
         };
-        let terminal = tx
+        let latest = tx
             .executions_for_work(work_id)?
             .into_iter()
-            .max_by_key(|execution| execution.ordinal)
+            .max_by_key(|execution| execution.ordinal);
+        let terminal = latest
+            .as_ref()
             .is_some_and(|execution| execution.state.is_terminal());
+        let live = latest.as_ref().is_none_or(|execution| {
+            !execution.state.is_terminal()
+                && !matches!(
+                    execution.state,
+                    ExecutionState::Stopping | ExecutionState::Uncertain
+                )
+        });
         match intent.status {
             HostActionStatus::Pending => {
                 if terminal {
@@ -2259,6 +2276,8 @@ pub fn gate_intent_write(
                         authenticated_actor: None,
                         effects: vec![],
                     })?;
+                    Ok(IntentWriteGate::Resolve)
+                } else if !live {
                     Ok(IntentWriteGate::Resolve)
                 } else {
                     if mark_attempt_started {
@@ -2274,7 +2293,7 @@ pub fn gate_intent_write(
                     Ok(IntentWriteGate::Proceed)
                 }
             }
-            HostActionStatus::Unknown { .. } if !terminal => Ok(IntentWriteGate::Proceed),
+            HostActionStatus::Unknown { .. } if live => Ok(IntentWriteGate::Proceed),
             _ => Ok(IntentWriteGate::Resolve),
         }
     })
