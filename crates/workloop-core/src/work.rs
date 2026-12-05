@@ -3002,9 +3002,16 @@ pub fn admit_queued(
         // An adopted Work's unarmed default is Review, never Coding:
         // the change's head is produced outside this Work and only
         // converges (#382). A Coding default on either flavor mints a
-        // produce the lane never asked for.
+        // produce the lane never asked for. A lane `kind: review_arm`
+        // successor is in the same class — by Execution, not by Work:
+        // the head it reviews was produced by the bound ship, so a
+        // Coding default mints a writer it can never own, and a
+        // judgment release would slip past the all-accept/dismiss
+        // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted {
+            if adopted
+                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
+            {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
