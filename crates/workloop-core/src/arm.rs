@@ -1130,6 +1130,26 @@ fn dispatch(
     }
 }
 
+/// The producing Execution a `kind: review_arm` vehicle is bound to:
+/// resolves the vehicle's `arm_id` through the arm ledger to
+/// `bound_execution_id`. `None` when the vehicle names no known arm or
+/// the arm is unbound — a vehicle without a ledger-resolved ship has no
+/// retryable producing attempt.
+pub(crate) fn bound_ship_id<V: ReadView + ?Sized>(
+    tx: &V,
+    work_id: &WorkId,
+    vehicle: &Execution,
+) -> Result<Option<ExecutionId>, StoreError> {
+    let Some(arm_id) = vehicle.input.input.get("arm_id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    Ok(tx
+        .arms_for_work(work_id)?
+        .into_iter()
+        .find(|a| a.arm_id == arm_id)
+        .and_then(|a| a.bound_execution_id))
+}
+
 fn admit_review(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,

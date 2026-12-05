@@ -3687,6 +3687,22 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
     let arm = arms_for_change(&store).into_iter().last().unwrap();
     assert_eq!(arm.state, ArmState::Armed);
     let e2 = arm.armed_execution_id.clone().unwrap();
+
+    // While the vehicle is live it owns the lane: the bound ship is
+    // not yet an admissible retry target.
+    let premature = retry_command(&store, "d4-ship-retry-live", &work, &e1);
+    assert!(
+        matches!(
+            &premature,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                evidence,
+                ..
+            } if evidence.iter().any(|e| e.contains("not the current Execution"))
+        ),
+        "a live vehicle keeps the ship unreachable: {premature:?}"
+    );
+
     resolve_armed_review(
         &store,
         &e2,
@@ -3706,19 +3722,23 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
         "a review_discharged settle schedules no retry intent"
     );
 
-    // And it mints no `confirmed_failure` Attention: the discharge is
-    // terminal for the arm's obligation, so the derivation's
-    // "eligible retry or repair decision" condition cannot hold — the
-    // bound ship's own lane already carries the actionable failure.
+    // And it surfaces the bound ship's confirmed failure: the ship is
+    // the failure that still owes a decision, and retry naming it is
+    // admissible once the vehicle discharges — the derivation's
+    // "eligible retry or repair decision" condition holds on the ship.
     let attention = store
         .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
         .unwrap();
     let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
         panic!("attention query must resolve")
     };
+    let ship_failure = views
+        .iter()
+        .find(|v| v.reason == "confirmed_failure")
+        .unwrap_or_else(|| panic!("the bound ship's confirmed failure surfaces: {views:?}"));
     assert!(
-        views.iter().all(|v| v.reason != "confirmed_failure"),
-        "a discharged arm owes no retry/repair decision: {views:?}"
+        ship_failure.next_action.contains(&e1.0),
+        "the attention names the bound ship as the retry target: {ship_failure:?}"
     );
 
     // The generic failed-execution retry path refuses the discharged
@@ -3736,6 +3756,27 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
             } if evidence.iter().any(|e| e.contains("review_discharged Execution is terminal"))
         ),
         "a review_discharged Execution is terminal for the arm's obligation: {decision:?}"
+    );
+
+    // And the bound-ship admission opens for the ledger-resolved id
+    // only: under a discharged current, any other Execution id is
+    // still not the retry source.
+    let foreign = retry_command(
+        &store,
+        "d4-retry-foreign",
+        &work,
+        &ExecutionId("e-foreign".into()),
+    );
+    assert!(
+        matches!(
+            &foreign,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                evidence,
+                ..
+            } if evidence.iter().any(|e| e.contains("not the current Execution"))
+        ),
+        "a non-bound id is refused under a discharged current: {foreign:?}"
     );
 
     // Repeated settle/recovery/service passes mint no chain — the
@@ -3778,6 +3819,41 @@ fn a_review_discharged_execution_never_produces_a_retry_successor() {
     );
     let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
     assert_eq!(executions.len(), 2, "{executions:?}");
+
+    // The failed bound ship is the retryable failure the vehicle's
+    // refusal made unreachable: once the vehicle is discharged, a
+    // retry naming the ship is admitted and mints a producing
+    // successor — a fresh ship that earns a fresh head (and a fresh
+    // arm), never another review vehicle on the sealed round.
+    let ship_retry = retry_command(&store, "d4-ship-retry", &work, &e1);
+    let CommandDecision::Accepted {
+        effect: CommandEffect::ExecutionCreated { execution_id },
+        ..
+    } = &ship_retry
+    else {
+        panic!("the bound ship's retry is admitted: {ship_retry:?}")
+    };
+    let ship = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    let retried = store
+        .transact(|tx| tx.execution(execution_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retried.input.input, ship.input.input,
+        "the successor carries the ship's input, not the vehicle's"
+    );
+    assert_eq!(
+        retried
+            .input
+            .previous_execution_outcome
+            .as_ref()
+            .and_then(|o| o.code.as_deref()),
+        ship.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        "the successor's prior outcome is the failed ship's"
+    );
+    assert_eq!(retried.ordinal, settled.ordinal + 1);
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(executions.len(), 3, "{executions:?}");
 }
 
 /// The e-41 shape: a discharge over a `succeeded` ship settles
@@ -3868,5 +3944,131 @@ fn a_review_discharged_successor_over_a_succeeded_ship_mints_no_retry_successor(
         executions.len(),
         2,
         "no successor chain across repeated passes: {executions:?} {scan:?}"
+    );
+
+    // The bound ship itself succeeded — there is no confirmed failure
+    // to retry, so naming it refuses under the confirmed-failed
+    // admission rather than the discharge one, and the Work derives
+    // no `confirmed_failure` Attention.
+    let ship_retry = retry_command(&store, "d5-ship-retry", &work, &e1);
+    assert!(
+        matches!(
+            &ship_retry,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                evidence,
+                ..
+            } if evidence.iter().any(|e| e.contains("confirmed failed"))
+        ),
+        "a succeeded bound ship owes no retry: {ship_retry:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a non-failed bound ship derives no confirmed_failure: {views:?}"
+    );
+}
+
+/// The unresolved edge of the same contract: a `Failed`/
+/// `review_discharged` vehicle whose `arm_id` resolves to no bound
+/// ship has nothing actionable to name — it derives no
+/// `confirmed_failure`, and a retry naming the would-be ship refuses
+/// as not the current Execution.
+#[test]
+fn a_failed_discharge_without_a_resolvable_bound_ship_derives_no_confirmed_failure() {
+    let store = store();
+    let (work, e1) = submit(&store, "d6");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Failed
+    );
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
+    workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(settled.state, ExecutionState::Failed, "{settled:?}");
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+
+    // Strip the vehicle's arm binding — the ledger can no longer
+    // resolve which ship the discharge carried.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e2)?.unwrap();
+            e.input.input["arm_id"] = serde_json::json!("unknown-arm");
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Failed,
+            })
+        })
+        .unwrap();
+
+    // Nothing actionable exists to name: no confirmed_failure
+    // Attention, and a retry naming the would-be ship refuses as not
+    // the current Execution.
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 40))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "an unresolvable bound ship derives no confirmed_failure: {views:?}"
+    );
+    let ship_retry = retry_command(&store, "d6-ship-retry", &work, &e1);
+    assert!(
+        matches!(
+            &ship_retry,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                evidence,
+                ..
+            } if evidence.iter().any(|e| e.contains("not the current Execution"))
+        ),
+        "no bound ship resolves, so the ship stays unreachable: {ship_retry:?}"
     );
 }

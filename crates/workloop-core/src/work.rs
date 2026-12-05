@@ -1731,22 +1731,56 @@ fn decide_retry(
         }
     };
     let executions = tx.executions_for_work(work_id)?;
-    let current = executions.last();
-    match current {
-        Some(e) if &e.id == expected_execution_id => {}
-        _ => {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(work_id.clone()),
-                    vec!["expected_execution_id is not the current Execution".into()],
-                ),
-                vec![],
-            ));
+    let Some(latest) = executions.last() else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["expected_execution_id is not the current Execution".into()],
+            ),
+            vec![],
+        ));
+    };
+    // The retry source is normally the current Execution. When the
+    // current Execution is a discharged review vehicle, the command
+    // may instead name the arm's bound ship — the producing attempt
+    // whose confirmed failure the discharged settle carried. Retrying
+    // the ship mints a producing successor: a fresh head earns a fresh
+    // arm. The vehicle itself stays terminal (#622), and while it is
+    // live the ship is not reachable at all.
+    let source = if &latest.id == expected_execution_id {
+        latest
+    } else if latest.terminal_code.as_deref() == Some("review_discharged") {
+        let bound = crate::arm::bound_ship_id(tx, work_id, latest)?;
+        match executions
+            .iter()
+            .find(|e| &e.id == expected_execution_id && bound.as_ref() == Some(&e.id))
+        {
+            Some(e) => e,
+            None => {
+                return Ok((
+                    rejected_now(
+                        tx,
+                        RejectionCode::Ineligible,
+                        Some(work_id.clone()),
+                        vec!["expected_execution_id is not the current Execution".into()],
+                    ),
+                    vec![],
+                ));
+            }
         }
-    }
-    let current = current.expect("checked above");
+    } else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec!["expected_execution_id is not the current Execution".into()],
+            ),
+            vec![],
+        ));
+    };
     // A `review_discharged` settle is terminal for the arm's
     // obligation, not a retryable failure: the class only carries the
     // bound ship's outcome, and a successor minted here can only
@@ -1758,7 +1792,7 @@ fn decide_retry(
     // names the discharge regardless of the settle class — a discharge
     // over a succeeded ship settles `Succeeded`/`review_discharged`
     // and is just as terminal for the obligation.
-    if current.terminal_code.as_deref() == Some("review_discharged") {
+    if source.terminal_code.as_deref() == Some("review_discharged") {
         return Ok((
             rejected_now(
                 tx,
@@ -1769,7 +1803,7 @@ fn decide_retry(
             vec![],
         ));
     }
-    if current.state != ExecutionState::Failed {
+    if source.state != ExecutionState::Failed {
         return Ok((
             rejected_now(
                 tx,
@@ -1827,13 +1861,13 @@ fn decide_retry(
         config,
         &work,
         &spec.payload,
-        current.ordinal + 1,
+        latest.ordinal + 1,
         seq,
         InvocationInput {
-            input: current.input.input.clone(),
+            input: source.input.input.clone(),
             resume: false,
-            next_execution_input: current.input.next_execution_input.clone(),
-            previous_execution_outcome: current.outcome.clone(),
+            next_execution_input: source.input.next_execution_input.clone(),
+            previous_execution_outcome: source.outcome.clone(),
         },
     )?;
     let mut next_work = work.clone();
