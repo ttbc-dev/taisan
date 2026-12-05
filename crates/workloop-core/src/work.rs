@@ -7386,8 +7386,10 @@ fn assess_completion(
 /// producing Execution — recording `succeeded` over a failed ship
 /// would mark the lane's failed ship `Completed`, while recording
 /// `failed` over a succeeded or cancelled ship would flip the Work's
-/// phase and mint a `confirmed_failure` Attention nobody owes. An
-/// absent prior outcome stays conservative and settles `failed`.
+/// phase and mint a `confirmed_failure` Attention nobody owes. The
+/// class comes from the arm ledger's durable binding — a retried
+/// review vehicle's input names its failed attempt, not the bound
+/// ship — and an absent prior outcome stays conservative: `failed`.
 /// The release tail mirrors `fail_terminal` — retires unattempted
 /// intents, frees slot, reservations, and issue claims — but records
 /// no `budget` RecoveryDecision: nothing here spent a bound.
@@ -7440,16 +7442,41 @@ fn assess_review_arm_discharge(
         .unwrap_or("unknown");
     // The discharge closes the arm's evidence obligation only — it
     // never manufactures a new lane verdict, so it settles in the
-    // bound ship's own terminal class (captured at mint time; a
-    // chained successor's `review_discharged` outcome carries the
-    // class forward). A missing or non-terminal prior settles
-    // `failed`: a surfaced Attention beats a hidden one.
-    let discharged = execution
-        .input
-        .previous_execution_outcome
-        .as_ref()
-        .map(|o| o.state.clone())
+    // bound ship's own terminal class. The class resolves from the
+    // arm ledger, not the execution's input: the arm record's
+    // `bound_execution_id` names the producing ship and is frozen at
+    // dispatch (an armed arm never re-evaluates), while a retried
+    // review vehicle's `previous_execution_outcome` names its own
+    // failed attempt — `decide_retry` copies `current.outcome` — so
+    // the input snapshot is only a fallback when the arm ledger names
+    // no terminal class. A prior that yields no terminal class from
+    // either source settles `failed`: a surfaced Attention beats a
+    // hidden one.
+    let bound_ship_outcome = match tx
+        .arms_for_work(&work.id)?
+        .into_iter()
+        .find(|a| a.arm_id == arm_id)
+        .and_then(|a| a.bound_execution_id)
+    {
+        // The sealed outcome is the primary source; a terminal row
+        // with no outcome still names its class from `state`.
+        Some(id) => tx.execution(&id)?.and_then(|e| {
+            e.outcome
+                .map(|o| o.state)
+                .or_else(|| e.state.is_terminal().then(|| e.state.clone()))
+        }),
+        None => None,
+    };
+    let discharged = bound_ship_outcome
         .filter(|s| s.is_terminal())
+        .or_else(|| {
+            execution
+                .input
+                .previous_execution_outcome
+                .as_ref()
+                .map(|o| o.state.clone())
+                .filter(|s| s.is_terminal())
+        })
         .unwrap_or(ExecutionState::Failed);
     let mut next = execution.clone();
     next.state = discharged.clone();

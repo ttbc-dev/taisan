@@ -3404,3 +3404,181 @@ fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
         "a cancelled ship owes no failure decision: {views:?}"
     );
 }
+
+/// The retry hole in mint-time capture: when the armed review vehicle
+/// itself fails before discharge (invocation/budget/automatic time),
+/// `decide_retry` mints the next Execution with
+/// `previous_execution_outcome = the failed attempt's outcome` — not
+/// the bound ship's. The discharge must still settle the retried
+/// vehicle in the bound ship's class, resolved from the arm ledger's
+/// durable binding (#618, shadow verdict c38e83ff).
+#[test]
+fn a_retried_review_arm_successor_preserves_the_bound_ships_class() {
+    let store = store();
+    let (work, e1) = submit(&store, "d3-retried");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: Some("ship completed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+
+    // The review vehicle itself fails before the round seals — the
+    // operator-visible confirmed_failure path the reviewer named. The
+    // settle mirrors `fail_terminal`: slot, reservations, and issue
+    // claims release with the terminal commit.
+    let e2_state = store
+        .transact(|tx| tx.execution(&e2))
+        .unwrap()
+        .unwrap()
+        .state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e2)?.unwrap();
+            e.state = ExecutionState::Failed;
+            e.terminal_code = Some("invocation_failed".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Failed,
+                code: Some("invocation_failed".into()),
+                detail: Some("review invocation failed".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: e2_state,
+            })?;
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: e2.clone(),
+            })?;
+            let keys = tx
+                .reservations()?
+                .iter()
+                .map(|r| r.resource_key.clone())
+                .collect::<Vec<_>>();
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: keys,
+                holder: ReservationHolder::Execution {
+                    execution_id: e2.clone(),
+                },
+            })?;
+            tx.apply(&Effect::ReleaseIssueClaims {
+                work_id: work.clone(),
+            })
+        })
+        .unwrap();
+
+    // The operator retries the Work: the successor carries the failed
+    // attempt's outcome in its input — the generic decide_retry
+    // semantic — and the widened unarmed default routes it back
+    // through Review.
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "d3-retry".into(),
+            body: CommandBody::Retry {
+                work_id: work.clone(),
+                expected_work_version: version,
+                expected_execution_id: e2.clone(),
+            },
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "the retry must be accepted: {decision:?}"
+    );
+    let e3 = store
+        .transact(|tx| tx.executions_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert_ne!(e3, e2);
+
+    // Drive the retried vehicle through admission and its review, then
+    // seal the round: the discharge must settle the bound ship's class
+    // even though the retried input names the failed attempt.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e3, NOW + 25)?.is_some(),
+                "the retried review_arm successor re-admits on the review lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    let review_request = requests
+        .iter()
+        .find(|r| r.execution_id == e3)
+        .expect("a review request for the retried successor");
+    assert_eq!(review_request.role, InvocationRole::Review);
+    resolve_armed_review(&store, &e3, &review_request.request_id, "review-2");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 30);
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e3)).unwrap().unwrap();
+    assert_eq!(
+        settled.state,
+        ExecutionState::Succeeded,
+        "the retried vehicle discharges in the bound ship's class, not its failed attempt's: {settled:?} {report:?}"
+    );
+    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert_eq!(
+        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::WorkPhase::Completed,
+        "the Work stays Completed across the retry"
+    );
+
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW + 50))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention query must resolve")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "confirmed_failure"),
+        "a discharged retry over a succeeded ship owes no failure decision: {views:?}"
+    );
+}
