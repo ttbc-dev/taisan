@@ -4134,7 +4134,20 @@ fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
 
     // A fresh head re-arms while the lane is dead: the new arm binds
-    // the last execution — the discharged vehicle itself.
+    // the last execution — the discharged vehicle itself. The host's
+    // observed head moves with the event (#626: the decision-time
+    // coverage re-check binds the resolved live head — without the
+    // `sha-2` ChangeHead the dispatch would still resolve `sha-1`,
+    // which the sealed round already covers).
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 35,
+    );
     arm_review(
         &store,
         &config(),
@@ -4214,4 +4227,281 @@ fn a_discharged_chain_resolves_retry_and_attention_to_the_producing_ship() {
     );
     let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
     assert_eq!(executions.len(), 4, "{executions:?}");
+}
+
+// --- r8: coverage landing while an arm holds open closes it (#626) ---
+
+/// The r8 defect (#626): arm-1 armed a remote Review on the ship's
+/// published head; while that review was still in flight — its request
+/// consumed with no invocation row landed yet, so the head carried no
+/// coverage — the same head re-delivered and arm-2 recorded `pending`
+/// (r8 seq-299). The sibling review's complete round then sealed
+/// inside arm-2's quiet window and the vehicle discharged
+/// `review_discharged` (seq-370). Without a decision-time coverage
+/// re-check, arm-2's `armed` decision minted a second vehicle and a
+/// second remote Review on the already-covered head (seq-391).
+#[test]
+fn a_pending_arm_closes_covered_once_the_sibling_review_seals_its_head() {
+    let store = store();
+    let (work, e1) = submit(&store, "r8");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Failed
+    );
+
+    // arm-1 arms the review-only successor on the published head.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed);
+    let e2 = arm1.armed_execution_id.clone().unwrap();
+    let request_id = arm1.armed_request_id.clone().unwrap();
+
+    // The remote review is in flight: its request is consumed but no
+    // invocation row has landed, so the head carries no coverage and
+    // the same-head re-delivery legally records arm-2 pending.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 20).unwrap();
+    let ArmOutcome::Recorded { arm_id: arm2_id } = outcome else {
+        panic!("a same-head re-delivery inside the coverage gap records: {outcome:?}")
+    };
+
+    // The sibling review reports and its complete round seals inside
+    // arm-2's quiet window; the vehicle discharges on it.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 30);
+    workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "{settled:?}"
+    );
+
+    // The decision-time re-check closes arm-2 covered: no armed
+    // decision, no successor vehicle, no second remote Review request.
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "{report:?}");
+    assert_eq!(report.skipped, 1, "{report:?}");
+    let arm2 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm2.arm_id, arm2_id);
+    assert_eq!(arm2.state, ArmState::Skipped);
+    assert_eq!(arm2.closed_reason.as_deref(), Some("covered"));
+    let ds: Vec<String> = decisions(&store, &arm2_id)
+        .iter()
+        .map(|d| d.decision.clone())
+        .collect();
+    let ds: Vec<&str> = ds.iter().map(String::as_str).collect();
+    assert!(
+        ds.contains(&"recorded") && ds.contains(&"skipped"),
+        "{ds:?}"
+    );
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "no second vehicle mints on the covered head: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no second remote Review request mints"
+    );
+
+    // The discharged coverage still holds at record time too: a
+    // re-emitted head event is a coverage skip, and no open arm
+    // obligation remains for the sealed head.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 60).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "{outcome:?}"
+    );
+    assert!(open_arm(&store).is_none());
+}
+
+/// The deferred half of the same defect: arm-2 records while the
+/// sibling's vehicle is still live and defers `producer_live`; the
+/// sealed round and the discharge land while it holds open. A
+/// `deferred` arm re-evaluates on every event-driven and timed pass —
+/// each re-evaluation must re-check coverage, not only liveness.
+#[test]
+fn a_deferred_arm_closes_covered_once_the_sibling_review_discharges() {
+    let store = store();
+    let (work, e1) = submit(&store, "r8-deferred");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm1 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm1.state, ArmState::Armed);
+    let e2 = arm1.armed_execution_id.clone().unwrap();
+    let request_id = arm1.armed_request_id.clone().unwrap();
+
+    // The review is in flight — request consumed, no invocation row —
+    // and the vehicle is mid-run. The same-head re-delivery records
+    // arm-2 past its quiet window, so it defers `producer_live` on the
+    // live vehicle immediately.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Running);
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 320).unwrap();
+    let ArmOutcome::Deferred {
+        arm_id: arm2_id,
+        reason: ArmHold::ProducerLive,
+    } = outcome
+    else {
+        panic!("the live vehicle defers the second arm: {outcome:?}")
+    };
+
+    // The sibling review reports, its complete round seals, and the
+    // vehicle discharges — coverage lands while arm-2 holds open.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact(&store, &work, review_fact("sha-1"), NOW + 330);
+    workloop_core::work::sweep(&store, &config(), NOW + 340).unwrap();
+    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("review_discharged"),
+        "{settled:?}"
+    );
+
+    // Coverage closed arm-2 the moment the round sealed; repeated
+    // service passes mint nothing further.
+    let report = service(&store, NOW + 400);
+    assert_eq!(report.armed, 0, "{report:?}");
+    let arm2 = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm2.arm_id, arm2_id);
+    assert_eq!(arm2.state, ArmState::Skipped);
+    assert_eq!(arm2.closed_reason.as_deref(), Some("covered"));
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "no second vehicle mints on the covered head: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(open_arm(&store).is_none());
+}
+
+/// The over-suppression guard: coverage binds the *resolved* head at
+/// decision time, so an arm whose head moved past the covered revision
+/// still evaluates and arms normally.
+#[test]
+fn a_pending_arm_retargeted_to_a_moved_head_still_arms() {
+    let store = store();
+    let (work, execution) = submit(&store, "r8-move");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    // The arm records on `aaa`; a complete round seals on `aaa` during
+    // its quiet window — coverage exists for the old head only.
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    emit_fact(&store, &work, review_fact("aaa"), NOW + 10);
+
+    // The head moves to `bbb`: the open arm re-targets it, and the old
+    // head's coverage must not suppress the moved head's evaluation.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("bbb"),
+        },
+        NOW + 20,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "bbb"), NOW + 30).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the moved head supersedes the open arm in place: {outcome:?}"
+    );
+
+    service(&store, NOW + DEBOUNCE as i64 + 30);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.resolved_head,
+        Some(rev("bbb")),
+        "the arm dispatches on the moved head — old-head coverage never suppresses it"
+    );
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.execution_id == execution),
+        "the moved head mints its Review normally: {requests:?}"
+    );
 }

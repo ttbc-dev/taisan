@@ -878,6 +878,22 @@ fn gate(
     arm.resolved_head =
         Some(latest_observed_head(tx, &arm.change)?.unwrap_or_else(|| arm.event_head.clone()));
 
+    // Decision-time coverage re-check (#626): the record-time dedup in
+    // `arm_review_tx` sees only what existed when the event landed.
+    // Coverage that lands while the arm holds open — a sibling
+    // review's sealed complete round, or another arm's still-
+    // outstanding review — closes the arm covered rather than minting
+    // a second review on the same head. The check runs before binding
+    // resolution so a covered head never resolves (or adopts) a
+    // vehicle it will not use.
+    if let Some(head) = &arm.resolved_head
+        && head_covered(tx, &arm.change, head)?
+    {
+        return Ok(Eval::Skipped {
+            reason: "covered".into(),
+        });
+    }
+
     // Binding resolution (§4): the durable change_binding, the
     // attribute_change fallback over intents/receipts/observations, or —
     // for a positively-unowned change — adoption.
