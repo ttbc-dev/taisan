@@ -21,9 +21,10 @@ owner-run record data.
 
 | Field | Value |
 | --- | --- |
-| Tested candidate | `9e966bd` on `origin/main` (post-#637) — the deployed taisan dist was built on-host Dec 5 from a source snapshot whose sampled files are sha256-identical to that tree (`sqlite.rs`, `evidence.rs`, `channel.rs`, `isolation.rs`, `Cargo.toml`, `workloop-cli/src/main.rs`) |
-| Coordinator binary rev | `/opt/taisan/current/bin/taisan` sha256 `8ec2676eead02fa2118c223ad6d2ddb69dcb6b10899751a497f73fe931848bf6` (`current -> v0.4.0`, redeployed Dec 5 21:53 UTC) |
-| Endpoint binaries | `taisan-executor` sha256 `e6a8e79b92d821989a9f516df07a25bf6865a674c1164a39792baadf576ae2b9`, `taisan-verifier` `d635ecaf7c33732955ce94d9ad0e7c8273a72255dddbf3a71f7f50fa9bd94e33` — same tree/deploy |
+| Tested revisions | **mixed provenance** — coordinator-side binaries are the v0.4.0 *release assets* (candidate `ed994fa5`, verified implementation `ee28ce3a`, per `docs/release-freeze-v0.4.md`); the endpoint executor/verifier are *source-built on-host* from a `9e966bd`-content snapshot (post-#637) |
+| Coordinator binary rev | `/opt/taisan/current/bin/taisan` sha256 `8ec2676eead02fa2118c223ad6d2ddb69dcb6b10899751a497f73fe931848bf6` — verified byte-identical to the `workloop-cli-x86_64-unknown-linux-gnu` v0.4.0 release-tarball member (`current -> v0.4.0`, re-laid Dec 5 21:53 UTC) |
+| Endpoint binaries | `taisan-executor` sha256 `e6a8e79b92d821989a9f516df07a25bf6865a674c1164a39792baadf576ae2b9` — byte-identical to the on-host snapshot build `/home/taisan/build/v0.4.0/*/target/release/taisan-executor`; `taisan-verifier` `d635ecaf7c33732955ce94d9ad0e7c8273a72255dddbf3a71f7f50fa9bd94e33` — same build |
+| Build snapshot provenance | `/home/taisan/build/v0.4.0/` (not a git checkout) — sampled files sha256-identical to `9e966bd` on `origin/main` (`sqlite.rs`, `evidence.rs`, `channel.rs`, `isolation.rs`, `Cargo.toml`, `workloop-cli/src/main.rs`); the snapshot's `target/release/` contains only executor/verifier, consistent with the coordinator binaries being release-shipped rather than snapshot-built |
 | Worker build | merged dist of the cw feature branches behind PRs #507/#509/#513 — 467-file dist tree digest `31965e1619c5c18a3c32637ca8f17853ca451f5da1596b05cb8544a7dbbae3f0` (sha256 over the sorted per-file sha256 list); managed entrypoint wrapper sha256 `117c278d97c00148b877f90665eecac2cd5d0e75e92bbf7bee95c23f89b7beb2` |
 | Worker runtime | pi seed-wrapper `/usr/local/bin/pi` sha256 `29e9837ecb350155b12e524984c6829d8ef6bd0903d3fb6f53948fdee375bc3b` → bundled pi CLI under `/usr/local`; `managed describe` declares `runtime:{product:"pi",version:"1.7.0"}` |
 | Config digests | `workloop.config.json` sha256 `5310154b9c8b06fb72a67faf4821ceb51cf1692c9085b82dc4be95b93362719c`; `worker-bindings.json` `7a769141c25d124af860bfa99840a557f6c7e1973b466559e24874ade893fccc`; `endpoint.toml` `650fe8fccaaad1de8a01b4038a0e01fd7f4b55e42bcd454c8a3db37c901d2266`; seed `models.json` `cf9b7cedc1165777520f9441593318c9cb5871a45a5fc4639062d0902cdfb469` |
@@ -271,10 +272,10 @@ sidecar owner-consistent with the store.
 ### Binary surface
 
 - `evidence export` is exposed by `/opt/taisan/current/bin/taisan`
-  (`current -> v0.4.0`, the v0.4.1-candidate dist redeployed Dec 5).
-  `taisan` has no `--version` flag; the export surface itself
-  (`taisan evidence export --help`, and a live `--limit 2` probe below)
-  confirms the candidate.
+  (`current -> v0.4.0`; the `taisan` binary is the v0.4.0 release asset —
+  see the identity table above). `taisan` has no `--version` flag; the
+  export surface itself (`taisan evidence export --help`, and a live
+  `--limit 2` probe below) confirms the surface.
 - `/opt/taisan/bin/` (the legacy dir named in the runbook example)
   contains **no `taisan-cli`** — `fixture-worker-diff`,
   `mint-review-token`, `public-issue-selector`, `rui` (= `rui 0.1.0`),
@@ -429,8 +430,17 @@ Disposition: the rui ingest item is **EXERCISED and FAILING** — the
 read-only export surface works end-to-end over the real store (6 pages,
 595 records, 477 artifact descriptors), and the abort is a specified,
 reproducible contract failure at rui's batch validator, not an
-environmental or missing-prereq failure. Owner adjudication: the defect
-is rui-side — tracked as **ttbc-dev/rui#79**.
+environmental or missing-prereq failure. The divergence is
+two-sided, not a one-sided defect: the taisan producer emits gaps the
+wire does not require — a `body`-class gap on an emitted finding whose
+`payload.body` is non-null (it encodes the missing severity/category)
+and an unconditional `relation`-class gap with no missing endpoint —
+which pass the in-repo frozen validator but deviate from the gap
+semantics the contract text describes, while rui 0.1.0 enforces the
+strict reverse rule (emitted-revision gaps only for actually-absent
+classes) that the frozen validator does not. Which side adjusts is an
+open contract-reading question, tracked on **both** sides:
+**ttbc-dev/taisan#645** (producer) and **ttbc-dev/rui#79** (consumer).
 
 ### Downstream reachability — agent-level rui use
 
