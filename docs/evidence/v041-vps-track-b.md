@@ -115,7 +115,11 @@ From the ops-lane config on the control host (owner-local config path — operat
   bindings-doc extension members (adapter-owned space, Core does not interpret),
   or adapter-set env.
 - `expected_identity_digest = sha256("taisan.executor.endpoint-identity.v1\0" +
-  endpoint.cred bytes)` — derived by `install-taisan-v040.sh finalize`; also installs
+  the whitespace-trimmed contents of endpoint.cred)` — the executor hashes
+  `read_credential`'s output, which strips leading/trailing ASCII
+  whitespace (4096-byte bound) before `tagged_sha256`
+  (`workloop-core::executor::endpoint_identity_digest`); derived by
+  `install-taisan-v040.sh finalize`; also installs
   ssh Host block (`~taisan/.ssh/config`) + forced-command authorized_keys line.
 - Coordinator ops: `taisan --db <db> --config workloop.config.json submit|run` —
   the store record is read live per command.
@@ -147,6 +151,12 @@ executed — the runbook §"Owner bootstrap" steps first:
   `expected_identity_digest` (sha256, `f3fd9211d25c5b0a…`) replacing the
   all-zeros placeholder (updated 04:18); the ssh Host block and
   forced-command `authorized_keys` line are installed.
+- Owner-supplied model credential staged: `/home/taisan/secrets/
+  model-api.key` now exists (mode 0600, `taisan:taisan`, Dec 6 03:46) —
+  supplied from the control host's owner-local secrets path (operator's
+  record; value never recorded). `worker_credential_ref`'s `file:`
+  target resolves at dispatch; without it the endpoint refuses
+  `runtime_auth_mount` and the Pi run cannot launch.
 - Units activated post-staging: `taisan-executor` and
   `taisan-coordinator` are `active (running)` — executor up since
   Dec 6 04:19:41, before the first managed dispatch below.
