@@ -490,6 +490,44 @@ classes) that the frozen validator does not. Which side adjusts is an
 open contract-reading question, tracked on **both** sides:
 **ttbc-dev/taisan#645** (producer) and **ttbc-dev/rui#79** (consumer).
 
+### Retest — consumer fix merged (rui PR #80)
+
+rui#79 was fixed consumer-side by **ttbc-dev/rui PR #80** "accept
+producer-declared coverage gaps on emitted records" (merged
+2026-12-06 08:26:52Z). Rebuilt and re-ran this session:
+
+- rui rebuilt on-host from `ttbc-dev/rui@2ef869c` (main including PR
+  #80), `cargo build --release`; deployed `/opt/taisan/bin/rui` sha256
+  `9269cffdb640ce1a7f5f1072ddd505776a1b7538be5de6fa721ad2b1b47eece1`
+  (previous 0.1.0 binary preserved as `rui.v0.1.0-pre80` for rollback;
+  prior source snapshot kept at `/home/taisan/src/rui-v0.1.0`).
+- The post-#80 rui **requires `--db PATH` at source registration**
+  (earlier schema had no store path — registration rejected with a
+  migration message). Re-registered `taisan` with `--db
+  /home/taisan/workloop.db`; the explicit `--db` also removes the
+  cwd-relative `workloop.db` resolution noted above.
+- `rui sync --home /home/taisan/rui --source taisan` (cwd
+  `/home/taisan`, user `taisan`): **exit 0**, `status: answered`,
+  `synced: true`, `committed_at` set. Bundle verbatim: 6 pages, 595
+  records, snapshot `ev-snap-01482a8a06ee96ed6` @ `snapshot_seq 10717`
+  (the store advanced from seq 9974 between the two attempts —
+  `work-list` now shows 29 works vs 28 at first attempt; the exported
+  record count is unchanged at 595), receipt
+  `1796557158560-1508687-0`.
+- Committed index verified on disk: `graph/graph.json` holds **870
+  nodes / 29 relationships**, `objects/sha256/` holds **450 artifact
+  objects**, `receipts/` holds the 6 page receipts — vs the
+  entity-empty structure the aborted pre-#80 run left.
+- **The two producer-declared gaps now ingest as coverage data** —
+  `coverage.rows` carries both verbatim (`body`-class severity gap and
+  `relation`-class invariant-binding gap on the finding's `r1`),
+  exactly the PR #80 semantics: declared gaps on emitted revisions are
+  accepted as producer-declared coverage, not rejected. No residual
+  rejections observed.
+- Net: the G3 ingest path works end-to-end over the live v0.4 store
+  with rui >= `2ef869c` — the earlier FAIL was a real contract
+  divergence at the then-deployed consumer, now resolved rui-side.
+
 ### Release-policy disposition (proposed — owner sign-off pending)
 
 Under `docs/release-policy.md` §4 (a run revealing a defect must be
@@ -497,24 +535,29 @@ classified as release blocker or separately tracked limitation) and
 AGENTS.md §Releases, this record **proposes — it does not decide** —
 the following disposition:
 
-- **Failure class (proposed): tracked non-blocking limitation.**
-  Rationale: the divergence is confined to the rui ingest path — the
-  exercised taisan surfaces in this record (remote custody, managed
-  dispatch, the export wire itself) passed their checks. Whether that
-  rationale suffices for the release is the owner's call, not this
-  record's.
-- **Concrete impact:** rui 0.1.0 cannot ingest any v0.4 full export
-  while producer/consumer gap handling diverges — live ingest is
-  effectively dead on finding-bearing stores; the v0.3 db backup
-  **cannot be retired** (the runbook's `rui sync` verification gate
-  fails); agent-level rui use on this host has no committed index to
-  answer from.
-- **Tracking chain:** `ttbc-dev/taisan#645` (producer-side gap
-  emission) ↔ `ttbc-dev/rui#79` (consumer-side validator strictness) ↔
-  the ops-integration issue (private — owner-only; blocked by rui#79).
-  A second defect surfaced by the same probe — `SqliteStore::open`
-  mutating `store_meta`/`capacity_slots` on read-only opens — is
-  tracked separately as `ttbc-dev/taisan#649`.
+- **Scenario status (post-#80 retest):** the consumer-side defect is
+  resolved — `rui sync` passes end-to-end with rui >= `2ef869c`
+  (verified above), so the G3 ingest item flips from **FAILING** to
+  **EXERCISED with caveat**. The caveat: the consumer now *accepts*
+  the producer-declared coverage gaps, but whether the producer
+  *should* emit them (the `body`-class gap encoding a `category`
+  absence on a non-null body; the `relation` gap with no missing
+  endpoint) remains an open **protocol-hygiene** question —
+  `ttbc-dev/taisan#645`, unchanged by the consumer fix.
+- **Concrete impact (updated):** ingest works with rui >= `2ef869c`;
+  deployments on pre-#80 rui 0.1.0 still reject every full export of a
+  finding-bearing store — the fix must reach the deployed rui before
+  ingest is usable there. The runbook's `rui sync` verification gate
+  now passes on this host, so the v0.3 db backup retirement moves from
+  technically-blocked to **owner-gated** (retirement remains an owner
+  decision, not this record's call).
+- **Tracking chain:** `ttbc-dev/rui#79` **RESOLVED by PR #80**
+  (verified live above) ↔ `ttbc-dev/taisan#645` (producer-side gap
+  emission — still open as protocol hygiene) ↔ the ops-integration
+  issue (private — owner-only; unblocked once it adopts rui >=
+  `2ef869c`). A second defect surfaced by the same probe —
+  `SqliteStore::open` mutating `store_meta`/`capacity_slots` on
+  read-only opens — is tracked separately as `ttbc-dev/taisan#649`.
 - **Owner disposition / sign-off: REQUIRED AND PENDING.** Under §4–5
   the deferral to a tracked limitation is **not effective until the
   owner accepts it** — this record does not assert acceptance.
