@@ -270,13 +270,26 @@ on **every** open — `PRAGMA journal_mode=WAL`, `INSERT OR IGNORE` of
 `0..capacity`, an unconditional `INSERT OR REPLACE` of
 `configured_capacity`, and a `DELETE` of overflow `capacity_slots`;
 on **bootstrap only** (inside the gated first-open transaction) —
-schema creation and the `store_id` insert. On an already-initialized
-store the `OR IGNORE`s and the `DELETE` are content no-ops, but the
-`REPLACE` still dirties a page each open — dirty WAL frames that later
-checkpoint into `workloop.db`. No *domain* writes occur — no entity/link/seq rows
-change, and the exported snapshot content is unaffected — but WAL side
-effects are real writes to the shared live store, not merely sidecar
-files: `workloop.db-wal`/`-shm` are present on the host post-run, owned
+schema creation and the `store_id` insert. The capacity-keyed writes
+are the substantive part, not just idempotent bookkeeping: the seeded/
+trimmed `capacity_slots` and the `configured_capacity` upsert are
+keyed to the *caller's* `installation.capacity` (the CLI opens
+`SqliteStore::open(db, installation.capacity)`), and `slot_limit()`
+reads `configured_capacity` to bound `ClaimSlot`
+(`crates/workloop-store/src/sqlite.rs:2755`, `:4116`) — so a read-only
+open under a different configured capacity silently rewrites the live
+store's **admission limit** (a smaller value trims free slots and
+makes subsequent claims refuse). On an already-initialized store with
+matching capacity the `OR IGNORE`s and the `DELETE` are content
+no-ops, but the `REPLACE` still dirties a page each open — dirty WAL
+frames that later checkpoint into `workloop.db`. This open-on-read
+mutation is a real defect, tracked as **ttbc-dev/taisan#649**
+(distinct from the #645/rui#79 wire-contract divergence — this is the
+store-open layer). No *domain* writes to evidence rows occur — no
+entity/link/seq rows change, and the exported snapshot content is
+unaffected — but the open's side effects are real writes to the shared
+live store, not merely sidecar files: `workloop.db-wal`/`-shm` are
+present on the host post-run, owned
 `taisan:taisan` like the store (whether this run created or merely
 updated them is not distinguishable — coordinator ops share the same
 open path). Running all probes as the `taisan` user keeps any such
@@ -499,6 +512,9 @@ the following disposition:
 - **Tracking chain:** `ttbc-dev/taisan#645` (producer-side gap
   emission) ↔ `ttbc-dev/rui#79` (consumer-side validator strictness) ↔
   the ops-integration issue (private — owner-only; blocked by rui#79).
+  A second defect surfaced by the same probe — `SqliteStore::open`
+  mutating `store_meta`/`capacity_slots` on read-only opens — is
+  tracked separately as `ttbc-dev/taisan#649`.
 - **Owner disposition / sign-off: REQUIRED AND PENDING.** Under §4–5
   the deferral to a tracked limitation is **not effective until the
   owner accepts it** — this record does not assert acceptance.
