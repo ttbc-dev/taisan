@@ -465,6 +465,41 @@ classes) that the frozen validator does not. Which side adjusts is an
 open contract-reading question, tracked on **both** sides:
 **ttbc-dev/taisan#645** (producer) and **ttbc-dev/rui#79** (consumer).
 
+### Release-policy disposition (proposed — owner sign-off pending)
+
+Under `docs/release-policy.md` §4 (a run revealing a defect must be
+classified as release blocker or separately tracked limitation) and
+AGENTS.md §Releases, this record **proposes — it does not decide** —
+the following disposition:
+
+- **Failure class (proposed): tracked non-blocking limitation.**
+  Rationale: the divergence is confined to the rui ingest path — the
+  exercised taisan surfaces in this record (remote custody, managed
+  dispatch, the export wire itself) passed their checks. Whether that
+  rationale suffices for the release is the owner's call, not this
+  record's.
+- **Concrete impact:** rui 0.1.0 cannot ingest any v0.4 full export
+  while producer/consumer gap handling diverges — live ingest is
+  effectively dead on finding-bearing stores; the v0.3 db backup
+  **cannot be retired** (the runbook's `rui sync` verification gate
+  fails); agent-level rui use on this host has no committed index to
+  answer from.
+- **Tracking chain:** `ttbc-dev/taisan#645` (producer-side gap
+  emission) ↔ `ttbc-dev/rui#79` (consumer-side validator strictness) ↔
+  the ops-integration issue (private — owner-only; blocked by rui#79).
+- **Owner disposition / sign-off: REQUIRED AND PENDING.** Under §4–5
+  the deferral to a tracked limitation is **not effective until the
+  owner accepts it** — this record does not assert acceptance.
+- **Candidate pinning (honest):** no single v0.4.1 candidate was
+  exercised — the tested build is **mixed-provenance**: coordinator
+  binaries are the v0.4.0 release assets (`ed994fa5` / verified impl
+  `ee28ce3a`) while the endpoint executor/verifier are an on-host build
+  of the `9e966bd` snapshot (identity table above). A clean
+  v0.4.1-candidate re-test would require pinning one candidate SHA,
+  building the full dist — coordinator plus endpoint binaries — from
+  it, and re-running the affected evidence (this ingest row and any
+  remote-custody rows whose binaries differ).
+
 ### Downstream reachability — agent-level rui use
 
 The intended consumer is "a human or an agent" invoking
