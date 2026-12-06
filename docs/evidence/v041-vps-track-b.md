@@ -257,20 +257,23 @@ instead of parking — possible coordinator-side follow-up issue.
 
 ## Run log — 2026-12-06 (continued): rui ingest against the live v0.4 store
 
-Runbook item "rui ingest — v0.4 store への rui sync 未実施" (G3) —
-executed this session. **Result: FAIL — a contract-strictness divergence
+Runbook item "rui ingest — rui sync against the v0.4 store not yet
+performed" (G3; internal runbook, translated from the Japanese
+original) — executed this session. **Result: FAIL — a contract-strictness divergence
 between the producer and rui 0.1.0's wire validator, recorded verbatim
 below.** Nothing was committed to the rui index, and every command ran a
 read-path *query* — but the store open itself is **not** write-free, so
 "untouched" is not claimable. `SqliteStore::open` runs `init` on every
-open (`crates/workloop-store/src/sqlite.rs`), which issues real writes:
-an unconditional `PRAGMA journal_mode=WAL` and an unconditional
-`INSERT OR REPLACE INTO store_meta ('configured_capacity', …)` on every
-open, plus `INSERT OR IGNORE` for `store_id`/`history_epoch`/
-`capacity_slots` and a `DELETE` of overflow `capacity_slots` (idempotent
-or content no-ops on an already-initialized store, but the `REPLACE`
-still dirties a page each open — dirty WAL frames that later checkpoint
-into `workloop.db`). No *domain* writes occur — no entity/link/seq rows
+open (`crates/workloop-store/src/sqlite.rs`), whose write inventory is:
+on **every** open — `PRAGMA journal_mode=WAL`, `INSERT OR IGNORE` of
+`history_epoch`, `INSERT OR IGNORE` of `capacity_slots` rows
+`0..capacity`, an unconditional `INSERT OR REPLACE` of
+`configured_capacity`, and a `DELETE` of overflow `capacity_slots`;
+on **bootstrap only** (inside the gated first-open transaction) —
+schema creation and the `store_id` insert. On an already-initialized
+store the `OR IGNORE`s and the `DELETE` are content no-ops, but the
+`REPLACE` still dirties a page each open — dirty WAL frames that later
+checkpoint into `workloop.db`. No *domain* writes occur — no entity/link/seq rows
 change, and the exported snapshot content is unaffected — but WAL side
 effects are real writes to the shared live store, not merely sidecar
 files: `workloop.db-wal`/`-shm` are present on the host post-run, owned
@@ -285,7 +288,16 @@ sidecar owner-consistent with the store.
   (`current -> v0.4.0`; the `taisan` binary is the v0.4.0 release asset —
   see the identity table above). `taisan` has no `--version` flag; the
   export surface itself (`taisan evidence export --help`, and a live
-  `--limit 2` probe below) confirms the surface.
+  `--limit 2` probe below) confirms the surface. Verified against the
+  verified-implementation tree: `evidence` is a real coordinator-CLI
+  module at `ee28ce3a` (`crates/workloop-cli/src/main.rs` —
+  "read-only `rui-evidence/1` evidence queries"). The public docs
+  describing "the runtime exporter and CLI" as future work
+  (`docs/README.md`, `docs/proposal-rui-evidence-export.md` "not an
+  implemented API") are stale pre-implementation text — the proposal
+  was implemented and shipped in v0.4.0; recorded here as a docs-
+  freshness observation, not corrected in this record's scope. The
+  actual command line that ran is quoted verbatim in the probe below.
 - `/opt/taisan/bin/` (the legacy dir named in the runbook example)
   contains **no `taisan-cli`** — `fixture-worker-diff`,
   `mint-review-token`, `public-issue-selector`, `rui` (= `rui 0.1.0`),
