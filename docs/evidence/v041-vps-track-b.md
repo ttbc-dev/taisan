@@ -340,7 +340,13 @@ sidecar owner-consistent with the store.
   (verbatim, abridged): `"synced": false`, `"checkpoint": null`,
   `"coverage": {"rows": []}`, warning `"committed index has content but
   no source state — checkpoint unavailable"`. No `item_count` exists —
-  nothing was ingested.
+  no records were ingested. Reconciling the warning against the on-disk
+  state: the aborted sync did create an *initialized* index structure
+  (`graph/graph.json` written 06:06 contains `"nodes":[]`,
+  `"relationships":[]`, `next_node_id:0`; `manifest.json`
+  `checkpoint_lsn:0`, `commit_ts:0`; `receipts/` and `objects/` empty) —
+  so "committed index has content" refers to those non-empty index
+  *files*, while the index holds **zero committed entities**.
 
 ### Failing rule — revision-gap vs emitted-record contradiction
 
@@ -391,9 +397,16 @@ it to a deterministic value"`), `category: null`, `invariants: []`,
   treats `relation`-class revision gaps as unresolved-endpoint markers —
   it does **not** reject extra declared gaps on emitted revisions, so
   this export passes the in-repo contract check.
-- Net effect: any export containing at least one finding occurrence is
-  un-ingestible by rui 0.1.0 — the store's single finding occurrence
-  (w-23's sealed review) aborts every full export. Which side owns the
+- Net effect: any export *page* that emits a finding occurrence's `r1`
+  is un-ingestible by rui 0.1.0 — `finding_gaps` pushes the
+  unconditional `relation`-class gap only on the occurrence's first
+  revision (`n > 1` returns before it is pushed;
+  `crates/workloop-store/src/evidence.rs:1326-1360`), and that gap alone
+  fails `InvalidField` regardless of the finding's body/category state.
+  Every *full* export carrying at least one finding emits its `r1`, so
+  the store's single finding occurrence (w-23's sealed review) aborts
+  every full export; a delta page carrying only `r2+` finding revisions
+  would not hit this path. Which side owns the
   fix is a contract-reading question for the owner: the producer emits
   gaps the freeze does not require (and `body` arguably misnames a
   `category` absence; `relation` gaps are contractually for missing
@@ -463,8 +476,10 @@ tree, the deployed dist (host path in the operator's record), and the
 VPS source mirror all searched clean — so agent-level use is the only path, and it
 is doubly unreachable today:
 
-1. **Empty index** — with sync failing, the committed index is zero and
-   every rui query answers `unanswerable` by design.
+1. **Entity-empty index** — with sync aborting before commit, the index
+   holds zero ingested records (initialized structure only — see the
+   sync-attempt section) and every rui query answers `unanswerable` by
+   design.
 2. **Binary unreachable** — `/opt/taisan/bin/rui` sits on the host
    rootfs; the contained worker's mount plan binds `/usr /bin /sbin
    /lib /lib64` plus argv-derived paths only, so `/opt` is invisible
