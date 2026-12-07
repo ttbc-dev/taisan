@@ -92,7 +92,8 @@ each named requirement that carries no `Pass`/`Fail`:
 | --- | --- |
 | Local placement, no terminal row | **Pending** — the drive retries each pass |
 | Remote placement, a live (non-terminal) verification run exists | **Pending** — wait on the run's terminal event |
-| Remote placement, terminal runs remain under `MAX_VERIFY_ATTEMPTS` (3) and the last run is not a deterministic refusal | **Pending** — the drive owes a bounded retry |
+| Remote placement, terminal runs remain under `MAX_VERIFY_ATTEMPTS` (3), the last run is not a deterministic refusal, and the binding carries no settled conflict | **Pending** — the drive owes a bounded retry |
+| Any placement, the newest bound row under the same binding is the conflict bound marker | **Contested** — settled evidence, not a non-terminal state: a same-binding resend can never un-contest it, so remaining attempts are irrelevant (Stage D, §8i) |
 | Remote placement, runs exhausted (`≥ MAX_VERIFY_ATTEMPTS` or deterministic refusal) and the last run `acknowledged` | **Unproven** — means ran to exhaustion without proof |
 | Remote placement, runs exhausted and the last run `refused`/`lost` | **Unavailable** — environment/custody repair owed |
 | Local `Inconclusive` row with the deadline bound marker | **Unproven** — the run bound spent before verification started |
@@ -102,8 +103,13 @@ each named requirement that carries no `Pass`/`Fail`:
 | The assessed artifact is an adopted-head row (`adopted:`) | **Unsupported** — no verification machinery writes to adopted artifacts (D-2) |
 
 An unresolved *item* is **Pending** when any named requirement is Pending;
-otherwise it carries the class of its first unresolved requirement in
-declared order. Terminal run phases are `stopping`/`collected`/
+otherwise it carries the **highest-precedence** unresolved class, never
+the declaration-order first: `Contested > Unavailable > Unsupported >
+Unproven` (Stage D, §8i — the repair-owed classes all settle the same
+`pause_for_repair` + `OperatorDecision` shape and always outrank the
+honest-exhaustion terminal, so a repairable state is never hidden behind
+`Unproven`; among themselves the ranking only names the recorded reason
+code). Terminal run phases are `stopping`/`collected`/
 `acknowledged`/`refused`/`lost`; `prepared`/`started` are live.
 
 ## 4. Lane-level dispositions (v2, `lanes.invariant_check` on)
@@ -120,7 +126,7 @@ failed model pass.
 | Every declared item Positive | **Settle without a checker**: authorize publish (PendingProduced) / record lane evidence (CurrentHead). Core mints `Assessment{complete:true, all positive, invocation_id:None, set_digest: stamped}` once the produced head is the accepted `DiffTarget`. Completion itself settles only on that same binding — a produced commit whose republish is still outstanding (failed push under retry backoff, stage mint not yet driven) holds the gate like a pending-produced check, never `succeeded` at the previous head | No `invariant_check` Invocation minted; no empty/fake assessment |
 | Any declared item Negative | Settle `invariant_violation` — the existing `pause_for_repair` + `OperatorDecision` path; the minted fact carries the negative item once the produced commit is the accepted target head, the same binding the positive settle applies | No publication; no model re-judgment of the failed item |
 | Any bound item **Pending** (and none Negative / not all Positive) | **Hold**: no new `invariant_check` Invocation is minted this pass; existing recorded dispositions (negative assessment, unproven, failure-class reports) still apply; a bound `Pass`/`Fail`/`Ok(true)` evidence path stays closed. The hold's wait event is the supervisor pass that drives the verify machinery; its end conditions are evidence landing, run terminalization, attempt exhaustion, artifact supersession, or Work cancellation — never marker existence alone (Stage B, D-1) | No LLM re-evaluation minted while machine evidence is in flight; no unbounded wait on markers |
-| Every bound item unresolved and none Pending, none Negative | **Named nonpositive settle, no model call**: `Unproven` → `invariant_unproven` terminal fail naming the items (#575's vocabulary, honestly-complete-but-unproven); `Unavailable` → `invariant_verification_unavailable` repair pause + `OperatorDecision`; `Unsupported` → `invariant_verification_unsupported` repair pause + `OperatorDecision`. Mixed Unproven/Unavailable/Unsupported items resolve by the first unresolved item's class in declared order | No semantic fallback; no empty check minted |
+| Every bound item unresolved and none Pending, none Negative | **Named nonpositive settle, no model call**: `Unproven` → `invariant_unproven` terminal fail naming the items (#575's vocabulary, honestly-complete-but-unproven); `Unavailable` → `invariant_verification_unavailable` repair pause + `OperatorDecision`; `Unsupported` → `invariant_verification_unsupported` repair pause + `OperatorDecision`; `Contested` → `invariant_verification_conflict` repair pause + `OperatorDecision`. Mixed nonpositive classes resolve by the precedence `Contested > Unavailable > Unsupported > Unproven` — within an item over its unresolved requirements, and across items the highest-precedence class names the settle (ties take the first item in declared order); a repair-owed class is never hidden by the pure `Unproven` terminal (Stage D, §8i) | No semantic fallback; no empty check minted |
 | Any declared item Semantic and no bound item Pending/Negative | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
 | Lane disabled | No lane work at all | Unchanged |
@@ -145,10 +151,12 @@ fences.
 - The store keeps one `VerificationResult` row per `(artifact_id,
   requirement)`: a retried run upserts over the previous record
   wholesale, so the row carrying the newest `recorded_seq` is the
-  evidence of record. A new produced head is a new artifact id — a
-  positive proof never transfers to a post-fix head. The fix lane
-  re-verifies on its own artifact; the mechanical eval binds `argv`
-  and `produced` exactly.
+  evidence of record. A contested slot's single row *is* the conflict
+  marker — a same-conflict resend reads it and preserves the slot
+  without minting anything (Stage D, §8i). A new produced head is a
+  new artifact id — a positive proof never transfers to a post-fix
+  head. The fix lane re-verifies on its own artifact; the mechanical
+  eval binds `argv` and `produced` exactly.
 - Terminal finality is a store-enforced write constraint (Stage B, D-5):
   every `InsertVerificationResult` site writes through one guarded
   in-transaction helper that re-reads the recorded row. The rule: a
@@ -229,6 +237,12 @@ variance property.
 | T28 | Newest-writer basis (§8a): a newer `Done` writer with `Present` facts + in-flight handoff holds completion — no `succeeded` on the older artifact | `independent_review_done_fix_with_present_artifact_waits_for_ack` (P01) | exec request tests |
 | T29 | Envelope coverage (§8b): `success` with missing/duplicate/unknown/machine-owned claims never mints a publish intent; coverage-invalid reports still bind `complete:false` assessments | `independent_review_pending_mixed_checks_coverage_before_push` (P02) + `an_invariant_check_with_*` coverage tests | exec request tests |
 | T30 | Outcome traceability (§8c): `succeeded` names `assessment:` + `verification_result:` refs | `a_succeeded_outcome_references_the_used_assessment_and_verification_rows` | exec request tests |
+| T31 | Contested is settled (§8i): a conflict-marker slot classifies `Contested` under a terminal run with attempts remaining and under a live run — never pending | `a_contested_remote_binding_is_settled_evidence_not_pending` | exec request tests |
+| T32 | Repair-owed precedence (§8d): `{Unproven, Unavailable}` and `{Unproven, Contested}` settle the repair class in both declaration orders | `an_unproven_requirement_never_hides_a_repairable_sibling` | exec request tests |
+| T33 | V1 file-only produce (§8k): no handoff row is ever owed — completion judges the recorded facts; the v2 shape still holds (P01) | `a_v1_file_only_produce_does_not_hold_for_a_handoff` | exec request tests |
+| T34 | Terminal-execution run seeding (§8j): a live run under a terminal Execution still delivers its acknowledge | `a_terminal_executions_live_verification_run_is_still_driven` | exec request tests |
+| T35 | Unusable collection bounded (§8j, W1): unparseable body → acknowledge lands → `refused` + terminal-inconclusive rows; the recorded `evidence_fault` never re-parses | `an_unparseable_collection_acknowledges_then_refuses` | exec remote_verify_driver |
+| T36 | Real relay listen failure (§8e, L1): `TAISAN-RELAY-STATUS:listen-failed` through the real verify pipeline records `unavailable`, never `fail` | `a_real_relay_listen_failure_records_unavailable_not_fail` | workloop-executor contract tests |
 
 ## 8. Stage C contract — verification-first recovery
 
@@ -248,7 +262,9 @@ durable.
 | Newest producing writer state | Artifact basis | Allowed | Forbidden |
 | --- | --- | --- | --- |
 | Handoff `Acknowledged` + `produced` + `manifest_digest` | That exact artifact | Lane resolution, publishability, completion all evaluate it | — |
-| Handoff `ExportStarted`/collected/unacknowledged, or artifact facts present without an acknowledged row | **Pending** — no assessable artifact | Hold: completion returns, lane settle `Hold`, no check mint, no stage minting beyond the writer's own | `succeeded` at the previous head; using the previous acknowledged handoff as the basis; a checker pass minted against the stale artifact |
+| Handoff `ExportStarted`/collected/unacknowledged | **Pending** — no assessable artifact | Hold: completion returns, lane settle `Hold`, no check mint, no stage minting beyond the writer's own | `succeeded` at the previous head; using the previous acknowledged handoff as the basis; a checker pass minted against the stale artifact |
+| Artifact facts present without an acknowledged row, and the writer's produce flows through the handoff pipeline (remote-bound request or v2 dispatch) | **Pending** — the produced revision is recorded but not yet durable | Same hold | Same prohibitions |
+| Artifact facts present without an acknowledged row under a **v1 dispatch** (no `worker_request_body`, not remote-bound) | **The facts are the durable produce** — a v1 file-only execution has no handoff/ACK to wait for; the writer is `Absent` for basis purposes (its produce binds no produced commit) | Completion judges the recorded facts (§8k) | Holding completion or the lane for a row the pipeline never mints |
 | `Done` with no produce evidence (empty produce / unfulfillable) | The next older durable artifact — the successor produced nothing to supersede it | Existing requeue/refusal paths own the empty outcome | Treating the empty writer as a newer artifact |
 | No producing writer (adopted Work) | The adopted-head artifact (#382) | Unchanged adopted arm | — |
 
@@ -310,22 +326,36 @@ when proof-bound items resolved mechanically, the used
 `verification_result:*` refs for the bound rows and an `assessment:*`
 ref for the lane's used fact.
 
-### 8d. Order-independent requirement aggregation (M04)
+### 8d. Order-independent requirement aggregation (M04; precedence revised Stage D)
 
 **Invariant.** An item's nonpositive disposition is a function of its
 *unresolved* requirements only — a requirement whose newest bound row
 is `Pass` never reaches the lifecycle classifier, so a sibling's proof
 can neither overwrite nor be overwritten by another requirement's
-repair need. Declaration order cannot change the verdict:
-`[Unavailable, Pass]` and `[Pass, Unavailable]` classify identically.
+repair need. And the disposition is independent of declaration order
+in *both* dimensions — proven-slot exclusion (M04) and the
+unresolved-class selection (Stage D): `Unproven` and `Unavailable`
+settle identically in either order, as do `Unproven` and `Contested`.
 
 | Requirement states (one item) | Item disposition |
 | --- | --- |
 | Any unresolved requirement `Pending` | `pending` — the lane holds |
-| No pending; first-in-declared-order unresolved requirement is `Unavailable` | `invariant_verification_unavailable` repair |
-| No pending; first is `Contested` | `invariant_verification_conflict` repair |
-| No pending; first is `Unsupported` | `invariant_verification_unsupported` repair |
-| No pending; first is `Unproven` | `invariant_unproven` terminal |
+| No pending; an unresolved `Contested` exists | `invariant_verification_conflict` repair |
+| No pending, no contested; an `Unavailable` exists | `invariant_verification_unavailable` repair |
+| No pending/contested/unavailable; an `Unsupported` exists | `invariant_verification_unsupported` repair |
+| No pending or repair-owed class; all unresolved are `Unproven` | `invariant_unproven` terminal |
+
+**Precedence.** `Contested > Unavailable > Unsupported > Unproven` —
+recorded-evidence contradiction outranks environment/custody repair,
+which outranks a missing path; the honest-exhaustion terminal settles
+only when *nothing* unresolved is repair-owed. `Contested`,
+`Unavailable`, and `Unsupported` all settle the same
+`pause_for_repair` + `OperatorDecision` shape, so precedence between
+them names only the recorded reason; the *effect* is always the
+repair path. Across items the set's `blocked` class is the
+highest-precedence unresolved class anywhere in the set (first item
+in declared order wins a tie) — a repairable sibling is never hidden
+behind another item's `Unproven`.
 
 A requirement that resolves to no declared `verification_argv[N]`
 slot, or runs on an adopted-head artifact, is `Unsupported` — never
@@ -335,6 +365,9 @@ reached by the proven-slot exclusion.
 (`independent_review_passing_sibling_does_not_hide_unavailable_requirement`):
 both declaration orders of `{refused-env, Pass}` settle `Paused`, and
 the refused requirement — not the proven one — names the repair.
+Stage D adds the mixed-unresolved arms: `{Unproven, Unavailable}` and
+`{Unproven, Contested}` settle the repair class in both declaration
+orders, never the `Unproven` terminal.
 
 ### 8e. Typed run-evidence classes: operational vs conclusion (M06, M16)
 
@@ -468,6 +501,134 @@ and asserts no `complete` Assessment mints `tests-pass Positive`.
 binder tests (full authority), the mismatch arm by the deferred-bind
 rejection tests, and the degrade arm by P04.
 
+### 8i. Contested is settled evidence, never pending (Stage D, A2)
+
+**Invariant.** A `Contested` lifecycle is *terminal knowledge*, not a
+non-terminal state: once a conflict-marker row stands under a
+binding, no resend under that binding can un-contest it (§8f
+stickiness), so classification must not wait on any run-phase state —
+a live run's in-flight collection and a bounded retry owed to *other*
+unsettled requirements alike cannot produce a different verdict for
+this slot. The remote arm reads the newest bound row before *any*
+run classification: a conflict marker classifies `Contested`
+(repair-owed) whether the newest run is still live, terminal with
+`MAX_VERIFY_ATTEMPTS` remaining, or exhausted.
+
+Crash reconstruction: the conflict marker is written inside the same
+transaction as the verdict it supersedes, so a fault between marker
+write and run-phase update re-derives the identical `Contested`
+disposition on reopen — the slot's newest row is the marker.
+
+**Verification.** A remote artifact with a conflict-marker row
+classifies `Contested` → the lane settles
+`invariant_verification_conflict`, never holds pending — under a
+terminal run with attempts remaining and under a live run alike.
+A SQLite fault between marker write and phase update reopens to the
+same disposition.
+
+### 8j. Collection faults terminate bounded; the endpoint is always released (Stage D, W1, R3)
+
+**Invariant.** Accepting no invalid body and recovering finitely are
+separate contracts, and both hold: a durably-recorded collection
+that cannot be used — unreadable body, or a body whose bound fields
+(artifact, produced commit, argv set, environment) do not match the
+sealed run — never mints `Positive`/`Negative` evidence, and never
+replays the same fault pass after pass. The run acknowledges the
+collection *receipt* first (releasing the endpoint's staged set),
+then settles `refused` with the typed terminal-inconclusive rows —
+the same bounded shape every other refusal takes. The fault class is
+recorded on the run row itself (`evidence_fault`), so a reopened or
+re-driven run re-settles from the durable record without re-parsing
+the body — the parse fault can never recur across passes, and the
+acknowledge is what a bounded retry's fresh body replaces.
+
+| Collection state | Disposition | Recovery |
+| --- | --- | --- |
+| `verification.json` unparseable (unknown outcome, grammar fault, oversize member) | `refused` + terminal-inconclusive markers after the acknowledge lands | bounded retry mints a fresh run with a fresh body |
+| body parsed, bound fields mismatch | `refused` + terminal-inconclusive markers after the acknowledge lands | same |
+| body parsed, contradicts recorded terminal verdicts | `refused` + `detail.conflict` after the acknowledge lands; the contested slots already stand | a new binding resets the slot (§8f) |
+| evidence derived, acknowledge lost | stay `collected`; the acknowledge replays next pass | M08 replay — unchanged |
+| fault between marker write and phase update | rows are durable; the pass re-derives the same refusal | reopen reads the recorded rows |
+
+Replaying `record_evidence` is idempotent: recorded rows dedup
+through the guarded write, and a binding already contested
+re-derives the same `refused` disposition — a conflict marker read
+on replay counts as the contradiction it records.
+
+**Terminal executions do not strand runs.** Verification runs are
+seeded from `live_verification_runs` — acknowledged handoff rows
+with a non-terminal run are driven whether or not their owning
+Execution is still nonterminal — so an Execution that settles
+terminal with a `collected` run still delivers its acknowledge, its
+evidence rows, and its terminal refusal. Unclaimed endpoint
+reservations and retained transfer journals are the failure mode
+this removes; the keep-set sweep (`remote_driver`) already treats
+the same live-run set as reclaimable-once-terminal.
+
+**Verification.** A collected run whose recorded body is unparseable
+settles `refused` + per-requirement terminal-inconclusive rows in
+one pass — never a second identical parse fault. A run left
+`collected` when its Execution terminates still delivers the
+acknowledge on the next sweep.
+
+### 8k. V1/V2 produce durability split (Stage D, R1)
+
+**Invariant.** "Produce is durable" means different evidence per
+dispatch family, and the basis judgment must not wait for evidence a
+family never produces:
+
+- **v2 dispatch / remote-bound** — the produced commit's durability is
+  the `artifact_handoffs` row (`Acknowledged` + `produced` +
+  `manifest_digest`); artifact facts without the row mean the
+  revision is recorded but not yet durable → `Pending` (§8a).
+- **v1 dispatch** (no `worker_request_body`, not remote-bound) — the
+  produce is file artifacts; the `Artifact::Present` facts *are* the
+  durable produce record, and no handoff/ACK will ever exist to wait
+  for (`!remote && !workspace_git` rows are never seeded). The writer
+  reads `Absent` for artifact-basis purposes — its produce binds no
+  produced commit, so no mechanical lane binds it — and completion
+  judges its recorded facts, stage receipts, and push receipts under
+  the legacy contract, exactly as before the newest-writer basis.
+
+**Verification.** A Done v1 file-only writer with `Present` facts
+and no handoff rows does not hold completion; the same shape under a
+v2 request body still holds `Pending` until the row lands (P01
+unchanged).
+
+### 8l. `unavailable` wire compatibility — deployment contract (Stage D)
+
+**Invariant.** The `unavailable` outcome added to the verify-result
+vocabulary (§8e) is safe in both mix directions, but finite recovery
+is only guaranteed same-version:
+
+| Peer pair | Result |
+| --- | --- |
+| new endpoint → new collector | `unavailable` → typed operational marker rows |
+| old endpoint → new collector | `inconclusive`/legacy outcomes — accepted, unchanged |
+| new endpoint → old collector | whole body refused `verify_result.invalid` — *safe* (no fabricated verdicts) but the old collector replays the same parse fault without bound: the run wedges `collected` with the endpoint reservation un-acked |
+
+**Deployment management, not negotiation.** No existing wire field
+lets the endpoint learn the collector's vocabulary (`supported_
+protocols` selects a version both peers share; a vocabulary-gated
+`unavailable` would need a new protocol version — deferred to an
+owner decision, not introduced here). The required deployment order
+is therefore: **collector/coordinator first, endpoints second** —
+an old endpoint never emits `unavailable`, so a new collector is
+compatible with every endpoint version.
+
+Pre-deployment conditions: no live verification runs bound to
+old-version endpoints may be outstanding when those endpoints
+upgrade first (upgrade order prevents the wedge entirely).
+In-flight verification at coordinator upgrade: a `collected` run's
+recorded body is durable and re-parses under the new vocabulary on
+the next pass — collection resumes without re-execution. Restart:
+the collector's drive is level-triggered; wedge-free upgrade needs
+only the ordering rule. Rollback: rolling the collector back past
+this revision re-wedges any recorded `unavailable` body — the
+rollback precondition is "no recorded collection body containing
+`unavailable` remains unacknowledged" (the rows are durable; an
+already-acknowledged run needs nothing).
+
 ## 9. Open dispositions and bounds
 
 - A canonical-but-never-recorded requirement index is *unsupported*
@@ -491,3 +652,58 @@ rejection tests, and the degrade arm by P04.
   exceed the wire bound refuse `request.body_oversize`; unrelated
   context rows still degrade to newest-first within the remaining
   slack.
+
+## 10. #661 integration boundary — mechanical-specific contracts
+
+Issue #661 owns the *shared* semantic-only judgements: approved-set
+resolution and exact coverage, the full-positive pre-publish
+judgement, valid-negative certification, the
+PendingProduced/CurrentHead/Stale selection, and failure/incomplete
+report handling. This record does not re-implement them; the
+mechanical lane plugs into them. The mechanical-specific contracts
+this work owns — and must preserve across the #661 merge — are:
+
+1. **Machine-owned items carry neither positive nor negative
+   authority.** An item whose `proof: mechanical(…)` declaration is
+   bound but unresolved is machine-owned: a member claim for it is
+   rejected coverage whether the machine evidence landed or not (§3,
+   §8b). The model's silence on a machine-owned item is not a
+   deficiency, and its claim is not evidence.
+2. **A mixed set is complete only from approved semantic claims plus
+   valid mechanical evidence.** `coverage_exact` requires every
+   unbound approved id claimed exactly once *and* every bound id
+   resolved by a bound `Pass` row on the exact produced commit (§8b);
+   either side missing means the item is incomplete, never positive.
+3. **No publish intent may rest on incomplete or non-positive
+   semantic claims.** A `success` envelope over broken coverage
+   records `Invalid{report.invariant_coverage}` at acceptance — the
+   `incomplete` shape owns routing, so no gate can mint a `PushRef`
+   off claims the bind would reject (§8b).
+4. **Outcome evidence names the records settlement actually used.**
+   A `succeeded` Outcome references the lane's used `Assessment` fact
+   and the `verification_result:*` rows the proof consumed (§8c).
+
+**Required verifications on #661 integration** — these must be
+re-run against the merged judgement, not assumed discharged:
+
+- **A1's independent counterexample** (the Stage D directive's named
+  integration gate): the report-authority ordering between the
+  mechanical lane's settlement reads and the shared semantic
+  judgement — a mechanical settlement must not be hidden by, or
+  silently merged into, the semantic path's disposition.
+- **M13** — semantic supporting refs: a positive semantic item still
+  requires retained references to the exact artifact/source/check
+  records; the mechanical evidence path must not relax that.
+- **M14** — outcome evidence selection: the Outcome still names the
+  assessment and verification rows settlement actually used after
+  the shared judgement lands.
+- **Lifecycle-read ordering** — the requirement classifier must
+  still read the conflict marker as `Contested` (§8i), not fall to
+  `Unproven`, and the remote arm's exhausted→None path must still
+  settle the recorded row's class.
+
+Until #661 lands, the mechanical lane stays self-contained: it
+settles its own repair/pending/terminal dispositions from
+`VerificationResult` rows and never publishes on mechanical evidence
+alone — publication always passes through the semantic judgement's
+complete-set contract.

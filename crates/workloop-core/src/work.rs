@@ -6641,6 +6641,15 @@ fn producing_artifact_state(
         return Ok(ProducingArtifactState::Durable(Box::new(row)));
     }
     if !artifact_digests(tx, execution_id, writer)?.is_empty() {
+        // A v1 file-only dispatch never minted a `worker_request_body`
+        // and never stages an `artifact_handoffs` row — its produce
+        // facts can never ripen into the lane's durable basis, so it
+        // reads as no lane subject, the same as an empty produce. The
+        // legacy contract's own completion path (the semantic
+        // checker) keeps it (#602 Stage D, R1).
+        if tx.worker_request_body(&writer.request_id)?.is_none() {
+            return Ok(ProducingArtifactState::Absent);
+        }
         return Ok(ProducingArtifactState::Pending);
     }
     Ok(ProducingArtifactState::Absent)
@@ -6751,6 +6760,22 @@ enum RequirementLifecycle {
     Unsupported,
 }
 
+/// The nonpositive aggregation precedence (#602 Stage D, R2):
+/// repair-owed classes outrank the honest-exhaustion terminal, and
+/// among repairs a contradiction outranks a mere environment fault —
+/// the operator must resolve the evidence's meaning before its
+/// plumbing. `Pending` is not a nonpositive class; it outranks every
+/// settlement while concrete progress is still possible.
+fn repair_rank(class: RequirementLifecycle) -> u8 {
+    match class {
+        RequirementLifecycle::Contested => 0,
+        RequirementLifecycle::Unavailable => 1,
+        RequirementLifecycle::Unsupported => 2,
+        RequirementLifecycle::Unproven => 3,
+        RequirementLifecycle::Pending => 4,
+    }
+}
+
 /// Classify one unresolved named requirement against the verification
 /// lifecycle. Remote-pinned artifacts are classified by their run
 /// records plus the newest deferred-marker row (live → pending; a
@@ -6771,6 +6796,15 @@ fn mechanical_requirement_lifecycle(
     results: &[crate::domain::VerificationResult],
 ) -> RequirementLifecycle {
     if artifact.remote_verify {
+        // A contested slot is settled evidence before any run-phase
+        // question — no resend under the same binding can un-contest
+        // it, so neither a live run nor an owed retry holds it
+        // pending (#602 Stage D, A2).
+        if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+            && crate::domain::is_conflict_bound_marker(&r.environment_digest)
+        {
+            return RequirementLifecycle::Contested;
+        }
         let mut attempts: Vec<&VerificationRunRecord> = runs.iter().collect();
         attempts.sort_by_key(|r| r.updated_seq);
         if attempts.last().is_some_and(|r| !r.is_terminal()) {
@@ -6936,13 +6970,17 @@ fn mechanical_lane_resolution(
                     continue;
                 };
                 // Classify the item's unresolved requirements: pending
-                // anywhere holds the item; otherwise its first
-                // unresolved requirement names the nonpositive class.
-                // A proven requirement never enters the lifecycle — a
+                // anywhere holds the item; otherwise the item's
+                // nonpositive class is its *highest-precedence*
+                // unresolved class, never the first declared — repair-
+                // owed classes (contested, unavailable, unsupported)
+                // outrank the honest-exhaustion `unproven` terminal so
+                // a repairable requirement is never hidden behind a
+                // sibling that merely ran out (#602 Stage D, R2). A
+                // proven requirement never enters the lifecycle — a
                 // sibling's Pass can neither overwrite nor be
                 // overwritten by the unresolved requirement's
-                // disposition, so declaration order is irrelevant
-                // (#602 Stage C, M04).
+                // disposition (#602 Stage C, M04).
                 let mut pending = false;
                 let mut class: Option<RequirementLifecycle> = None;
                 for requirement in &proof.mechanical {
@@ -6978,17 +7016,23 @@ fn mechanical_lane_resolution(
                     };
                     if state == RequirementLifecycle::Pending {
                         pending = true;
-                    } else if class.is_none() {
+                    } else if class.is_none_or(|c| repair_rank(state) < repair_rank(c)) {
                         class = Some(state);
                     }
                 }
                 if pending {
                     any_pending = true;
-                } else if blocked.is_none() {
-                    blocked = Some((
+                } else {
+                    let candidate = (
                         class.unwrap_or(RequirementLifecycle::Unsupported),
                         item.id().to_string(),
-                    ));
+                    );
+                    if blocked
+                        .as_ref()
+                        .is_none_or(|(c, _)| repair_rank(candidate.0) < repair_rank(*c))
+                    {
+                        blocked = Some(candidate);
+                    }
                 }
                 continue;
             }

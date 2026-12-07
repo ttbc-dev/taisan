@@ -176,6 +176,12 @@ struct RunDetail {
     /// contradiction is durable on the run row.
     #[serde(default)]
     conflict: Vec<String>,
+    /// The recorded body is unusable — unparseable, or bound against
+    /// a different seal (#602 Stage D, W1): the disposition is
+    /// decided once and persisted so a replayed pass refuses without
+    /// re-deriving the same fault from the same bytes.
+    #[serde(default)]
+    evidence_fault: Option<String>,
 }
 
 impl RunDetail {
@@ -1486,8 +1492,12 @@ fn drive_run(
                 // Evidence is durable — derive the requirement rows
                 // before the acknowledge tombstone lands so a crash
                 // re-derives from the recorded body, never a
-                // re-collection.
-                if !record_evidence(
+                // re-collection. An unusable or contested body still
+                // owes the acknowledge — rejecting the evidence and
+                // ending the collection are separate contracts
+                // (#602 Stage D, W1): the endpoint releases its
+                // staged set, then the run settles `refused`.
+                let read = record_evidence(
                     store,
                     remote,
                     run,
@@ -1496,9 +1506,7 @@ fn drive_run(
                     seed,
                     &seed.verification_argv,
                     recorded,
-                )? {
-                    return Ok(());
-                }
+                )?;
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["collection_id"] = json!(detail.collection_id);
                 payload["collection_digest"] = json!(run.collection_digest);
@@ -1515,11 +1523,32 @@ fn drive_run(
                     return Ok(());
                 };
                 match receipt_status(&receipt).as_str() {
-                    "acknowledged" => {
-                        run.phase = "acknowledged".into();
-                        persist_run(store, run, &detail)?;
-                        return Ok(());
-                    }
+                    "acknowledged" => match read {
+                        EvidenceRead::Ready => {
+                            run.phase = "acknowledged".into();
+                            persist_run(store, run, &detail)?;
+                            return Ok(());
+                        }
+                        EvidenceRead::Refuse {
+                            terminal: Some(reason),
+                        } => {
+                            return terminal_refused(
+                                store,
+                                remote,
+                                run,
+                                &mut detail,
+                                handoff,
+                                &seed.verification_argv,
+                                recorded,
+                                &reason,
+                            );
+                        }
+                        EvidenceRead::Refuse { terminal: None } => {
+                            run.phase = "refused".into();
+                            persist_run(store, run, &detail)?;
+                            return Ok(());
+                        }
+                    },
                     // A conflict or unknown answer keeps the run
                     // collected — the acknowledge replays next pass.
                     _ => return Ok(()),
@@ -2178,11 +2207,30 @@ fn evidence_body(receipt: &ExecutorReceiptV1) -> Option<Vec<u8>> {
     None
 }
 
+/// The evidence-read outcome a `collected` run derives (#602 Stage
+/// D, W1): rejecting the recorded body and ending the collection are
+/// separate contracts — `Refuse` still owes the acknowledge leg so
+/// the endpoint releases its staged set before the run settles
+/// `refused`. `terminal` carries the marker reason when nothing
+/// usable was recorded (every unsettled requirement gets the typed
+/// terminal row); a contested settle carries `None` — the conflict
+/// rows already landed and unsettled siblings retry bounded.
+enum EvidenceRead {
+    /// Every usable verdict recorded — the acknowledge completes the
+    /// run.
+    Ready,
+    /// The recorded evidence cannot stand — the run refuses after
+    /// its acknowledge lands.
+    Refuse { terminal: Option<String> },
+}
+
 /// Derive the `VerificationResult` rows a `collected` run owes:
 /// re-parse the recorded evidence, re-bind it to the sealed run, and
 /// upsert one row per finished command whose requirement slot is not
-/// already terminal. `false` means the evidence could not bind — the
-/// run is marked `refused` and the drive stops.
+/// already terminal. A body that cannot parse or cannot bind the
+/// sealed run is never evidence — the run refuses after the
+/// collection receipt is acknowledged, never wedged `collected`
+/// replaying the same parse fault (#602 Stage D, W1).
 #[allow(clippy::too_many_arguments)]
 fn record_evidence(
     store: &impl Store,
@@ -2193,13 +2241,29 @@ fn record_evidence(
     seed: &HandoffSeed,
     argv_set: &[Vec<String>],
     recorded: &HashMap<String, VerificationResult>,
-) -> Result<bool, HandoffError> {
+) -> Result<EvidenceRead, HandoffError> {
+    if let Some(reason) = detail.evidence_fault.clone() {
+        // The fault is durable on the run row — never re-derive it
+        // from the same bytes; only the acknowledge remains.
+        return Ok(EvidenceRead::Refuse {
+            terminal: Some(reason),
+        });
+    }
     let Some(body) = &run.collection_body else {
-        return Ok(true);
+        return Ok(EvidenceRead::Ready);
     };
-    let parsed = VerifyResultV1::parse(body, MAX_VERIFY_COMMANDS as u64).map_err(|e| {
-        HandoffError::Transport(format!("recorded verify evidence unreadable: {e}"))
-    })?;
+    let parsed = match VerifyResultV1::parse(body, MAX_VERIFY_COMMANDS as u64) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let reason = "remote evidence did not parse as a verify result".to_string();
+            detail.note = Some(format!("recorded verify evidence unreadable: {e}"));
+            detail.evidence_fault = Some(reason.clone());
+            persist_run(store, run, detail)?;
+            return Ok(EvidenceRead::Refuse {
+                terminal: Some(reason),
+            });
+        }
+    };
     let produced = handoff.produced.clone().unwrap_or_default();
     let (_, repository) = request_anchor(store, handoff)?;
     let egress_hosts = declared_egress(seed);
@@ -2228,19 +2292,13 @@ fn record_evidence(
             .enumerate()
             .any(|(i, e)| e.argv != argv_set[i])
     {
-        detail.note = Some("collected evidence does not bind the sealed run".into());
-        run.phase = "refused".into();
+        let reason = "remote evidence did not bind the sealed verification run".to_string();
+        detail.note = Some(reason.clone());
+        detail.evidence_fault = Some(reason.clone());
         persist_run(store, run, detail)?;
-        record_terminal_inconclusive(
-            store,
-            remote,
-            handoff,
-            argv_set,
-            &produced,
-            recorded,
-            "remote evidence did not bind the sealed verification run",
-        )?;
-        return Ok(false);
+        return Ok(EvidenceRead::Refuse {
+            terminal: Some(reason),
+        });
     }
     let mut contested: Vec<String> = Vec::new();
     for (i, evidence) in parsed.results.iter().enumerate() {
@@ -2280,7 +2338,8 @@ fn record_evidence(
             ),
         };
         // A recorded conflict-marker row is settled — nothing under
-        // the same binding may rewrite it. An identical row is a
+        // the same binding may rewrite it, and the run's refused
+        // disposition stands on replay. An identical row is a
         // replay. A recorded terminal facing an incoming terminal of
         // the *same* verdict dedups, and a non-terminal incoming
         // against terminal is preserved — but a *contradicting*
@@ -2290,19 +2349,27 @@ fn record_evidence(
             outcome,
             VerificationOutcome::Pass | VerificationOutcome::Fail
         );
-        if recorded.get(&requirement).is_some_and(|r| {
-            r.argv == argv_set[i]
-                && r.produced == produced
-                && (workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
-                    || (r.environment_digest == environment_digest
-                        && r.result == outcome
-                        && r.output == output)
-                    || (matches!(
-                        r.result,
-                        VerificationOutcome::Pass | VerificationOutcome::Fail
-                    ) && !(incoming_terminal && r.result != outcome)))
-        }) {
-            continue;
+        if let Some(r) = recorded.get(&requirement)
+            && r.argv == argv_set[i]
+            && r.produced == produced
+        {
+            if workloop_core::domain::is_conflict_bound_marker(&r.environment_digest) {
+                contested.push(format!(
+                    "{requirement}: contested slot (recorded {:?}), incoming {outcome:?}",
+                    r.result
+                ));
+                continue;
+            }
+            if (r.environment_digest == environment_digest
+                && r.result == outcome
+                && r.output == output)
+                || (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !(incoming_terminal && r.result != outcome))
+            {
+                continue;
+            }
         }
         let result = VerificationResult {
             id: String::new(),
@@ -2327,11 +2394,10 @@ fn record_evidence(
     if !contested.is_empty() {
         detail.conflict = contested;
         detail.note = Some("collected evidence contradicts recorded terminal verdicts".to_string());
-        run.phase = "refused".into();
         persist_run(store, run, detail)?;
-        return Ok(false);
+        return Ok(EvidenceRead::Refuse { terminal: None });
     }
-    Ok(true)
+    Ok(EvidenceRead::Ready)
 }
 
 /// Terminal refusal/loss: the run goes terminal and every still-

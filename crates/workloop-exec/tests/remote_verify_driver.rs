@@ -1276,6 +1276,7 @@ fn evidence_naming_a_foreign_artifact_is_refused() {
         started(),
         stopped(INCARNATION),
         collected("col-1", &evidence),
+        acknowledged(),
     ]);
     drive(&fixture, &drive_with(&fixture, driver));
 
@@ -1454,6 +1455,7 @@ fn evidence_reporting_foreign_egress_invalidates_the_record() {
         started(),
         stopped(INCARNATION),
         collected("col-1", &evidence),
+        acknowledged(),
     ]);
     drive(&fixture, &drive_with(&fixture, driver));
 
@@ -2449,6 +2451,60 @@ fn an_unavailable_outcome_records_the_operational_marker_and_keeps_siblings() {
         unavailable.output.contains("spawn:"),
         "the operational detail is durable evidence: {:?}",
         unavailable.output
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// A durably recorded collection body that can never parse still
+/// terminates bounded (#602 Stage D, W1): rejecting the body and
+/// ending the collection are separate contracts — the run
+/// acknowledges the collection receipt (releasing the endpoint's
+/// staged set), then refuses, and the same parse fault never
+/// replays on a later pass.
+#[test]
+fn an_unparseable_collection_acknowledges_then_refuses() {
+    let argv = vec![vec!["cargo".into(), "test".into()]];
+    let fixture = fixture("unparseable-collect", argv.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", b"not-a-verify-result-body"),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "refused",
+        "the unparseable body settles refused, never held collected: {run:?}"
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "the collection receipt was acknowledged — the endpoint released its staged set"
+    );
+    let row = result_for(&fixture, "verification_argv[0]").expect("the terminal row");
+    assert_eq!(row.result, VerificationOutcome::Inconclusive);
+    assert!(
+        is_bound_marker(&row.environment_digest),
+        "no usable evidence — the row records the typed marker: {row:?}"
+    );
+
+    // A second pass never re-derives the same body's fault — the
+    // first run is terminal; the unsettled requirement owes a bounded
+    // retry under a fresh attempt identity, converging to the
+    // attempt bound rather than replaying the parse forever.
+    let (replay, _f2) = ScriptedFactory::up(vec![]);
+    drive(&fixture, &drive_with(&fixture, replay));
+    let all = runs(&fixture);
+    assert_eq!(all.len(), 2, "one bounded retry mints: {all:?}");
+    assert_eq!(all[0].phase, "refused", "the faulted run stays refused");
+    assert_ne!(
+        all[0].phase, "collected",
+        "the parse fault never wedges the run"
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }

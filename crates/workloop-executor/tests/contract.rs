@@ -4783,3 +4783,82 @@ fn a_chunked_finalize_without_a_declare_is_refused_foreign() {
     assert_eq!(refused.result["status"], "refused");
     assert_eq!(refused.result["reason"], "input_invalid");
 }
+
+/// A real relay listen failure through the real verify pipeline:
+/// the relay's listen port is bound first, so the spawned
+/// `taisan-verifier __sandbox-relay` fails its bind, emits the typed
+/// `TAISAN-RELAY-STATUS:listen-failed` sentinel into the command
+/// log, and exits nonzero — machinery failure is `unavailable`,
+/// never a genuine `fail` (#602 Stage D, L1; the same class
+/// `handoff::verify` settles to the operational marker on the
+/// coordinator side).
+#[test]
+fn a_real_relay_listen_failure_records_unavailable_not_fail() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("relay-listen-failure");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = blocker.local_addr().unwrap().to_string();
+    let verifier = env!("CARGO_BIN_EXE_taisan-verifier");
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec![
+            verifier.into(),
+            "__sandbox-relay".into(),
+            dir.join("proxy.sock").to_string_lossy().into_owned(),
+            listen,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 0".into(),
+        ]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "complete");
+    assert_eq!(result.results.len(), 1);
+    let entry = &result.results[0];
+    assert_eq!(entry.outcome, "unavailable");
+    assert_eq!(entry.detail, "relay: listen-failed");
+    assert_eq!(entry.exit_code, Some(2));
+    drop(blocker);
+    let _ = std::fs::remove_dir_all(&dir);
+}

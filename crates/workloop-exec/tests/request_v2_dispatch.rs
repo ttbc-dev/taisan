@@ -593,6 +593,64 @@ fn done_writer_with_handoff(
     artifact_id
 }
 
+/// The v1 file-only counterpart of `done_writer_with_handoff`: the
+/// finished writer leaves only its Invocation row and `Present`
+/// fact — that pipeline never staged an `artifact_handoffs` row nor
+/// a `worker_request_body`, so nothing downstream may wait on either
+/// (#602 Stage D, R1).
+fn done_writer_fileonly(
+    store: &SqliteStore,
+    _work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    _base: &str,
+    _produced: &str,
+) -> String {
+    let invocation_id = "inv-prev".to_string();
+    let artifact_id = format!("{invocation_id}/artifact.json");
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.clone()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId(invocation_id.clone()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "ab".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    artifact_id
+}
+
 /// Make `produced` fetchable as the artifact's exact commit: the
 /// handoff repository learns the source objects and the artifact ref
 /// pins `produced`, the same shape `drive_handoffs` leaves behind.
@@ -5162,6 +5220,31 @@ fn assess_rig_full(
     cfg: &WorkloopConfig,
     items: Vec<InvariantItem>,
 ) -> AssessRig {
+    assess_rig_driven(
+        tag,
+        argv,
+        with_target,
+        cfg,
+        items,
+        None,
+        done_writer_with_handoff,
+    )
+}
+
+/// The same rig with an optional wired remote-verify drive — sweeps
+/// exercising the collection leg through `drive_handoffs_scoped`
+/// wire a scripted or never-answering dispatch port — and an explicit
+/// producing-writer seed (`done_writer_with_handoff` for the v2
+/// handoff shape, `done_writer_fileonly` for v1).
+fn assess_rig_driven(
+    tag: &str,
+    argv: Vec<String>,
+    with_target: bool,
+    cfg: &WorkloopConfig,
+    items: Vec<InvariantItem>,
+    remote_verify: Option<workloop_exec::remote_verify::RemoteVerifyDrive>,
+    seed_writer: fn(&SqliteStore, &WorkId, &ExecutionId, &str, &str, &str) -> String,
+) -> AssessRig {
     let root = tmp_root(tag);
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
@@ -5176,7 +5259,8 @@ fn assess_rig_full(
         vec!["cargo".to_string(), "doc".to_string()],
     ];
     let (w, e, rid0) = admit_ex_cfg(&store, &format!("v2-assess-{tag}"), vec![], spec_argv, cfg);
-    let handoff = layout(&root);
+    let mut handoff = layout(&root);
+    handoff.remote_verify = remote_verify;
     std::fs::create_dir_all(&handoff.workspace_root).unwrap();
     let mut dispatch = dispatch_profile(&state_root, &src);
     dispatch
@@ -5192,7 +5276,7 @@ fn assess_rig_full(
     )
     .with_handoff(handoff)
     .with_v2_dispatch(dispatch);
-    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    let artifact_id = seed_writer(&store, &w, &e, &rid0, &base, &produced);
     publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
     let change = ChangeRequestRef {
         repository: repo(),
@@ -6838,6 +6922,324 @@ fn an_unsupported_requirement_pauses_without_a_check() {
         e.pause_reason
     );
     assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A contested slot is settled evidence — no resend under the same
+/// binding can un-contest it, so neither a run whose attempt bound
+/// is not yet spent nor a live run holds it `Pending` (#602 Stage
+/// D, A2). Both run shapes settle the conflict repair class.
+#[test]
+fn a_contested_remote_binding_is_settled_evidence_not_pending() {
+    for (tag, phase) in [("refused", "refused"), ("live", "started")] {
+        let items = bound_only_set("verification_argv[0]");
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(
+            &format!("ic-mech-contested-{tag}"),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            items,
+        );
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verify_run(&rig.store, &rig.artifact_id, 0, phase, None);
+        seed_verification_row(
+            &rig.store,
+            "v-conflict",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            &conflict_bound_marker(),
+            VerificationOutcome::Inconclusive,
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{tag}: a contested slot settles repair — run state never holds it pending: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                .unwrap()
+                .iter()
+                .any(|d| d.classification == "invariant_verification_conflict"),
+            "{tag}: the ledger names the contested class"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+/// Repair-owed classes outrank the honest-exhaustion terminal in
+/// either declaration order — an unproven sibling never hides a
+/// repairable one (#602 Stage D, R2). `{unproven, unavailable}`
+/// settles `invariant_verification_unavailable` and `{unproven,
+/// contested}` settles `invariant_verification_conflict`, both
+/// independent of which requirement the spec declares first.
+#[test]
+fn an_unproven_requirement_never_hides_a_repairable_sibling() {
+    // (sibling marker, expected repair classification)
+    for (sibling_env, expected_class) in [
+        (
+            operational_bound_marker(),
+            "invariant_verification_unavailable",
+        ),
+        (conflict_bound_marker(), "invariant_verification_conflict"),
+    ] {
+        for order in [
+            ["verification_argv[0]", "verification_argv[1]"],
+            ["verification_argv[1]", "verification_argv[0]"],
+        ] {
+            let items = vec![InvariantItem::Bound(InvariantItemBody {
+                id: "tests-pass".into(),
+                proof: InvariantProof {
+                    mechanical: order.iter().map(|r| r.to_string()).collect(),
+                },
+            })];
+            let cfg = stamped_cfg(&items);
+            let rig = assess_rig_full(
+                &format!(
+                    "ic-mix-{}-{}",
+                    expected_class.trim_start_matches("invariant_verification_"),
+                    order[0].contains("[1]") as usize
+                ),
+                ic_argv("[]"),
+                true,
+                &cfg,
+                items,
+            );
+            // `verification_argv[0]` concluded inconclusively under a
+            // resolved environment — honest unproven; `[1]` carries
+            // the repairable sibling's marker.
+            seed_verification_row(
+                &rig.store,
+                "v-0",
+                &rig.artifact_id,
+                "verification_argv[0]",
+                &["cargo", "test"],
+                &rig.produced,
+                "env-resolved",
+                VerificationOutcome::Inconclusive,
+            );
+            seed_verification_row(
+                &rig.store,
+                "v-1",
+                &rig.artifact_id,
+                "verification_argv[1]",
+                &["cargo", "clippy"],
+                &rig.produced,
+                &sibling_env,
+                VerificationOutcome::Inconclusive,
+            );
+            writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+            for _ in 0..15 {
+                rig.sup.run_once(&rig.store, NOW).unwrap();
+                sweep(&rig.store, &cfg, NOW).unwrap();
+                if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                    break;
+                }
+            }
+            let e = execution(&rig.store, &rig.execution_id);
+            assert_eq!(
+                e.state,
+                ExecutionState::Paused,
+                "{expected_class} order {order:?}: the repair class outranks unproven: {e:?}"
+            );
+            assert!(
+                rig.store
+                    .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.classification == expected_class),
+                "order {order:?}: the ledger names the repairable class"
+            );
+            assert_no_check_minted(&rig.store, &rig.execution_id);
+        }
+    }
+}
+
+/// A v1 file-only produce leaves only its Invocation row and
+/// `Present` fact — that pipeline never staged an
+/// `artifact_handoffs` row nor a `worker_request_body`, so the lane
+/// must not hold `PendingNewest` for a row that can never exist
+/// (#602 Stage D, R1). It falls through to the checker path the
+/// legacy contract owns.
+#[test]
+fn a_v1_file_only_produce_does_not_hold_for_a_handoff() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_driven(
+        "ic-v1-fileonly",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+        None,
+        done_writer_fileonly,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let minted = rig
+            .store
+            .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+            .unwrap()
+            .iter()
+            .any(|i| i.role == InvocationRole::InvariantCheck)
+            || rig
+                .store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .any(|r| r.role == InvocationRole::InvariantCheck);
+        if minted {
+            return;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    panic!("a v1 file-only produce fell through to the checker lane, never held pending: {e:?}")
+}
+
+/// A live verification run survives its Execution's terminal
+/// settle — the endpoint's staged collection set stays reserved
+/// until the run's acknowledge issues, so the handoff sweep keeps
+/// driving live runs on acknowledged rows whatever the Execution's
+/// state (#602 Stage D, R3). The seeded run names a different
+/// endpoint than the configured drive: the drive records the
+/// pin-mismatch deferral, observable without any session.
+#[test]
+fn a_terminal_executions_live_verification_run_is_still_driven() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let drive = workloop_exec::remote_verify::RemoteVerifyDrive {
+        port: std::sync::Arc::new(NeverDispatch),
+        endpoint: workloop_core::placement::BoundEndpoint {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            kind: "ssh".into(),
+            host: "executor.internal".into(),
+            port: 22,
+            expected_identity_digest: "e".repeat(64),
+            endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+            coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+            allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        },
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        },
+        scratch_root: tmp_root("ic-r3-drive").join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    };
+    let rig = assess_rig_driven(
+        "ic-live-run",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+        Some(drive),
+        done_writer_with_handoff,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    // A live run bound to a *different* endpoint — its staged
+    // collection set stays reserved until the acknowledge issues.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: format!("verify/{}", rig.artifact_id),
+                    artifact_id: rig.artifact_id.clone(),
+                    endpoint_id: "executor-b".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // The Execution settles terminal while the run stays live.
+    rig.store
+        .transact(|tx| {
+            let mut exec = tx.execution(&rig.execution_id)?.expect("execution");
+            let expected_state = exec.state.clone();
+            exec.state = ExecutionState::Failed;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state,
+            })
+        })
+        .unwrap();
+    rig.sup
+        .drive_handoffs_scoped(&rig.store, None, &mut || NOW, None)
+        .unwrap();
+    let rows = rig
+        .store
+        .transact(|tx| tx.verification_results(&rig.artifact_id))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| deferred_marker_class(&r.environment_digest) == Some("pin_mismatch")),
+        "the live run drove and recorded its deferral even on a terminal Execution: {rows:?}"
+    );
+}
+
+/// The dispatch port a test drive never calls — the pin-mismatch
+/// deferral records before any session opens.
+struct NeverDispatch;
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for NeverDispatch {
+    fn dispatch(
+        &self,
+        _store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        _request: &InvocationRequest,
+        _invocation_id: &InvocationId,
+        _body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(workloop_exec::remote_dispatch::RemoteDispatchError::Fault(
+            "no dispatch in this test".into(),
+        ))
+    }
+
+    fn session(
+        &self,
+        _endpoint: &workloop_core::placement::BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "no session in this test".into(),
+            },
+        )
+    }
 }
 
 /// D-7: a `pass` whose `environment_digest` is a bound marker records

@@ -1967,6 +1967,38 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
         }
+        // A live verification run outlives its Execution's terminal
+        // settle — the endpoint keeps the staged collection set
+        // reserved until the run's acknowledge lands, so the sweep
+        // owes every live run its next leg whatever the producing
+        // Execution's state (#602 Stage D, R3).
+        for run in store.transact(|tx| tx.live_verification_runs())? {
+            if deadline_reached(clock, deadline) {
+                break;
+            }
+            if seeds.iter().any(|(id, ..)| id == &run.artifact_id) {
+                continue;
+            }
+            let Some(row) = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))? else {
+                continue;
+            };
+            let Some(invocation) =
+                store.transact(|tx| tx.invocation_for_request(&row.request_id))?
+            else {
+                continue;
+            };
+            if let Some(work_id) = scope {
+                let in_scope = store
+                    .transact(|tx| tx.execution(&invocation.execution_id))?
+                    .is_some_and(|e| e.work_id == *work_id);
+                if !in_scope {
+                    continue;
+                }
+            }
+            if let Some((seed, bound)) = self.handoff_seed(store, &invocation)? {
+                seeds.push((run.artifact_id.clone(), seed, bound));
+            }
+        }
         // The contained-verification credential mask: a `file:`
         // credential source stays readable inside the verification
         // sandbox wherever a covered bind carries it unless the mount
