@@ -2284,3 +2284,113 @@ fn a_deterministic_refusal_recovers_when_the_material_now_builds() {
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
 }
+
+// #604 independent Stage C verification probes (report.md P05–P06).
+// Recovered verbatim from the independent review.
+#[test]
+fn independent_review_terminal_result_does_not_strand_ack() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("terminal-ack-retry", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // An inconclusive outcome: Pass/Fail rows were already dedup
+    // keys, this exercises the identical-row replay path.
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+
+    // Pass 1: collection lands, the acknowledge mint faults — the run
+    // holds durable evidence but never tombstoned.
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "collected");
+    let rows_after_collect = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap()
+        .len();
+    assert_eq!(rows_after_collect, 1);
+
+    // Pass 2: evidence re-derives — the identical row is a replay,
+    // not a second record — then the acknowledge lands.
+    factory.feed(vec![acknowledged()]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "acknowledged");
+    let rows = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a retried record lands no duplicate evidence rows"
+    );
+    assert!(matches!(rows[0].result, VerificationOutcome::Pass));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn independent_review_conflicting_remote_terminal_is_not_silently_ignored() {
+    let argv = vec![
+        vec!["cargo".into(), "test".into()],
+        vec!["cargo".into(), "check".into()],
+    ];
+    let fixture = fixture("contradictory-terminal", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let produce = |attempt: &str, outcomes: [&str; 2]| {
+        let raw = verify_result(attempt, aid, &fixture.produced, &argv, "pass");
+        let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+        for (item, outcome) in proof.results.iter_mut().zip(outcomes) {
+            item.outcome = outcome.into();
+            item.exit_code = match outcome {
+                "pass" => Some(0),
+                "fail" => Some(1),
+                _ => None,
+            };
+        }
+        proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+        proof.to_canonical_bytes().unwrap()
+    };
+    let first = produce(&format!("verify/{aid}"), ["pass", "inconclusive"]);
+    let second = produce(&format!("verify/{aid}/1"), ["fail", "pass"]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert_eq!(runs(&fixture).len(), 1);
+    assert_eq!(runs(&fixture)[0].phase, "acknowledged");
+    assert_eq!(
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+        VerificationOutcome::Inconclusive
+    );
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    let outcomes = [
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+    ];
+    assert_ne!(
+        outcomes,
+        [VerificationOutcome::Pass, VerificationOutcome::Pass],
+        "the second authenticated result disagrees on slot 0: {:?}; run phases {:?}",
+        outcomes,
+        runs(&fixture)
+            .iter()
+            .map(|run| &run.phase)
+            .collect::<Vec<_>>()
+    );
+}

@@ -11119,3 +11119,260 @@ fn v2_verification_timeout_is_bounded_by_the_execution_deadline() {
     assert_eq!(bounds(deadline), Duration::ZERO);
     assert_eq!(bounds(deadline + 600), Duration::ZERO);
 }
+
+// #604 independent Stage C verification probes (report.md P01–P04).
+// Recovered verbatim from the independent review; each asserts the
+// publication/lifecycle contract the named finding violated.
+#[test]
+fn independent_review_done_fix_with_present_artifact_waits_for_ack() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-unpub", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+
+    // The fix writer resolves `Done` having produced a new commit —
+    // the newest acknowledged handoff, hence the artifact the lane
+    // assesses — carrying its own `Present` produce evidence and a
+    // bound `pass` row for the stamped slot.
+    let fix_artifact = "inv-fix/artifact.json";
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                },
+            })
+        })
+        .unwrap();
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: fix_artifact.into(),
+                    invocation_id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    base: rig.base.clone(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::ExportStarted,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-fix".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    // The first revision shipped — an applied `push_ref` whose
+    // `RefPublished` read-back binds the accepted head — while the
+    // fix's republish failed and owns a persisted retry intent: the
+    // publish chain waits out the backoff, so no stage re-mint
+    // covers the gap.
+    rig.store
+        .transact(|tx| {
+            let seq_a = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p1".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq: seq_a,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the unpublished produced revision holds completion: {e:?}"
+    );
+}
+
+#[test]
+fn independent_review_passing_sibling_does_not_hide_unavailable_requirement() {
+    for (tag, requirements) in [
+        (
+            "unavailable-first",
+            ["verification_argv[0]", "verification_argv[1]"],
+        ),
+        (
+            "unavailable-last",
+            ["verification_argv[1]", "verification_argv[0]"],
+        ),
+    ] {
+        let items = vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: requirements.iter().map(|id| id.to_string()).collect(),
+            },
+        })];
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+        let reference = workloop_core::domain::artifact_ref(&rig.artifact_id);
+        let argv = vec!["cargo".to_string(), "test".to_string()];
+        let refused_digest = workloop_core::domain::refused_verification_env_digest(
+            &argv,
+            &rig.produced,
+            &reference,
+        );
+        seed_verification_row(
+            &rig.store,
+            "vr-refused",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            &refused_digest,
+            VerificationOutcome::Inconclusive,
+        );
+        seed_verification_row(
+            &rig.store,
+            "vr-pass",
+            &rig.artifact_id,
+            "verification_argv[1]",
+            &["cargo", "clippy"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        let result = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            result.state,
+            ExecutionState::Paused,
+            "{tag}: only the unavailable requirement remains unresolved: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn independent_review_unstamped_work_rejects_unapproved_proof_retrofit() {
+    let rig = assess_rig_full(
+        "legacy-retrofit",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &config(),
+        mixed_set("verification_argv[0]"),
+    );
+    let unstamped = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.unwrap();
+            Ok::<_, workloop_core::store::StoreError>(
+                tx.spec(&work.id, Some(work.approved_spec))?
+                    .unwrap()
+                    .payload
+                    .invariant_set
+                    .is_none(),
+            )
+        })
+        .unwrap();
+    assert!(unstamped);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts.iter().any(|(complete, items)| *complete
+            && items.contains(&("tests-pass".into(), AssessmentVerdict::Positive))),
+        "a retained spec never approved a machine verdict for tests-pass: {facts:?}"
+    );
+}
+
+#[test]
+fn independent_review_pending_mixed_checks_coverage_before_push() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "mixed-uncovered-push",
+        ic_argv(r#"[{"id":"tests-pass","verdict":"conforms"}]"#),
+        false,
+        &cfg,
+        items,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let pushed = rig
+        .store
+        .transact(|tx| {
+            Ok(tx.action_intents()?.into_iter().any(|intent| {
+                intent.work_id == rig.work_id && matches!(intent.action, HostAction::PushRef { .. })
+            }))
+        })
+        .unwrap();
+    assert!(
+        !pushed,
+        "success envelope cannot publish with missing semantic coverage and a prohibited machine claim"
+    );
+}
