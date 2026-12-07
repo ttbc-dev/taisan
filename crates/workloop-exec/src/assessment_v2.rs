@@ -442,8 +442,8 @@ fn resolve_invariant_set(
 /// bound evidence satisfies (#602): every named requirement must
 /// resolve to a bound `VerificationResult` with outcome `Pass` on the
 /// exact produced commit — an unbound or non-passing record leaves
-/// the item on the model path, and an empty requirement list proves
-/// nothing. Evaluating proof over the request's bound evidence keeps
+/// the item unresolved and machine-owned, and an empty requirement
+/// list proves nothing. Evaluating proof over the request's bound evidence keeps
 /// the assessment consistent with the task list the worker read; a
 /// fresher `Pass` re-mints the check through
 /// `unjudged_conclusive_evidence` (#469) rather than rewriting this

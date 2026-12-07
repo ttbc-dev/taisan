@@ -59,15 +59,17 @@ Per named requirement `verification_argv[N]`: candidate rows are those
 with matching `requirement`, `produced == artifact.produced`, and
 `argv == spec.verification_argv[N]` (an argv mismatch is foreign
 evidence, ignored). The row with the highest `recorded_seq` decides —
-terminal rows are never rewritten, so marker `Inconclusive` rows yield
-to a later real result; nothing lands after a terminal.
+the store upserts on `(artifact_id, requirement)` so a marker
+`Inconclusive` row yields to the real row that lands over it, and the
+producers never write past a terminal `Pass`/`Fail` for the same argv
+and produced commit, so nothing lands after a terminal.
 
 | Condition | Item verdict | Authority |
 | --- | --- | --- |
 | Item carries no `proof` | Semantic — model path only | unchanged |
 | Every named requirement's newest bound row is `Pass` | **Positive** — refs = the proving evidence records | machine |
 | Any named requirement's newest bound row is `Fail` | **Negative** — refs include the failing record | machine |
-| Otherwise (inconclusive/marker/pending/absent/argv-mismatch) | **Unresolved** — stays on the model path | none |
+| Otherwise (inconclusive/marker/pending/absent/argv-mismatch) | **Unresolved** — machine-owned; no claim can settle it | none |
 
 Multi-requirement coverage is conjunctive: `pass∧pass` proves, any `fail`
 negates (precedence `Fail > Pass > pending`), partial evidence is
@@ -88,7 +90,7 @@ failed model pass.
 | --- | --- | --- |
 | Every declared item Positive | **Settle without a checker**: authorize publish (PendingProduced) / record lane evidence (CurrentHead). Core mints `Assessment{complete:true, all positive, invocation_id:None, set_digest: stamped}` once the produced head is the accepted `DiffTarget` | No `invariant_check` Invocation minted; no empty/fake assessment |
 | Any declared item Negative | Settle `invariant_violation` — the existing `pause_for_repair` + `OperatorDecision` path; the minted fact carries the negative item when a target exists | No publication; no model re-judgment of the failed item |
-| Any declared item Semantic or Unresolved | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, unresolved/semantic items need exactly one claim each | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
+| Any declared item Semantic or Unresolved | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
 | Lane disabled | No lane work at all | Unchanged |
 
@@ -100,13 +102,20 @@ fences.
 
 ## 5. Freshness, supersession, replay
 
-- Terminal rows are immutable per `(artifact_id, requirement, argv,
-  produced)`; a new produced head is a new artifact id — a positive
-  proof never transfers to a post-fix head. The fix lane re-verifies on
-  its own artifact; the mechanical eval binds `produced` exactly.
-- Supersession inside an artifact: marker `Inconclusive` rows precede
-  the terminal row; newest `recorded_seq` decides. Later conclusive
-  evidence the minted check never bound still drives
+- The store keeps one `VerificationResult` row per `(artifact_id,
+  requirement)`: a retried run upserts over the previous record
+  wholesale, so the row carrying the newest `recorded_seq` is the
+  evidence of record. A new produced head is a new artifact id — a
+  positive proof never transfers to a post-fix head. The fix lane
+  re-verifies on its own artifact; the mechanical eval binds `argv`
+  and `produced` exactly.
+- Terminal finality is a producer rule, not a store constraint: every
+  write path re-reads the recorded row and never inserts past a
+  `Pass`/`Fail` for the same argv and produced commit, so nothing
+  lands after a terminal. Supersession inside an artifact: a bound-
+  marker `Inconclusive` row is replaced by the terminal row the retry
+  lands — same slot, newer `recorded_seq`. Later conclusive evidence
+  the minted check never bound still drives
   `unjudged_conclusive_evidence` re-mints.
 - The Core-minted fact is dedupe-keyed on `(target, set_digest, items)`;
   re-eval on restart/replay re-derives the same fact or skips minting —
@@ -120,9 +129,9 @@ fences.
 `Negative(mechanical) > Positive(all-resolved) > Unresolved/Semantic
 (checker path)`. Within the checker path, `unjudged > violation >
 unproven > incomplete > positive` — unchanged. A mechanical
-`Fail`/`Pass` cannot be read both ways because terminal rows are
-immutable and newest-seq decides; a contradicting model claim is
-rejected coverage, never a second verdict.
+`Fail`/`Pass` cannot be read both ways because the producers never
+write past a terminal row and newest-seq decides; a contradicting
+model claim is rejected coverage, never a second verdict.
 
 ## 7. Test-to-contract matrix
 
@@ -137,12 +146,12 @@ variance property.
 | T2 | Item grammar: object w/o `proof` refused; dup ids/requirements refused; canonical `verification_argv[N]` only | `an_invariant_set_item_may_declare_a_mechanical_proof`, `worker_dispatch_validates_mechanical_proof_items`, `worker_dispatch_rejects_duplicate_invariant_items` | worker_v2 + config (exists) |
 | T3 | Spec stamping: new admission carries set+digest; old payload deserializes `None` → checker path | new: spec-payload round-trip + admit stamping | workloop-core |
 | T4 | Bound `pass` → Positive without member claim; refs = evidence | `a_mechanically_proven_item_is_positive_without_a_member_claim` | exec tests (exists) |
-| T5 | Unsatisfied binding stays on model path (fail/absent/other-requirement) | `an_unsatisfied_mechanical_binding_keeps_the_item_on_the_model_path` | exec tests (exists) |
+| T5 | Unsatisfied binding stays unresolved — bound item is machine-owned, claims rejected (fail/absent/other-requirement) | `an_unsatisfied_mechanical_binding_stays_unresolved` | exec tests (exists) |
 | T6 | Claim on resolved item rejected — `violates` can never record | `a_member_claim_for_a_proven_item_is_rejected_coverage` + negative-item variant | exec tests (exists/extend) |
 | T7 | Bound `fail` → item Negative, refs = failing record; settle `invariant_violation`, no publish | new | exec tests + core gate test |
 | T8 | Multi-requirement: all-pass proves; any-fail negates; partial → unresolved | new (parameterized) | exec tests |
 | T9 | Stale-head / foreign-artifact / argv-mismatch rows never prove | new | exec tests |
-| T10 | Inconclusive + placement-marker rows → unresolved → model path | new | exec tests |
+| T10 | Inconclusive + placement-marker rows → unresolved → checker path in force, bound items stay machine-owned | new | exec tests |
 | T11 | Model-output variance: fixture reports `conforms`/`violates`/`inconclusive` on unproven items — mechanical items' verdicts identical | new (parameterized over fixture claims) | exec tests |
 | T12 | All-mechanical set, all-proven: no InvariantCheck invocation minted; publish + completion settle; minted fact complete/positive/refs | new | workloop-core work tests |
 | T13 | All-mechanical, bound fail → `invariant_violation` pause; no dispatch; no publish | new | workloop-core work tests |
@@ -157,8 +166,10 @@ variance property.
 ## 8. Open dispositions and bounds
 
 - A canonical-but-never-recorded requirement index is permanently
-  unresolved → the item stays on the model path (recorded in PR #604's
-  security review as designed behavior; fail-closed).
+  unresolved → the item stays machine-owned; a member claim for it is
+  rejected coverage and the lane routes to the bounded-recheck/unproven
+  path, never a model-settled pass (recorded in PR #604's security
+  review as designed behavior; fail-closed).
 - A mixed set with a mechanical `Fail` settles `invariant_violation`
   without dispatch — the semantic items go unjudged; the negative is
   conclusive machine evidence, and an operator decision is the

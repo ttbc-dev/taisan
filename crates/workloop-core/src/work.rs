@@ -6342,11 +6342,12 @@ enum MechanicalVerdict {
 }
 
 /// The newest recorded result for one requirement on one produced
-/// commit — terminal rows are immutable per
-/// `(artifact_id, requirement, argv, produced)`, so `recorded_seq`
+/// commit — the store keeps one row per `(artifact_id, requirement)`
+/// and a retry upserts over the previous record, so `recorded_seq`
 /// ordering is the whole supersession rule: a bound-marker
 /// `Inconclusive` always yields to the real row that lands after it,
-/// and nothing lands after a terminal. `argv` is a binding dimension
+/// and the producers never write past a terminal `Pass`/`Fail` for
+/// the same argv and produced commit. `argv` is a binding dimension
 /// (#602): a row recorded under a different argv — a spec revision
 /// that changed the slot's command — is foreign evidence, ignored.
 fn newest_result_for<'r>(

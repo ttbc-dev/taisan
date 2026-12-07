@@ -5802,33 +5802,38 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
 fn a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs() {
     let items = bound_only_set("verification_argv[0]");
     let cfg = stamped_cfg(&items);
-    // The dispatch profile's configured set deliberately disagrees —
-    // the stamped set is the binding either way.
-    let rig = assess_rig_full(
-        "ic-mech-stale",
-        ic_argv("[]"),
-        true,
-        &cfg,
-        vec![InvariantItem::Id("other".into())],
-    );
-    rig.store
-        .transact(|tx| {
-            for (id, argv, produced) in [
-                // A `pass` on a superseded commit — stale proof.
-                (
-                    "vr-stale",
-                    vec!["cargo".to_string(), "test".to_string()],
-                    "old-superseded-commit".to_string(),
-                ),
-                // A `pass` on the live commit recorded under a foreign
-                // argv — the slot's command is not what the stamped
-                // spec declares, so it binds nothing either (#602).
-                (
-                    "vr-foreign",
-                    vec!["cargo".to_string(), "build".to_string()],
-                    rig.produced.clone(),
-                ),
-            ] {
+    // The store keeps one row per `(artifact_id, requirement)` — each
+    // case runs its own rig so the second insert cannot upsert over
+    // the first and leave one negative case unexercised.
+    for (tag, id, argv, produced) in [
+        // A `pass` on a superseded commit — stale proof.
+        (
+            "ic-mech-stale",
+            "vr-stale",
+            vec!["cargo".to_string(), "test".to_string()],
+            "old-superseded-commit".to_string(),
+        ),
+        // A `pass` on the live commit recorded under a foreign
+        // argv — the slot's command is not what the stamped
+        // spec declares, so it binds nothing either (#602).
+        (
+            "ic-mech-foreign-argv",
+            "vr-foreign",
+            vec!["cargo".to_string(), "build".to_string()],
+            String::new(),
+        ),
+    ] {
+        // The dispatch profile's configured set deliberately
+        // disagrees — the stamped set is the binding either way.
+        let rig = assess_rig_full(
+            tag,
+            ic_argv("[]"),
+            true,
+            &cfg,
+            vec![InvariantItem::Id("other".into())],
+        );
+        rig.store
+            .transact(|tx| {
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::InsertVerificationResult {
                     result: VerificationResult {
@@ -5836,59 +5841,62 @@ fn a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs() {
                         artifact_id: rig.artifact_id.clone(),
                         requirement: "verification_argv[0]".into(),
                         argv,
-                        produced,
+                        produced: if produced.is_empty() {
+                            rig.produced.clone()
+                        } else {
+                            produced
+                        },
                         environment_digest: "env-1".into(),
                         result: VerificationOutcome::Pass,
                         output: "test result: ok".into(),
                         recorded_seq: seq,
                     },
-                })?;
+                })
+            })
+            .unwrap();
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        let mut check_request = None;
+        for _ in 0..20 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            check_request = rig
+                .store
+                .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+                .unwrap()
+                .iter()
+                .find(|i| i.role == InvocationRole::InvariantCheck)
+                .map(|i| i.request_id.clone());
+            if check_request.is_some() {
+                break;
             }
-            Ok(())
-        })
-        .unwrap();
-    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
-    let mut check_request = None;
-    for _ in 0..20 {
-        rig.sup.run_once(&rig.store, NOW).unwrap();
-        sweep(&rig.store, &cfg, NOW).unwrap();
-        check_request = rig
-            .store
-            .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
-            .unwrap()
-            .iter()
-            .find(|i| i.role == InvocationRole::InvariantCheck)
-            .map(|i| i.request_id.clone());
-        if check_request.is_some() {
-            break;
         }
+        // Any assessment the lane carries is the ordinary checker's
+        // invocation-bound fact — stale-produced evidence never mints a
+        // machine (`invocation_id: None`) verdict.
+        assert!(
+            newest_assessment(&rig.store, &rig.work_id)
+                .is_none_or(|(_, bound_to, _)| bound_to.is_some()),
+            "{tag}: stale or foreign evidence never mints a machine verdict"
+        );
+        let request_id = check_request.expect("the unresolved item mints the ordinary check");
+        rig.sup.consume_requests(&rig.store, NOW).unwrap();
+        let body = rig
+            .store
+            .transact(|tx| tx.worker_request_body(&request_id))
+            .unwrap()
+            .expect("the v2 request materialized");
+        let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+        let TaskBody::InvariantCheck { invariant_set, .. } = &wire.task else {
+            panic!("expected invariant_check task: {:?}", wire.task)
+        };
+        assert_eq!(invariant_set.id, "invariants-1", "{tag}");
+        assert_eq!(
+            invariant_set.digest,
+            InvariantSetBody::new("invariants-1", 1, bound_only_set("verification_argv[0]"))
+                .wire_digest(),
+            "{tag}: the request judges the approval-stamped set, not the configured one"
+        );
     }
-    // Any assessment the lane carries is the ordinary checker's
-    // invocation-bound fact — stale-produced evidence never mints a
-    // machine (`invocation_id: None`) verdict.
-    assert!(
-        newest_assessment(&rig.store, &rig.work_id)
-            .is_none_or(|(_, bound_to, _)| bound_to.is_some()),
-        "stale-produced evidence never mints a machine verdict"
-    );
-    let request_id = check_request.expect("the unresolved item mints the ordinary check");
-    rig.sup.consume_requests(&rig.store, NOW).unwrap();
-    let body = rig
-        .store
-        .transact(|tx| tx.worker_request_body(&request_id))
-        .unwrap()
-        .expect("the v2 request materialized");
-    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
-    let TaskBody::InvariantCheck { invariant_set, .. } = &wire.task else {
-        panic!("expected invariant_check task: {:?}", wire.task)
-    };
-    assert_eq!(invariant_set.id, "invariants-1");
-    assert_eq!(
-        invariant_set.digest,
-        InvariantSetBody::new("invariants-1", 1, bound_only_set("verification_argv[0]"))
-            .wire_digest(),
-        "the request judges the approval-stamped set, not the configured one"
-    );
 }
 
 #[test]
