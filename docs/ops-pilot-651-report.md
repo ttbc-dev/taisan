@@ -1,10 +1,12 @@
 # Operational Pilot Report — ops-pilot-651
 
 Status: **in progress** — Phase A re-run done (candidate `4fb85d25`
-deployed); w-36/w-37 retried on the fixed executor (e-39/e-40 in
-flight). Phase C hit a reproducible environmental blocker (cw#515-class
-provider socket drop) on two consecutive real-scale works; the unblock
-landed as taisan #656 + #654 and worker-repo #516.
+deployed); egress fix **live-verified** (inv-71: 596 s/48 turns, clean).
+w-36 awaiting completion assessment on `checks_failed` (sandbox lacks
+`tsc`); w-37 queued behind capacity. Phase C originally hit a
+reproducible environmental blocker (cw#515-class provider socket drop)
+on two consecutive real-scale works; the unblock landed as taisan #656 +
+#654 and worker-repo #516.
 
 This report covers an owner-authorized operational pilot of the taisan
 VPS deployment (workloop v0.4.0 line). The VPS executor and coordinator
@@ -78,11 +80,29 @@ head-timeout fix, merge `4fb85d25`) plus #654 (T-1 coordinator settle,
    inv-70 (w-37) both failed `unsupported_role` on the wrong dist and
    settled `confirmed_failure`. `retry` then created fresh executions
    e-39 (w-36) and e-40 (w-37) — these are the egress-fix live test.
-6. **Egress-fix live check (in progress).** inv-71 (e-39, w-36) launched
-   contained at 03:14 CET on the new executor — the `__sandbox-relay`
-   egress path is the #656 fix surface. The worker passed the ~98 s mark
-   at which inv-68 died with UND_ERR_SOCKET and is streaming provider
-   responses normally (3,364 adapter events at ~3 min elapsed).
+6. **Egress-fix live check — PASSED.** inv-71 (e-39, w-36) launched
+   contained at 03:14 CET on the new executor (`__sandbox-relay` egress
+   path = the #656 fix surface) and ran to completion: **596 s elapsed,
+   48 turns, clean exit** — versus inv-68 dying at ~98 s/17 turns with
+   UND_ERR_SOCKET on the same task class. Provider streaming through the
+   per-invocation CONNECT proxy held for the whole run (11,236 adapter
+   events). Report `negative/checks_failed`; produced head
+   `cc4615142c6fa21b5b99fa629244396274a9da58` on base `b04b1259…`,
+   withheld from publication (not on the GitHub remote) pending
+   verification — consistent with the custody contract. Collection
+   ~15.87 MB in chunked ops (third ≥15 MB clean run).
+
+   New finding (not a paid-provider blocker): the declared
+   `npm run lint` / `npm test` verifications exit 127 in the contained
+   workspace — `tsc: not found`, because the fresh checkout carries no
+   `node_modules` and there is no npm-registry egress. node/npm
+   themselves are bound in and run; only devDependencies are absent.
+   Options: stage the toolchain/node_modules through the verification
+   boundary, or place verification remote. e-39 sits `waiting` on
+   completion assessment (checks_failed ≠ verified); e-40 (w-37)
+   queues behind the held slot — `parked_selector_starvation:
+   capacity_exhausted` in the anomalies census, working as designed
+   under capacity_slots=1.
 
 ## Phase B — chunked_collect live verification (w-36 / e-37 / inv-67)
 
