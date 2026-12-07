@@ -249,6 +249,17 @@ pub fn collect(
                     },
                     wire.budget.max_report_bytes,
                 );
+                // A `success` envelope on an `invariant_check` carries
+                // publish authority — it is recordable only under the
+                // same exact coverage the deferred bind requires
+                // (Stage C, M02).
+                let classified = crate::assessment_v2::enforce_invariant_coverage(
+                    store,
+                    bodies,
+                    &request.execution_id,
+                    &wire.task,
+                    classified,
+                )?;
                 let evidence =
                     retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
                 (classified.classification, Some(evidence))

@@ -6553,27 +6553,124 @@ struct LaneArtifact {
     adopted: bool,
 }
 
+/// What the newest producing writer's artifact evidence says (Stage
+/// C, M01): publication, settlement, and completion share this one
+/// basis — an older acknowledged handoff can never stand in while the
+/// newest writer's produced revision is still in flight.
+enum ProducingArtifactState {
+    /// The writer's produced revision is durably acknowledged — this
+    /// exact artifact is the basis.
+    Durable(Box<ArtifactHandoff>),
+    /// Produce evidence exists but the produced revision is not yet
+    /// durable — a handoff row in flight, or artifact facts recorded
+    /// without any acknowledged row.
+    Pending,
+    /// The writer recorded no produce evidence — an empty or
+    /// unfulfillable produce, owned by the requeue/refusal paths.
+    Absent,
+}
+
+/// One producing writer's artifact evidence: every declared artifact's
+/// handoff `Acknowledged` with an exact produced revision is durable;
+/// any row in flight, or produce facts without a row at all, is
+/// pending.
+fn producing_artifact_state(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    writer: &Invocation,
+) -> Result<ProducingArtifactState, StoreError> {
+    let mut durable: Option<ArtifactHandoff> = None;
+    let mut in_flight = false;
+    for required in &writer.required_artifacts {
+        let artifact_id = format!("{}/{}", writer.id.0, required.kind);
+        match tx.artifact_handoff(&artifact_id)? {
+            Some(row)
+                if row.state == HandoffState::Acknowledged
+                    && row.produced.is_some()
+                    && row.manifest_digest.is_some() =>
+            {
+                if durable
+                    .as_ref()
+                    .is_none_or(|d| row.recorded_seq > d.recorded_seq)
+                {
+                    durable = Some(row);
+                }
+            }
+            Some(_) => in_flight = true,
+            None => {}
+        }
+    }
+    if in_flight {
+        return Ok(ProducingArtifactState::Pending);
+    }
+    if let Some(row) = durable {
+        return Ok(ProducingArtifactState::Durable(Box::new(row)));
+    }
+    if !artifact_digests(tx, execution_id, writer)?.is_empty() {
+        return Ok(ProducingArtifactState::Pending);
+    }
+    Ok(ProducingArtifactState::Absent)
+}
+
+/// The newest producing writer's artifact basis, Work-wide (Stage C,
+/// M01): writers scan newest → oldest and the first with any produce
+/// evidence owns the basis — a `Done` writer that recorded nothing
+/// retracts nothing.
+fn newest_producing_artifact(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<ProducingArtifactState, StoreError> {
+    for execution in tx.executions_for_work(work_id)?.iter().rev() {
+        for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
+            if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix)
+                || writer.state != InvocationState::Done
+            {
+                continue;
+            }
+            match producing_artifact_state(tx, &execution.id, writer)? {
+                ProducingArtifactState::Absent => continue,
+                state => return Ok(state),
+            }
+        }
+    }
+    Ok(ProducingArtifactState::Absent)
+}
+
+/// What the lane can assess (Stage C, M01): `PendingNewest` while the
+/// newest producing writer's produced revision is still in flight —
+/// no lane verdict, no publishability judgment, no completion may
+/// settle on an older artifact.
+enum LaneArtifactReadiness {
+    Ready(LaneArtifact),
+    PendingNewest,
+}
+
 /// The artifact the invariant lane's subjects bind: the newest
-/// acknowledged handoff (produce/fix — its `produced` is the pending
-/// or current head), or the adopted-head provenance row for an adopted
-/// Work with no producing writer yet (#382). `None` while nothing is
-/// assessable.
+/// producing writer's durable artifact (produce/fix — its `produced`
+/// is the pending or current head), or the adopted-head provenance row
+/// for an adopted Work with no producing writer yet (#382). `None`
+/// while nothing is assessable; `PendingNewest` while a newer produced
+/// revision is not yet durable (Stage C, M01).
 fn lane_assessed_artifact(
     tx: &dyn ReadView,
     work: &Work,
-) -> Result<Option<LaneArtifact>, StoreError> {
-    if let Some(handoff) = latest_acknowledged_handoff(tx, &work.id)?
-        && let Some(produced) = handoff.produced
-    {
-        let remote_verify = handoff
-            .verification_placement
-            .is_some_and(|p| p.target == PlacementTarget::Remote);
-        return Ok(Some(LaneArtifact {
-            artifact_id: handoff.artifact_id,
-            produced,
-            remote_verify,
-            adopted: false,
-        }));
+) -> Result<Option<LaneArtifactReadiness>, StoreError> {
+    match newest_producing_artifact(tx, &work.id)? {
+        ProducingArtifactState::Durable(handoff) => {
+            let remote_verify = handoff
+                .verification_placement
+                .is_some_and(|p| p.target == PlacementTarget::Remote);
+            return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
+                artifact_id: handoff.artifact_id,
+                produced: handoff.produced.expect("durable has produced"),
+                remote_verify,
+                adopted: false,
+            })));
+        }
+        ProducingArtifactState::Pending => {
+            return Ok(Some(LaneArtifactReadiness::PendingNewest));
+        }
+        ProducingArtifactState::Absent => {}
     }
     // "Adopted" for lane purposes is the codebase's own union test
     // (§8398): the `adopt` command arms `change_binding` but leaves
@@ -6586,12 +6683,12 @@ fn lane_assessed_artifact(
             "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
             work.id.0, target.head.object
         );
-        return Ok(Some(LaneArtifact {
+        return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
             artifact_id,
             produced: target.head.object,
             remote_verify: false,
             adopted: true,
-        }));
+        })));
     }
     Ok(None)
 }
@@ -6717,8 +6814,23 @@ fn mechanical_lane_resolution(
     let Some(set) = &spec.payload.invariant_set else {
         return Ok(None);
     };
-    let Some(artifact) = lane_assessed_artifact(tx, work)? else {
-        return Ok(None);
+    let artifact = match lane_assessed_artifact(tx, work)? {
+        Some(LaneArtifactReadiness::Ready(artifact)) => artifact,
+        // The newest produced revision is still in flight: its bound
+        // evidence cannot exist yet, so every item is pending by
+        // construction — the same hold pending evidence produces
+        // (Stage C, M01).
+        Some(LaneArtifactReadiness::PendingNewest) => {
+            return Ok(Some(MechanicalResolution {
+                items: Vec::new(),
+                all_positive: false,
+                any_negative: false,
+                any_pending: true,
+                blocked: None,
+                set_digest: set.digest.clone(),
+            }));
+        }
+        None => return Ok(None),
     };
     let results = tx.verification_results(&artifact.artifact_id)?;
     let runs = tx.verification_runs_for_artifact(&artifact.artifact_id)?;
@@ -6923,8 +7035,12 @@ fn mechanical_lane_settle(
     let Some(resolution) = mechanical_lane_resolution(tx, work, &spec)? else {
         return Ok(MechanicalSettle::Checker);
     };
-    let Some(artifact) = lane_assessed_artifact(tx, work)? else {
-        return Ok(MechanicalSettle::Checker);
+    let artifact = match lane_assessed_artifact(tx, work)? {
+        Some(LaneArtifactReadiness::Ready(artifact)) => artifact,
+        // PendingNewest already surfaced as `any_pending` in the
+        // resolution; anything still pending here holds identically.
+        Some(LaneArtifactReadiness::PendingNewest) => return Ok(MechanicalSettle::Hold),
+        None => return Ok(MechanicalSettle::Checker),
     };
     if resolution.all_positive {
         mint_mechanical_assessment(
@@ -7195,6 +7311,29 @@ fn invariant_lane_gate(
                             // the head; the post-publish bound
                             // assessment decides completion.
                             return Ok(true);
+                        }
+                        // A `success` rejected at acceptance for
+                        // broken coverage (`report.invariant_coverage`,
+                        // Stage C M02) is the `incomplete` shape — the
+                        // bounded recheck owns it, never a publish and
+                        // never an instant violation pause on claims
+                        // that carried no verdict authority.
+                        if matches!(
+                            &classification,
+                            ReportClassification::Invalid { reasons }
+                                if reasons
+                                    .iter()
+                                    .any(|r| r == "report.invariant_coverage")
+                        ) {
+                            return recheck_invariant_lane(
+                                tx,
+                                config,
+                                execution,
+                                trailing,
+                                "invariant_assessment_incomplete",
+                                "invariant check report rejected for coverage",
+                                now_unix_seconds,
+                            );
                         }
                         // A settled negative claim on the pending
                         // revision never authorizes the publish it
@@ -8487,6 +8626,17 @@ fn assess_completion(
             return Ok(());
         }
     }
+    // The newest producing writer's produced revision must be durable
+    // before anything settles (Stage C, M01): a newer `Done` writer
+    // whose handoff is still in flight means an uncommitted revision
+    // exists — an older acknowledged artifact can never carry
+    // `succeeded` over it, whatever the lane configuration says.
+    if matches!(
+        newest_producing_artifact(tx, &work.id)?,
+        ProducingArtifactState::Pending
+    ) {
+        return Ok(());
+    }
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -8665,8 +8815,11 @@ fn assess_completion(
     // check does — never a `succeeded` recorded at the previous head
     // while the newest artifact never shipped (#602).
     let mechanical_satisfied = mechanical == MechanicalSettle::Proven
-        && lane_assessed_artifact(tx, &work)?
-            .is_some_and(|artifact| artifact.produced == target.head.object);
+        && matches!(
+            lane_assessed_artifact(tx, &work)?,
+            Some(LaneArtifactReadiness::Ready(artifact))
+                if artifact.produced == target.head.object
+        );
     if spec.payload.lanes.invariant_check && !mechanical_satisfied {
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -8976,6 +9129,55 @@ fn completion_evidence(
             id: format!("round:{}", round.id),
             digest: round.set_digest.clone(),
         });
+    }
+    // Stage C, M14: the verdict's lane evidence is traceable — the
+    // `Assessment` fact the lane's judgment bound and the bound
+    // `VerificationResult` rows the machine proof read are named in
+    // the Outcome's evidence set.
+    if spec.payload.lanes.invariant_check
+        && let Some(set) = &spec.payload.invariant_set
+    {
+        let observations = tx.observations_for_work(&work.id)?;
+        if let Some(fact) = lane_assessment(&observations, target, None) {
+            refs.push(EvidenceRef {
+                id: format!("assessment:{}:{}", work.id.0, target.head.object),
+                digest: sha256_hex(
+                    "assessment-v1",
+                    &canonical_json(&serde_json::to_value(fact).unwrap_or_default()),
+                ),
+            });
+        }
+        if let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)? {
+            let results = tx.verification_results(&artifact.artifact_id)?;
+            let mut used: BTreeMap<&str, &crate::domain::VerificationResult> = BTreeMap::new();
+            for item in &set.items {
+                let Some(proof) = item.proof() else {
+                    continue;
+                };
+                for requirement in &proof.mechanical {
+                    let Some(argv) = crate::domain::verification_requirement_index(requirement)
+                        .and_then(|index| spec.payload.verification_argv.get(index))
+                    else {
+                        continue;
+                    };
+                    if let Some(row) =
+                        newest_result_for(&results, requirement, argv, &target.head.object)
+                        && row.result == VerificationOutcome::Pass
+                    {
+                        used.insert(row.id.as_str(), row);
+                    }
+                }
+            }
+            for row in used.values() {
+                refs.push(EvidenceRef {
+                    id: format!("verification_result:{}", row.id),
+                    digest: sha256_hex(
+                        "verification-result-v1",
+                        &canonical_json(&serde_json::to_value(row).unwrap_or_default()),
+                    ),
+                });
+            }
+        }
     }
     Ok(refs)
 }

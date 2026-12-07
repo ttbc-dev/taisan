@@ -2936,6 +2936,16 @@ fn collect_items(
             },
             wire.budget.max_report_bytes,
         );
+        // A `success` envelope on an `invariant_check` carries publish
+        // authority — the same acceptance-time coverage rule the local
+        // collection applies (Stage C, M02).
+        let classified = crate::assessment_v2::enforce_invariant_coverage(
+            store,
+            bodies,
+            &request.execution_id,
+            &wire.task,
+            classified,
+        )?;
         let catalog = store.body_catalog();
         let truncated = report_body.len() as u64 > wire.budget.max_report_bytes;
         let kept = &report_body[..(wire.budget.max_report_bytes as usize).min(report_body.len())];

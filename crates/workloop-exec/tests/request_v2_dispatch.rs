@@ -6371,6 +6371,94 @@ fn an_unpublished_proven_revision_never_completes_at_the_previous_head() {
     assert_eq!(mech_facts[0].head, fix_head, "the fact binds the fix head");
 }
 
+/// A `succeeded` Outcome's evidence set names the lane evidence the
+/// verdict actually used (Stage C, M14): the bound `Assessment` fact
+/// and the proving `VerificationResult` rows are referenced by their
+/// durable identities.
+#[test]
+fn a_succeeded_outcome_references_the_used_assessment_and_verification_rows() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises the
+    // mechanical lane's outcome record alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-outcome", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    assert!(
+        newest_assessment(&rig.store, &rig.work_id).is_some(),
+        "the mechanical settle minted the lane's assessment"
+    );
+    // The revision landed: an applied `push_ref` whose `RefPublished`
+    // read-back names the produced commit.
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-outcome".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "the proven, published revision completes: {e:?}"
+    );
+    let refs = e
+        .outcome
+        .expect("succeeded carries an outcome")
+        .evidence_refs;
+    let ids: Vec<&str> = refs.iter().map(|r| r.id.as_str()).collect();
+    assert!(
+        ids.iter().any(|id| id.starts_with("assessment:")),
+        "the used lane assessment is referenced: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id.starts_with("verification_result:")),
+        "the used verification rows are referenced: {ids:?}"
+    );
+}
+
 /// A bound `pass` recorded on a superseded produced commit, or under an
 /// argv the stamped spec never declared for the slot, is stale or
 /// foreign proof (#602): the item stays unresolved, no mechanical

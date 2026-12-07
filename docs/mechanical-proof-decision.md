@@ -221,8 +221,91 @@ variance property.
 | T25 | Bound evidence ordering: request `verification_evidence` keeps bound-proving rows first under `max_verification_commands` (D-8) | `invariant_check_evidence_prefers_bound_requirement_rows` | exec request tests |
 | T26 | `adopt` + proof-bound set refused at admission; already-adopted settles `invariant_verification_unsupported`; semantic-only adopt unchanged (D-2) | `adopt_with_proof_bound_set_is_refused` + lane test | core/exec tests |
 | T27 | `invariant_set_proof_items` capability: dispatch refuses an undeclared worker; ref adapter + contract worker declare it | `an_invariant_check_requiring_proof_items_refuses_an_undeclared_worker` | exec request tests |
+| T28 | Newest-writer basis (§8a): a newer `Done` writer with `Present` facts + in-flight handoff holds completion — no `succeeded` on the older artifact | `independent_review_done_fix_with_present_artifact_waits_for_ack` (P01) | exec request tests |
+| T29 | Envelope coverage (§8b): `success` with missing/duplicate/unknown/machine-owned claims never mints a publish intent; coverage-invalid reports still bind `complete:false` assessments | `independent_review_pending_mixed_checks_coverage_before_push` (P02) + `an_invariant_check_with_*` coverage tests | exec request tests |
+| T30 | Outcome traceability (§8c): `succeeded` names `assessment:` + `verification_result:` refs | `a_succeeded_outcome_references_the_used_assessment_and_verification_rows` | exec request tests |
 
-## 8. Open dispositions and bounds
+## 8. Stage C contract — verification-first recovery
+
+Stage C closes the defects the independent verification review found
+against head `9535afc6`. Each batch extends this contract before its
+implementation; the invariant wording here is the normative baseline
+the reproducer tests assert.
+
+### 8a. Newest-writer artifact basis (M01)
+
+**Invariant.** Publication, settlement, and completion judge the same
+writer and the same exact artifact: the newest `Done` producing
+Invocation's produced revision. An older acknowledged handoff can never
+stand in while a newer producing writer's produced revision is not yet
+durable.
+
+| Newest producing writer state | Artifact basis | Allowed | Forbidden |
+| --- | --- | --- | --- |
+| Handoff `Acknowledged` + `produced` + `manifest_digest` | That exact artifact | Lane resolution, publishability, completion all evaluate it | — |
+| Handoff `ExportStarted`/collected/unacknowledged, or artifact facts present without an acknowledged row | **Pending** — no assessable artifact | Hold: completion returns, lane settle `Hold`, no check mint, no stage minting beyond the writer's own | `succeeded` at the previous head; using the previous acknowledged handoff as the basis; a checker pass minted against the stale artifact |
+| `Done` with no produce evidence (empty produce / unfulfillable) | The next older durable artifact — the successor produced nothing to supersede it | Existing requeue/refusal paths own the empty outcome | Treating the empty writer as a newer artifact |
+| No producing writer (adopted Work) | The adopted-head artifact (#382) | Unchanged adopted arm | — |
+
+**Evidence basis.** The handoff row state (`Acknowledged` +
+`produced` + `manifest_digest`) is the durability proof — the same
+row `latest_acknowledged_handoff` requires. `producing_done`'s
+selection rule (latest `Coding|Fix` resolved `Done`) names the writer.
+
+**Recovery.** The hold is event-driven: the export's acknowledge
+writes the terminal handoff state and the level-triggered pass
+re-evaluates — same wake machinery as every other pending-artifact
+wait. No new timer, no new bound.
+
+**Verification.** P01 (`independent_review_done_fix_with_present_artifact_waits_for_ack`):
+Done fix + `Present` + `ExportStarted` ⇒ `Waiting`, no `succeeded`
+outcome. Done / Present / ExportStarted / acknowledged combinations
+each take their matrix row.
+
+### 8b. Invariant-report coverage at envelope acceptance (M02)
+
+**Invariant.** An `invariant_check` report's `success` classification
+is recordable only when its `invariant_items` claims cover the
+request's bound set exactly — the same coverage contract the deferred
+bind applies post-publish: every unbound approved id claimed exactly
+once, every `proof`-bound id satisfied by bound machine evidence, no
+unknown ids, no duplicates, no claim on a bound (machine-owned) item.
+Coverage is judged at report acceptance — before any classification
+fact can mint effects — so the gate and the binder can never disagree
+on whether a `success` envelope carried authority.
+
+| Envelope + coverage | Recorded class | Gate/binder read |
+| --- | --- | --- |
+| `success` + exact coverage | `Success` | PendingProduced → publish authorized; CurrentHead → binder assesses |
+| `success` + broken coverage (missing / unknown / duplicate / machine-owned claim) | `Invalid{report.invariant_coverage}` | No push intent; the `incomplete` shape owns it — PendingProduced → bounded recheck (`invariant_assessment_incomplete`), CurrentHead → the binder still records the `complete:false` Assessment for the audit trail and the same bounded-recheck routing |
+| `negative` / `inconclusive`-shaped envelopes | Unchanged classes | Unchanged routing |
+| `absent` / `failure` / `unavailable` / grammar `invalid` | Unchanged | Unchanged |
+| Bound set unresolvable at acceptance (body reclaimed, digest mismatch) | `Invalid{report.invariant_coverage}` | Success authority can never rest on unverifiable coverage |
+
+**Shared rule.** One coverage predicate serves the acceptance-time
+check and the binder's `assess_items`: same member parse, same
+proven-evidence map (`verification_results` rows bound by the
+request's `verification_evidence`), same approved-set resolution.
+
+**Verification.** P02
+(`independent_review_pending_mixed_checks_coverage_before_push`):
+mixed set, report claims only the bound item (missing semantic claim
++ prohibited machine claim) ⇒ no `PushRef` intent minted. Missing,
+unknown, duplicate, and machine-owned claims each produce `Invalid`.
+
+### 8c. Outcome evidence traceability (M14)
+
+**Invariant.** A `succeeded` Outcome's `evidence_refs` name the
+evidence the verdict actually used: when the lane's own assessment
+carried the completion judgment, its `Assessment` fact is referenced;
+when proof-bound items resolved mechanically, the used
+`VerificationResult` rows are referenced by their durable row ids.
+
+**Verification.** A succeeding execution under a stamped set records
+`verification_result:*` refs for the bound rows and an `assessment:*`
+ref for the lane's used fact.
+
+## 9. Open dispositions and bounds
 
 - A canonical-but-never-recorded requirement index is *unsupported*
   (§3a): the item can never satisfy proof → the lane settles

@@ -29,8 +29,8 @@
 use std::collections::BTreeMap;
 
 use workloop_core::domain::{
-    ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, HandoffState, Invocation, InvocationRequest,
-    InvocationRole, VerificationOutcome, Work, WorkId,
+    ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, ExecutionId, HandoffState, Invocation,
+    InvocationRequest, InvocationRole, VerificationOutcome, Work, WorkId,
 };
 use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot, EvidenceRef};
 use workloop_core::observation::{
@@ -39,8 +39,8 @@ use workloop_core::observation::{
 use workloop_core::store::{ReadView, Store, StoreError};
 use workloop_core::work::current_target;
 use workloop_core::worker_v2::{
-    ArtifactRef, InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification, ReportFinding,
-    ReportInvariantItem, ReportItemVerdict, TaskBody, VerificationEvidence,
+    ArtifactRef, ClassifiedReport, InvariantSetBody, MAX_REPORT_MEMBERS, ReportClassification,
+    ReportFinding, ReportInvariantItem, ReportItemVerdict, TaskBody, VerificationEvidence,
     WORKER_REQUEST_V2_FORMAT, WorkerReportV2, WorkerRequestV2, member_claim_digest,
 };
 
@@ -165,13 +165,19 @@ fn gather(
     };
     // Only validated envelope classes carry claims worth binding —
     // `invalid` retains raw bytes but never a trusted claim, `absent`
-    // has none, and a typed failure authorizes no gate evidence.
+    // has none, and a typed failure authorizes no gate evidence. A
+    // report rejected specifically for coverage (`report.invariant_
+    // coverage`, Stage C M02) is the exception: its parsed claims
+    // still bind — always as `complete: false`, since rejected
+    // coverage can never satisfy `coverage_exact` — keeping both the
+    // audit trail and the lane's bounded-recheck routing the
+    // `incomplete` shape provides.
     if matches!(
         classification,
-        ReportClassification::Invalid { .. }
-            | ReportClassification::Absent
-            | ReportClassification::Failure { .. }
-    ) {
+        ReportClassification::Absent | ReportClassification::Failure { .. }
+    ) || matches!(&classification, ReportClassification::Invalid { reasons }
+        if !reasons.iter().any(|r| r == "report.invariant_coverage"))
+    {
         return Ok(None);
     }
     let Some(bodies) = bodies else {
@@ -438,6 +444,77 @@ fn resolve_invariant_set(
     Ok(Some(set))
 }
 
+/// Stage C, M02: an `invariant_check` report's `success` envelope is
+/// recordable only under exact coverage of the request's bound
+/// approved set — the same contract the deferred bind applies
+/// post-publish, enforced at acceptance so no gate can ever mint a
+/// publish intent off claims the bind would reject. A `success`
+/// whose coverage is missing, unknown, duplicate, or machine-owned —
+/// or whose bound set cannot be resolved at all — records
+/// `invalid` (`report.invariant_coverage`) instead. Every other
+/// classification and every other task passes through unchanged:
+/// they carry no success authority to guard.
+pub(crate) fn enforce_invariant_coverage(
+    store: &impl Store,
+    bodies: &BodyStore,
+    execution_id: &ExecutionId,
+    task: &TaskBody,
+    classified: ClassifiedReport,
+) -> Result<ClassifiedReport, ExecError> {
+    if classified.classification != ReportClassification::Success {
+        return Ok(classified);
+    }
+    let TaskBody::InvariantCheck {
+        artifact,
+        invariant_set,
+        verification_evidence,
+    } = task
+    else {
+        return Ok(classified);
+    };
+    let Some(report) = &classified.report else {
+        return Ok(classified);
+    };
+    let covered = (|| -> Result<bool, ExecError> {
+        let Some(set) = resolve_invariant_set(store, bodies, invariant_set)? else {
+            return Ok(false);
+        };
+        let spec_argv = store.transact(|tx| {
+            let execution = tx
+                .execution(execution_id)?
+                .ok_or_else(|| StoreError::Internal {
+                    detail: "invariant report without execution".into(),
+                })?;
+            let work = tx
+                .work(&execution.work_id)?
+                .ok_or_else(|| StoreError::Internal {
+                    detail: "invariant report without work".into(),
+                })?;
+            Ok::<_, StoreError>(
+                tx.spec(&work.id, Some(work.approved_spec))?
+                    .map(|s| s.payload.verification_argv)
+                    .unwrap_or_default(),
+            )
+        })?;
+        let proven = store.transact(|tx| {
+            mechanically_proven(tx, Some(&set), &spec_argv, artifact, verification_evidence)
+        })?;
+        let Some(parsed) = parse_report_members(&report.invariant_items) else {
+            return Ok(false);
+        };
+        Ok(coverage_exact(&parsed, &set, &proven))
+    })()?;
+    if covered {
+        return Ok(classified);
+    }
+    Ok(ClassifiedReport {
+        classification: ReportClassification::Invalid {
+            reasons: vec!["report.invariant_coverage".into()],
+        },
+        report: classified.report,
+    })
+}
+
 /// The items whose declared `proof: mechanical(…)` this request's own
 /// bound evidence satisfies (#602): every named requirement must
 /// resolve to a bound `VerificationResult` with outcome `Pass` on the
@@ -502,6 +579,39 @@ fn mechanically_proven(
     Ok(proven)
 }
 
+/// The report's `invariant_items` members parsed strictly — `None`
+/// when the member set is oversized or any member is malformed.
+fn parse_report_members(members: &[serde_json::Value]) -> Option<Vec<ReportInvariantItem>> {
+    if members.len() > MAX_REPORT_MEMBERS {
+        return None;
+    }
+    members
+        .iter()
+        .map(ReportInvariantItem::parse_member)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
+/// The single coverage contract the acceptance-time envelope check
+/// and this deferred bind share (Stage C, M02): every unbound
+/// approved id claimed exactly once, every `proof`-bound id satisfied
+/// by bound machine evidence, no unknown or duplicate ids, and no
+/// claim on a bound (machine-owned) item.
+fn coverage_exact(
+    parsed: &[ReportInvariantItem],
+    set: &InvariantSetBody,
+    proven: &BTreeMap<String, Vec<EvidenceRef>>,
+) -> bool {
+    set.items.iter().all(|item| {
+        proven.contains_key(item.id())
+            || (item.proof().is_none() && parsed.iter().filter(|i| i.id == item.id()).count() == 1)
+    }) && parsed.iter().all(|item| {
+        set.items
+            .iter()
+            .any(|s| s.id() == item.id && s.proof().is_none())
+    })
+}
+
 /// Map the report's `invariant_items` claims to assessment items.
 /// `complete` requires the approved set to resolve AND every member to
 /// parse AND coverage to be exact — each unbound approved id claimed
@@ -527,18 +637,7 @@ fn assess_items(
             }
         }
     }
-    let mut coverage_exact = false;
-    if let Some(set) = set {
-        coverage_exact = set.items.iter().all(|item| {
-            proven.contains_key(item.id())
-                || (item.proof().is_none()
-                    && parsed.iter().filter(|i| i.id == item.id()).count() == 1)
-        }) && parsed.iter().all(|item| {
-            set.items
-                .iter()
-                .any(|s| s.id() == item.id && s.proof().is_none())
-        }) && !malformed;
-    }
+    let coverage_exact = !malformed && set.is_some_and(|set| coverage_exact(&parsed, set, proven));
     let complete = !malformed && coverage_exact;
     let assessment_item = |item: &ReportInvariantItem| AssessmentItem {
         id: item.id.clone(),
