@@ -88,7 +88,7 @@ failed model pass.
 
 | Set state on the subject artifact | Disposition | Prohibited |
 | --- | --- | --- |
-| Every declared item Positive | **Settle without a checker**: authorize publish (PendingProduced) / record lane evidence (CurrentHead). Core mints `Assessment{complete:true, all positive, invocation_id:None, set_digest: stamped}` once the produced head is the accepted `DiffTarget` | No `invariant_check` Invocation minted; no empty/fake assessment |
+| Every declared item Positive | **Settle without a checker**: authorize publish (PendingProduced) / record lane evidence (CurrentHead). Core mints `Assessment{complete:true, all positive, invocation_id:None, set_digest: stamped}` once the produced head is the accepted `DiffTarget`. Completion itself settles only on that same binding — a produced commit whose republish is still outstanding (failed push under retry backoff, stage mint not yet driven) holds the gate like a pending-produced check, never `succeeded` at the previous head | No `invariant_check` Invocation minted; no empty/fake assessment |
 | Any declared item Negative | Settle `invariant_violation` — the existing `pause_for_repair` + `OperatorDecision` path; the minted fact carries the negative item when a target exists | No publication; no model re-judgment of the failed item |
 | Any declared item Semantic or Unresolved | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
@@ -162,6 +162,7 @@ variance property.
 | T18 | Pre-change spec (no stamped set) → legacy checker path unchanged | new | workloop-core work tests |
 | T19 | Request body keeps closed members — `invariant_check` member list unchanged | existing member-shape tests | workloop-core |
 | T20 | Digest/upgrade: retained v0.4.0 store rows read; stamped-set spec digests differ only for new admissions | covered by T1/T3 + upgrade-path check | worker_v2 + core |
+| T21 | All-proven on an unpublished produced revision: completion holds at the previous head (no `succeeded`, no unbound fact); the landed republish defers the mint and the settle to the fix head | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |
 
 ## 8. Open dispositions and bounds
 

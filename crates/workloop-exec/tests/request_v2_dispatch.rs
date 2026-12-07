@@ -25,12 +25,12 @@ use workloop_core::identity::*;
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
-    ProcessStateFact,
+    ProcessStateFact, RefRelation,
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::store::{
-    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntentState, Store, StoreError,
-    TxView,
+    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntent, RecoveryIntentState, Store,
+    StoreError, TxView,
 };
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, admit_queued_role, classify_failure,
@@ -637,25 +637,32 @@ fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
 /// deliberately not the ids' lexical order, and one output overflows
 /// the evidence tail bound, so the test can observe both.
 fn recorded_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
+    recorded_verification_tagged(store, artifact_id, produced, "vr");
+}
+
+/// `recorded_verification` with an explicit row-id prefix — a second
+/// produced artifact in the same store needs distinct `id`s: the row
+/// key is `(artifact_id, requirement)` but `id` is primary.
+fn recorded_verification_tagged(store: &SqliteStore, artifact_id: &str, produced: &str, tag: &str) {
     store
         .transact(|tx| {
             for (id, requirement, argv, outcome, output) in [
                 (
-                    "vr-b",
+                    format!("{tag}-b"),
                     "verification_argv[0]",
                     vec!["cargo".to_string(), "test".to_string()],
                     VerificationOutcome::Pass,
                     "test result: ok. 4 passed".to_string(),
                 ),
                 (
-                    "vr-a",
+                    format!("{tag}-a"),
                     "verification_argv[1]",
                     vec!["cargo".to_string(), "clippy".to_string()],
                     VerificationOutcome::Fail,
                     "error: lint `needless_borrow` failed".to_string(),
                 ),
                 (
-                    "vr-0",
+                    format!("{tag}-0"),
                     "verification_argv[2]",
                     vec!["cargo".to_string(), "doc".to_string()],
                     VerificationOutcome::Inconclusive,
@@ -665,7 +672,7 @@ fn recorded_verification(store: &SqliteStore, artifact_id: &str, produced: &str)
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::InsertVerificationResult {
                     result: VerificationResult {
-                        id: id.into(),
+                        id,
                         artifact_id: artifact_id.into(),
                         requirement: requirement.into(),
                         argv,
@@ -5790,6 +5797,260 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
             .all(|i| i.role != InvocationRole::InvariantCheck),
         "the violation never owed a checker: {invocations:?}"
     );
+}
+
+/// A fully proven produced revision that never published never
+/// completes the Work at the previous head (#602): the fix writer's
+/// new commit resolves every stamped item `Positive` on its own
+/// verification rows, but its republish failed and sits under
+/// persisted retry backoff — a `Failed` intent leaves no *pending*
+/// host intent for the outstanding-writes guard to hold on.
+/// `succeeded` recorded at the previous head would certify "verified
+/// target P1" beside a fix that never shipped: the machine
+/// settlement binds the accepted target, so produced ≠ target head
+/// holds completion exactly as a pending-produced check does — until
+/// the landed republish moves the target and the deferred mint
+/// binds the Assessment to it.
+#[test]
+fn an_unpublished_proven_revision_never_completes_at_the_previous_head() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-unpub", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+
+    // The fix writer resolves `Done` having produced a new commit —
+    // the newest acknowledged handoff, hence the artifact the lane
+    // assesses — carrying its own `Present` produce evidence and a
+    // bound `pass` row for the stamped slot.
+    let fix_produced = "head-fix".to_string();
+    let fix_head = CommitRevision::new(repo(), fix_produced.clone()).unwrap();
+    let fix_artifact = "inv-fix/artifact.json";
+    insert_writer(
+        &rig.store,
+        &rig.execution_id,
+        "inv-fix",
+        "req-fix",
+        InvocationState::Done,
+    );
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: fix_artifact.into(),
+                    invocation_id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    base: rig.base.clone(),
+                    produced: Some(fix_produced.clone()),
+                    manifest_digest: Some("cd".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-fix".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    recorded_verification_tagged(&rig.store, fix_artifact, &fix_produced, "vr-fix");
+
+    // The first revision shipped — an applied `push_ref` whose
+    // `RefPublished` read-back binds the accepted head — while the
+    // fix's republish failed and owns a persisted retry intent: the
+    // publish chain waits out the backoff, so no stage re-mint
+    // covers the gap.
+    rig.store
+        .transact(|tx| {
+            let seq_a = tx.alloc_seq()?;
+            let seq_b = tx.alloc_seq()?;
+            let seq_c = tx.alloc_seq()?;
+            let work = tx.work(&rig.work_id)?.expect("work recorded");
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p1".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq: seq_a,
+                },
+            })?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p2".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        expected_prior: Some(rig.head.clone()),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "transport lost".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: seq_b,
+                },
+            })?;
+            tx.apply(&Effect::InsertRecoveryIntent {
+                intent: RecoveryIntent {
+                    intent_id: "ri-retry-p2".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    kind: "retry".into(),
+                    due_at_unix_seconds: NOW + 60,
+                    generation: work.version,
+                    evidence_basis: "push_ref transport failure".into(),
+                    state: RecoveryIntentState::Pending,
+                    retirement_reason: None,
+                    retirement_generation: None,
+                    scheduled_seq: seq_c,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the unpublished produced revision holds completion: {e:?}"
+    );
+    assert!(
+        newest_assessment(&rig.store, &rig.work_id).is_none(),
+        "a produced commit that is not the accepted target never \
+         carries a bound Assessment"
+    );
+
+    // The republish landing moves the accepted target to the fix
+    // commit: the same resolution now mints its bound Assessment and
+    // the gate settles — deferred, never stale-bound.
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p2b".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        expected_prior: Some(rig.head.clone()),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        observed: fix_head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: fix_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "once the proven revision is the accepted head the lane settles: {e:?}"
+    );
+    let bound = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::Assessment {
+                target,
+                invocation_id: None,
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .expect("the landed revision minted its machine Assessment");
+    assert_eq!(bound.head, fix_head, "the fact binds the fix head");
 }
 
 /// A bound `pass` recorded on a superseded produced commit, or under an

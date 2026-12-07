@@ -8243,7 +8243,18 @@ fn assess_completion(
     if mechanical == Some(false) {
         return Ok(());
     }
-    if spec.payload.lanes.invariant_check && mechanical.is_none() {
+    // A `Some(true)` resolution answers for the newest producing
+    // Invocation's produced revision — it satisfies this gate only
+    // once that revision is the accepted target head. A produced
+    // commit whose republish is still outstanding (a failed push
+    // under persisted retry backoff, or a stage mint not yet driven)
+    // holds completion the same deferred way a pending-produced
+    // check does — never a `succeeded` recorded at the previous head
+    // while the newest artifact never shipped (#602).
+    let mechanical_satisfied = mechanical == Some(true)
+        && lane_assessed_artifact(tx, &work)?
+            .is_some_and(|(_, produced)| produced == target.head.object);
+    if spec.payload.lanes.invariant_check && !mechanical_satisfied {
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
                 && i.state == InvocationState::Done
