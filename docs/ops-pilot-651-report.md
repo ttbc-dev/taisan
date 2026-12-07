@@ -2,11 +2,12 @@
 
 Status: **in progress** — Phase A re-run done (candidate `4fb85d25`
 deployed); egress fix **live-verified** (inv-71: 596 s/48 turns, clean).
-w-36 awaiting completion assessment on `checks_failed` (sandbox lacks
-`tsc`); w-37 queued behind capacity. Phase C originally hit a
-reproducible environmental blocker (cw#515-class provider socket drop)
-on two consecutive real-scale works; the unblock landed as taisan #656 +
-#654 and worker-repo #516.
+Worker dist unified on a pilot integration branch (`71a5b7f` =
+508-branch base + #507/#513/#516 cherry-picks); w-36/e-39 coding
+invocation running on it now, w-37/e-40 queued. Phase C originally hit
+a reproducible environmental blocker (cw#515-class provider socket
+drop) on two consecutive real-scale works; the unblock landed as taisan
+#656 + #654 and worker-repo #516.
 
 This report covers an owner-authorized operational pilot of the taisan
 VPS deployment (workloop v0.4.0 line). The VPS executor and coordinator
@@ -176,6 +177,55 @@ Not reached: no work has progressed past the coding stage into
 review/converge in this pilot window. The two real-scale attempts both
 parked at judgment after provider_unavailable.
 
+## Phase C.1 — worker dist unification (2026-12-07 ~04:30–05:35 CET)
+
+inv-71 proved the egress fix but exposed a second gap on the worker
+side: the deployed dist (built from the worker repo's unmerged
+`issue-508-remote-custody` branch, `f9b9f29`) lacked three mainline
+fixes the `4fb85d25` coordinator now emits requests against. Observed
+failures, all fail-closed refusals with zero paid tokens burned:
+
+- inv-72/inv-74 (`invariant_check`, `invalid_request`): the 508-branch
+  dist refuses the `task.verification_evidence` member (#516/`f73a91b`)
+  as an unknown field — unknown members are refused by design.
+- inv-75 (`coding`, `missing_required_input`): the same dist refuses
+  any active line in `.git/info/exclude`; the executor stages
+  preparation-owned residue excludes (`__pycache__/`, `*.pyc`, `*.pyo`,
+  #512) that only #513/`651d544` teaches the worker to allowlist.
+- inv-76 (`coding`, same refusal) — stale: spawned 05:30:20 on the old
+  dist, ~2 min before the combined dist landed at 05:32:33; the refusal
+  is correct behavior for the code that ran, not a regression of the
+  fix. The work re-queued itself (`e-40` `queued`) rather than pausing.
+
+**Mitigation — pilot integration branch.** No worker-repo revision
+combined #508 remote-custody with the mainline fixes, so a local
+integration branch `pilot-508-plus-516` was built on-VPS:
+`f9b9f29` + cherry-picked `f73a91b` (#516), `d959f46` (#507 bindings
+adapter selection), `651d544` (#513 residue-exclude allowlist) → tip
+`71a5b7f`. One semantic conflict (`src/managed/cli.ts` import block)
+resolved by unioning the 508 remote-custody imports with #507's
+`RUNTIME_PRODUCT`/`loadProviderConfig`. `tsc -p` clean; managed +
+workspace-git `node --test` suites **264/264 pass** — including the new
+#513 residue-exclude cases and #516 `verification_evidence` shape cases.
+(`workspace.test.js`'s ls-files stall probe fails on pristine `f9b9f29`
+too — pre-existing/environmental, not a merge regression.)
+
+Deployed to `/usr/local/coding-worker` (backup
+`/usr/local/coding-worker.bak-508f9b9f29-20261207`). Verified in the
+compiled dist: `artifact_json` declared, `verification_evidence` parsed,
+`ENDPOINT_RESIDUE_EXCLUDE_PATTERNS` present.
+
+**Live result:** e-39-inv-3 (w-36 re-dispatch, coding) launched ~05:33
+on the combined dist, passed the exclude-residue probe that refused
+inv-75/inv-76, and is streaming a real pi session — first invocation
+exercising 508+507+513+516 simultaneously. w-37/e-40 queued behind it
+under capacity_slots=1.
+
+Flag for owner: the integration branch is VPS-local; if this direction
+is right, the worker repo needs a real merge of the 508 branch with
+mainline (or rebase) so the deployed worker pins a reviewable revision
+again.
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
@@ -201,8 +251,8 @@ phase, upstream of whichever stage feeds rui.
 
 | Work | Execution | Invocation | Target | State | Note |
 | --- | --- | --- | --- | --- | --- |
-| w-36 | e-37 | inv-67 | worker-repo real task | paused_judgment | parked per owner; chunked_collect verified; commit `752f8170` quarantined |
-| w-37 | e-38 | inv-68 | cw#437 | paused_judgment | provider_unavailable; commit `03e8b699` retained in collected bundle only |
+| w-36 | e-37→e-39 | inv-67, inv-71, inv-77 | worker-repo real task (cw#216) | implementing | egress-fix verified (inv-71 `negative/checks_failed`: sandbox lacks `tsc`, no npm egress); re-dispatched on combined worker dist |
+| w-37 | e-38→e-40 | inv-68, inv-76 | cw#437 | queued | provider_unavailable on inv-68 (commit `03e8b699` retained in bundle only); inv-76 stale-dist refusal, re-queued |
 | w-24, w-28 | e-24, e-28 | — | — | paused_judgment | pre-pilot stale pauses (deadline-elapsed dispatch refusals) |
 
 ## Blockers and recommendations
