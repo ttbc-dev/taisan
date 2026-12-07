@@ -827,6 +827,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unspawnable_command_records_unavailable_without_losing_siblings() {
+        // A command the machinery never ran is `unavailable` — the
+        // honest operational outcome (#602 Stage C, M06/M16). The
+        // collector's own parse must admit it: before the vocabulary
+        // landed in the wire validator, one operational failure made
+        // the whole body unparseable and took the sibling's real
+        // verdict down with it.
+        let dir = fixture_dir("unavailable");
+        let task = task(vec![
+            vec!["sh".into(), "-c".into(), "exit 0".into()],
+            vec!["/nonexistent-verify-bin-9f2c".into()],
+        ]);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        assert_eq!(result.results.len(), 2);
+        assert_eq!(result.results[0].outcome, "pass");
+        let entry = &result.results[1];
+        assert_eq!(entry.outcome, "unavailable");
+        assert_eq!(entry.exit_code, None);
+        assert_eq!(entry.signal, None);
+        assert!(
+            entry.detail.starts_with("spawn:"),
+            "the operational class survives in detail: {:?}",
+            entry.detail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_multi_byte_tail_keeps_the_largest_fitting_window() {
         // The retained window is the largest suffix whose canonical
         // cost fits the share — a probe landing inside a multi-byte

@@ -481,7 +481,7 @@ the `verification.json` collection item, a
     {
       "argv_digest": "<64 lowercase hex>",
       "argv": ["cargo", "test"],
-      "outcome": "pass|fail|inconclusive",
+      "outcome": "pass|fail|inconclusive|unavailable",
       "detail": "<bounded detail>",
       "exit_code": 0,
       "signal": null,
@@ -502,6 +502,29 @@ endpoint provisioning policy. Evidence that names a foreign verification
 identity, artifact, produced commit, command set, or declared environment
 is invalid at both collection and coordinator record — it never downgrades
 to a weaker claim.
+
+Per-command `outcome` is a closed set of four values. `pass` and `fail`
+are verdicts the command's own exit code earned. `inconclusive` is a run
+that started but yielded no verdict — a timeout, a signal kill, a missing
+exit code. `unavailable` names an *operational* failure on the endpoint:
+the machinery could not run the command at all — a spawn failure, a typed
+pre-launch refusal, or a relay-reported infrastructure fault — and its
+`detail` names the operational class (`spawn: …`, `relay: …`, the typed
+refusal). The distinction is load-bearing: `unavailable` is honest
+non-evidence, never a legitimate `fail`, and the coordinator records it
+under the typed operational marker (never the run's real environment
+digest) so the lifecycle classifies the slot `Unavailable` rather than
+`Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
+downgrade a slot, never fabricate a proof. Mixed-version behaviour is
+fail-closed in both directions — an older collector parses the same
+format version with the narrower three-value set and refuses an
+`unavailable` body with a typed `verify_result.invalid` error (the run is
+refused, never silently accepted, and no sibling verdict is fabricated);
+a newer collector accepts every outcome an older endpoint emits. The
+`unavailable` vocabulary took effect in Stage C (#602); peers are
+expected to run matching versions, and the mismatch surface is the
+bounded, operator-visible typed refusal — the same failure class as any
+other wire-contract divergence.
 
 The collected body is bounded by `MAX_VERIFY_RESULT_BYTES` (1 MiB) and the
 endpoint's verifier bounds its own write to that limit: the negotiated

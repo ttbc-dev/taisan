@@ -2394,3 +2394,61 @@ fn independent_review_conflicting_remote_terminal_is_not_silently_ignored() {
             .collect::<Vec<_>>()
     );
 }
+
+/// An endpoint `unavailable` outcome — the machinery could not run
+/// that command (#602 Stage C, M06/M16) — records the typed
+/// operational marker, never a verdict, and never takes the sibling's
+/// real evidence down with it: the wire validator admits the
+/// vocabulary the endpoint emits, so the bound body parses and every
+/// command lands on its own slot.
+#[test]
+fn an_unavailable_outcome_records_the_operational_marker_and_keeps_siblings() {
+    let argv = vec![
+        vec!["cargo".into(), "test".into()],
+        vec!["cargo".into(), "check".into()],
+    ];
+    let fixture = fixture("unavailable-outcome", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let raw = verify_result(&verification_id, aid, &fixture.produced, &argv, "pass");
+    let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+    proof.results[1].outcome = "unavailable".into();
+    proof.results[1].exit_code = None;
+    proof.results[1].detail = "spawn: No such file or directory (os error 2)".into();
+    proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+    let evidence = proof.to_canonical_bytes().unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "the bound body parses and the run settles: {run:?}"
+    );
+    let parsed = VerifyResultV1::parse(&evidence, 64).unwrap();
+    let sibling = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(sibling.result, VerificationOutcome::Pass);
+    assert_eq!(
+        sibling.environment_digest, parsed.environment_digest,
+        "the sibling keeps its real environment, never the marker"
+    );
+    let unavailable = result_for(&fixture, "verification_argv[1]").unwrap();
+    assert_eq!(unavailable.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        unavailable.environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "unavailable records the operational marker, never a verdict"
+    );
+    assert!(
+        unavailable.output.contains("spawn:"),
+        "the operational detail is durable evidence: {:?}",
+        unavailable.output
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

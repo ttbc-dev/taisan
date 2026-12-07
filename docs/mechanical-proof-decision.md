@@ -155,8 +155,13 @@ fences.
   recorded terminal `Pass`/`Fail` for the same argv and produced commit
   is never overwritten — an identical re-delivery is idempotent
   (skipped), a non-terminal retry row against a terminal is skipped,
-  and a *different* terminal for the same identity is a
-  `ConstraintConflict`, surfaced loudly. Non-terminal rows
+  and a *different* terminal for the same identity **contests the
+  slot** (Stage C, §8f — superseding the Stage B `ConstraintConflict`
+  surface): an `Inconclusive` row under the conflict bound marker
+  names both verdicts, the contradiction stays durable and loudly
+  surfaced, and nothing under that binding writes again until a new
+  binding (different argv or produced commit) resets the slot.
+  Non-terminal rows
   (markers/inconclusive) remain upsertable: a bound-marker row yields
   to the real row that lands over it — same slot, newer `recorded_seq`.
   Rows keyed under a different requirement, argv, or produced commit
@@ -216,7 +221,7 @@ variance property.
 | T20 | Digest/upgrade: retained v0.4.0 store rows read; stamped-set spec digests differ only for new admissions; pre-stamping spec payloads deserialize `None` | `a_pre_stamping_spec_payload_round_trips_with_no_set` + T1/T3 | worker_v2 + core |
 | T21 | All-proven on an unpublished produced revision: completion holds at the previous head (no `succeeded`, no unbound fact); the landed republish defers the mint and the settle to the fix head | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |
 | T22 | Late-arriving proof: hold → `Pass` lands → gate progresses on the next pass (no recheck bound spent) | `a_pending_mechanical_binding_holds_without_a_check` (second arm) | exec tests |
-| T23 | Terminal-finality guard: identical re-delivery idempotent; non-terminal never overwrites terminal; conflicting terminal → `ConstraintConflict` | `record_verification_result` unit tests | workloop-core |
+| T23 | Terminal-finality guard: identical re-delivery idempotent; non-terminal never overwrites terminal; conflicting terminal → **`Contested`** — conflict-marker `Inconclusive` naming both verdicts supersedes the slot, sticky under the same binding (§8f supersedes the Stage B `ConstraintConflict` surface) | `terminal_verification_evidence_is_final` (all guard arms) + `independent_review_conflicting_remote_terminal_is_not_silently_ignored` (remote path) | workloop-exec |
 | T24 | Marker-environment `Pass` carries no authority (D-7) | `a_pass_under_a_bound_marker_environment_proves_nothing` | workloop-core |
 | T25 | Bound evidence ordering: request `verification_evidence` keeps bound-proving rows first under `max_verification_commands` (D-8) | `invariant_check_evidence_prefers_bound_requirement_rows` | exec request tests |
 | T26 | `adopt` + proof-bound set refused at admission; already-adopted settles `invariant_verification_unsupported`; semantic-only adopt unchanged (D-2) | `adopt_with_proof_bound_set_is_refused` + lane test | core/exec tests |
@@ -354,10 +359,15 @@ captured tail. A forged sentinel can only downgrade a genuine `Fail`
 to `Inconclusive` — it can never fabricate `Pass` — so the safe
 direction is the only spoofable direction.
 
-Endpoint wire compatibility: `VerifyCommandEvidence.outcome` gains
-`"unavailable"` for `SpawnFailed`/`Refused`/relay-status failures; a
-consumer that does not know the value still reads it as non-terminal
-`Inconclusive` — strictly weaker evidence, never stronger.
+Endpoint wire compatibility: `VerifyCommandEvidence.outcome` carries
+`"unavailable"` for `SpawnFailed`/`Refused`/relay-status failures — a
+member of the closed wire set (contract §6), admitted by the
+validator and recorded by the collector under the operational marker.
+Mixed-version peers fail closed: an older collector parses the same
+format version with the narrower three-value set and refuses the body
+with a typed `verify_result.invalid` — a bounded, operator-visible
+refusal, never a silent read or a fabricated verdict; a newer
+collector accepts everything an older endpoint emits.
 
 ### 8f. Conflicting terminal verdicts under one binding (M11)
 

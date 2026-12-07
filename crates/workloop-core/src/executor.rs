@@ -1592,7 +1592,14 @@ pub struct VerifyCommandEvidence {
     /// The declared argv verbatim — bound-checked against the digest
     /// and the coordinator's own command set.
     pub argv: Vec<String>,
-    /// `pass` | `fail` | `inconclusive` — the closed outcome set.
+    /// `pass` | `fail` | `inconclusive` | `unavailable` — the closed
+    /// outcome set. `unavailable` names an operational failure on the
+    /// endpoint: the machinery could not run the command (spawn
+    /// failure, typed pre-launch refusal, or relay-reported
+    /// infrastructure fault). It is honest non-evidence, never a
+    /// verdict — the collector records it under the typed
+    /// operational marker, and a forged `unavailable` can only
+    /// *downgrade* a slot, never fabricate a proof (#602 Stage C).
     pub outcome: String,
     /// Bounded refusal/timeout detail — never carries host content
     /// the command could not produce.
@@ -1724,7 +1731,10 @@ impl VerifyResultV1 {
                     member: "argv_digest",
                 });
             }
-            if !matches!(entry.outcome.as_str(), "pass" | "fail" | "inconclusive") {
+            if !matches!(
+                entry.outcome.as_str(),
+                "pass" | "fail" | "inconclusive" | "unavailable"
+            ) {
                 return Err(invalid(format!(
                     "outcome {:?} is outside the closed set",
                     entry.outcome
