@@ -226,6 +226,29 @@ is right, the worker repo needs a real merge of the 508 branch with
 mainline (or rebase) so the deployed worker pins a reviewable revision
 again.
 
+**Outcomes on the combined dist (2026-12-07 ~05:35–06:10 CET):**
+
+- inv-77 (e-39:inv:3, w-36 coding): **ran to completion — 1,137 s,
+  119 turns, clean exit.** No refusal, no socket drop. Report
+  `negative/checks_failed` again (`npm run lint`/`npm test` exit 127 —
+  the same `tsc`-absent sandbox-toolchain gap, not a transport or
+  provider fault). Produced head
+  `d5ce1acf02e6bc76401754e60732ec385fc8ffc3`, withheld pending
+  verification per custody contract.
+- inv-78 (e-39:inv:4, w-36 invariant_check): request carried
+  `task.verification_evidence` (2 items, e.g. `verify-15`) — **accepted
+  and executed** (the member that refused inv-72/inv-74 on the 508-only
+  dist). Pi session ran 151 s / 23 turns; the model returned
+  `inconclusive` on both items (`no-todo`, `tests-pass`; empty refs),
+  which the worker classifies `failed/internal_error: incomplete
+  invariant coverage`. e-39 settled `paused` — operator judgment point.
+  `inconclusive` is arguably the honest verdict for `tests-pass` (no
+  runnable toolchain in-sandbox); whether inconclusive coverage should
+  pause the execution or settle differently is a spec question —
+  flagged, not treated as a pilot blocker.
+- inv-79 (e-40:inv:3, w-37 coding): dispatched at 05:05 UTC once e-39's
+  pause freed the capacity slot — running on the combined dist.
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
