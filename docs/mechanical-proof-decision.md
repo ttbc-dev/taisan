@@ -148,18 +148,18 @@ variance property.
 | T4 | Bound `pass` → Positive without member claim; refs = evidence | `a_mechanically_proven_item_is_positive_without_a_member_claim` | exec tests (exists) |
 | T5 | Unsatisfied binding stays unresolved — bound item is machine-owned, claims rejected (fail/absent/other-requirement) | `an_unsatisfied_mechanical_binding_stays_unresolved` | exec tests (exists) |
 | T6 | Claim on resolved item rejected — `violates` can never record | `a_member_claim_for_a_proven_item_is_rejected_coverage` + negative-item variant | exec tests (exists/extend) |
-| T7 | Bound `fail` → item Negative, refs = failing record; settle `invariant_violation`, no publish | new | exec tests + core gate test |
-| T8 | Multi-requirement: all-pass proves; any-fail negates; partial → unresolved | new (parameterized) | exec tests |
-| T9 | Stale-head / foreign-artifact / argv-mismatch rows never prove | new | exec tests |
-| T10 | Inconclusive + placement-marker rows → unresolved → checker path in force, bound items stay machine-owned | new | exec tests |
-| T11 | Model-output variance: fixture reports `conforms`/`violates`/`inconclusive` on unproven items — mechanical items' verdicts identical | new (parameterized over fixture claims) | exec tests |
-| T12 | All-mechanical set, all-proven: no InvariantCheck invocation minted; publish + completion settle; minted fact complete/positive/refs | new | workloop-core work tests |
-| T13 | All-mechanical, bound fail → `invariant_violation` pause; no dispatch; no publish | new | workloop-core work tests |
-| T14 | All-mechanical, unresolved → checker minted; fallback preserved | new | workloop-core work tests |
-| T15 | New post-fix head: old artifact's pass does not transfer; fix-head results drive eval | new | workloop-core work tests |
-| T16 | Mint idempotent across restart/replay sweep — no duplicate facts, same gate outcome | new | workloop-core work tests |
+| T7 | Bound `fail` → item Negative, refs = failing record; settle `invariant_violation`, no publish | `a_mechanical_failure_records_the_violation_and_pauses_the_lane` | exec tests |
+| T8 | Multi-requirement: all-pass proves; any-fail negates; partial → unresolved | `multi_requirement_proof_resolves_conjunctively` | exec tests |
+| T9 | Stale-head / foreign-artifact / argv-mismatch rows never prove | `a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs` | exec tests |
+| T10 | Inconclusive + placement-marker rows → unresolved → checker path in force, bound items stay machine-owned | `multi_requirement_proof_resolves_conjunctively` (inconclusive arm) | exec tests |
+| T11 | Model-output variance: fixture reports `conforms`/`violates`/`inconclusive` on unproven items — mechanical items' verdicts identical | `a_member_claim_for_a_proven_item_is_rejected_coverage` + `multi_requirement_proof_resolves_conjunctively` | exec tests |
+| T12 | All-mechanical set, all-proven: no InvariantCheck invocation minted; publish + completion settle; minted fact complete/positive/refs | `an_all_mechanical_set_settles_with_no_invariant_check_invocation` | exec tests |
+| T13 | All-mechanical, bound fail → `invariant_violation` pause; no dispatch; no publish | `a_mechanical_failure_records_the_violation_and_pauses_the_lane` | exec tests |
+| T14 | All-mechanical, unresolved → checker minted; fallback preserved | `a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs` | exec tests |
+| T15 | New post-fix head: old artifact's pass does not transfer; fix-head results drive eval | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |
+| T16 | Mint idempotent across restart/replay sweep — no duplicate facts, same gate outcome | `an_unpublished_proven_revision_never_completes_at_the_previous_head` (dedupe assert) | exec tests |
 | T17 | Mixed set: semantic items claimed, mechanical resolved — combined complete assessment | covered by T4/T6 + new mixed gate test | exec tests |
-| T18 | Pre-change spec (no stamped set) → legacy checker path unchanged | new | workloop-core work tests |
+| T18 | Pre-change spec (no stamped set) → legacy checker path unchanged | `an_invariant_check_binds_assessment_only_once_its_artifact_is_the_current_head` (unstamped rig) | exec tests |
 | T19 | Request body keeps closed members — `invariant_check` member list unchanged | existing member-shape tests | workloop-core |
 | T20 | Digest/upgrade: retained v0.4.0 store rows read; stamped-set spec digests differ only for new admissions | covered by T1/T3 + upgrade-path check | worker_v2 + core |
 | T21 | All-proven on an unpublished produced revision: completion holds at the previous head (no `succeeded`, no unbound fact); the landed republish defers the mint and the settle to the fix head | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |

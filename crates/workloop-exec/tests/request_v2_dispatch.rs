@@ -5575,6 +5575,108 @@ fn a_member_claim_for_a_proven_item_is_rejected_coverage() {
     }
 }
 
+/// A multi-requirement proof resolves conjunctively (#602, T8/T10):
+/// every named requirement needs its own bound `pass` — a sibling
+/// `fail`, an absent row, or an `inconclusive`/placement-marker row
+/// leaves the whole item machine-owned and unresolved; all-pass
+/// proves with every bound record as its refs.
+#[test]
+fn multi_requirement_proof_resolves_conjunctively() {
+    let multi = |reqs: &[&str]| -> Vec<InvariantItem> {
+        vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: reqs.iter().map(|r| r.to_string()).collect(),
+            },
+        })]
+    };
+    for (tag, set, extra_pass, positive) in [
+        // pass + sibling fail → the item stays unresolved
+        (
+            "ic-multi-fail",
+            multi(&["verification_argv[0]", "verification_argv[1]"]),
+            false,
+            false,
+        ),
+        // pass + absent row → unresolved
+        (
+            "ic-multi-absent",
+            multi(&["verification_argv[0]", "verification_argv[9]"]),
+            false,
+            false,
+        ),
+        // pass + inconclusive placement-marker row → unresolved
+        (
+            "ic-multi-inc",
+            multi(&["verification_argv[0]", "verification_argv[2]"]),
+            false,
+            false,
+        ),
+        // every requirement bound-pass → proven, refs = all records
+        (
+            "ic-multi-all",
+            multi(&["verification_argv[0]", "verification_argv[2]"]),
+            true,
+            true,
+        ),
+    ] {
+        let rig = assess_rig_full(tag, ic_argv("[]"), true, &config(), set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        if extra_pass {
+            // Upsert argv[2] with a pass — the newest row for
+            // (artifact, requirement) is the evidence of record.
+            rig.store
+                .transact(|tx| {
+                    let seq = tx.alloc_seq()?;
+                    tx.apply(&Effect::InsertVerificationResult {
+                        result: VerificationResult {
+                            id: "vr-x2".into(),
+                            artifact_id: rig.artifact_id.clone(),
+                            requirement: "verification_argv[2]".into(),
+                            argv: vec!["cargo".to_string(), "doc".to_string()],
+                            produced: rig.produced.clone(),
+                            environment_digest: "env-1".into(),
+                            result: VerificationOutcome::Pass,
+                            output: "doc ok".into(),
+                            recorded_seq: seq,
+                        },
+                    })
+                })
+                .unwrap();
+        }
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let facts = assessment_facts(&rig.store, &rig.work_id);
+        assert_eq!(facts.len(), 1, "{tag}: {facts:?}");
+        let tests_pass = facts[0].1.iter().find(|(id, _)| id == "tests-pass");
+        if positive {
+            assert_eq!(
+                facts[0].1.as_slice(),
+                [("tests-pass".to_string(), AssessmentVerdict::Positive)],
+                "{tag}: all requirements proven"
+            );
+            let items = rig
+                .store
+                .transact(|tx| tx.observations_for_work(&rig.work_id))
+                .unwrap()
+                .into_iter()
+                .find_map(|o| match o.fact {
+                    ObservationFact::Assessment { items, .. } => Some(items),
+                    _ => None,
+                })
+                .unwrap();
+            let refs = &items.iter().find(|i| i.id == "tests-pass").unwrap().refs;
+            assert_eq!(refs.len(), 2, "{tag}: both bound records are the refs");
+        } else {
+            assert!(
+                tests_pass.is_none(),
+                "{tag}: a machine-owned unresolved item emits no verdict: {:?}",
+                facts[0].1
+            );
+            assert!(!facts[0].0, "{tag}: unresolved coverage is never complete");
+        }
+    }
+}
+
 /// A `WorkloopConfig` whose approved invariant set admission stamps
 /// into the spec snapshot (#602): id/revision/items plus the
 /// canonical-body digest the request's `invariant_set` ref must equal.
@@ -6035,13 +6137,12 @@ fn an_unpublished_proven_revision_never_completes_at_the_previous_head() {
         ExecutionState::Succeeded,
         "once the proven revision is the accepted head the lane settles: {e:?}"
     );
-    let bound = rig
+    let mech_facts: Vec<_> = rig
         .store
         .transact(|tx| tx.observations_for_work(&rig.work_id))
         .unwrap()
         .into_iter()
-        .rev()
-        .find_map(|o| match o.fact {
+        .filter_map(|o| match o.fact {
             ObservationFact::Assessment {
                 target,
                 invocation_id: None,
@@ -6049,8 +6150,13 @@ fn an_unpublished_proven_revision_never_completes_at_the_previous_head() {
             } => Some(target),
             _ => None,
         })
-        .expect("the landed revision minted its machine Assessment");
-    assert_eq!(bound.head, fix_head, "the fact binds the fix head");
+        .collect();
+    assert_eq!(
+        mech_facts.len(),
+        1,
+        "the mint is dedupe-idempotent: {mech_facts:?}"
+    );
+    assert_eq!(mech_facts[0].head, fix_head, "the fact binds the fix head");
 }
 
 /// A bound `pass` recorded on a superseded produced commit, or under an
