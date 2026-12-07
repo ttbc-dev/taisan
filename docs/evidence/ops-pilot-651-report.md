@@ -1,13 +1,15 @@
 # Operational Pilot Report — ops-pilot-651
 
-Status: **in progress** — Phase A re-run done (candidate `4fb85d25`
-deployed); egress fix **live-verified** (inv-71: 596 s/48 turns, clean).
-Worker dist unified on a pilot integration branch (`71a5b7f` =
-508-branch base + #507/#513/#516 cherry-picks); w-36/e-39 coding
-invocation running on it now, w-37/e-40 queued. Phase C originally hit
-a reproducible environmental blocker (cw#515-class provider socket
-drop) on two consecutive real-scale works; the unblock landed as taisan
-#656 + #654 and worker-repo #516.
+Status: **on owner hold** — Phase A re-run done (candidate `4fb85d25`
+deployed); egress fix **live-verified** twice more on the unified
+worker dist (inv-77: 1,137 s/119 turns; inv-79: 998 s/60 turns — both
+clean, no socket drop). `verification_evidence` accepted live on
+inv-78/inv-80 (#516 verified). Both works now `paused` at the
+invariant-coverage judgment (inconclusive → `internal_error`, cw#517
+track); w-36 resume held per owner. Phase C originally hit a
+reproducible environmental blocker (cw#515-class provider socket drop)
+on two consecutive real-scale works; the unblock landed as taisan #656
++ #654 and worker-repo #516.
 
 This report covers an owner-authorized operational pilot of the taisan
 VPS deployment (workloop v0.4.0 line). The VPS executor and coordinator
@@ -246,8 +248,28 @@ again.
   runnable toolchain in-sandbox); whether inconclusive coverage should
   pause the execution or settle differently is a spec question —
   flagged, not treated as a pilot blocker.
-- inv-79 (e-40:inv:3, w-37 coding): dispatched at 05:05 UTC once e-39's
-  pause freed the capacity slot — running on the combined dist.
+- inv-79 (e-40:inv:3, w-37 coding): **ran to completion — 998 s, 60
+  turns, clean exit.** Report `negative/checks_failed` (same `npm run
+  lint`/`npm test` exit 127 — identical output digests to inv-71/inv-77,
+  confirming the absent `tsc`/node_modules cause, not a run fault).
+  Produced head `260f5f9bb364d00ecad0c6cd7f0276fbdbea47c8` on bundle
+  base `71a5b7f1…` — note the workspace was seeded from the VPS-local
+  integration branch, so the produced commits sit on top of the three
+  unpushed cherry-picks; quarantined in `objects.bundle` only.
+- inv-80 (e-40:inv:4, w-37 invariant_check): second live acceptance of
+  `task.verification_evidence` (2 items). Pi session ran 215 s / 20
+  turns; again `inconclusive` on `no-todo` + `tests-pass` →
+  `failed/internal_error` → e-40 `paused`. The inconclusive-coverage →
+  pause pattern is now reproduced on two works (w-36, w-37) — tracked
+  under worker-repo cw#517 (assigned to an impl agent, not the pilot).
+
+## Owner hold (2026-12-07, post-inv-80)
+
+Per owner directive: w-36 resume is ON HOLD pending the assigned
+blocker tracks (taisan#658 toolchain, cw#517 inconclusive-vs-failure,
+taisan#602 mechanical proof binding, cw#508 formal merge). Both w-36
+and w-37 sit `paused` at the invariant-coverage judgment; no pilot
+action pending. New paid submissions require owner direction.
 
 ## Phase F — rui accumulation
 
@@ -274,16 +296,16 @@ phase, upstream of whichever stage feeds rui.
 
 | Work | Execution | Invocation | Target | State | Note |
 | --- | --- | --- | --- | --- | --- |
-| w-36 | e-37→e-39 | inv-67, inv-71, inv-77 | worker-repo real task (cw#216) | implementing | egress-fix verified (inv-71 `negative/checks_failed`: sandbox lacks `tsc`, no npm egress); re-dispatched on combined worker dist |
-| w-37 | e-38→e-40 | inv-68, inv-76 | cw#437 | queued | provider_unavailable on inv-68 (commit `03e8b699` retained in bundle only); inv-76 stale-dist refusal, re-queued |
+| w-36 | e-37→e-39 | inv-67, inv-71, inv-77, inv-78 | worker-repo real task (cw#216) | paused — owner hold | egress-fix verified (inv-71 + inv-77); invariant_check accepted verif_ev but inconclusive coverage → paused; resume held pending cw#517/taisan#658 |
+| w-37 | e-38→e-40 | inv-68, inv-76, inv-79, inv-80 | cw#437 | paused | inv-79 clean 998 s run (`negative/checks_failed`, head `260f5f9b` on pilot base `71a5b7f1`); inv-80 same inconclusive → paused |
 | w-24, w-28 | e-24, e-28 | — | — | paused_judgment | pre-pilot stale pauses (deadline-elapsed dispatch refusals) |
 
 ## Blockers and recommendations
 
-1. **cw#515-class provider socket drop — reproducible (2/2 real-scale
-   runs).** The coding lane cannot presently complete a paid run. Held
-   pending owner direction: pi-side remediation, then `resume`/judge
-   w-37 (and w-36) or fresh submissions.
+1. **cw#515-class provider socket drop — RESOLVED by #656.** Two
+   pre-fix real-scale runs died at ~98 s with UND_ERR_SOCKET; three
+   post-fix runs (inv-71, inv-77, inv-79) completed normally at 596 s /
+   1,137 s / 998 s. Egress head-timeout fix live-verified.
 2. chunked collect (#650/#651) verified at real scale twice; no further
    transport-side action indicated.
 3. Parked works hold branch/workspace reservations but not the capacity
