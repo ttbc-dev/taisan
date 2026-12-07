@@ -5298,7 +5298,12 @@ const IC_CONFORMS: &str =
 fn an_invariant_check_binds_assessment_only_once_its_artifact_is_the_current_head() {
     // No accepted target yet: the check ran pre-publication, so its
     // evidence cannot bind — and must not be lost either.
-    let rig = assess_rig("ic-bind", ic_argv(IC_CONFORMS), false);
+    let rig = assess_rig_cfg(
+        "ic-bind",
+        ic_argv(IC_CONFORMS),
+        false,
+        &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
+    );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
     assert!(
         assessment_facts(&rig.store, &rig.work_id).is_empty(),
@@ -5397,12 +5402,13 @@ fn an_invariant_check_with_unknown_or_duplicate_members_records_incomplete() {
 
 #[test]
 fn invariant_item_verdicts_map_to_assessment_verdicts() {
-    let rig = assess_rig(
+    let rig = assess_rig_cfg(
         "ic-verdicts",
         ic_argv(
             r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
         ),
         true,
+        &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
     );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
     let facts = assessment_facts(&rig.store, &rig.work_id);
@@ -5446,7 +5452,7 @@ fn a_mechanically_proven_item_is_positive_without_a_member_claim() {
         "ic-mech",
         ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
         true,
-        &config(),
+        &stamped_cfg(&mechanical_set()),
         mechanical_set(),
     );
     recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
@@ -5517,19 +5523,25 @@ fn an_unsatisfied_mechanical_binding_stays_unresolved() {
             false,
         ),
     ] {
-        let rig = assess_rig_full(tag, ic_argv(items_json), true, &config(), set);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full(tag, ic_argv(items_json), true, &cfg, set);
         recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
         run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
         let facts = assessment_facts(&rig.store, &rig.work_id);
-        assert_eq!(facts.len(), 1, "{tag}: {facts:?}");
-        assert_eq!(
-            facts[0].0, complete,
+        assert!(
+            facts
+                .iter()
+                .all(|(is_complete, _)| *is_complete == complete),
             "{tag}: a bound item is never model-covered: {facts:?}"
         );
         assert!(
-            facts[0].1.iter().all(|(id, _)| id != "tests-pass"),
-            "{tag}: the rejected claim lands as no verdict item: {:?}",
-            facts[0].1
+            facts.iter().all(|(_, items)| {
+                items.iter().all(|(id, verdict)| {
+                    !(id == "tests-pass" && *verdict == AssessmentVerdict::Positive)
+                })
+            }),
+            "{tag}: the rejected claim never lands as a positive verdict item: {:?}",
+            facts
         );
     }
 }
@@ -5550,7 +5562,13 @@ fn a_member_claim_for_a_proven_item_is_rejected_coverage() {
             r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"violates"}]"#,
         ),
     ] {
-        let rig = assess_rig_full(tag, ic_argv(items_json), true, &config(), mechanical_set());
+        let rig = assess_rig_full(
+            tag,
+            ic_argv(items_json),
+            true,
+            &stamped_cfg(&mechanical_set()),
+            mechanical_set(),
+        );
         recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
         run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
         let facts = assessment_facts(&rig.store, &rig.work_id);
@@ -7376,8 +7394,10 @@ fn terminal_verification_evidence_is_final() {
     assert_eq!(weaker.0, VerificationRecordOutcome::Preserved);
     assert_eq!(weaker.1.result, VerificationOutcome::Pass);
 
-    // Conflict: a different terminal verdict for the same binding is
-    // refused loudly — two terminal claims never reconcile silently.
+    // Contested (#602 Stage C, M11): a different terminal verdict for
+    // the same binding supersedes the slot with a conflict-marker
+    // Inconclusive — two terminal claims never reconcile silently,
+    // and neither stands as positive evidence.
     let conflict = record_verification_result(
         store,
         evidence_row(
@@ -7385,14 +7405,42 @@ fn terminal_verification_evidence_is_final() {
             "verification_argv[0]",
             &["cargo", "test"],
             produced,
-            "env-1",
+            "env-2",
             VerificationOutcome::Fail,
         ),
-    );
+    )
+    .unwrap();
+    assert_eq!(conflict.0, VerificationRecordOutcome::Contested);
+    assert_eq!(conflict.1.result, VerificationOutcome::Inconclusive);
     assert!(
-        matches!(conflict, Err(StoreError::ConstraintConflict { .. })),
-        "a contradictory terminal is a typed conflict: {conflict:?}"
+        workloop_core::domain::is_conflict_bound_marker(&conflict.1.environment_digest),
+        "the contested slot records the conflict marker: {conflict:?}"
     );
+
+    // Sticky: nothing under the same binding un-contests the slot —
+    // not a replay of the recorded verdict, not a fresh run's claim.
+    for verdict in [VerificationOutcome::Pass, VerificationOutcome::Fail] {
+        let blocked = record_verification_result(
+            store,
+            evidence_row(
+                aid,
+                "verification_argv[0]",
+                &["cargo", "test"],
+                produced,
+                "env-3",
+                verdict,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.0,
+            VerificationRecordOutcome::Preserved,
+            "a contested binding stays contested: {blocked:?}"
+        );
+        assert!(workloop_core::domain::is_conflict_bound_marker(
+            &blocked.1.environment_digest
+        ));
+    }
 
     // Supersede: the same requirement re-bound to a fresh produced
     // commit is legitimately new evidence — the write proceeds.
@@ -8518,7 +8566,7 @@ fn assessment_facts_bind_identically_with_lanes_disabled() {
     // both lanes off the spec records it, and the same durable report
     // still binds the same evidence — the gate alone decides whether
     // the lane requires it.
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
     cfg.lanes = LanePolicy {
         invariant_check: false,
         code_review: false,

@@ -425,18 +425,32 @@ fn resolve_verification_placement(
         Some(pinned) => pinned.clone(),
         None => layout.pin_verification_placement()?,
     };
+    // Remote-pending evidence is every bound marker a remote drive
+    // recorded while owing the run: placement markers and typed
+    // deferral markers (#602 Stage C, M05) alike — both bind the
+    // executor they name.
     let pending: Vec<&VerificationResult> = recorded
         .values()
-        .filter(|r| is_placement_bound_marker(&r.environment_digest))
+        .filter(|r| {
+            is_placement_bound_marker(&r.environment_digest)
+                || workloop_core::domain::deferred_marker_class(&r.environment_digest).is_some()
+        })
         .collect();
     if !pending.is_empty() {
-        let expected = (resolved.target == PlacementTarget::Remote)
-            .then(|| placement_bound_marker(&resolved.executor));
-        if expected.as_deref().is_none()
-            || pending
-                .iter()
-                .any(|r| Some(r.environment_digest.as_str()) != expected.as_deref())
-        {
+        let remote = resolved.target == PlacementTarget::Remote;
+        let matches_pin = |r: &&VerificationResult| {
+            remote
+                && (r.environment_digest == placement_bound_marker(&resolved.executor)
+                    || workloop_core::domain::deferred_marker_class(&r.environment_digest)
+                        .is_some_and(|class| {
+                            r.environment_digest
+                                == workloop_core::domain::deferred_bound_marker(
+                                    class,
+                                    &resolved.executor,
+                                )
+                        }))
+        };
+        if pending.iter().any(|r| !matches_pin(r)) {
             return Err(HandoffError::PlacementConflict(format!(
                 "verification placement changed for artifact {}: recorded remote-pending markers do not match the {:?} placement (executor '{}')",
                 handoff.artifact_id, resolved.target, resolved.executor
@@ -540,11 +554,19 @@ fn run_verifications(
             // from before this artifact was bound to remote placement.
             // That Pass/Fail is valid evidence for the same argv and
             // produced commit, so it is preserved instead of being
-            // overwritten by a remote-pending marker.
+            // overwritten by a remote-pending marker — and a deferred
+            // marker bound to this pin already records the pending
+            // reason (#602 Stage C, M05), so it is not downgraded to
+            // the generic placement marker either.
             let already_settled = recorded.get(&requirement).is_some_and(|r| {
                 r.argv == *argv
                     && r.produced == produced
                     && (r.environment_digest == marker
+                        || workloop_core::domain::deferred_marker_class(&r.environment_digest)
+                            .is_some_and(|class| {
+                                r.environment_digest
+                                    == workloop_core::domain::deferred_bound_marker(class, executor)
+                            })
                         || matches!(
                             r.result,
                             VerificationOutcome::Pass | VerificationOutcome::Fail
@@ -585,6 +607,25 @@ fn run_verifications(
                 .map(|r| (r.requirement.clone(), r))
                 .collect();
             crate::remote_verify::drive(store, layout, remote, handoff, seed, &recorded, clock())?;
+        } else {
+            // Remote placement without a wired drive is a typed
+            // deferral, not a silent wait (#602 Stage C, M05): the
+            // gate reads configuration repair, not pending-forever.
+            let recorded: std::collections::HashMap<String, VerificationResult> = store
+                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .into_iter()
+                .map(|r| (r.requirement.clone(), r))
+                .collect();
+            crate::remote_verify::record_deferral(
+                store,
+                handoff,
+                &seed.verification_argv,
+                &handoff.produced.clone().unwrap_or_default(),
+                &recorded,
+                "drive_unwired",
+                "verification is remote-placed but no remote \
+                 verification drive is configured",
+            )?;
         }
         return Ok(());
     }
@@ -594,11 +635,14 @@ fn run_verifications(
             continue;
         }
         let requirement = format!("verification_argv[{i}]");
+        // A contested slot is settled too — nothing under the same
+        // binding may rewrite it, so the drive does not re-run it
+        // into an overwrite loop (#602 Stage C, M11).
         if let Some(r) = recorded.get(&requirement)
-            && matches!(
+            && (matches!(
                 r.result,
                 VerificationOutcome::Pass | VerificationOutcome::Fail
-            )
+            ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
             && r.argv == *argv
             && Some(&r.produced) == handoff.produced.as_ref()
         {
@@ -1678,11 +1722,33 @@ pub fn verify_with_timeout(
         .clone()
         .ok_or_else(|| HandoffError::Transport("acknowledged without produced".into()))?;
     let reference = artifact_ref(artifact_id);
-    let resolved = git(&layout.repository, &["rev-parse", "--verify", &reference])?;
-    if resolved != produced {
-        return Err(HandoffError::Transport(format!(
-            "ref {reference} resolves {resolved}, not {produced}"
-        )));
+    // An unresolvable or moved produced ref is a custody problem, not
+    // a concluded run — record the typed operational marker so the
+    // gate reads repair-owed unavailability instead of an opaque
+    // pass-fault that leaves the requirement pending (#602 Stage C,
+    // M05/M06).
+    match git(&layout.repository, &["rev-parse", "--verify", &reference]) {
+        Ok(resolved) if resolved == produced => {}
+        Ok(resolved) => {
+            return record_operational(
+                store,
+                artifact_id,
+                requirement,
+                argv,
+                &produced,
+                format!("ref {reference} resolves {resolved}, not {produced}"),
+            );
+        }
+        Err(e) => {
+            return record_operational(
+                store,
+                artifact_id,
+                requirement,
+                argv,
+                &produced,
+                format!("ref {reference} unresolvable: {e}"),
+            );
+        }
     }
 
     // A spent bound permits no run at all, and the bound is known
@@ -1759,8 +1825,8 @@ pub fn verify_with_timeout(
     // mutating the handoff repository is part of the cost the
     // refusal exists to avoid, and cleanup below is only
     // best-effort.
-    let (result, output) = match &enforcement {
-        Err(reason) => (VerificationOutcome::Inconclusive, reason.clone()),
+    let (result, output, operational) = match &enforcement {
+        Err(reason) => (VerificationOutcome::Inconclusive, reason.clone(), false),
         Ok(enforcement) => match git(
             &layout.repository,
             &[
@@ -1771,7 +1837,11 @@ pub fn verify_with_timeout(
                 &produced,
             ],
         ) {
-            Err(e) => (VerificationOutcome::Inconclusive, format!("worktree: {e}")),
+            Err(e) => (
+                VerificationOutcome::Inconclusive,
+                format!("worktree: {e}"),
+                true,
+            ),
             Ok(_) => {
                 let env_root = scratch.join(format!("verify-env-{tag}"));
                 // The worktree's own gitdir is the single writable
@@ -1832,7 +1902,22 @@ pub fn verify_with_timeout(
                 // The cap is the dispatch profile's: 64 KiB recorded v1,
                 // 8 MiB approved v2.
                 let captured = read_log_tail(&log_path, output_cap);
-                settle_outcome(run, &captured, timeout)
+                // A spawn refusal, a typed pre-launch refusal, or a
+                // relay-reported infrastructure failure is operational —
+                // the machinery could not run the command; the marker,
+                // not the resolved environment, is the honest digest
+                // (#602 Stage C, M06/M16). A forged relay sentinel can
+                // only downgrade a genuine Fail to Inconclusive — never
+                // fabricate a Pass.
+                let operational = matches!(
+                    &run,
+                    VerificationRun::SpawnFailed(_) | VerificationRun::Refused(_)
+                ) || (matches!(
+                    &run,
+                    VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
+                ) && crate::egress::relay_status(&captured).is_some());
+                let (outcome, output) = settle_outcome(run, &captured, timeout);
+                (outcome, output, operational)
             }
         },
     };
@@ -1852,9 +1937,40 @@ pub fn verify_with_timeout(
         requirement: requirement.to_string(),
         argv: argv.to_vec(),
         produced,
-        environment_digest,
+        environment_digest: if operational {
+            workloop_core::domain::operational_bound_marker()
+        } else {
+            environment_digest
+        },
         result,
         output,
+        recorded_seq: 0,
+    };
+    let (_, result) = workloop_core::work::record_verification_result(store, result)?;
+    Ok(result)
+}
+
+/// Record one typed operational-failure row (#602 Stage C, M05/M06):
+/// the machinery could not run the command — custody, spawn, or
+/// containment — so the row carries the operational bound marker and
+/// the gate reads repair-owed unavailability, never honest unproven.
+fn record_operational(
+    store: &impl Store,
+    artifact_id: &str,
+    requirement: &str,
+    argv: &[String],
+    produced: &str,
+    reason: String,
+) -> Result<VerificationResult, HandoffError> {
+    let result = VerificationResult {
+        id: String::new(),
+        artifact_id: artifact_id.to_string(),
+        requirement: requirement.to_string(),
+        argv: argv.to_vec(),
+        produced: produced.to_string(),
+        environment_digest: workloop_core::domain::operational_bound_marker(),
+        result: VerificationOutcome::Inconclusive,
+        output: reason,
         recorded_seq: 0,
     };
     let (_, result) = workloop_core::work::record_verification_result(store, result)?;

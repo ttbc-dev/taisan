@@ -1322,6 +1322,74 @@ pub fn placement_bound_marker(executor: &str) -> String {
     )
 }
 
+/// The marker digest recorded when the run machinery — not the
+/// command — failed after enforcement resolved (#602 Stage C, M06):
+/// spawn failure, worktree/repository failure, containment refusal,
+/// or egress-relay infrastructure failure. `output` carries the
+/// reason; the digest identifies the checked class so proof
+/// classification reads repair-owed, never a concluded run.
+pub fn operational_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}operational:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "operational"})),
+        )
+    )
+}
+
+/// The marker digest a contested slot records (#602 Stage C, M11):
+/// two terminal verdicts under one binding can never reconcile
+/// silently, so the slot's row is superseded by this marker naming
+/// both verdicts — never usable as positive evidence while the
+/// contradiction stands.
+pub fn conflict_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}conflict:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "conflict"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is the terminal-conflict marker — a
+/// contested slot whose evidence can never satisfy proof under this
+/// binding.
+pub fn is_conflict_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}conflict:"))
+}
+
+/// The marker digest a remote-verification deferral records (#602
+/// Stage C, M05): the remote drive could not progress and the row
+/// names the typed reason — `pin_mismatch`, `drive_unwired`,
+/// `artifact_unavailable`, or `session_unavailable` — bound to the
+/// pinned executor the evidence is owed to. The marker is
+/// per-requirement, dedups through the guarded write, and yields to
+/// real evidence the pass the drive recovers.
+pub fn deferred_bound_marker(class: &str, executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deferred:{class}:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "deferred",
+                "class": class,
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The deferral class a `bound-marker-v1:deferred:<class>:` digest
+/// carries, if any.
+pub fn deferred_marker_class(digest: &str) -> Option<&str> {
+    digest
+        .strip_prefix(&format!("{BOUND_MARKER_PREFIX}deferred:"))
+        .and_then(|rest| rest.rsplit(':').nth(1))
+        .filter(|class| !class.is_empty())
+}
+
 /// The environment digest a §14.5 enforcement refusal records — the
 /// canonical `{"kind":"refused"}` structure over the same
 /// `argv`/`produced`/`ref` binding the resolved-enforcement digests

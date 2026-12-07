@@ -6405,6 +6405,12 @@ pub enum VerificationRecordOutcome {
     /// produced commit stands over the incoming evidence — the
     /// terminal row was preserved and nothing was written.
     Preserved,
+    /// The incoming terminal contradicts the recorded terminal under
+    /// the same binding — the slot is superseded by a conflict-marker
+    /// `Inconclusive` naming both verdicts (#602 Stage C, M11): the
+    /// contradiction is durable, never silently reconciled, and the
+    /// contested slot is never usable as positive evidence.
+    Contested,
 }
 
 /// The single `InsertVerificationResult` write path (#602 Stage B,
@@ -6419,8 +6425,15 @@ pub enum VerificationRecordOutcome {
 /// - recorded terminal + same binding + incoming terminal with the
 ///   same verdict → `Idempotent` (first terminal's provenance stands);
 /// - recorded terminal + same binding + incoming terminal with a
-///   *different* verdict → `ConstraintConflict`, surfaced loudly —
-///   two terminal claims about one run can never silently reconcile;
+///   *different* verdict → `Contested` (#602 Stage C, M11): the slot
+///   is superseded by an `Inconclusive` row under the conflict bound
+///   marker naming both verdicts — two terminal claims about one run
+///   can never silently reconcile, and neither may stand as positive
+///   evidence while the contradiction is unresolved;
+/// - recorded conflict-marker row + incoming under the same binding →
+///   `Preserved` — the contest is sticky: no evidence under the
+///   contested binding resolves it; only a different argv or produced
+///   commit (a new binding) writes again;
 /// - recorded terminal + incoming under a *different* argv or
 ///   produced commit → the slot's evidence legitimately supersedes
 ///   (a spec revision re-bound the slot), the write proceeds;
@@ -6449,11 +6462,19 @@ pub fn record_verification_result(
             if identical {
                 return Ok((VerificationRecordOutcome::Idempotent, recorded));
             }
+            let same_binding = recorded.argv == result.argv && recorded.produced == result.produced;
+            // A contested slot is sticky (#602 Stage C, M11): under the
+            // same binding nothing un-contests it — not a replay of the
+            // recorded verdict, not a third run's fresh claim. A new
+            // binding (different argv or produced commit) writes fresh.
+            if crate::domain::is_conflict_bound_marker(&recorded.environment_digest) && same_binding
+            {
+                return Ok((VerificationRecordOutcome::Preserved, recorded));
+            }
             let recorded_terminal = matches!(
                 recorded.result,
                 VerificationOutcome::Pass | VerificationOutcome::Fail
             );
-            let same_binding = recorded.argv == result.argv && recorded.produced == result.produced;
             if recorded_terminal && same_binding {
                 match result.result {
                     VerificationOutcome::Inconclusive => {
@@ -6463,16 +6484,29 @@ pub fn record_verification_result(
                         return Ok((VerificationRecordOutcome::Idempotent, recorded));
                     }
                     _ => {
-                        return Err(StoreError::ConstraintConflict {
-                            detail: format!(
-                                "conflicting terminal verification for {} {}: \
-                                 recorded {:?}, incoming {:?}",
-                                result.artifact_id,
-                                result.requirement,
-                                recorded.result,
-                                result.result,
+                        // Contradicting terminal under the same binding:
+                        // the slot resolves to contested — an
+                        // `Inconclusive` conflict-marker row naming both
+                        // verdicts supersedes, so neither terminal can
+                        // stand as positive evidence.
+                        let contested = crate::domain::VerificationResult {
+                            environment_digest: crate::domain::conflict_bound_marker(),
+                            result: VerificationOutcome::Inconclusive,
+                            output: format!(
+                                "terminal verdict conflict under one binding: \
+                                 recorded {:?} (row {}), incoming {:?} — \
+                                 contested evidence is never proof",
+                                recorded.result, recorded.id, result.result
                             ),
-                        });
+                            ..result
+                        };
+                        let mut contested = contested;
+                        contested.recorded_seq = tx.alloc_seq()?;
+                        contested.id = tx.alloc_id("verify")?;
+                        tx.apply(&Effect::InsertVerificationResult {
+                            result: contested.clone(),
+                        })?;
+                        return Ok((VerificationRecordOutcome::Contested, contested));
                     }
                 }
             }
@@ -6708,6 +6742,10 @@ enum RequirementLifecycle {
     /// Environment or custody repair is owed before verification can
     /// run — the `invariant_verification_unavailable` repair class.
     Unavailable,
+    /// Two terminal verdicts under one binding contradict — the
+    /// `invariant_verification_conflict` repair class (#602 Stage C,
+    /// M11): contested evidence is never proof in either direction.
+    Contested,
     /// No supported verification path exists for the requirement —
     /// the `invariant_verification_unsupported` repair class.
     Unsupported,
@@ -6715,12 +6753,16 @@ enum RequirementLifecycle {
 
 /// Classify one unresolved named requirement against the verification
 /// lifecycle. Remote-pinned artifacts are classified by their run
-/// records (live → pending; exhausted-by-acknowledgement → unproven;
-/// exhausted-by-refusal/loss → unavailable); locally verified
-/// requirements by their recorded row (deadline marker → unproven;
-/// refused-enforcement digest → unavailable; a concluded inconclusive
-/// under a resolved environment → unproven; nothing recorded → the
-/// drive's next pass → pending).
+/// records plus the newest deferred-marker row (live → pending; a
+/// `bound-marker-v1:deferred:<class>` row names its class —
+/// `session_unavailable` stays pending while pin/drive/artifact
+/// classes are repair-owed `unavailable`; exhausted attempts resolve
+/// through the recorded row, identical to the local read). Rows: deadline marker →
+/// unproven; refused-enforcement digest → unavailable; conflict
+/// marker → contested; any other bound marker → unavailable; a
+/// concluded inconclusive under a resolved environment → unproven;
+/// nothing recorded → the drive's next pass → pending (locally), or
+/// unavailable (remote-exhausted: evidence owed never landed).
 fn mechanical_requirement_lifecycle(
     requirement: &str,
     argv: &[String],
@@ -6729,51 +6771,86 @@ fn mechanical_requirement_lifecycle(
     results: &[crate::domain::VerificationResult],
 ) -> RequirementLifecycle {
     if artifact.remote_verify {
-        let mut ordered: Vec<&VerificationRunRecord> = runs.iter().collect();
-        ordered.sort_by_key(|r| r.updated_seq);
-        if ordered.last().is_some_and(|r| !r.is_terminal()) {
+        let mut attempts: Vec<&VerificationRunRecord> = runs.iter().collect();
+        attempts.sort_by_key(|r| r.updated_seq);
+        if attempts.last().is_some_and(|r| !r.is_terminal()) {
             return RequirementLifecycle::Pending;
         }
-        let exhausted = ordered.len() >= MAX_VERIFY_ATTEMPTS
-            || ordered
+        let exhausted = attempts.len() >= MAX_VERIFY_ATTEMPTS
+            || attempts
                 .last()
                 .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal());
         if !exhausted {
             // A terminal run with attempts remaining — the drive owes
-            // a bounded retry.
+            // a bounded retry. The newest deferred-marker row refines
+            // why the retry cannot currently run: a session fault is
+            // transient and stays pending; a pin, drive, or artifact
+            // problem is repair-owed unavailable (#602 Stage C, M05).
+            if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+                && let Some(class) = crate::domain::deferred_marker_class(&r.environment_digest)
+            {
+                return match class {
+                    "session_unavailable" => RequirementLifecycle::Pending,
+                    _ => RequirementLifecycle::Unavailable,
+                };
+            }
             return RequirementLifecycle::Pending;
         }
-        return match ordered.last().map(|r| r.phase.as_str()) {
-            Some("acknowledged") => RequirementLifecycle::Unproven,
-            _ => RequirementLifecycle::Unavailable,
+        // Attempts exhausted: the recorded row decides — a refusal or
+        // deferral marker means the machinery never ran the command
+        // (repair owed), the conflict marker contests the binding,
+        // and a resolved-environment inconclusive is honest unproven.
+        // No row at all: an `acknowledged` last attempt means the
+        // machinery ran the command to collection and produced no
+        // verdict — honest unproven; a `refused`/`lost` last attempt
+        // left the evidence owed — repair-owed unavailable.
+        return match newest_result_for(results, requirement, argv, &artifact.produced) {
+            None if attempts.last().is_some_and(|r| r.phase == "acknowledged") => {
+                RequirementLifecycle::Unproven
+            }
+            None => RequirementLifecycle::Unavailable,
+            Some(r) => requirement_row_lifecycle(r, argv, artifact),
         };
     }
     match newest_result_for(results, requirement, argv, &artifact.produced) {
-        Some(r) if r.environment_digest == deadline_bound_marker() => {
-            RequirementLifecycle::Unproven
-        }
-        Some(r)
-            if r.environment_digest
-                == refused_verification_env_digest(
-                    argv,
-                    &artifact.produced,
-                    &artifact_ref(&artifact.artifact_id),
-                ) =>
-        {
-            RequirementLifecycle::Unavailable
-        }
-        Some(r) if is_bound_marker(&r.environment_digest) => {
-            // A non-deadline marker row on a locally verified artifact
-            // (e.g. a placement marker surviving a placement change) —
-            // no environment ever resolved: repair owed.
-            RequirementLifecycle::Unavailable
-        }
-        // A concluded inconclusive under a resolved environment: the
-        // command ran and could not prove — honest unproven.
-        Some(_) => RequirementLifecycle::Unproven,
+        Some(r) => requirement_row_lifecycle(r, argv, artifact),
         // Nothing recorded — the drive runs each pass.
         None => RequirementLifecycle::Pending,
     }
+}
+
+/// The lifecycle one recorded row reads as (#602 Stage C): conflict
+/// marker → contested; refused-enforcement → unavailable; deadline →
+/// unproven; any other bound marker → unavailable; a resolved-
+/// environment row → unproven.
+fn requirement_row_lifecycle(
+    r: &crate::domain::VerificationResult,
+    argv: &[String],
+    artifact: &LaneArtifact,
+) -> RequirementLifecycle {
+    if crate::domain::is_conflict_bound_marker(&r.environment_digest) {
+        return RequirementLifecycle::Contested;
+    }
+    if r.environment_digest == deadline_bound_marker() {
+        return RequirementLifecycle::Unproven;
+    }
+    if r.environment_digest
+        == refused_verification_env_digest(
+            argv,
+            &artifact.produced,
+            &artifact_ref(&artifact.artifact_id),
+        )
+    {
+        return RequirementLifecycle::Unavailable;
+    }
+    if is_bound_marker(&r.environment_digest) {
+        // A non-deadline marker row (placement deferral, operational
+        // failure) — no environment ever resolved: repair owed.
+        return RequirementLifecycle::Unavailable;
+    }
+    // A concluded row under a resolved environment: the command ran
+    // and could not prove — honest unproven.
+    RequirementLifecycle::Unproven
 }
 
 /// The lane's mechanical resolution over the approval-bound set
@@ -6861,8 +6938,13 @@ fn mechanical_lane_resolution(
                 // Classify the item's unresolved requirements: pending
                 // anywhere holds the item; otherwise its first
                 // unresolved requirement names the nonpositive class.
+                // A proven requirement never enters the lifecycle — a
+                // sibling's Pass can neither overwrite nor be
+                // overwritten by the unresolved requirement's
+                // disposition, so declaration order is irrelevant
+                // (#602 Stage C, M04).
                 let mut pending = false;
-                let mut class = RequirementLifecycle::Unsupported;
+                let mut class: Option<RequirementLifecycle> = None;
                 for requirement in &proof.mechanical {
                     let state = if artifact.adopted {
                         RequirementLifecycle::Unsupported
@@ -6870,26 +6952,43 @@ fn mechanical_lane_resolution(
                         match crate::domain::verification_requirement_index(requirement)
                             .and_then(|i| spec.payload.verification_argv.get(i))
                         {
-                            Some(argv) if !argv.is_empty() => mechanical_requirement_lifecycle(
-                                requirement,
-                                argv,
-                                &artifact,
-                                &runs,
-                                &results,
-                            ),
+                            Some(argv) if !argv.is_empty() => {
+                                if newest_result_for(
+                                    &results,
+                                    requirement,
+                                    argv,
+                                    &artifact.produced,
+                                )
+                                .is_some_and(|r| {
+                                    r.result == VerificationOutcome::Pass
+                                        && !is_bound_marker(&r.environment_digest)
+                                }) {
+                                    continue;
+                                }
+                                mechanical_requirement_lifecycle(
+                                    requirement,
+                                    argv,
+                                    &artifact,
+                                    &runs,
+                                    &results,
+                                )
+                            }
                             _ => RequirementLifecycle::Unsupported,
                         }
                     };
                     if state == RequirementLifecycle::Pending {
                         pending = true;
-                    } else if blocked.is_none() {
-                        class = state;
+                    } else if class.is_none() {
+                        class = Some(state);
                     }
                 }
                 if pending {
                     any_pending = true;
                 } else if blocked.is_none() {
-                    blocked = Some((class, item.id().to_string()));
+                    blocked = Some((
+                        class.unwrap_or(RequirementLifecycle::Unsupported),
+                        item.id().to_string(),
+                    ));
                 }
                 continue;
             }
@@ -7109,6 +7208,22 @@ fn mechanical_lane_settle(
                     &format!(
                         "bound item {item_id}'s verification is unavailable: \
                          environment or custody repair required"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // Two terminal verdicts under one binding contradict —
+            // neither may stand as positive evidence; an operator
+            // resolves the contradiction (#602 Stage C, M11).
+            RequirementLifecycle::Contested => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_conflict",
+                    &format!(
+                        "bound item {item_id}'s verification recorded \
+                         conflicting terminal verdicts under one binding"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     now_unix_seconds,

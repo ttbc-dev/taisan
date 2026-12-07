@@ -311,6 +311,26 @@ pub fn run(params: &VerifyRun) -> i32 {
                 output_tail.truncate(end);
             }
             let (outcome, detail, exit_code, signal) = match &run {
+                // The machinery could not run the command — a typed
+                // pre-launch refusal, a spawn failure, or a
+                // relay-reported infrastructure failure is
+                // `unavailable`, never a genuine `fail` (#602 Stage C,
+                // M06/M16). A forged relay sentinel only downgrades
+                // fail → unavailable, never fabricates pass.
+                VerificationRun::Finished(status)
+                    if status.code().is_some_and(|c| c != 0)
+                        && workloop_exec::egress::relay_status(&output_tail).is_some() =>
+                {
+                    (
+                        "unavailable",
+                        format!(
+                            "relay: {}",
+                            workloop_exec::egress::relay_status(&output_tail).unwrap_or_default()
+                        ),
+                        status.code().map(|c| c as i64),
+                        status.signal().map(|s| s as i64),
+                    )
+                }
                 VerificationRun::Finished(status) => (
                     match status.code() {
                         Some(0) => "pass",
@@ -328,9 +348,9 @@ pub fn run(params: &VerifyRun) -> i32 {
                     None,
                 ),
                 VerificationRun::SpawnFailed(e) => {
-                    ("inconclusive", format!("spawn: {e}"), None, None)
+                    ("unavailable", format!("spawn: {e}"), None, None)
                 }
-                VerificationRun::Refused(reason) => ("inconclusive", reason.clone(), None, None),
+                VerificationRun::Refused(reason) => ("unavailable", reason.clone(), None, None),
             };
             let argv_digest = match verify_argv_digest(argv) {
                 Ok(d) => d,

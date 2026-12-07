@@ -2471,7 +2471,7 @@ fn remote_placed_verification_records_the_bound_marker_without_running() {
     let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
     assert_eq!(h.state, HandoffState::Acknowledged);
 
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
     assert_eq!(results.len(), 2, "one bounded record per requirement");
     for (i, r) in results.iter().enumerate() {
@@ -2579,7 +2579,7 @@ fn remote_placement_pin_survives_config_reload_and_executor_change() {
             executor: "edge-1".into(),
         })
     );
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     assert_eq!(
         store.transact(|tx| tx.verification_results(&aid)).unwrap()[0].environment_digest,
         marker
@@ -2730,7 +2730,7 @@ fn legacy_remote_pending_row_refuses_a_changed_placement() {
     s.verification_argv = vec![vec!["true".into()]];
 
     handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
 
     // Simulate a row written before the pin existed.
     let mut legacy = row(&store, &aid).unwrap();
@@ -2993,7 +2993,7 @@ fn a_concurrent_pin_backfill_is_not_overwritten() {
     assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
     assert_eq!(
         results[0].environment_digest,
-        handoff::placement_bound_marker("edge-1")
+        workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1")
     );
     let _ = std::fs::remove_dir_all(&root);
 }

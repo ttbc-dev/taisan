@@ -171,6 +171,11 @@ struct RunDetail {
     /// the same pull anyway.
     #[serde(default)]
     collect_pull: bool,
+    /// The requirements a collected body contested (#602 Stage C,
+    /// M11): each entry names the slot and both verdicts so the
+    /// contradiction is durable on the run row.
+    #[serde(default)]
+    conflict: Vec<String>,
 }
 
 impl RunDetail {
@@ -254,32 +259,45 @@ pub fn drive(
     // below already refuses resumption, and the same pin gates the
     // mint path so a fresh attempt can never bind the reloaded
     // endpoint (and terminated markers keep naming the pinned one).
+    // The mismatch is a typed deferral, not a silent pass (#602
+    // Stage C, M05): the gate reads repair-owed unavailability.
     if handoff.verification_placement.as_ref().is_some_and(|pin| {
         pin.target != PlacementTarget::Remote || pin.executor != remote.endpoint.endpoint_id
     }) {
-        return Ok(());
+        return record_deferral(
+            store,
+            handoff,
+            argv_set,
+            &produced,
+            recorded,
+            "pin_mismatch",
+            "the handoff's recorded verification placement names a \
+             different executor than the configured verification drive",
+        );
     }
     // Every requirement already carrying terminal evidence for this
-    // argv and produced commit is final — the drive owes nothing.
+    // argv and produced commit is final — the drive owes nothing. A
+    // contested slot (conflict-marker row) is settled too: nothing
+    // under the same binding may rewrite it (#602 Stage C, M11).
+    let settled_row = |r: &&VerificationResult, argv: &[String]| {
+        r.argv == argv
+            && (matches!(
+                r.result,
+                VerificationOutcome::Pass | VerificationOutcome::Fail
+            ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+    };
     let unsettled: Vec<usize> = (0..argv_set.len())
         .filter(|i| {
             let requirement = format!("verification_argv[{i}]");
-            !recorded.get(&requirement).is_some_and(|r| {
-                matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && r.argv == argv_set[*i]
-                    && r.produced == produced
-            })
+            !recorded
+                .get(&requirement)
+                .is_some_and(|r| settled_row(&r, &argv_set[*i]) && r.produced == produced)
         })
         .collect();
-    if unsettled.is_empty() {
-        return Ok(());
-    }
-
-    let mut runs = store.transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))?;
-    runs.sort_by_key(|r| r.updated_seq);
-    let live = runs.last().filter(|r| !r.is_terminal()).cloned();
+    let mut attempts =
+        store.transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))?;
+    attempts.sort_by_key(|r| r.updated_seq);
+    let live = attempts.last().filter(|r| !r.is_terminal()).cloned();
 
     // A run bound to a different endpoint descriptor than the
     // configured verification executor can never be resumed — the
@@ -287,9 +305,26 @@ pub fn drive(
     if let Some(run) = &live
         && run.endpoint_id != remote.endpoint.endpoint_id
     {
+        return record_deferral(
+            store,
+            handoff,
+            argv_set,
+            &produced,
+            recorded,
+            "pin_mismatch",
+            "the live run is bound to a different endpoint than the \
+             configured verification drive — the recorded identity \
+             refuses retargeting",
+        );
+    }
+    // Everything already carries terminal evidence — unless a live
+    // run is still owed its acknowledge: evidence rows landed before
+    // the tombstone, so a faulted acknowledge must replay here, not
+    // strand the reservation `collected` forever (#602 Stage C, M08).
+    if live.is_none() && unsettled.is_empty() {
         return Ok(());
     }
-    if live.is_none() && runs.len() >= MAX_VERIFY_ATTEMPTS {
+    if live.is_none() && attempts.len() >= MAX_VERIFY_ATTEMPTS {
         return Ok(());
     }
     // A recorded deterministic refusal is durable knowledge under
@@ -300,7 +335,7 @@ pub fn drive(
     // identity is spent; if it now builds, the fresh attempt mints
     // below under its own verification identity.
     if live.is_none()
-        && runs
+        && attempts
             .last()
             .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal())
         && matches!(
@@ -312,7 +347,7 @@ pub fn drive(
                 seed,
                 argv_set,
                 &produced,
-                runs.len(),
+                attempts.len(),
                 now_unix_seconds,
             )?
             .material,
@@ -322,6 +357,38 @@ pub fn drive(
         return Ok(());
     }
 
+    // A missing produced ref or unstageable bundle is a custody
+    // problem the next pass cannot repair by itself — typed deferral,
+    // not a silent pass-fault (#602 Stage C, M05).
+    if live.is_none() {
+        let reference = artifact_ref(&handoff.artifact_id);
+        match handoff::git(&layout.repository, &["rev-parse", "--verify", &reference]) {
+            Ok(resolved) if resolved == produced => {}
+            Ok(resolved) => {
+                return record_deferral(
+                    store,
+                    handoff,
+                    argv_set,
+                    &produced,
+                    recorded,
+                    "artifact_unavailable",
+                    &format!("ref {reference} resolves {resolved}, not {produced}"),
+                );
+            }
+            Err(e) => {
+                return record_deferral(
+                    store,
+                    handoff,
+                    argv_set,
+                    &produced,
+                    recorded,
+                    "artifact_unavailable",
+                    &format!("ref {reference} unresolvable: {e}"),
+                );
+            }
+        }
+    }
+
     let mut transport = match remote
         .port
         .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
@@ -329,9 +396,20 @@ pub fn drive(
         Ok(t) => t,
         Err(RemoteDispatchError::Unavailable { detail })
         | Err(RemoteDispatchError::Fault(detail)) => {
-            return Err(HandoffError::Transport(format!(
-                "remote verification session: {detail}"
-            )));
+            // A session that cannot be established is a typed
+            // transient deferral: the marker row names the reason,
+            // the gate keeps the requirement pending on the next
+            // pass's concrete retry — never an opaque pass-fault
+            // (#602 Stage C, M05).
+            return record_deferral(
+                store,
+                handoff,
+                argv_set,
+                &produced,
+                recorded,
+                "session_unavailable",
+                &format!("remote verification session: {detail}"),
+            );
         }
     };
 
@@ -356,7 +434,7 @@ pub fn drive(
                 recorded,
                 "remote run lost: bound endpoint incarnation no longer answers",
             )?;
-            if runs.len() >= MAX_VERIFY_ATTEMPTS {
+            if attempts.len() >= MAX_VERIFY_ATTEMPTS {
                 return Ok(());
             }
             match mint_run(
@@ -367,7 +445,7 @@ pub fn drive(
                 seed,
                 argv_set,
                 &produced,
-                runs.len(),
+                attempts.len(),
                 transport.as_mut(),
                 now_unix_seconds,
             )? {
@@ -384,7 +462,7 @@ pub fn drive(
             seed,
             argv_set,
             &produced,
-            runs.len(),
+            attempts.len(),
             transport.as_mut(),
             now_unix_seconds,
         )? {
@@ -840,6 +918,70 @@ fn persist_run(
     })?;
     run.updated_seq = next.updated_seq;
     run.detail = next.detail;
+    Ok(())
+}
+
+/// Persist the typed deferral rows (#602 Stage C, M05): when the
+/// drive cannot progress — the pinned executor no longer matches the
+/// configured endpoint, the produced ref cannot be staged, the
+/// session cannot be established, or no remote drive is wired —
+/// every still-unsettled requirement records one `Inconclusive`
+/// whose environment digest is the `bound-marker-v1:deferred:<class>`
+/// marker. The marker names the class the lane classifier reads
+/// (`session_unavailable` stays pending; the rest are repair-owed
+/// unavailable); it is a bound-marker row, so it never satisfies
+/// proof, and real evidence supersedes it the pass the drive
+/// recovers.
+#[allow(clippy::too_many_arguments)]
+pub fn record_deferral(
+    store: &impl Store,
+    handoff: &ArtifactHandoff,
+    argv_set: &[Vec<String>],
+    produced: &str,
+    recorded: &HashMap<String, VerificationResult>,
+    class: &str,
+    note: &str,
+) -> Result<(), HandoffError> {
+    let executor = handoff
+        .verification_placement
+        .as_ref()
+        .map(|p| p.executor.as_str())
+        .unwrap_or_default();
+    let marker = workloop_core::domain::deferred_bound_marker(class, executor);
+    for (i, argv) in argv_set.iter().enumerate() {
+        let requirement = format!("verification_argv[{i}]");
+        let output = format!(
+            "remote verification deferred ({class}) on pinned executor '{executor}': {note}"
+        );
+        // A settled row (terminal verdict or contested slot) is
+        // final; an identical deferred row already landed by an
+        // earlier pass is a replay — never a second record.
+        if recorded.get(&requirement).is_some_and(|r| {
+            r.argv == *argv
+                && r.produced == produced
+                && (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                    || (r.environment_digest == marker
+                        && r.result == VerificationOutcome::Inconclusive
+                        && r.output == output))
+        }) {
+            continue;
+        }
+        let result = VerificationResult {
+            id: String::new(),
+            artifact_id: handoff.artifact_id.clone(),
+            requirement,
+            argv: argv.clone(),
+            produced: produced.to_string(),
+            environment_digest: marker.clone(),
+            result: VerificationOutcome::Inconclusive,
+            output,
+            recorded_seq: 0,
+        };
+        workloop_core::work::record_verification_result(store, result)?;
+    }
     Ok(())
 }
 
@@ -2100,13 +2242,36 @@ fn record_evidence(
         )?;
         return Ok(false);
     }
+    let mut contested: Vec<String> = Vec::new();
     for (i, evidence) in parsed.results.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
-        let (outcome, output) = match evidence.outcome.as_str() {
-            "pass" => (VerificationOutcome::Pass, evidence.output_tail.clone()),
-            "fail" => (VerificationOutcome::Fail, evidence.output_tail.clone()),
+        // `unavailable` names an operational failure on the endpoint —
+        // the machinery could not run the command; it records the
+        // honest operational marker, never a fabricated environment
+        // (#602 Stage C, M06/M16).
+        let (outcome, environment_digest, output) = match evidence.outcome.as_str() {
+            "pass" => (
+                VerificationOutcome::Pass,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
+            "fail" => (
+                VerificationOutcome::Fail,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
+            "unavailable" => (
+                VerificationOutcome::Inconclusive,
+                workloop_core::domain::operational_bound_marker(),
+                if evidence.detail.is_empty() {
+                    evidence.output_tail.clone()
+                } else {
+                    format!("{}\n{}", evidence.detail, evidence.output_tail)
+                },
+            ),
             _ => (
                 VerificationOutcome::Inconclusive,
+                parsed.environment_digest.clone(),
                 if evidence.detail.is_empty() {
                     evidence.output_tail.clone()
                 } else {
@@ -2114,34 +2279,57 @@ fn record_evidence(
                 },
             ),
         };
-        // A recorded terminal result for this argv and produced is
-        // final — remote evidence never rewrites it — and an
-        // identical row already landed by a faulted pass is a replay,
-        // never a second evidence record.
+        // A recorded conflict-marker row is settled — nothing under
+        // the same binding may rewrite it. An identical row is a
+        // replay. A recorded terminal facing an incoming terminal of
+        // the *same* verdict dedups, and a non-terminal incoming
+        // against terminal is preserved — but a *contradicting*
+        // terminal must reach the guarded write: that is the
+        // contest path, never a dedup case (#602 Stage C, M11).
+        let incoming_terminal = matches!(
+            outcome,
+            VerificationOutcome::Pass | VerificationOutcome::Fail
+        );
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == argv_set[i]
                 && r.produced == produced
-                && (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || (r.environment_digest == parsed.environment_digest
-                    && r.result == outcome
-                    && r.output == output))
+                && (workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                    || (r.environment_digest == environment_digest
+                        && r.result == outcome
+                        && r.output == output)
+                    || (matches!(
+                        r.result,
+                        VerificationOutcome::Pass | VerificationOutcome::Fail
+                    ) && !(incoming_terminal && r.result != outcome)))
         }) {
             continue;
         }
         let result = VerificationResult {
             id: String::new(),
             artifact_id: run.artifact_id.clone(),
-            requirement,
+            requirement: requirement.clone(),
             argv: argv_set[i].clone(),
             produced: produced.clone(),
-            environment_digest: parsed.environment_digest.clone(),
-            result: outcome,
+            environment_digest,
+            result: outcome.clone(),
             output,
             recorded_seq: 0,
         };
-        workloop_core::work::record_verification_result(store, result)?;
+        let recorded_verdict = recorded.get(&requirement).map(|r| r.result.clone());
+        if let (workloop_core::work::VerificationRecordOutcome::Contested, _) =
+            workloop_core::work::record_verification_result(store, result)?
+        {
+            contested.push(format!(
+                "{requirement}: recorded {recorded_verdict:?}, incoming {outcome:?}"
+            ));
+        }
+    }
+    if !contested.is_empty() {
+        detail.conflict = contested;
+        detail.note = Some("collected evidence contradicts recorded terminal verdicts".to_string());
+        run.phase = "refused".into();
+        persist_run(store, run, detail)?;
+        return Ok(false);
     }
     Ok(true)
 }
@@ -2196,17 +2384,20 @@ fn record_terminal_inconclusive(
             remote.endpoint.endpoint_id
         );
         // A recorded terminal result for this argv and produced is
-        // final, and an identical terminated row already landed by a
-        // faulted pass is a replay, never a second evidence record.
+        // final, a contested slot is settled (nothing under the same
+        // binding may rewrite it), and an identical terminated row
+        // already landed by a faulted pass is a replay — never a
+        // second evidence record.
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
                 && (matches!(
                     r.result,
                     VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || (r.environment_digest == marker
-                    && r.result == VerificationOutcome::Inconclusive
-                    && r.output == output))
+                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                    || (r.environment_digest == marker
+                        && r.result == VerificationOutcome::Inconclusive
+                        && r.output == output))
         }) {
             continue;
         }
