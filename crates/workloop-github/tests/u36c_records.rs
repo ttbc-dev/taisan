@@ -151,6 +151,7 @@ fn config_full(
         declared_capabilities: declared_set(adapter_id),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,

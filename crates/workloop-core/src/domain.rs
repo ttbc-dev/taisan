@@ -675,6 +675,88 @@ impl Default for LanePolicy {
     }
 }
 
+/// One approved invariant — a bare id, or an id carrying a declared
+/// proof binding (`docs/evidence-gates.md`, #602). The untagged member
+/// keeps a bare id serializing to the same string a pre-proof set
+/// recorded, so a set without bindings keeps its wire digest. This is a
+/// durable domain type (`SpecInvariantSet` carries it) that the
+/// `worker_v2` wire module re-exports — never the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InvariantItem {
+    /// A free-text invariant: only a checker verdict can prove it.
+    Id(String),
+    /// An invariant id plus its declared proof binding.
+    Bound(InvariantItemBody),
+}
+
+/// An invariant id carrying the proof it declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantItemBody {
+    pub id: String,
+    pub proof: InvariantProof,
+}
+
+/// The proof an invariant item declares. `mechanical` names the
+/// verification requirements (`verification_argv[N]`) whose bound
+/// `pass` records on the assessed artifact prove the item directly —
+/// every named requirement must carry one, and an empty list proves
+/// nothing. A declared-but-unsatisfied binding changes nothing: the
+/// item stays on the model-assessment path and `inconclusive` still
+/// cannot pass it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantProof {
+    pub mechanical: Vec<String>,
+}
+
+impl InvariantItem {
+    /// The invariant id either member form carries.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Bound(body) => &body.id,
+        }
+    }
+
+    /// The declared proof binding, when the item carries one.
+    pub fn proof(&self) -> Option<&InvariantProof> {
+        match self {
+            Self::Id(_) => None,
+            Self::Bound(body) => Some(&body.proof),
+        }
+    }
+}
+
+impl From<String> for InvariantItem {
+    fn from(id: String) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl From<&str> for InvariantItem {
+    fn from(id: &str) -> Self {
+        Self::Id(id.into())
+    }
+}
+
+/// The approved invariant set a spec snapshot stamps (#602): the
+/// `(id, revision)` pair plus the canonical-body digest every request
+/// and assessment binds, and the declared items the gate resolves.
+/// Stamped once at admission — a changed set is a new spec revision,
+/// never an edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecInvariantSet {
+    pub id: String,
+    pub revision: u64,
+    /// `InvariantSetBody::wire_digest()` of the stamped items — the
+    /// same digest a request's `invariant_set` ref carries.
+    pub digest: String,
+    pub items: Vec<InvariantItem>,
+}
+
 /// The immutable spec snapshot payload. Source snapshots carry the
 /// authoritative `source_revision`/`content_digest` read the boundary
 /// resolver performed before submission; they are compared against
@@ -690,6 +772,35 @@ pub struct SpecPayload {
     /// target before completion.
     pub required_checks: Vec<String>,
     pub lanes: LanePolicy,
+    /// The approval-bound invariant set (#602) — `None` for every spec
+    /// recorded before proof bindings existed and whenever the
+    /// installation declares no set; the lane falls back to the legacy
+    /// checker path either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_set: Option<SpecInvariantSet>,
+}
+
+/// The `verification_argv[N]` slot index a mechanical-proof
+/// requirement names — the same canonical string the
+/// handoff/remote-verify paths mint per declared argv slot
+/// (`format!("verification_argv[{i}]")` over a `usize`). Fail-closed:
+/// a requirement that cannot equal a minted string — leading zeros, a
+/// sign, padding, or one that overflows `usize` — can never satisfy an
+/// item's proof, so it parses to `None`.
+pub fn verification_requirement_index(value: &str) -> Option<usize> {
+    let digits = value
+        .strip_prefix("verification_argv[")?
+        .strip_suffix(']')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `usize`'s `Display` never renders leading zeros, so
+    // `verification_argv[00]` can never match the minted
+    // `verification_argv[0]` the requirement compares verbatim.
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// A stored spec snapshot.

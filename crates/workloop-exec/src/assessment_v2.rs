@@ -371,8 +371,26 @@ fn bind_invariant_check(
     // must still verify against the wire ref, or coverage is
     // unverifiable.
     let set = resolve_invariant_set(store, bodies, invariant_set)?;
-    let proven = store
-        .transact(|tx| mechanically_proven(tx, set.as_ref(), artifact, verification_evidence))?;
+    // A bound requirement's `verification_argv[N]` resolves against the
+    // approved spec's argv — evidence recorded under a different argv
+    // is foreign and never proves (#602). A spec that cannot be read
+    // binds nothing.
+    let spec_argv = store.transact(|tx| {
+        Ok::<_, StoreError>(
+            tx.spec(&gathered.work.id, Some(gathered.work.approved_spec))?
+                .map(|s| s.payload.verification_argv)
+                .unwrap_or_default(),
+        )
+    })?;
+    let proven = store.transact(|tx| {
+        mechanically_proven(
+            tx,
+            set.as_ref(),
+            &spec_argv,
+            artifact,
+            verification_evidence,
+        )
+    })?;
     let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref(), &proven);
     // A Negative report is the check's own failure claim — never a
     // completed assessment, whatever its member coverage says.
@@ -429,10 +447,13 @@ fn resolve_invariant_set(
 /// the assessment consistent with the task list the worker read; a
 /// fresher `Pass` re-mints the check through
 /// `unjudged_conclusive_evidence` (#469) rather than rewriting this
-/// assessment's evidence.
+/// assessment's evidence. `spec_argv` is the approved spec's
+/// `verification_argv` — the slot a `verification_argv[N]` requirement
+/// binds; a row recorded under any other argv is foreign evidence.
 fn mechanically_proven(
     tx: &dyn ReadView,
     set: Option<&InvariantSetBody>,
+    spec_argv: &[Vec<String>],
     artifact: &ArtifactRef,
     evidence: &[VerificationEvidence],
 ) -> Result<BTreeMap<String, Vec<EvidenceRef>>, StoreError> {
@@ -454,8 +475,14 @@ fn mechanically_proven(
         }
         let mut refs = Vec::with_capacity(proof.mechanical.len());
         for requirement in &proof.mechanical {
+            let Some(argv) = workloop_core::domain::verification_requirement_index(requirement)
+                .and_then(|index| spec_argv.get(index))
+            else {
+                break;
+            };
             let Some(result) = results.iter().find(|r| {
                 r.requirement == *requirement
+                    && r.argv == *argv
                     && r.result == VerificationOutcome::Pass
                     && r.produced == artifact.produced
                     && bound.contains_key(r.id.as_str())
@@ -477,13 +504,14 @@ fn mechanically_proven(
 
 /// Map the report's `invariant_items` claims to assessment items.
 /// `complete` requires the approved set to resolve AND every member to
-/// parse AND coverage to be exact — each unproven approved id claimed
-/// exactly once, each mechanically-proven id satisfied by bound
+/// parse AND coverage to be exact — each unbound approved id claimed
+/// exactly once, each `proof:`-bound id satisfied by bound machine
 /// evidence (#602), no unknown ids, no duplicates, and no member claim
-/// for a proven item (a model claim must never contradict machine
-/// evidence — the claim is rejected coverage, never a second verdict
-/// on it). Anything less records `complete: false` with whatever
-/// valid claims parsed; the gate can never read it as a pass.
+/// for a bound item: a model verdict on a proof-declared item has no
+/// authority whether or not the machine evidence landed — the claim
+/// is rejected coverage, never a second verdict on it. Anything less
+/// records `complete: false` with whatever valid claims parsed; the
+/// gate can never read it as a pass.
 fn assess_items(
     members: &[serde_json::Value],
     set: Option<&InvariantSetBody>,
@@ -503,9 +531,12 @@ fn assess_items(
     if let Some(set) = set {
         coverage_exact = set.items.iter().all(|item| {
             proven.contains_key(item.id())
-                || parsed.iter().filter(|i| i.id == item.id()).count() == 1
+                || (item.proof().is_none()
+                    && parsed.iter().filter(|i| i.id == item.id()).count() == 1)
         }) && parsed.iter().all(|item| {
-            set.items.iter().any(|s| s.id() == item.id) && !proven.contains_key(&item.id)
+            set.items
+                .iter()
+                .any(|s| s.id() == item.id && s.proof().is_none())
         }) && !malformed;
     }
     let complete = !malformed && coverage_exact;
@@ -520,9 +551,9 @@ fn assess_items(
     };
     // Emitted items follow the approved set's declared order: a
     // proven item records the machine verdict and the bound evidence
-    // that proves it; an unproven item records its claim. Claims that
+    // that proves it; an unbound item records its claim. Claims that
     // take no canonical slot — duplicates, unknown ids — trail in
-    // report order; a claim for a proven item is dropped outright:
+    // report order; a claim for a bound item is dropped outright:
     // rejected coverage stays visible in the retained report but
     // never lands as a verdict item.
     let mut items = Vec::new();
@@ -535,14 +566,21 @@ fn assess_items(
                     verdict: AssessmentVerdict::Positive,
                     refs: refs.clone(),
                 });
-            } else if let Some(index) = parsed.iter().position(|i| i.id == item.id()) {
+            } else if item.proof().is_none()
+                && let Some(index) = parsed.iter().position(|i| i.id == item.id())
+            {
                 used[index] = true;
                 items.push(assessment_item(&parsed[index]));
             }
         }
     }
     for (index, claim) in parsed.iter().enumerate() {
-        if used[index] || proven.contains_key(&claim.id) {
+        let bound = set.is_some_and(|s| {
+            s.items
+                .iter()
+                .any(|i| i.id() == claim.id && i.proof().is_some())
+        });
+        if used[index] || bound {
             continue;
         }
         items.push(assessment_item(claim));

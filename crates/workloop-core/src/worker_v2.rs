@@ -541,69 +541,10 @@ pub struct InvariantSetBody {
     pub items: Vec<InvariantItem>,
 }
 
-/// One approved invariant — a bare id, or an id carrying a declared
-/// proof binding (`docs/evidence-gates.md`, #602). The untagged member
-/// keeps a bare id serializing to the same string a pre-proof set
-/// recorded, so a set without bindings keeps its wire digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum InvariantItem {
-    /// A free-text invariant: only a checker verdict can prove it.
-    Id(String),
-    /// An invariant id plus its declared proof binding.
-    Bound(InvariantItemBody),
-}
-
-/// An invariant id carrying the proof it declared.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvariantItemBody {
-    pub id: String,
-    pub proof: InvariantProof,
-}
-
-/// The proof an invariant item declares. `mechanical` names the
-/// verification requirements (`verification_argv[N]`) whose bound
-/// `pass` records on the assessed artifact prove the item directly —
-/// every named requirement must carry one, and an empty list proves
-/// nothing. A declared-but-unsatisfied binding changes nothing: the
-/// item stays on the model-assessment path and `inconclusive` still
-/// cannot pass it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvariantProof {
-    pub mechanical: Vec<String>,
-}
-
-impl InvariantItem {
-    /// The invariant id either member form carries.
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Id(id) => id,
-            Self::Bound(body) => &body.id,
-        }
-    }
-
-    /// The declared proof binding, when the item carries one.
-    pub fn proof(&self) -> Option<&InvariantProof> {
-        match self {
-            Self::Id(_) => None,
-            Self::Bound(body) => Some(&body.proof),
-        }
-    }
-}
-
-impl From<String> for InvariantItem {
-    fn from(id: String) -> Self {
-        Self::Id(id)
-    }
-}
-
-impl From<&str> for InvariantItem {
-    fn from(id: &str) -> Self {
-        Self::Id(id.into())
-    }
-}
+// `InvariantItem`/`InvariantItemBody`/`InvariantProof` live in
+// `domain` — the spec payload stamps the same item shape — and are
+// re-exported here so the wire surface's public paths stay stable.
+pub use crate::domain::{InvariantItem, InvariantItemBody, InvariantProof};
 
 impl InvariantSetBody {
     pub fn new(id: impl Into<String>, revision: u64, items: Vec<InvariantItem>) -> Self {

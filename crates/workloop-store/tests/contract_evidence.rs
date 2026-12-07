@@ -72,6 +72,7 @@ fn spec(work_id: &str, revision: u64) -> SpecSnapshot {
             verification_argv: vec![vec!["cargo".into(), "test".into()]],
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: actor(),

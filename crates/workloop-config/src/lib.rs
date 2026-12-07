@@ -569,28 +569,14 @@ fn uuidish() -> String {
     format!("{nanos:x}-{}", std::process::id())
 }
 
-/// The `verification_argv[N]` slot index a mechanical-proof
-/// requirement names — the same canonical string the
-/// handoff/remote-verify paths mint per declared argv slot
-/// (`format!("verification_argv[{i}]")` over a `usize`). Fail-closed
-/// at the configuration boundary: a requirement that cannot equal a
-/// minted string would silently never satisfy the item's proof, so a
-/// non-canonical index — leading zeros, a sign, padding, or one that
-/// overflows `usize` — refuses the same as a mistyped one.
+/// The `verification_argv[N]` grammar a mechanical-proof requirement
+/// must satisfy at the configuration boundary — a requirement that
+/// cannot equal a minted string would silently never satisfy the
+/// item's proof, so a non-canonical index refuses the same as a
+/// mistyped one. The single grammar definition lives in
+/// `workloop_core::domain::verification_requirement_index`.
 fn verification_requirement_index(value: &str) -> Option<usize> {
-    let digits = value
-        .strip_prefix("verification_argv[")?
-        .strip_suffix(']')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // `usize`'s `Display` never renders leading zeros, so
-    // `verification_argv[00]` can never match the minted
-    // `verification_argv[0]` the requirement compares verbatim.
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    digits.parse().ok()
+    workloop_core::domain::verification_requirement_index(value)
 }
 
 /// A `worker_dispatch` identifier (invariant id/item, capability
@@ -1502,6 +1488,33 @@ impl Installation {
         let (_, reviewer) =
             workloop_core::stage::validate_review_matrix(executor_axis, &self.reviewer)
                 .map_err(|e| format!("installation reviewer: {e:?}"))?;
+        // The approval-bound invariant set a spec snapshot stamps at
+        // admission (#602): the same validated `worker_dispatch`
+        // profile the exec-side dispatch mints request bodies from,
+        // digested through the same canonical body so the stamped
+        // digest and the request's `invariant_set` ref are identical.
+        // A malformed section gates only its consumers — `None` here,
+        // the same rule `placement` follows — and an absent one keeps
+        // pre-proof Works and unconfigured installations on the
+        // legacy checker path.
+        let invariant_set = self
+            .worker_dispatch()
+            .ok()
+            .flatten()
+            .and_then(|profile| profile.invariant_set)
+            .map(|set| {
+                let body = workloop_core::worker_v2::InvariantSetBody::new(
+                    set.id.clone(),
+                    set.revision,
+                    set.items.clone(),
+                );
+                workloop_core::domain::SpecInvariantSet {
+                    id: set.id,
+                    revision: set.revision,
+                    digest: body.wire_digest(),
+                    items: set.items,
+                }
+            });
         Ok(WorkloopConfig {
             host: HostTemplate {
                 adapter,
@@ -1512,6 +1525,7 @@ impl Installation {
             declared_capabilities,
             lanes: self.lanes.clone().unwrap_or_default(),
             required_checks: self.required_checks.clone(),
+            invariant_set,
             allowed_effects: self.allowed_effects.clone().unwrap_or(AllowedEffects {
                 workspace_write: true,
                 host_write: false,
@@ -2015,6 +2029,57 @@ mod tests {
             profile.capabilities,
             vec!["artifact_json".to_string(), "process_control".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `workloop_config` carries the validated set as the
+    /// approval-bound stamp admission records (#602): the same items
+    /// the dispatch profile mints, plus the canonical-body digest a
+    /// request's `invariant_set` ref recomputes to.
+    #[test]
+    fn workloop_config_stamps_the_dispatch_invariant_set() {
+        let (dir, mut installation) = installation("dispatch-stamp");
+        installation.worker_argv = vec!["worker".into()];
+        installation.worker_dispatch = Some(WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 2,
+                items: vec![
+                    workloop_core::worker_v2::InvariantItem::Id("no-todo".into()),
+                    workloop_core::worker_v2::InvariantItem::Bound(
+                        workloop_core::worker_v2::InvariantItemBody {
+                            id: "tests-pass".into(),
+                            proof: workloop_core::worker_v2::InvariantProof {
+                                mechanical: vec!["verification_argv[0]".into()],
+                            },
+                        },
+                    ),
+                ],
+            }),
+            capabilities: vec![],
+        });
+        let stamped = installation
+            .workloop_config()
+            .unwrap()
+            .invariant_set
+            .expect("the configured set stamps the config");
+        assert_eq!(stamped.id, "set-1");
+        assert_eq!(stamped.revision, 2);
+        assert_eq!(stamped.items.len(), 2);
+        let body = workloop_core::worker_v2::InvariantSetBody::new(
+            stamped.id.clone(),
+            stamped.revision,
+            stamped.items.clone(),
+        );
+        assert_eq!(stamped.digest, body.wire_digest());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

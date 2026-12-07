@@ -976,7 +976,9 @@ fn build_prompt(
             // requirement satisfies via a bound `pass` on the exact
             // produced commit is already positive: the gate rejects a
             // member claim for it, so the task list names only the
-            // ids still owed a verdict.
+            // ids still owed a verdict. A bound-but-unsatisfied item
+            // is machine-owned too — pending evidence is not a claim
+            // slot, so it is listed separately and never judged here.
             let proven: std::collections::BTreeSet<&str> = set
                 .items
                 .iter()
@@ -994,6 +996,12 @@ fn build_prompt(
                 })
                 .map(|item| item.id())
                 .collect();
+            let bound_unproven: std::collections::BTreeSet<&str> = set
+                .items
+                .iter()
+                .filter(|item| item.proof().is_some() && !proven.contains(item.id()))
+                .map(|item| item.id())
+                .collect();
             let mut p = String::from(
                 "You are an assessor inside a READ-ONLY managed workspace. Do not modify any file. You cannot execute commands — no shell, test runner, or build tool is available to you, and any attempt is denied by the sandbox. Assess the artifact against every invariant listed below and report one verdict per listed id, judging only from the workspace contents and the recorded evidence supplied here.\n\n",
             );
@@ -1006,7 +1014,7 @@ fn build_prompt(
                 invariant_set.revision
             ));
             for item in &set.items {
-                if !proven.contains(item.id()) {
+                if !proven.contains(item.id()) && !bound_unproven.contains(item.id()) {
                     p.push_str(&format!("- `{}`\n", item.id()));
                 }
             }
@@ -1016,6 +1024,23 @@ fn build_prompt(
                 );
                 for item in &set.items {
                     if proven.contains(item.id()) {
+                        let requirements = item
+                            .proof()
+                            .map(|proof| proof.mechanical.join(", "))
+                            .unwrap_or_default();
+                        p.push_str(&format!(
+                            "- `{}` (proof: mechanical `{requirements}`)\n",
+                            item.id()
+                        ));
+                    }
+                }
+            }
+            if !bound_unproven.is_empty() {
+                p.push_str(
+                    "\n## Machine-bound, unresolved\nThese invariants declare a mechanical proof whose bound evidence has not resolved a pass; only machine evidence can judge them. Do not report a verdict for them — a claim for one is rejected.\n",
+                );
+                for item in &set.items {
+                    if bound_unproven.contains(item.id()) {
                         let requirements = item
                             .proof()
                             .map(|proof| proof.mechanical.join(", "))

@@ -1150,14 +1150,36 @@ pub fn build_request_body(
                 .predecessor
                 .as_ref()
                 .expect("invariant check requires a predecessor — gathered above");
-            let set = dispatch.invariant_set.as_ref().ok_or_else(|| {
-                refusal(DispatchRefusal::InvariantSetMissing {
-                    detail: "no approved invariant set is configured".into(),
-                })
-            })?;
-            let body = InvariantSetBody::new(set.id.clone(), set.revision, set.items.clone());
+            // The set the check judges is the one the Work's approved
+            // spec stamped at admission (#602): configuration read at
+            // dispatch time may have drifted since approval, and the
+            // approved set — never live configuration — is the binding.
+            // A spec recorded before stamping (or under an installation
+            // with no set declared) falls back to the configured set.
+            let stamped = durable.spec.payload.invariant_set.as_ref();
+            let configured = dispatch.invariant_set.as_ref();
+            let (set_id, set_revision, set_items) = match stamped {
+                Some(stamped) => (stamped.id.clone(), stamped.revision, stamped.items.clone()),
+                None => {
+                    let set = configured.ok_or_else(|| {
+                        refusal(DispatchRefusal::InvariantSetMissing {
+                            detail: "no approved invariant set is configured".into(),
+                        })
+                    })?;
+                    (set.id.clone(), set.revision, set.items.clone())
+                }
+            };
+            let body = InvariantSetBody::new(set_id.clone(), set_revision, set_items);
             let bytes = body.canonical_bytes();
             let digest = body.wire_digest();
+            // The stamp's recorded digest is the body recomputation:
+            // a disagreement means the durable snapshot is corrupt —
+            // the set resolved does not match the set approved.
+            if stamped.is_some_and(|s| s.digest != digest) {
+                return Err(refusal(DispatchRefusal::InvariantSetStale {
+                    detail: "stamped invariant set digest does not recompute".into(),
+                }));
+            }
             let resolved = retain_derived(
                 &dispatch.bodies,
                 catalog,
@@ -1231,8 +1253,8 @@ pub fn build_request_body(
             TaskBody::InvariantCheck {
                 artifact: artifact_ref(predecessor)?,
                 invariant_set: InvariantSetRef {
-                    id: set.id.clone(),
-                    revision: set.revision,
+                    id: set_id,
+                    revision: set_revision,
                     digest,
                 },
                 verification_evidence,
