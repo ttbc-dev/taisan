@@ -279,18 +279,18 @@ spanning w-1…w-35 — multi-work sequence advance confirmed through w-35.
 w-36 and w-37 are not yet ingested; both are parked at the judgment
 phase, upstream of whichever stage feeds rui.
 
-## Phase G — ops/resource snapshot (2026-12-07 ~00:50 CET)
+## Phase G — ops/resource snapshot (2026-12-07 ~06:38 CET)
 
 | Metric | Value |
 | --- | --- |
-| Units | `taisan-coordinator`, `taisan-executor` active/running; loop ticking 9-phase passes at ~40 s cadence |
-| Disk | 290 GB volume, 6 % used (274 GB avail) |
-| Memory | 24 GB total, ~21.7 GB available, no swap |
-| Load | ~0.5 (1 min 0.60) |
+| Units | `taisan-coordinator`, `taisan-executor` active/running; loop ticking 9-phase passes at ~55–60 s cadence |
+| Disk | 290 GB volume, 7 % used (270 GB avail) |
+| Memory | 24 GB total, ~21 GB available, no swap pressure |
+| Load | 0.76 1-min, 0.96 5-min, 1.00 15-min |
 | workloop.db | 446 MB |
-| executor requests dir | 414 MB |
-| Capacity | limit 1, no slot holders; 4 workspace + 4 branch reservations held by parked executions (w-24, w-28, w-36, w-37 class) |
-| rui store | 5.2 MB |
+| executor requests dir | retained per-request receipts; latest terminal dirs reclaimed to binding/collection/stop-proof records |
+| Capacity | limit 1; both live works paused, no active invocation directories after inv-80 |
+| rui store | 5.2 MB; graph unchanged since 2026-12-06 22:05 CET (1,428 nodes / 178 relationships, through w-35) |
 
 ## Work dispositions
 
