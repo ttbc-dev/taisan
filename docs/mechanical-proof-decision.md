@@ -305,6 +305,159 @@ when proof-bound items resolved mechanically, the used
 `verification_result:*` refs for the bound rows and an `assessment:*`
 ref for the lane's used fact.
 
+### 8d. Order-independent requirement aggregation (M04)
+
+**Invariant.** An item's nonpositive disposition is a function of its
+*unresolved* requirements only — a requirement whose newest bound row
+is `Pass` never reaches the lifecycle classifier, so a sibling's proof
+can neither overwrite nor be overwritten by another requirement's
+repair need. Declaration order cannot change the verdict:
+`[Unavailable, Pass]` and `[Pass, Unavailable]` classify identically.
+
+| Requirement states (one item) | Item disposition |
+| --- | --- |
+| Any unresolved requirement `Pending` | `pending` — the lane holds |
+| No pending; first-in-declared-order unresolved requirement is `Unavailable` | `invariant_verification_unavailable` repair |
+| No pending; first is `Contested` | `invariant_verification_conflict` repair |
+| No pending; first is `Unsupported` | `invariant_verification_unsupported` repair |
+| No pending; first is `Unproven` | `invariant_unproven` terminal |
+
+A requirement that resolves to no declared `verification_argv[N]`
+slot, or runs on an adopted-head artifact, is `Unsupported` — never
+reached by the proven-slot exclusion.
+
+**Verification.** P03
+(`independent_review_passing_sibling_does_not_hide_unavailable_requirement`):
+both declaration orders of `{refused-env, Pass}` settle `Paused`, and
+the refused requirement — not the proven one — names the repair.
+
+### 8e. Typed run-evidence classes: operational vs conclusion (M06, M16)
+
+**Invariant.** "The command ran and could not prove" and "the
+machinery could not run the command" are different evidence classes
+with different dispositions — persisted typed, read identically by
+the drive and the gate, never aliased through an exit code.
+
+| Producer event | Recorded class | Lifecycle |
+| --- | --- | --- |
+| Command exits 0 / nonzero | `Pass` / `Fail` under the real env digest | proven / negative |
+| Timeout, signal kill | `Inconclusive` under the real env digest | `Unproven` (honest) |
+| Enforcement never resolves (missing toolchain/cache, denied egress) | `Inconclusive` under `refused_verification_env_digest` | `Unavailable` |
+| Enforcement resolved, then: spawn failure, worktree/git failure, containment refusal, egress-relay infrastructure failure (`TAISAN-RELAY-STATUS:*`) | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
+| Remote: endpoint per-command `outcome:"unavailable"` | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
+| Remote: run `refused`/`lost` | marker rows (existing) | `Unavailable` after exhaustion |
+| Remote: exhausted-by-acknowledgement | row read — same as local | marker → `Unavailable`; conflict → `Contested`; real-env → `Unproven` |
+
+The egress relay keeps its exit codes but precedes them with a typed
+`TAISAN-RELAY-STATUS:<class>` stderr line; settle readers scan the
+captured tail. A forged sentinel can only downgrade a genuine `Fail`
+to `Inconclusive` — it can never fabricate `Pass` — so the safe
+direction is the only spoofable direction.
+
+Endpoint wire compatibility: `VerifyCommandEvidence.outcome` gains
+`"unavailable"` for `SpawnFailed`/`Refused`/relay-status failures; a
+consumer that does not know the value still reads it as non-terminal
+`Inconclusive` — strictly weaker evidence, never stronger.
+
+### 8f. Conflicting terminal verdicts under one binding (M11)
+
+**Invariant.** Two terminal verdicts (`Pass`/`Fail`) under one
+`(artifact_id, requirement, argv, produced)` binding never reconcile
+silently, and a contested slot is never usable as positive evidence —
+in either direction — while the contradiction stands.
+
+| Recorded slot + incoming | Guard outcome | Written row |
+| --- | --- | --- |
+| terminal + non-terminal | `Preserved` (existing) | none |
+| terminal + identical-terminal | `Idempotent` (existing) | none |
+| terminal + *different* terminal, same binding | **`Contested`** | `Inconclusive` under `bound-marker-v1:conflict:` superseding the slot; `output` names the recorded row id, its verdict, and the incoming verdict; both raw evidence bodies stay durable on their run rows |
+| conflict-marker row + anything, same binding | `Preserved` — the contest is sticky until a new binding (new produced/spec revision) resets the slot | none |
+| conflict-marker row + anything, different binding | write proceeds (new binding, fresh evidence) | incoming |
+
+**Collector.** The remote collector's per-slot dedup no longer
+swallows a conflicting terminal: the row passes through the guard,
+and a `Contested` result marks the run `refused` with
+`detail.conflict` naming the requirement and both verdicts — the
+contradiction is a durable fact, never a dropped receipt. Drive-side
+dedup treats a conflict-marker row as settled, so the slot is not
+re-run into an overwrite loop.
+
+**Gate.** A requirement whose newest bound row carries the conflict
+marker is lifecycle `Contested`: excluded from proof (no `Positive`
+verdict, no coverage-proven slot) and settled as the
+`invariant_verification_conflict` repair pause.
+
+**Verification.** P05
+(`independent_review_conflicting_remote_terminal_is_not_silently_ignored`):
+two sealed collections `[Pass, Inconclusive]` then `[Fail, Pass]` —
+the persisted set is never `[Pass, Pass]`; slot 0 holds the conflict
+marker and the second run refuses.
+
+### 8g. Typed drive deferral (M05)
+
+**Invariant.** When the remote drive cannot progress, the reason is a
+durable typed record the gate reads — a silent pass-fault or a
+marker-only wait never stands in for a lifecycle.
+
+A deferral is recorded as per-requirement evidence rows: every
+still-unsettled requirement records one `Inconclusive` whose
+environment digest is `bound-marker-v1:deferred:<class>:<digest>` —
+a bound-marker row, so it never satisfies proof, it dedups through
+the guarded write, and real evidence supersedes it the pass the
+drive recovers. (A `deferred` run-ledger phase was considered and
+rejected: run phases are a closed, monotonic, CHECK-constrained
+vocabulary and terminal rows are immutable — a requirement row is
+the honest carrier.)
+
+| Deferral class | Written when | Lifecycle |
+| --- | --- | --- |
+| `pin_mismatch` | the handoff's recorded placement names a different executor than the configured drive | `Unavailable` (configuration repair) |
+| `drive_unwired` | remote placement pinned but no `RemoteVerifyDrive` is configured | `Unavailable` (configuration repair) |
+| `artifact_unavailable` | the produced ref cannot be resolved/bundled | `Unavailable` (custody repair) |
+| `session_unavailable` | the endpoint session cannot be established | `Pending` — every pass re-attempts the session, a concrete progress event; the Execution's own deadline bounds the wait |
+
+A faulted acknowledge also replays: when every requirement already
+carries terminal evidence but the run is still live (`collected`),
+the drive re-issues `Acknowledge` instead of returning early — the
+reservation never strands (M08).
+
+**Verification.** Deferred rows feed the same lifecycle the gate
+reads: pin/drive/artifact classes pause for repair; a session fault
+stays `Pending` without consuming attempts and resumes on the next
+successful session. P06 drives a collected run through a faulted
+acknowledge and asserts the next pass lands `acknowledged`.
+
+### 8h. Approval-bound authority and evidence cap (M03, M07)
+
+**Invariant (M03).** Machine-proof authority flows from the approved
+spec's stamped set only — never from live configuration and never
+from the request's bound ref alone.
+
+| Approved spec `invariant_set` | Request `invariant_set` ref | Authority |
+| --- | --- | --- |
+| stamped | equals the stamp `(id, revision, digest)` | full — `proof:` items mint machine verdicts from bound evidence |
+| stamped | differs from the stamp | none — coverage is unverifiable |
+| `None` | any resolvable set | legacy semantic contract — every `proof:` declaration degrades to a plain item; `proven` is empty; a `conforms` claim is the only Positive path |
+
+Binder and gate read the same authority: `authorized_set` degrades
+unstamped sets identically in the deferred bind and in the
+envelope-acceptance coverage check, so a live-config retrofit can
+never mint a machine verdict for a spec that approved none.
+
+**Invariant (M07).** A check that can never carry its required proof
+is never minted: `verification_evidence` ships every authoritative
+bound row — the record bound to this produced commit and the spec's
+argv slot — before unrelated context rows; when even those exceed
+the `max_verification_commands` wire bound, dispatch refuses
+`request.body_oversize` with the deficit instead of minting a check
+that re-mints with the same missing evidence.
+
+**Verification.** P04 admits an unstamped spec, records a `pass` row,
+and asserts no `complete` Assessment mints `tests-pass Positive`.
+`authorized_set`'s three arms are exercised by the stamped-set
+binder tests (full authority), the mismatch arm by the deferred-bind
+rejection tests, and the degrade arm by P04.
+
 ## 9. Open dispositions and bounds
 
 - A canonical-but-never-recorded requirement index is *unsupported*
@@ -323,9 +476,8 @@ ref for the lane's used fact.
 - The minted Assessment is Core-authored audit evidence; the gate's
   pass decision re-derives from `VerificationResult` rows at read time,
   so an unbound foreign `Assessment` fact cannot satisfy the lane.
-- Bound evidence beyond `max_verification_commands` cannot all ship in
-  one request: the request keeps bound-requirement rows first, then
-  newest others (§D-8); rows dropped by the bound simply cannot prove
-  binder-side — the item reads unresolved there, while the gate's own
-  settlement reads the full durable table. The bounds themselves are
-  unchanged.
+- Bound evidence beyond `max_verification_commands` is a typed
+  refusal, not a truncated mint (§8h): authoritative bound rows that
+  exceed the wire bound refuse `request.body_oversize`; unrelated
+  context rows still degrade to newest-first within the remaining
+  slack.

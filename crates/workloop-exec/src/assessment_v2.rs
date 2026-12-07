@@ -373,21 +373,27 @@ fn bind_invariant_check(
             invocation_id: Some(invocation.id.clone()),
         }));
     }
+    // The approved spec is the authority a bound set must cite (#602
+    // Stage C, M03): a stamped spec admits only its stamp, and an
+    // unstamped spec carries the legacy semantic contract — machine
+    // verdicts never mint under it.
+    let spec =
+        store.transact(|tx| tx.spec(&gathered.work.id, Some(gathered.work.approved_spec)))?;
     // Resolve the approved set the request bound: the retained body
     // must still verify against the wire ref, or coverage is
     // unverifiable.
-    let set = resolve_invariant_set(store, bodies, invariant_set)?;
+    let set = authorized_set(
+        spec.as_ref().and_then(|s| s.payload.invariant_set.as_ref()),
+        invariant_set,
+        resolve_invariant_set(store, bodies, invariant_set)?,
+    );
     // A bound requirement's `verification_argv[N]` resolves against the
     // approved spec's argv — evidence recorded under a different argv
     // is foreign and never proves (#602). A spec that cannot be read
     // binds nothing.
-    let spec_argv = store.transact(|tx| {
-        Ok::<_, StoreError>(
-            tx.spec(&gathered.work.id, Some(gathered.work.approved_spec))?
-                .map(|s| s.payload.verification_argv)
-                .unwrap_or_default(),
-        )
-    })?;
+    let spec_argv = spec
+        .map(|s| s.payload.verification_argv)
+        .unwrap_or_default();
     let proven = store.transact(|tx| {
         mechanically_proven(
             tx,
@@ -476,10 +482,7 @@ pub(crate) fn enforce_invariant_coverage(
         return Ok(classified);
     };
     let covered = (|| -> Result<bool, ExecError> {
-        let Some(set) = resolve_invariant_set(store, bodies, invariant_set)? else {
-            return Ok(false);
-        };
-        let spec_argv = store.transact(|tx| {
+        let spec = store.transact(|tx| {
             let execution = tx
                 .execution(execution_id)?
                 .ok_or_else(|| StoreError::Internal {
@@ -490,12 +493,31 @@ pub(crate) fn enforce_invariant_coverage(
                 .ok_or_else(|| StoreError::Internal {
                     detail: "invariant report without work".into(),
                 })?;
-            Ok::<_, StoreError>(
-                tx.spec(&work.id, Some(work.approved_spec))?
-                    .map(|s| s.payload.verification_argv)
-                    .unwrap_or_default(),
-            )
+            tx.spec(&work.id, Some(work.approved_spec))
         })?;
+        // Only the approved spec's stamp confers machine-proof
+        // authority on the request's bound set (#602 Stage C, M03).
+        // Without a matching stamp the check is a legacy semantic
+        // check — its `success` envelope carries no machine-proof
+        // authority for the coverage rule to guard, so it records as
+        // classified and the binder's semantic coverage decides.
+        let stamped = spec.as_ref().and_then(|s| s.payload.invariant_set.as_ref());
+        let stamp_authorizes = stamped.is_some_and(|s| {
+            s.id == invariant_set.id
+                && s.revision == invariant_set.revision
+                && s.digest == invariant_set.digest
+        });
+        if !stamp_authorizes {
+            return Ok(true);
+        }
+        // An authorized set whose body no longer verifies makes
+        // coverage unverifiable — never a success envelope.
+        let Some(set) = resolve_invariant_set(store, bodies, invariant_set)? else {
+            return Ok(false);
+        };
+        let spec_argv = spec
+            .map(|s| s.payload.verification_argv)
+            .unwrap_or_default();
         let proven = store.transact(|tx| {
             mechanically_proven(tx, Some(&set), &spec_argv, artifact, verification_evidence)
         })?;
@@ -513,6 +535,45 @@ pub(crate) fn enforce_invariant_coverage(
         },
         report: classified.report,
     })
+}
+
+/// The invariant set the approved spec authorizes a bound check to
+/// judge (#602 Stage C, M03): a stamped spec admits only its stamp —
+/// a request ref naming any other set resolves nothing. An unstamped
+/// spec predates machine-proof authority: its set still judges, but
+/// every `proof:` declaration degrades to a plain semantic item — the
+/// legacy contract the approval actually granted, so a live-config
+/// retrofit can never mint a machine verdict for it.
+fn authorized_set(
+    stamped: Option<&workloop_core::domain::SpecInvariantSet>,
+    invariant_set: &workloop_core::worker_v2::InvariantSetRef,
+    resolved: Option<InvariantSetBody>,
+) -> Option<InvariantSetBody> {
+    match stamped {
+        Some(stamped)
+            if stamped.id == invariant_set.id
+                && stamped.revision == invariant_set.revision
+                && stamped.digest == invariant_set.digest =>
+        {
+            resolved
+        }
+        Some(_) => None,
+        None => resolved.map(|set| {
+            InvariantSetBody::new(
+                set.id.clone(),
+                set.revision,
+                set.items
+                    .iter()
+                    .map(|item| match item {
+                        workloop_core::domain::InvariantItem::Bound(b) => {
+                            workloop_core::domain::InvariantItem::Id(b.id.clone())
+                        }
+                        item => item.clone(),
+                    })
+                    .collect(),
+            )
+        }),
+    }
 }
 
 /// The items whose declared `proof: mechanical(…)` this request's own

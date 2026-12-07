@@ -1160,7 +1160,12 @@ pub fn build_request_body(
             // dispatch time may have drifted since approval, and the
             // approved set — never live configuration — is the binding.
             // A spec recorded before stamping (or under an installation
-            // with no set declared) falls back to the configured set.
+            // with no set declared) still falls back to the configured
+            // set for the request's declared coverage — but the binder
+            // grants it semantic authority only: `proof:` items on an
+            // unstamped spec carry no machine-verdict authority, so a
+            // live-config retrofit can never mint one (#602 Stage C,
+            // M03).
             let stamped = durable.spec.payload.invariant_set.as_ref();
             let configured = dispatch.invariant_set.as_ref();
             let (set_id, set_revision, set_items) = match stamped {
@@ -1214,35 +1219,45 @@ pub fn build_request_body(
             // artifact, retained immutably and bound by digest — the
             // workspace snapshot alone could never replay a test run.
             // The wire bound is the same `max_verification_commands`
-            // the producing request's argv was checked against; a
-            // durable table that somehow holds more (a v1-produced
-            // artifact under a larger spec argv) degrades to the
-            // newest recorded results rather than refusing every
-            // check dispatch as `request.invalid` forever.
+            // the producing request's argv was checked against.
             // Bound-requirement rows ship first (#602 Stage B, D-8):
-            // they are the rows that can carry mechanical-proof
-            // authority binder-side, so the bound must drop unrelated
-            // newest rows before it can drop a proving one. Rows that
-            // still don't fit simply cannot prove binder-side — the
-            // item reads unresolved there, while the gate's own
-            // settlement reads the full durable table.
+            // the rows that can carry mechanical-proof authority
+            // binder-side are the ones bound to this produced commit
+            // and the spec's argv slot — a bound row under any other
+            // binding is evidence context, never proof. When even
+            // those authoritative rows cannot fit the wire bound, the
+            // check can never prove and the dispatch refuses with a
+            // typed deficit rather than minting a check that re-mints
+            // with the same missing evidence forever (Stage C, M07).
             let keep = dispatch.budget.max_verification_commands as usize;
-            let bound_rows: Vec<&workloop_core::domain::VerificationResult> = durable
-                .verification
-                .iter()
-                .filter(|r| bound_requirements.contains(r.requirement.as_str()))
-                .collect();
+            let artifact = artifact_ref(predecessor)?;
+            let spec_argv = &durable.spec.payload.verification_argv;
+            let authoritative = |r: &&workloop_core::domain::VerificationResult| {
+                bound_requirements.contains(r.requirement.as_str())
+                    && r.produced == artifact.produced
+                    && workloop_core::domain::verification_requirement_index(&r.requirement)
+                        .and_then(|index| spec_argv.get(index))
+                        .is_some_and(|argv| *argv == r.argv)
+            };
+            let bound_rows: Vec<&workloop_core::domain::VerificationResult> =
+                durable.verification.iter().filter(authoritative).collect();
+            if bound_rows.len() > keep {
+                return Err(refusal(DispatchRefusal::BodyOversize {
+                    detail: format!(
+                        "{} bound verification rows exceed the wire bound {keep} — \
+                         the check can never carry its required proof",
+                        bound_rows.len()
+                    ),
+                }));
+            }
             let other_rows: Vec<&workloop_core::domain::VerificationResult> = durable
                 .verification
                 .iter()
-                .filter(|r| !bound_requirements.contains(r.requirement.as_str()))
+                .filter(|r| !authoritative(r))
                 .collect();
-            let slack = keep.saturating_sub(bound_rows.len());
+            let slack = keep - bound_rows.len();
             let staged: Vec<&workloop_core::domain::VerificationResult> = bound_rows
                 .into_iter()
-                .rev()
-                .take(keep)
-                .rev()
                 .chain(other_rows.iter().rev().take(slack).rev().copied())
                 .collect();
             let mut verification_evidence = Vec::new();
@@ -1289,7 +1304,7 @@ pub fn build_request_body(
                 });
             }
             TaskBody::InvariantCheck {
-                artifact: artifact_ref(predecessor)?,
+                artifact,
                 invariant_set: InvariantSetRef {
                     id: set_id,
                     revision: set_revision,
