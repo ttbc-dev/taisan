@@ -1917,7 +1917,21 @@ pub fn verify_with_timeout(
                     VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
                 ) && crate::egress::relay_status(&captured).is_some());
                 let (outcome, output) = settle_outcome(run, &captured, timeout);
-                (outcome, output, operational)
+                // An operational failure is never a verdict: the
+                // machinery could not run the command, so the outcome
+                // is `Inconclusive` under the marker — the same shape
+                // the remote collector records for `unavailable`
+                // (#602 Stage D final, L1). A `Fail` here would mint a
+                // certified negative for a command that never ran.
+                (
+                    if operational {
+                        VerificationOutcome::Inconclusive
+                    } else {
+                        outcome
+                    },
+                    output,
+                    operational,
+                )
             }
         },
     };

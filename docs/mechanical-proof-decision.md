@@ -109,8 +109,10 @@ Unproven` (Stage D, §8i — the repair-owed classes all settle the same
 `pause_for_repair` + `OperatorDecision` shape and always outrank the
 honest-exhaustion terminal, so a repairable state is never hidden behind
 `Unproven`; among themselves the ranking only names the recorded reason
-code). Terminal run phases are `stopping`/`collected`/
-`acknowledged`/`refused`/`lost`; `prepared`/`started` are live.
+code). Terminal run phases are `acknowledged`/`refused`/`lost`;
+`bound`/`prepared`/`started`/`stopping`/`collected` are live —
+collection and result derivation may still be outstanding
+(`VerificationRunRecord::is_terminal`).
 
 ## 4. Lane-level dispositions (v2, `lanes.invariant_check` on)
 
@@ -392,6 +394,17 @@ captured tail. A forged sentinel can only downgrade a genuine `Fail`
 to `Inconclusive` — it can never fabricate `Pass` — so the safe
 direction is the only spoofable direction.
 
+Local/remote parity is proven end-to-end: a real
+`taisan-executor`/`taisan-verifier` `__sandbox-relay` failing its
+listen records `Inconclusive` under the operational bound marker on
+both the local recorder (`handoff::verify`) and the endpoint
+verifier→collector path — never `Fail`. Conversely, a recorded row
+that pairs `Fail` with any bound-marker environment is corrupt
+evidence at read time too: the item verdict never mints `Negative`
+from a marker row (the same D-7 rule the `Pass` arm applies), and a
+marker row never holds terminal-finality against a later genuine
+verdict under the same binding.
+
 Endpoint wire compatibility: `VerifyCommandEvidence.outcome` carries
 `"unavailable"` for `SpawnFailed`/`Refused`/relay-status failures — a
 member of the closed wire set (contract §6), admitted by the
@@ -611,23 +624,39 @@ is only guaranteed same-version:
 lets the endpoint learn the collector's vocabulary (`supported_
 protocols` selects a version both peers share; a vocabulary-gated
 `unavailable` would need a new protocol version — deferred to an
-owner decision, not introduced here). The required deployment order
-is therefore: **collector/coordinator first, endpoints second** —
-an old endpoint never emits `unavailable`, so a new collector is
-compatible with every endpoint version.
+owner decision, not introduced here). These are *documented*
+ordering contracts — they do not technically exclude a mixed
+deployment; an out-of-order mix is safe but can wedge a run as the
+table records.
 
-Pre-deployment conditions: no live verification runs bound to
-old-version endpoints may be outstanding when those endpoints
-upgrade first (upgrade order prevents the wedge entirely).
-In-flight verification at coordinator upgrade: a `collected` run's
-recorded body is durable and re-parses under the new vocabulary on
-the next pass — collection resumes without re-execution. Restart:
-the collector's drive is level-triggered; wedge-free upgrade needs
-only the ordering rule. Rollback: rolling the collector back past
-this revision re-wedges any recorded `unavailable` body — the
-rollback precondition is "no recorded collection body containing
-`unavailable` remains unacknowledged" (the rows are durable; an
-already-acknowledged run needs nothing).
+**Upgrade order — collector/coordinator first, endpoints second:**
+an old endpoint never emits `unavailable`, so a new collector is
+compatible with every endpoint version. Pre-deployment conditions:
+no live verification runs bound to old-version endpoints may be
+outstanding when those endpoints upgrade first (upgrade order
+prevents the wedge entirely). In-flight verification at coordinator
+upgrade: a `collected` run's recorded body is durable and re-parses
+under the new vocabulary on the next pass — collection resumes
+without re-execution. Restart: the collector's drive is
+level-triggered; wedge-free upgrade needs only the ordering rule.
+
+**Rollback order — endpoints first, collector/coordinator last:**
+
+1. Stop or downgrade every endpoint running this revision or newer —
+   the `unavailable` emitter goes dark.
+2. Confirm no new `unavailable` bodies can be generated (no live
+   runs bound to the still-new endpoints).
+3. Drain the recorded side: every `collected` run whose body
+   contains `unavailable` must reach its acknowledge or be settled
+   out-of-band — an unacknowledged `unavailable` body under an old
+   collector replays the parse fault without bound. In-flight
+   verification at this step resolves under the current collector
+   (which accepts `unavailable`); the recorded rows are durable.
+4. Only then roll the collector/coordinator back — the rollback
+   precondition is "no recorded collection body containing
+   `unavailable` remains unacknowledged" (already-acknowledged runs
+   need nothing: their result rows are durable and re-parse under
+   the old code).
 
 ## 9. Open dispositions and bounds
 

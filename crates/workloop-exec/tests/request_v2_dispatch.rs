@@ -7066,6 +7066,64 @@ fn an_unproven_requirement_never_hides_a_repairable_sibling() {
     }
 }
 
+/// A `Fail` recorded under a bound-marker `environment_digest` is
+/// never genuine negative evidence (#602 Stage D final, L1): the
+/// marker says the machinery never ran the command, so the row is
+/// corrupt as a verdict — the lane settles the repair-owed
+/// `invariant_verification_unavailable`, never `invariant_violation`.
+/// The read side must refuse the negative mint even when such a row
+/// exists in the store (the recorder's own parity is proven by the
+/// real-relay probe in `handoff_contract`).
+#[test]
+fn a_fail_under_an_operational_marker_is_never_a_negative() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-markerfail", ic_argv("[]"), true, &cfg, items);
+    // The corrupt shape: outcome `Fail` under the operational marker —
+    // the machinery's own signature, so no genuine verdict possible.
+    seed_verification_row(
+        &rig.store,
+        "v-opfail",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &operational_bound_marker(),
+        VerificationOutcome::Fail,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a marker-bound row settles repair, never a violation: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "the repair-owed class, not the violation: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "machinery failure is never certified negative: {decisions:?}"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
 /// A v1 file-only produce leaves only its Invocation row and
 /// `Present` fact — that pipeline never staged an
 /// `artifact_handoffs` row nor a `worker_request_body`, so the lane

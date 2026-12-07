@@ -6471,10 +6471,18 @@ pub fn record_verification_result(
             {
                 return Ok((VerificationRecordOutcome::Preserved, recorded));
             }
-            let recorded_terminal = matches!(
-                recorded.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            );
+            // A bound-marker row is never terminal verdict evidence:
+            // the marker records that no environment resolved — the
+            // machinery never ran — so whatever outcome field it
+            // carries cannot hold the slot against a later genuine
+            // verdict under the same binding (#602 Stage D final, L1;
+            // the remote `unavailable` path's `Inconclusive` marker
+            // rows already read non-terminal here).
+            let recorded_terminal =
+                matches!(
+                    recorded.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !crate::domain::is_bound_marker(&recorded.environment_digest);
             if recorded_terminal && same_binding {
                 match result.result {
                     VerificationOutcome::Inconclusive => {
@@ -6562,7 +6570,17 @@ fn mechanical_item_verdict(
             {
                 positive.push(evidence_ref(r))
             }
-            Some(r) if r.result == VerificationOutcome::Fail => failing.push(evidence_ref(r)),
+            // The marker guard mirrors the `Pass` arm: a bound-marker
+            // `environment_digest` records that no environment was
+            // resolved — the machinery never ran the command, so a
+            // `Fail` under it is corrupt evidence, never conclusive
+            // negative (#602 Stage D final, L1).
+            Some(r)
+                if r.result == VerificationOutcome::Fail
+                    && !is_bound_marker(&r.environment_digest) =>
+            {
+                failing.push(evidence_ref(r))
+            }
             _ => {}
         }
     }
