@@ -56,7 +56,7 @@ use workloop_core::domain::{ArtifactHandoff, VerificationOutcome, VerificationRe
 use workloop_core::executor::{
     CollectionEntry, ExecutorBindingFields, ExecutorChunkV1, ExecutorHelloReplyV1, ExecutorLimits,
     ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_COMMAND_BYTES,
-    MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind, TransferItemV1,
+    MAX_VERIFY_ATTEMPTS, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind, TransferItemV1,
     VerificationRunRecord, VerifyBounds, VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1,
     collection_digest, executor_canonical_json, input_transfer_id, item_content_digest,
     launch_config_digest, request_collection_id, verify_command_set_digest,
@@ -80,7 +80,8 @@ use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_p
 /// (`refused`/`lost`) or acknowledged with unsettled requirements.
 /// Retries beyond the bound leave the pending marker standing: the
 /// requirement stays unproven rather than retrying forever.
-const MAX_VERIFY_ATTEMPTS: usize = 3;
+/// `MAX_VERIFY_ATTEMPTS` lives in `workloop_core::executor` — the
+/// lane's proof classifier reads the same bound (#602).
 /// The stop grace the minted verify launch config grants — the same
 /// bounded escalation window the Invocation dispatch declares.
 const VERIFY_STOP_GRACE_MS: u64 = 5_000;
@@ -278,7 +279,7 @@ pub fn drive(
 
     let mut runs = store.transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))?;
     runs.sort_by_key(|r| r.updated_seq);
-    let live = runs.last().filter(|r| !is_terminal(&r.phase)).cloned();
+    let live = runs.last().filter(|r| !r.is_terminal()).cloned();
 
     // A run bound to a different endpoint descriptor than the
     // configured verification executor can never be resumed — the
@@ -299,9 +300,9 @@ pub fn drive(
     // identity is spent; if it now builds, the fresh attempt mints
     // below under its own verification identity.
     if live.is_none()
-        && runs.last().is_some_and(|r| {
-            r.phase == "refused" && RunDetail::decode(r.detail.as_deref()).deterministic_refusal
-        })
+        && runs
+            .last()
+            .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal())
         && matches!(
             attempt_material(
                 store,
@@ -395,7 +396,7 @@ pub fn drive(
     // A bounded refusal at mint (an oversized source bundle) leaves a
     // terminal row and no wire traffic — land the terminated-unproven
     // evidence over the pending markers and stop.
-    if is_terminal(&run.phase) {
+    if run.is_terminal() {
         let detail = RunDetail::decode(run.detail.as_deref());
         record_terminal_inconclusive(
             store,
@@ -420,10 +421,6 @@ pub fn drive(
         recorded,
         now_unix_seconds,
     )
-}
-
-fn is_terminal(phase: &str) -> bool {
-    matches!(phase, "refused" | "lost" | "acknowledged")
 }
 
 /// Mint the next attempt's durable run row: the verify task, the
@@ -2133,7 +2130,7 @@ fn record_evidence(
         }) {
             continue;
         }
-        let mut result = VerificationResult {
+        let result = VerificationResult {
             id: String::new(),
             artifact_id: run.artifact_id.clone(),
             requirement,
@@ -2144,13 +2141,7 @@ fn record_evidence(
             output,
             recorded_seq: 0,
         };
-        store.transact(|tx| {
-            result.recorded_seq = tx.alloc_seq()?;
-            result.id = tx.alloc_id("verify")?;
-            tx.apply(&Effect::InsertVerificationResult {
-                result: result.clone(),
-            })
-        })?;
+        workloop_core::work::record_verification_result(store, result)?;
     }
     Ok(true)
 }
@@ -2219,7 +2210,7 @@ fn record_terminal_inconclusive(
         }) {
             continue;
         }
-        let mut result = VerificationResult {
+        let result = VerificationResult {
             id: String::new(),
             artifact_id: handoff.artifact_id.clone(),
             requirement,
@@ -2230,13 +2221,7 @@ fn record_terminal_inconclusive(
             output,
             recorded_seq: 0,
         };
-        store.transact(|tx| {
-            result.recorded_seq = tx.alloc_seq()?;
-            result.id = tx.alloc_id("verify")?;
-            tx.apply(&Effect::InsertVerificationResult {
-                result: result.clone(),
-            })
-        })?;
+        workloop_core::work::record_verification_result(store, result)?;
     }
     Ok(())
 }

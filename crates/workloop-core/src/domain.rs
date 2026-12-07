@@ -702,9 +702,12 @@ pub struct InvariantItemBody {
 /// verification requirements (`verification_argv[N]`) whose bound
 /// `pass` records on the assessed artifact prove the item directly —
 /// every named requirement must carry one, and an empty list proves
-/// nothing. A declared-but-unsatisfied binding changes nothing: the
-/// item stays on the model-assessment path and `inconclusive` still
-/// cannot pass it.
+/// nothing. A declared-but-unsatisfied binding leaves the item
+/// machine-owned: a member claim for it is rejected coverage, and
+/// the unresolved requirement is lifecycle-classified instead of
+/// driving the checker — live evidence holds the lane's mints,
+/// exhausted or missing verification paths settle a named
+/// nonpositive disposition, never a model fallback (#602 Stage B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvariantProof {
@@ -1250,6 +1253,91 @@ pub enum VerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
+}
+
+/// The artifact ref spelling every custody and verification digest
+/// binds: `refs/taisan/artifacts/<artifact_id>`. Durable evidence
+/// (the §14.5 environment digests) commits to this exact spelling, so
+/// the recipe lives here next to the record that consumes it.
+pub fn artifact_ref(artifact_id: &str) -> String {
+    format!("refs/taisan/artifacts/{artifact_id}")
+}
+
+/// The prefix every bound marker carries. A real `environment_digest`
+/// is exactly 64 lowercase hex characters (`docs/v0.3.md` §3.1); the
+/// prefix makes a marker structurally distinguishable, so recorded
+/// evidence can never present it as a digest of an environment that
+/// never ran.
+pub const BOUND_MARKER_PREFIX: &str = "bound-marker-v1:";
+
+/// The marker digest recorded when the Execution deadline is already
+/// spent. No enforcement hashing or worktree maintenance ran, so the
+/// evidence identifies the checked bound instead: SHA-256 over the
+/// canonical `{"kind":"deadline"}` structure under the
+/// `verification-bound-marker-v1` tag. The shape is
+/// `bound-marker-v1:deadline:<64 lowercase hex>` — never an
+/// `environment_digest` and never a refused/contained identity.
+pub fn deadline_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deadline:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "deadline"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is a bound marker rather than a real
+/// `environment_digest`. Evidence presentation must use this to avoid
+/// mislabelling a marker as an environment identity — and proof
+/// authority must never attach to one (#602): a marker records that no
+/// environment was resolved, so a `Pass` under it is corrupt evidence.
+pub fn is_bound_marker(digest: &str) -> bool {
+    digest.starts_with(BOUND_MARKER_PREFIX)
+}
+
+/// Whether a recorded digest is a remote-placement deferral marker
+/// rather than an environment identity or another bound marker.
+pub fn is_placement_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}placement:"))
+}
+
+/// The marker recorded when verification is remote-placed but the
+/// remote verification machinery (#383) has not run it. No command
+/// ran, so the evidence identifies the deferred executor instead of a
+/// fabricated environment: SHA-256 over the canonical
+/// `{"kind":"placement","executor":…}` structure under the
+/// `verification-bound-marker-v1` tag. The executor identity binds the
+/// deferral to *which* endpoint was owed the run.
+pub fn placement_bound_marker(executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}placement:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "placement",
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The environment digest a §14.5 enforcement refusal records — the
+/// canonical `{"kind":"refused"}` structure over the same
+/// `argv`/`produced`/`ref` binding the resolved-enforcement digests
+/// use. Proof classification reads it to tell "the environment could
+/// not be established" (repair owed) apart from "the command ran and
+/// concluded inconclusively" (honest unproven) (#602 Stage B).
+pub fn refused_verification_env_digest(argv: &[String], produced: &str, reference: &str) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": {"kind": "refused"},
+        })),
+    )
 }
 
 /// One bounded verification run: a declared argv executed on an

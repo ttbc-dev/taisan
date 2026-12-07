@@ -183,7 +183,33 @@ A pre-publication correction binds the exact predecessor artifact, Work/specific
 | --- | --- | --- |
 | Coding / Fix | Prompt built from goal, source snapshots or finding occurrences, constraints, and verification argv. Edits and local commits allowed in `/workspace`. Publication tools and outer loops are disabled by the shim's tool allowlist and by the absence of credentials | `claimed_head`, optional `claimed_checks`; the commit itself is handed off by the supervisor |
 | InvariantCheck | The supervisor prepares a read-only checkout of the exact artifact commit. Prompt lists the approved set's invariant IDs that still owe a model verdict — every item whose declared mechanical proof the machine owns is named separately instead: *mechanically proven* (a bound `pass` verification record already satisfies it) or *machine-bound, unresolved* (its declared proof has not resolved a pass; only machine evidence can judge it). Neither carries a required verdict. Edits are not allowed (workspace bind is read-only for this role) | One `ReportedInvariantItem` per listed invariant; a member claim for any machine-owned item — proven or unresolved — is rejected coverage. #51 decides coverage and validity |
+
 | CodeReview | Read-only checkout of the exact `DiffTarget`. Prompt covers the immutable diff. `review_source` is a retained snapshot materialized by the supervisor before dispatch — the Worker never fetches remote review input itself; an absent, stale, or undeliverable source makes the request invalid and stops dispatch | `findings` for this single requested source; #51 seals the snapshot |
+
+### Invariant-set item grammar (worker implementors, #602)
+
+`invariant-set.json` items come in two shapes, mixed freely within
+one set: a **legacy string** — the bare invariant id — and a
+**bound object** — `{"id": "…", "proof": {"mechanical":
+["verification_argv[N]"]}}`. The set's body, identity, and digest
+cover both forms identically; Core never rewrites a semantic subset
+into a second body.
+
+Worker rules:
+
+- Parse both shapes. A `proof` object names **machine-owned** items:
+  the Worker must not emit member verdicts for them — a claim is
+  rejected coverage, proven or not. Only non-proof items carry
+  required verdicts.
+- A dispatched request whose stamped set contains any bound item
+  lists `invariant_set_proof_items` in
+  `required_capabilities.capabilities`. Declaring it is honest only
+  when the adapter actually parses both shapes — the declaration
+  probe is bound into the request, and negotiation refuses the
+  launch with `capability_missing` when the capability is absent,
+  so the object grammar never reaches a string-only parser. A
+  string-only set never triggers the requirement, keeping old
+  workers compatible.
 
 The shim runs `claude -p` with `--output-format stream-json`, a bounded `--max-turns`, an explicit tool allowlist and permission mode, and `--strict-mcp-config` with an empty MCP config. Flags are hygiene and translation, not enforcement. Exact flags and the stream schema are pinned to the runtime version recorded in `WorkerCapabilities`. A runtime version that differs from the declaration is a configuration repair, not a silent upgrade. This claude-specific surface is one implementation of the neutral shim↔runtime boundary in [runtime-adapter-contract.md](runtime-adapter-contract.md): the flag spelling, credential environment mapping, and output dialect are adapter-owned, selected by `--adapter` on `worker_argv`, and `claude` is the default adapter.
 

@@ -257,6 +257,7 @@ fn cmd_describe(cfg: &Config) -> i32 {
             "report_json",
             "workspace_read_only",
             "workspace_write",
+            "invariant_set_proof_items",
         ],
         "resume": "unsupported",
         "checkpoints": "workspace_commits",

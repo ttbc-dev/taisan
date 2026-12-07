@@ -221,7 +221,11 @@ the optional v2 dispatch profile `worker_dispatch` —
 `invariant_set` (each item a bare invariant id or
 `{"id": …, "proof": {"mechanical": ["verification_argv[N]"]}}`
 binding the item's positive to a bound `pass` record on the exact
-produced commit; #602), and a `capabilities` floor; present means requests
+produced commit; #602 — a set carrying bound items cannot be
+carried by an `adopt` submission: adopted artifacts receive no
+verification writes, so the combination is refused at admission
+rather than admitted to settle unsupported; semantic-only adopted
+Works are unaffected), and a `capabilities` floor; present means requests
 not yet consumed launch through the complete bound-request transport
 ([v0.3 §4, §14.8](v0.3.md)), absent keeps the recorded v1 argv-only
 launch, and a semantically malformed section refuses `taisan run`'s

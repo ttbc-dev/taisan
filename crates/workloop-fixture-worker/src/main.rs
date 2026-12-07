@@ -241,6 +241,7 @@ fn declare(args: &Args) {
                     "workspace_read_only",
                     "artifact_json",
                     "process_control",
+                    "invariant_set_proof_items",
                 ],
                 "resume": "unsupported",
                 "checkpoints": "workspace_commits",

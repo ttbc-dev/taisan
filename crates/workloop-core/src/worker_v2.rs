@@ -32,6 +32,16 @@ pub const WORKER_DECLARATION_V1_FORMAT: &str = "taisan.worker.declaration/1";
 /// grow the diagnostic without bound, and never echoes control bytes.
 pub const RESUME_UNSUPPORTED_CAPABILITY: &str = "resume:unsupported";
 
+/// The capability a worker declares to consume `InvariantSetBody` items
+/// in their full grammar — bare-string ids AND `{"id","proof"}`
+/// object members (#602 Stage B, D-3). A dispatch whose stamped set
+/// carries any `proof` member requires it at negotiation, so an
+/// unamended worker is refused *before* the new grammar ever ships —
+/// never discovered by a post-run failure. Workers declaring it must
+/// evaluate only semantic items: `proof`-bound items are machine-owned
+/// and any claim on them carries no authority.
+pub const INVARIANT_SET_PROOF_ITEMS_CAPABILITY: &str = "invariant_set_proof_items";
+
 /// Digest domain tags (`docs/v0.3.md` §3.1 / OD-3).
 const REQUEST_DIGEST_TAG: &str = "worker-request-v2";
 const REPORT_DIGEST_TAG: &str = "worker-report-v2";

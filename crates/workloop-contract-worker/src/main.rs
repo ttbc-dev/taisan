@@ -317,6 +317,7 @@ fn declare(args: &Args) {
                 "workspace_read_only",
                 "artifact_json",
                 "process_control",
+                "invariant_set_proof_items",
             ],
             "resume": "unsupported",
             "checkpoints": "workspace_commits",
@@ -333,6 +334,56 @@ fn declare(args: &Args) {
         "roles": ["coding", "fix", "invariant_check", "review"],
         "capabilities": ["workspace_write", "artifact_json", "process_control"],
     }));
+}
+
+/// Parse the staged `invariant-set.json` in the full item grammar the
+/// `invariant_set_proof_items` capability names: each member is a
+/// bare-string id or an object `{"id": str, "proof"?: {"mechanical":
+/// [str]}}` whose requirements are `verification_argv[N]` spellings.
+/// Anything else fails the run — the worker must not consume a schema
+/// it never declared.
+fn validate_invariant_set_body(path: &Path) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("cannot read {}: {e}", path.display());
+        std::process::exit(1);
+    });
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("invariant-set.json is not JSON: {e}");
+        std::process::exit(1);
+    });
+    let Some(items) = body.get("items").and_then(|v| v.as_array()) else {
+        eprintln!("invariant-set.json: items is not an array");
+        std::process::exit(1);
+    };
+    let requirement_ok = |s: &str| {
+        let inner = s
+            .strip_prefix("verification_argv[")
+            .and_then(|s| s.strip_suffix(']'));
+        inner.is_some_and(|i| {
+            !i.is_empty()
+                && i.chars().all(|c| c.is_ascii_digit())
+                && (i == "0" || !i.starts_with('0'))
+        })
+    };
+    for item in items {
+        let ok = if item.is_string() {
+            true
+        } else {
+            item.get("id").is_some_and(|v| v.is_string())
+                && item.get("proof").is_none_or(|p| {
+                    p.get("mechanical")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|m| {
+                            !m.is_empty()
+                                && m.iter().all(|r| r.as_str().is_some_and(requirement_ok))
+                        })
+                })
+        };
+        if !ok {
+            eprintln!("invariant-set.json: item outside the declared grammar: {item}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Resolve `rev` inside the workspace to a commit id — `HEAD`, a
@@ -486,6 +537,20 @@ fn run_request(args: &Args, ws: &Path) {
         eprintln!("request is not JSON: {e}");
         std::process::exit(1);
     });
+    // The declared `invariant_set_proof_items` capability is honest:
+    // when a staged invariant-set body rides the request it must parse
+    // in the full item grammar — bare-string ids and
+    // `{"id","proof":{"mechanical":[...]}}` objects — or the run fails
+    // loudly rather than pretending to consume a grammar it never
+    // understood. Bound items are machine-owned: this worker claims
+    // nothing either way, so parsing is the whole obligation.
+    if let Some(set_path) = Path::new(&request_path)
+        .parent()
+        .map(|d| d.join("input").join("invariant-set.json"))
+        .filter(|p| p.is_file())
+    {
+        validate_invariant_set_body(&set_path);
+    }
     let out = PathBuf::from(&out_dir);
     std::fs::create_dir_all(&out).expect("create out dir");
     // The base mode's workspace behavior applies first. A read-only

@@ -24,10 +24,13 @@ binding stay on the model-assessment path byte-for-byte.
 `VerificationResult` row — written solely by `Effect::InsertVerificationResult`
 from `handoff.rs`/`remote_verify.rs` — is the only proof source. Worker
 self-report, log text, model verdicts, bare exit codes, and CI statuses are
-not mechanical proof. `environment_digest` is retained provenance, not a
-binding dimension (it may carry a placement/deadline bound marker rather
-than an environment identity); the bound dimensions are work, spec,
-invariant-set digest, artifact, produced commit, requirement, and argv.
+not mechanical proof. The bound dimensions are work, spec, invariant-set
+digest, artifact, produced commit, requirement, and argv.
+`environment_digest` is recorded provenance of the environment the row
+actually ran under; a row whose `environment_digest` is a `bound-marker-v1:`
+sentinel (deadline/placement bound markers) records that no environment was
+ever resolved and can never carry proof authority — a `Pass` under a
+sentinel is corrupt evidence, not proof (#602 Stage B, D-7).
 
 **Unchanged.** Legacy sets (bare-string items) keep identical canonical
 bytes and wire digests; retained specs without the new member deserialize
@@ -45,6 +48,7 @@ mutated — the new spec member is written at admission only.
 | Config `worker_dispatch.invariant_set.items` | same union | Boundary validation: non-empty `mechanical`, canonical `verification_argv[N]` grammar, no duplicate requirement, no duplicate item id across member forms |
 | `SpecPayload.invariant_set` | `Option<{id, revision, digest, items}>` stamped at `admit_work` | `#[serde(default, skip_serializing_if)]` — new admissions only; the gate reads the approval-bound set, not live config |
 | `TaskBody::InvariantCheck` | unchanged — `{kind, artifact, invariant_set, verification_evidence}` | No new task member: the whole set body ships; the worker's required-verdict list is the *unproven* ids the prompt lists |
+| Capability `invariant_set_proof_items` | `WorkerDeclarationV1.supported_capabilities` member | Required on the request when the stamped set carries any `proof` member — dispatch refuses an undeclared worker before the new grammar ships (#602 Stage B, D-3). Legacy string-only sets add no requirement, so unamended workers keep working on them |
 | `ObservationFact::Assessment` | `invocation_id: None` for Core-minted facts | `None` is the existing unbound/s1 surface; the gate re-derives mechanically at read time so an unbound foreign fact cannot substitute |
 | `report/2` status | unchanged | No new classification; unamended workers fail closed as today |
 
@@ -67,15 +71,40 @@ and produced commit, so nothing lands after a terminal.
 | Condition | Item verdict | Authority |
 | --- | --- | --- |
 | Item carries no `proof` | Semantic — model path only | unchanged |
-| Every named requirement's newest bound row is `Pass` | **Positive** — refs = the proving evidence records | machine |
+| Every named requirement's newest bound row is `Pass` with a resolved (non-marker) `environment_digest` | **Positive** — refs = the proving evidence records | machine |
 | Any named requirement's newest bound row is `Fail` | **Negative** — refs include the failing record | machine |
-| Otherwise (inconclusive/marker/pending/absent/argv-mismatch) | **Unresolved** — machine-owned; no claim can settle it | none |
+| Otherwise (inconclusive/marker/pending/absent/argv-mismatch) | **Unresolved** — machine-owned; no claim can settle it — and *lifecycle-classified* per the table below | none |
 
 Multi-requirement coverage is conjunctive: `pass∧pass` proves, any `fail`
 negates (precedence `Fail > Pass > pending`), partial evidence is
 unresolved — never positive. A genuinely completed negative check is
 negative evidence, distinct from toolchain/infrastructure/deadline
 inconclusive rows, which are never negative and never positive.
+
+### 3a. Unresolved-requirement lifecycle classification (Stage B, D-1)
+
+"Unresolved" is not one state: the gate reads the verification *lifecycle*
+— the pinned `verification_placement`, the durable `verification_runs`,
+and the recorded rows — never marker existence alone — and classifies
+each named requirement that carries no `Pass`/`Fail`:
+
+| Verification state | Class |
+| --- | --- |
+| Local placement, no terminal row | **Pending** — the drive retries each pass |
+| Remote placement, a live (non-terminal) verification run exists | **Pending** — wait on the run's terminal event |
+| Remote placement, terminal runs remain under `MAX_VERIFY_ATTEMPTS` (3) and the last run is not a deterministic refusal | **Pending** — the drive owes a bounded retry |
+| Remote placement, runs exhausted (`≥ MAX_VERIFY_ATTEMPTS` or deterministic refusal) and the last run `acknowledged` | **Unproven** — means ran to exhaustion without proof |
+| Remote placement, runs exhausted and the last run `refused`/`lost` | **Unavailable** — environment/custody repair owed |
+| Local `Inconclusive` row with the deadline bound marker | **Unproven** — the run bound spent before verification started |
+| Local `Inconclusive` row with the recomputed refused-enforcement digest | **Unavailable** — enforcement refused; toolchain/egress repair owed |
+| Local `Inconclusive` row under a real resolved environment | **Unproven** — the command concluded inconclusively |
+| Requirement index absent from `spec.verification_argv`, or the slot's argv is empty | **Unsupported** — no verification path can ever satisfy it |
+| The assessed artifact is an adopted-head row (`adopted:`) | **Unsupported** — no verification machinery writes to adopted artifacts (D-2) |
+
+An unresolved *item* is **Pending** when any named requirement is Pending;
+otherwise it carries the class of its first unresolved requirement in
+declared order. Terminal run phases are `stopping`/`collected`/
+`acknowledged`/`refused`/`lost`; `prepared`/`started` are live.
 
 ## 4. Lane-level dispositions (v2, `lanes.invariant_check` on)
 
@@ -90,9 +119,20 @@ failed model pass.
 | --- | --- | --- |
 | Every declared item Positive | **Settle without a checker**: authorize publish (PendingProduced) / record lane evidence (CurrentHead). Core mints `Assessment{complete:true, all positive, invocation_id:None, set_digest: stamped}` once the produced head is the accepted `DiffTarget`. Completion itself settles only on that same binding — a produced commit whose republish is still outstanding (failed push under retry backoff, stage mint not yet driven) holds the gate like a pending-produced check, never `succeeded` at the previous head | No `invariant_check` Invocation minted; no empty/fake assessment |
 | Any declared item Negative | Settle `invariant_violation` — the existing `pause_for_repair` + `OperatorDecision` path; the minted fact carries the negative item once the produced commit is the accepted target head, the same binding the positive settle applies | No publication; no model re-judgment of the failed item |
-| Any declared item Semantic or Unresolved | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
+| Any bound item **Pending** (and none Negative / not all Positive) | **Hold**: no new `invariant_check` Invocation is minted this pass; existing recorded dispositions (negative assessment, unproven, failure-class reports) still apply; a bound `Pass`/`Fail`/`Ok(true)` evidence path stays closed. The hold's wait event is the supervisor pass that drives the verify machinery; its end conditions are evidence landing, run terminalization, attempt exhaustion, artifact supersession, or Work cancellation — never marker existence alone (Stage B, D-1) | No LLM re-evaluation minted while machine evidence is in flight; no unbounded wait on markers |
+| Every bound item unresolved and none Pending, none Negative | **Named nonpositive settle, no model call**: `Unproven` → `invariant_unproven` terminal fail naming the items (#575's vocabulary, honestly-complete-but-unproven); `Unavailable` → `invariant_verification_unavailable` repair pause + `OperatorDecision`; `Unsupported` → `invariant_verification_unsupported` repair pause + `OperatorDecision`. Mixed Unproven/Unavailable/Unsupported items resolve by the first unresolved item's class in declared order | No semantic fallback; no empty check minted |
+| Any declared item Semantic and no bound item Pending/Negative | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
 | Lane disabled | No lane work at all | Unchanged |
+
+**Adopted works (D-2).** `adopt` refuses at admission when
+`lanes.invariant_check` is on and the configured set carries any
+`proof`-bound item — adopted artifacts receive no verification runs, so
+such a Work can never satisfy proof (`RejectionCode::UnsupportedCapability`).
+An adopted Work already approved under such a set settles
+`invariant_verification_unsupported` on first gate evaluation; no
+`InvariantCheck` is ever minted for it. Semantic-only adopted Works are
+unchanged.
 
 Boundaries this inherits, unchanged: `INVARIANT_RECHECK_LIMIT`,
 `unjudged_conclusive_evidence` re-mint (#469), `invariant_unproven`
@@ -109,29 +149,41 @@ fences.
   positive proof never transfers to a post-fix head. The fix lane
   re-verifies on its own artifact; the mechanical eval binds `argv`
   and `produced` exactly.
-- Terminal finality is a producer rule, not a store constraint: every
-  write path re-reads the recorded row and never inserts past a
-  `Pass`/`Fail` for the same argv and produced commit, so nothing
-  lands after a terminal. Supersession inside an artifact: a bound-
-  marker `Inconclusive` row is replaced by the terminal row the retry
-  lands — same slot, newer `recorded_seq`. Later conclusive evidence
-  the minted check never bound still drives
-  `unjudged_conclusive_evidence` re-mints.
+- Terminal finality is a store-enforced write constraint (Stage B, D-5):
+  every `InsertVerificationResult` site writes through one guarded
+  in-transaction helper that re-reads the recorded row. The rule: a
+  recorded terminal `Pass`/`Fail` for the same argv and produced commit
+  is never overwritten — an identical re-delivery is idempotent
+  (skipped), a non-terminal retry row against a terminal is skipped,
+  and a *different* terminal for the same identity is a
+  `ConstraintConflict`, surfaced loudly. Non-terminal rows
+  (markers/inconclusive) remain upsertable: a bound-marker row yields
+  to the real row that lands over it — same slot, newer `recorded_seq`.
+  Rows keyed under a different requirement, argv, or produced commit
+  are different evidence slots and unconstrained. The producer-side
+  duty that remains is sequencing (don't run a redundant verify); the
+  finality guarantee itself no longer depends on it.
 - The Core-minted fact is dedupe-keyed on `(target, set_digest, items)`;
   re-eval on restart/replay re-derives the same fact or skips minting —
   no duplicate settlement, no stale-fact authority (the completion read
   re-derives mechanically; the fact is the audit record).
-- Adopted works carry no verification runs today → items stay
-  Unresolved → checker path, byte-for-byte compatible.
+- Adopted works carry no verification runs (D-2): an adopted artifact
+  under a proof-bound set is *unsupported* — refused at `adopt`
+  admission for new Works, settled `invariant_verification_unsupported`
+  for already-approved Works. Independent adopted-head verification is
+  a tracked follow-up, not a silent semantic fallback.
 
 ## 6. Precedence when conditions coincide
 
-`Negative(mechanical) > Positive(all-resolved) > Unresolved/Semantic
-(checker path)`. Within the checker path, `unjudged > violation >
-unproven > incomplete > positive` — unchanged. A mechanical
-`Fail`/`Pass` cannot be read both ways because the producers never
-write past a terminal row and newest-seq decides; a contradicting
-model claim is rejected coverage, never a second verdict.
+`Negative(mechanical) > Positive(all-resolved) > Pending(hold) >
+nonpositive-blocking(Unproven/Unavailable/Unsupported) > Semantic
+(checker path)`. A mechanical `Fail` outranks a sibling's pending —
+the gate waits for no further evidence once conclusive negative
+exists. Within the checker path, `unjudged > violation > unproven >
+incomplete > positive` — unchanged. A mechanical `Fail`/`Pass` cannot
+be read both ways because terminal rows are write-protected and
+newest-seq decides; a contradicting model claim is rejected coverage,
+never a second verdict.
 
 ## 7. Test-to-contract matrix
 
@@ -151,32 +203,46 @@ variance property.
 | T7 | Bound `fail` → item Negative, refs = failing record; settle `invariant_violation`, no publish | `a_mechanical_failure_records_the_violation_and_pauses_the_lane` | exec tests |
 | T8 | Multi-requirement: all-pass proves; any-fail negates; partial → unresolved | `multi_requirement_proof_resolves_conjunctively` | exec tests |
 | T9 | Stale-head / foreign-artifact / argv-mismatch rows never prove | `a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs` | exec tests |
-| T10 | Inconclusive + placement-marker rows → unresolved → checker path in force, bound items stay machine-owned | `multi_requirement_proof_resolves_conjunctively` (inconclusive arm) | exec tests |
+| T10 | Inconclusive + placement-marker rows → unresolved — bound items stay machine-owned; lifecycle classification decides hold vs settle | `multi_requirement_proof_resolves_conjunctively` (inconclusive arm) + hold test | exec tests |
 | T11 | Model-output variance: fixture reports `conforms`/`violates`/`inconclusive` on unproven items — mechanical items' verdicts identical | `a_member_claim_for_a_proven_item_is_rejected_coverage` + `multi_requirement_proof_resolves_conjunctively` | exec tests |
 | T12 | All-mechanical set, all-proven: no InvariantCheck invocation minted; publish + completion settle; minted fact complete/positive/refs | `an_all_mechanical_set_settles_with_no_invariant_check_invocation` | exec tests |
 | T13 | All-mechanical, bound fail → `invariant_violation` pause; no dispatch; no publish | `a_mechanical_failure_records_the_violation_and_pauses_the_lane` | exec tests |
-| T14 | All-mechanical, unresolved → checker minted; fallback preserved | `a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs` | exec tests |
+| T14 | All-mechanical, unresolved → **hold while verification lifecycle pending** (no check minted, no recheck burned); named nonpositive settle once exhausted/unavailable/unsupported | `a_pending_mechanical_binding_holds_without_a_check` + `an_exhausted_mechanical_binding_settles_nonpositively` | exec tests |
 | T15 | New post-fix head: old artifact's pass does not transfer; fix-head results drive eval | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |
 | T16 | Mint idempotent across restart/replay sweep — no duplicate facts, same gate outcome | `an_unpublished_proven_revision_never_completes_at_the_previous_head` (dedupe assert) | exec tests |
-| T17 | Mixed set: semantic items claimed, mechanical resolved — combined complete assessment | covered by T4/T6 + new mixed gate test | exec tests |
+| T17 | Mixed set: semantic items claimed, mechanical resolved — combined complete assessment; pending mechanical suppresses the check mint entirely | new mixed gate tests (positive arm + hold arm) | exec tests |
 | T18 | Pre-change spec (no stamped set) → legacy checker path unchanged | `an_invariant_check_binds_assessment_only_once_its_artifact_is_the_current_head` (unstamped rig) | exec tests |
 | T19 | Request body keeps closed members — `invariant_check` member list unchanged | existing member-shape tests | workloop-core |
-| T20 | Digest/upgrade: retained v0.4.0 store rows read; stamped-set spec digests differ only for new admissions | covered by T1/T3 + upgrade-path check | worker_v2 + core |
+| T20 | Digest/upgrade: retained v0.4.0 store rows read; stamped-set spec digests differ only for new admissions; pre-stamping spec payloads deserialize `None` | `a_pre_stamping_spec_payload_round_trips_with_no_set` + T1/T3 | worker_v2 + core |
 | T21 | All-proven on an unpublished produced revision: completion holds at the previous head (no `succeeded`, no unbound fact); the landed republish defers the mint and the settle to the fix head | `an_unpublished_proven_revision_never_completes_at_the_previous_head` | exec tests |
+| T22 | Late-arriving proof: hold → `Pass` lands → gate progresses on the next pass (no recheck bound spent) | `a_pending_mechanical_binding_holds_without_a_check` (second arm) | exec tests |
+| T23 | Terminal-finality guard: identical re-delivery idempotent; non-terminal never overwrites terminal; conflicting terminal → `ConstraintConflict` | `record_verification_result` unit tests | workloop-core |
+| T24 | Marker-environment `Pass` carries no authority (D-7) | `a_pass_under_a_bound_marker_environment_proves_nothing` | workloop-core |
+| T25 | Bound evidence ordering: request `verification_evidence` keeps bound-proving rows first under `max_verification_commands` (D-8) | `invariant_check_evidence_prefers_bound_requirement_rows` | exec request tests |
+| T26 | `adopt` + proof-bound set refused at admission; already-adopted settles `invariant_verification_unsupported`; semantic-only adopt unchanged (D-2) | `adopt_with_proof_bound_set_is_refused` + lane test | core/exec tests |
+| T27 | `invariant_set_proof_items` capability: dispatch refuses an undeclared worker; ref adapter + contract worker declare it | `an_invariant_check_requiring_proof_items_refuses_an_undeclared_worker` | exec request tests |
 
 ## 8. Open dispositions and bounds
 
-- A canonical-but-never-recorded requirement index is permanently
-  unresolved → the item stays machine-owned; a member claim for it is
-  rejected coverage and the lane routes to the bounded-recheck/unproven
-  path, never a model-settled pass (recorded in PR #604's security
-  review as designed behavior; fail-closed).
+- A canonical-but-never-recorded requirement index is *unsupported*
+  (§3a): the item can never satisfy proof → the lane settles
+  `invariant_verification_unsupported` — never a model-settled pass
+  (recorded in PR #604's security review as designed behavior;
+  fail-closed).
 - A mixed set with a mechanical `Fail` settles `invariant_violation`
   without dispatch — the semantic items go unjudged; the negative is
   conclusive machine evidence, and an operator decision is the
   recorded disposition.
-- Pending verification is a wait on an identified event (the verify
-  drive's own bound); no new unbounded waits are introduced.
+- Pending verification is a wait on an identified event: the live run's
+  terminal event, the verify drive's bounded retry, or the local
+  per-pass retry. The hold ends on evidence, exhaustion, supersession,
+  or cancellation — never on marker existence alone.
 - The minted Assessment is Core-authored audit evidence; the gate's
   pass decision re-derives from `VerificationResult` rows at read time,
   so an unbound foreign `Assessment` fact cannot satisfy the lane.
+- Bound evidence beyond `max_verification_commands` cannot all ship in
+  one request: the request keeps bound-requirement rows first, then
+  newest others (§D-8); rows dropped by the bound simply cannot prove
+  binder-side — the item reads unresolved there, while the gate's own
+  settlement reads the full durable table. The bounds themselves are
+  unchanged.

@@ -55,9 +55,13 @@
 - **Precedence fails closed**: mechanical settlement runs before report
   classification; a bound `Fail` is conclusive negative evidence earning
   the same `invariant_violation` → `OperatorDecision` pause a negative
-  report gets, and unresolved items keep the entire checker path —
-  including `INVARIANT_RECHECK_LIMIT`, `unjudged_conclusive_evidence`,
-  and the bounded-recheck tail — in force. A model claim on a bound item
+  report gets. Unresolved bound requirements are lifecycle-classified
+  (Stage B): live evidence **holds** every check mint, and
+  exhausted/unavailable/unsupported paths settle the named nonpositive
+  disposition — machine-owned unresolved never triggers model
+  re-evaluation; only proof-free items keep the checker path with
+  `INVARIANT_RECHECK_LIMIT`, `unjudged_conclusive_evidence`,
+  and the bounded-recheck tail in force. A model claim on a bound item
   is rejected coverage in `assess_items` whether or not machine evidence
   landed: the model has no authority over machine-owned items in either
   direction.
@@ -88,9 +92,12 @@
   mislabel can alter which items the worker *attempts* but never what
   the gate *accepts*. A bound item mislabeled proven is still
   machine-owned and excluded from required claims either way.
-- An adopted Work carries no stamped set (`adopt_change` stamps `None`)
-  and adopted heads carry no verification runs — the contract degrades
-  to the unchanged checker path rather than to a weaker proof.
+- An adopted Work under a proof-bound set is now handled explicitly
+  (#602 Stage B, D-2): `adopt` refuses the combination at admission,
+  and an already-approved adopted Work resolves its bound items as
+  `invariant_verification_unsupported` — a repair pause, never the
+  degraded checker path this record originally assumed. Adopted-head
+  verification remains tracked follow-up.
 - A pre-stamp spec (`invariant_set: None`) keeps the legacy checker path
   with the configured-set fallback at request minting — unchanged from
   PR #604 and documented as the compatibility surface.

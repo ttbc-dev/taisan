@@ -176,9 +176,7 @@ pub(crate) fn pinned_verification_placement(
 }
 
 /// The durable ref one acknowledged artifact occupies.
-pub fn artifact_ref(artifact_id: &str) -> String {
-    format!("refs/taisan/artifacts/{artifact_id}")
-}
+pub use workloop_core::domain::artifact_ref;
 
 /// The quarantine ref an in-flight import occupies.
 pub fn quarantine_ref(artifact_id: &str) -> String {
@@ -555,7 +553,7 @@ fn run_verifications(
             if already_settled {
                 continue;
             }
-            let mut result = VerificationResult {
+            let result = VerificationResult {
                 id: String::new(),
                 artifact_id: handoff.artifact_id.clone(),
                 requirement,
@@ -570,13 +568,10 @@ fn run_verifications(
                 ),
                 recorded_seq: 0,
             };
-            store.transact(|tx| {
-                result.recorded_seq = tx.alloc_seq()?;
-                result.id = tx.alloc_id("verify")?;
-                tx.apply(&Effect::InsertVerificationResult {
-                    result: result.clone(),
-                })
-            })?;
+            // The single guarded write path (#602 Stage B, D-5): a
+            // terminal row standing for this argv and produced is
+            // preserved inside the same transaction.
+            workloop_core::work::record_verification_result(store, result)?;
         }
         // The wired drive (#383): markers stand for whatever is still
         // unsettled; the drive resumes or mints the bounded remote run
@@ -1157,62 +1152,14 @@ const VERIFICATION_TIMEOUT_V2: Duration = Duration::from_secs(30 * 60);
 /// The approved v2 captured-output bound: an 8 MiB tail.
 const VERIFICATION_OUTPUT_V2: u64 = 8 * 1024 * 1024;
 
-/// The prefix every bound marker carries. A real `environment_digest`
-/// is exactly 64 lowercase hex characters (`docs/v0.3.md` §3.1); the
-/// prefix makes a marker structurally distinguishable, so recorded
-/// evidence can never present it as a digest of an environment that
-/// never ran.
-pub const BOUND_MARKER_PREFIX: &str = "bound-marker-v1:";
-
-/// The marker digest recorded when the Execution deadline is already
-/// spent. No enforcement hashing or worktree maintenance ran, so the
-/// evidence identifies the checked bound instead: SHA-256 over the
-/// canonical `{"kind":"deadline"}` structure under the
-/// `verification-bound-marker-v1` tag. The shape is
-/// `bound-marker-v1:deadline:<64 lowercase hex>` — never an
-/// `environment_digest` and never a refused/contained identity.
-pub fn deadline_bound_marker() -> String {
-    format!(
-        "{BOUND_MARKER_PREFIX}deadline:{}",
-        sha256_hex(
-            "verification-bound-marker-v1",
-            &canonical_json(&serde_json::json!({"kind": "deadline"})),
-        )
-    )
-}
-
-/// Whether a recorded digest is a bound marker rather than a real
-/// `environment_digest`. Evidence presentation must use this to avoid
-/// mislabelling a marker as an environment identity.
-pub fn is_bound_marker(digest: &str) -> bool {
-    digest.starts_with(BOUND_MARKER_PREFIX)
-}
-
-/// Whether a recorded digest is a remote-placement deferral marker
-/// rather than an environment identity or another bound marker.
-pub fn is_placement_bound_marker(digest: &str) -> bool {
-    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}placement:"))
-}
-
-/// The marker recorded when verification is remote-placed but the
-/// remote verification machinery (#383) has not run it. No command
-/// ran, so the evidence identifies the deferred executor instead of a
-/// fabricated environment: SHA-256 over the canonical
-/// `{"kind":"placement","executor":…}` structure under the
-/// `verification-bound-marker-v1` tag. The executor identity binds the
-/// deferral to *which* endpoint was owed the run.
-pub fn placement_bound_marker(executor: &str) -> String {
-    format!(
-        "{BOUND_MARKER_PREFIX}placement:{}",
-        sha256_hex(
-            "verification-bound-marker-v1",
-            &canonical_json(&serde_json::json!({
-                "kind": "placement",
-                "executor": executor,
-            })),
-        )
-    )
-}
+// The bound-marker vocabulary and the artifact-ref spelling are
+// durable-evidence contract: they live in `workloop_core::domain` next
+// to `VerificationResult` so the lane's proof classifier reads the same
+// recipe the producers write (#602 Stage B).
+pub use workloop_core::domain::{
+    BOUND_MARKER_PREFIX, deadline_bound_marker, is_bound_marker, is_placement_bound_marker,
+    placement_bound_marker,
+};
 
 /// The resolved §14.5 enforcement for one verification command:
 /// either the recorded hygiene-only runner or the contained sandbox
@@ -1745,7 +1692,7 @@ pub fn verify_with_timeout(
     // never ran, so the evidence carries the dedicated bound marker —
     // never a fabricated `environment_digest`.
     if timeout.is_zero() {
-        let mut result = VerificationResult {
+        let result = VerificationResult {
             id: String::new(),
             artifact_id: artifact_id.to_string(),
             requirement: requirement.to_string(),
@@ -1756,13 +1703,7 @@ pub fn verify_with_timeout(
             output: "execution deadline elapsed before verification started".to_string(),
             recorded_seq: 0,
         };
-        store.transact(|tx| {
-            result.recorded_seq = tx.alloc_seq()?;
-            result.id = tx.alloc_id("verify")?;
-            tx.apply(&Effect::InsertVerificationResult {
-                result: result.clone(),
-            })
-        })?;
+        let (_, result) = workloop_core::work::record_verification_result(store, result)?;
         return Ok(result);
     }
 
@@ -1793,16 +1734,10 @@ pub fn verify_with_timeout(
     });
     let environment_digest = environment_digest.unwrap_or_else(|| {
         // An enforcement refusal still records an honest digest over
-        // what was attempted — the refusal reason is the evidence.
-        sha256_hex(
-            "verification-env-v1",
-            &canonical_json(&serde_json::json!({
-                "argv": argv,
-                "produced": produced,
-                "ref": reference,
-                "enforcement": {"kind": "refused"},
-            })),
-        )
+        // what was attempted — the refusal reason is the evidence. The
+        // recipe is shared with the lane's classifier so a refused
+        // environment reads as repair-owed, never as a concluded run.
+        workloop_core::domain::refused_verification_env_digest(argv, &produced, &reference)
     });
 
     // Independent worktree of the exact commit; nothing inherits from
@@ -1911,7 +1846,7 @@ pub fn verify_with_timeout(
         ],
     );
 
-    let mut result = VerificationResult {
+    let result = VerificationResult {
         id: String::new(),
         artifact_id: artifact_id.to_string(),
         requirement: requirement.to_string(),
@@ -1922,12 +1857,6 @@ pub fn verify_with_timeout(
         output,
         recorded_seq: 0,
     };
-    store.transact(|tx| {
-        result.recorded_seq = tx.alloc_seq()?;
-        result.id = tx.alloc_id("verify")?;
-        tx.apply(&Effect::InsertVerificationResult {
-            result: result.clone(),
-        })
-    })?;
+    let (_, result) = workloop_core::work::record_verification_result(store, result)?;
     Ok(result)
 }

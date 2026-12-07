@@ -996,6 +996,11 @@ pub fn build_request_body(
     };
 
     // --- task body ------------------------------------------------------
+    // Set inside the `InvariantCheck` arm when the approved set the
+    // request ships carries `proof`-bound items — the dispatch then
+    // requires `invariant_set_proof_items` at capability negotiation
+    // (#602 Stage B, D-3).
+    let mut invariant_set_has_proof_items = false;
     let task = match request.role {
         InvocationRole::Coding => TaskBody::Coding {
             goal: goal.expect("coding always builds a goal"),
@@ -1169,6 +1174,15 @@ pub fn build_request_body(
                     (set.id.clone(), set.revision, set.items.clone())
                 }
             };
+            invariant_set_has_proof_items = set_items.iter().any(|i| i.proof().is_some());
+            // Bound-requirement identities ship evidence first under
+            // the wire bound (D-8) — collected before `set_items` is
+            // consumed by the body build.
+            let bound_requirements: std::collections::BTreeSet<String> = set_items
+                .iter()
+                .filter_map(|i| i.proof())
+                .flat_map(|p| p.mechanical.iter().cloned())
+                .collect();
             let body = InvariantSetBody::new(set_id.clone(), set_revision, set_items);
             let bytes = body.canonical_bytes();
             let digest = body.wire_digest();
@@ -1205,10 +1219,34 @@ pub fn build_request_body(
             // artifact under a larger spec argv) degrades to the
             // newest recorded results rather than refusing every
             // check dispatch as `request.invalid` forever.
+            // Bound-requirement rows ship first (#602 Stage B, D-8):
+            // they are the rows that can carry mechanical-proof
+            // authority binder-side, so the bound must drop unrelated
+            // newest rows before it can drop a proving one. Rows that
+            // still don't fit simply cannot prove binder-side — the
+            // item reads unresolved there, while the gate's own
+            // settlement reads the full durable table.
             let keep = dispatch.budget.max_verification_commands as usize;
-            let skip = durable.verification.len().saturating_sub(keep);
+            let bound_rows: Vec<&workloop_core::domain::VerificationResult> = durable
+                .verification
+                .iter()
+                .filter(|r| bound_requirements.contains(r.requirement.as_str()))
+                .collect();
+            let other_rows: Vec<&workloop_core::domain::VerificationResult> = durable
+                .verification
+                .iter()
+                .filter(|r| !bound_requirements.contains(r.requirement.as_str()))
+                .collect();
+            let slack = keep.saturating_sub(bound_rows.len());
+            let staged: Vec<&workloop_core::domain::VerificationResult> = bound_rows
+                .into_iter()
+                .rev()
+                .take(keep)
+                .rev()
+                .chain(other_rows.iter().rev().take(slack).rev().copied())
+                .collect();
             let mut verification_evidence = Vec::new();
-            for result in &durable.verification[skip..] {
+            for result in staged {
                 let body = VerificationEvidenceBody {
                     format: VERIFICATION_EVIDENCE_FORMAT.into(),
                     work_id: durable.work.id.0.clone(),
@@ -1369,6 +1407,17 @@ pub fn build_request_body(
         // adapter that lacks it must fail negotiation, not launch a
         // check or review it never agreed to contain.
         capabilities.push("workspace_read_only".into());
+    }
+    if invariant_set_has_proof_items
+        && !capabilities
+            .iter()
+            .any(|c| c == workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY)
+    {
+        // The shipped set body carries `proof`-bound item objects —
+        // only a worker that declared the full item grammar may
+        // receive it (D-3): negotiation refuses an unamended worker
+        // before dispatch, never after a parse failure mid-run.
+        capabilities.push(workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY.into());
     }
     let required_capabilities = RequiredCapabilities {
         role: request.role.clone(),
