@@ -1,8 +1,10 @@
 # Operational Pilot Report — ops-pilot-651
 
-Status: **in progress** — Phases A–C recorded; Phase C hit a reproducible
-environmental blocker (cw#515-class provider socket drop) on the second
-consecutive real-scale work. Reported to the owner for disposition.
+Status: **in progress** — Phase A re-run done (candidate `4fb85d25`
+deployed); w-36/w-37 retried on the fixed executor (e-39/e-40 in
+flight). Phase C hit a reproducible environmental blocker (cw#515-class
+provider socket drop) on two consecutive real-scale works; the unblock
+landed as taisan #656 + #654 and worker-repo #516.
 
 This report covers an owner-authorized operational pilot of the taisan
 VPS deployment (workloop v0.4.0 line). The VPS executor and coordinator
@@ -24,8 +26,8 @@ forced-command alias, or secret material appear here.
 | Deployment | VPS `taisan-vps` (x86_64, Ubuntu 24.04), reached over the `taisan-vps` ssh forced-command alias |
 | Coordinator | `taisan --db /home/taisan/workloop.db run` under `taisan-coordinator.service`; installation profile `/home/taisan/config.toml` (`capacity_slots = 1`, `intake.enabled = false` — armed, not live-dispatching) |
 | Executor | `taisan-executor serve --config /home/taisan/executor/endpoint.toml` under `taisan-executor.service`, endpoint_id `ep-taisan-vps-1`, isolation profile `taisan-reference-v0.1` (bwrap-contained Worker launches) |
-| Executor incarnation | `inc-deb47c40ccff446ab0f5691dc761cf54` — stable across the 2026-12-06 23:52 CET service restart (durable binding) |
-| Coordinator revision | `f7d3ebed` (merge of #651 — recorded-pull resend bounds + collect pull granularity/fan-out bounds, from #650) deployed in Phase A |
+| Executor incarnation | `inc-2c8fda5efa2c494ea92734e6658b14b5` (since the 2026-12-07 03:05 CET redeploy); prior `inc-deb47c40…` survived the 23:52 CET Dec 6 unit restart |
+| Coordinator revision | `4fb85d25` (merge of #656 — egress head-timeout fix; also carries #654 T-1 coordinator settle and the #653 invariant-lane fixes) since the Phase A re-run; prior `f7d3ebed` |
 | Worker launch | `worker-stderr-wrap.sh` → `coding-worker-managed` shim, pi runtime, model egress via per-invocation CONNECT proxy to the declared `worker_model_api_hosts` allowlist |
 
 ## Phase A — deployment update
@@ -34,6 +36,53 @@ VPS endpoint and coordinator updated to `f7d3ebed` and restarted under
 systemd. Incarnation `inc-deb47c40…` bound on executor start; the same
 incarnation survived the later 23:52 CET Dec 6 unit restart, so
 incarnation fencing remained coherent.
+
+## Phase A re-run — candidate 4fb85d25 (2026-12-07 ~03:05 CET)
+
+Owner unblock: cw#515 root cause landed as taisan #656 (egress
+head-timeout fix, merge `4fb85d25`) plus #654 (T-1 coordinator settle,
+`9f1708d0`) and worker-repo #516 (T-1 `verification_evidence` whitelist,
+`f73a91b`).
+
+1. **Candidate confirm.** `origin/main` HEAD verified byte-exact
+   `4fb85d25e95e75deafa87800f63bad26c1debfb4` — no newer mainline commits
+   at fetch time; adopted verbatim.
+2. **Preflight.** All executor request dirs terminal
+   (bound+collected+stopped); capacity limit 1 with no slot holders;
+   w-36/w-37 paused_judgment, no live invocations; disk 6 %, memory
+   ~21 GB free. Rollback path: prior release dir
+   `/opt/taisan/v0.4.1-f7d3ebed` kept intact behind the `current`
+   symlink. Store (`workloop.db`) and endpoint state untouched.
+3. **Build + deploy.** Coordinator and executor built on-VPS from the
+   same candidate checkout (`/home/taisan/build/v0.4.1-cand`,
+   `cargo build --release --workspace`, 3 m 05 s, clean except one
+   pre-existing unused-dependency warning in workloop-github). Staged to
+   `/opt/taisan/v0.4.1-4fb85d25/bin/`; executor restarted first (new
+   incarnation `inc-2c8fda5e…`), then coordinator; first pass ran the
+   full 9 phases. Binary sha256s recorded in ops notes.
+4. **Managed worker pin — corrected mid-deploy.** The deployed
+   `coding-worker-managed` dist pins the worker repo's
+   `issue-508-remote-custody` branch (declares `artifact_json`), not
+   mainline. Deploying mainline `f73a91b` briefly regressed the lane —
+   inv-69/inv-70 refused `unsupported_role: required capability
+   artifact_json is not declared by this adapter` (fail-closed refusal,
+   ~0 s, no paid tokens burned). Root cause: mainline
+   `DECLARED_CAPABILITIES` never carried `artifact_json`; the capability
+   lives only on the unmerged #508 branch. Restored the previously
+   deployed dist byte-exact from its on-host backup; no worker-repo
+   revision currently combines #508 remote-custody + #516
+   `verification_evidence` — flagged to the owner (the InvariantCheck
+   lane's worker-side consumption still needs a combined build).
+5. **Resume path.** `resume` on both paused works created no new
+   invocation content for the mis-deploy window: inv-69 (w-36) and
+   inv-70 (w-37) both failed `unsupported_role` on the wrong dist and
+   settled `confirmed_failure`. `retry` then created fresh executions
+   e-39 (w-36) and e-40 (w-37) — these are the egress-fix live test.
+6. **Egress-fix live check (in progress).** inv-71 (e-39, w-36) launched
+   contained at 03:14 CET on the new executor — the `__sandbox-relay`
+   egress path is the #656 fix surface. The worker passed the ~98 s mark
+   at which inv-68 died with UND_ERR_SOCKET and is streaming provider
+   responses normally (3,364 adapter events at ~3 min elapsed).
 
 ## Phase B — chunked_collect live verification (w-36 / e-37 / inv-67)
 
