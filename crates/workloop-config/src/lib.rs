@@ -530,6 +530,31 @@ pub struct PlacementEndpointSection {
     /// default the endpoint configuration applies.
     #[serde(default = "default_allowed_protocols")]
     pub allowed_protocols: Vec<String>,
+    /// Per-request transfer limits this endpoint admits (contract §8,
+    /// #670): absent or partially-specified fields keep the documented
+    /// defaults — an existing configuration's bound never changes
+    /// implicitly. Validation happens in `placement_endpoint`: zero
+    /// values refuse the section.
+    #[serde(default)]
+    pub limits: PlacementEndpointLimitsSection,
+}
+
+/// The `limits` sub-table inside [`PlacementEndpointSection`]: every
+/// field is optional and falls back to [`ExecutorLimits::default`]
+/// — the constants requests bound before this section existed already
+/// run under. Unknown keys refuse the section rather than binding a
+/// misspelled limit as silently-absent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementEndpointLimitsSection {
+    #[serde(default)]
+    pub max_input_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_item_count: Option<u64>,
+    #[serde(default)]
+    pub operation_timeout_ms: Option<u64>,
 }
 
 fn default_allowed_protocols() -> Vec<String> {
@@ -1367,6 +1392,49 @@ impl Installation {
                  accept at least one executor protocol version"
                 .into());
         }
+        // The per-request limits this endpoint admits (contract §8,
+        // #670): every supplied field must be nonzero — a zero bound
+        // could never be honored and refusing it here beats sealing an
+        // impossible launch configuration into a durable binding.
+        // Absent fields resolve to the documented defaults, and an
+        // absurdly large value is admitted deliberately: the endpoint's
+        // own storage bound still refuses impossible capacity at
+        // prepare, and an inflated bound is an operator's explicit
+        // choice, never an implicit one.
+        let limits = {
+            let defaults = workloop_core::executor::ExecutorLimits::default();
+            let field = |name: &str, value: Option<u64>, default: u64| -> Result<u64, String> {
+                match value {
+                    Some(0) => Err(format!(
+                        "installation placement.endpoint.limits.{name}: 0 is not a usable bound"
+                    )),
+                    Some(v) => Ok(v),
+                    None => Ok(default),
+                }
+            };
+            workloop_core::executor::ExecutorLimits {
+                max_input_bytes: field(
+                    "max_input_bytes",
+                    section.limits.max_input_bytes,
+                    defaults.max_input_bytes,
+                )?,
+                max_output_bytes: field(
+                    "max_output_bytes",
+                    section.limits.max_output_bytes,
+                    defaults.max_output_bytes,
+                )?,
+                max_item_count: field(
+                    "max_item_count",
+                    section.limits.max_item_count,
+                    defaults.max_item_count,
+                )?,
+                operation_timeout_ms: field(
+                    "operation_timeout_ms",
+                    section.limits.operation_timeout_ms,
+                    defaults.operation_timeout_ms,
+                )?,
+            }
+        };
         Ok(BoundEndpoint {
             installation_id,
             endpoint_id,
@@ -1377,6 +1445,7 @@ impl Installation {
             endpoint_credential_ref: section.endpoint_credential_ref.clone(),
             coordinator_credential_ref: section.coordinator_credential_ref.clone(),
             allowed_protocols,
+            limits,
         })
     }
 

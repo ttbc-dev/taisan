@@ -342,6 +342,7 @@ fn bound_endpoint(endpoint_id: &str) -> BoundEndpoint {
         endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: limits(),
     }
 }
 

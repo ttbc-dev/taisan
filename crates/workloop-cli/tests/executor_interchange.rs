@@ -391,6 +391,7 @@ impl Endpoint {
             endpoint_credential_ref: format!("file:{}", self.endpoint_cred.display()),
             coordinator_credential_ref: format!("file:{}", self.coordinator_cred.display()),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: limits(),
         }
     }
 
@@ -804,7 +805,6 @@ fn remote_supervisor(
     .with_handoff(layout)
     .with_v2_dispatch(v2_dispatch(rig))
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 /// A local supervisor bound to one Worker argv — the same dispatch
