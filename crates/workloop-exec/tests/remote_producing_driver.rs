@@ -4605,6 +4605,99 @@ fn a_limit_exceeded_collect_without_the_capability_fails_the_execution() {
     );
 }
 
+/// e-44 (#670): an Execution that already settled `failed|stopped`
+/// keeps its recorded outcome when a permanent collection refusal
+/// lands afterward. The work-wide time bound recorded `stopping|fail`
+/// before the writer's collection verdict arrived; the late `invalid`
+/// row is durable evidence under its own closed class, never a
+/// rewrite of the already-recorded terminal outcome.
+#[test]
+fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
+    let rig = rig("late-invalid");
+    let seeded = seed_remote_coding(&rig, "remote-late-invalid");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    // The `automatic_time_exhausted` mint's own shape: the Execution
+    // records `stopping|fail` ahead of the stop proof.
+    let exec = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    let mut stopping = exec.clone();
+    stopping.state = ExecutionState::Stopping;
+    stopping.desired_action = Some(DesiredAction::Fail);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: stopping,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    // The bound stop proof settles `failed|stopped` — before the
+    // collect question is ever answered, exactly the e-44 ordering.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        (execution.state, execution.terminal_code.as_deref()),
+        (ExecutionState::Failed, Some("stopped")),
+        "the stop proof settles the recorded failure first"
+    );
+    // The late answer: the endpoint seals the permanent refusal —
+    // durable evidence, and the invocation's report slot still
+    // resolves to its own closed class.
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.state, ExecutorCollectionState::Invalid);
+    assert_eq!(row.invalid_reason.as_deref(), Some("limit_exceeded"));
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"limit_exceeded\"] }".to_string()],
+        "the report slot still resolves to the row's own class"
+    );
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        (execution.state.clone(), execution.terminal_code.clone()),
+        (ExecutionState::Failed, Some("stopped".to_string())),
+        "the late refusal never rewrites a terminal outcome: {execution:?}"
+    );
+    assert_eq!(
+        execution.outcome.as_ref().map(|o| o.code.as_deref()),
+        Some(Some("stopped")),
+        "the recorded outcome keeps its own cause"
+    );
+}
+
 /// The pull's scratch trees are live only while the request's collect
 /// question is open: once the row is Acknowledged and the report slot
 /// has landed, the next pass reclaims both `remote-collect` trees for
