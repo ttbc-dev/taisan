@@ -991,6 +991,8 @@ pub struct Execution {
 pub enum BudgetLimit {
     Invocations,
     ReviewRounds,
+    /// The absolute runtime deadline, `started + runtime_limit_seconds`.
+    Runtime,
 }
 
 impl BudgetLimit {
@@ -998,6 +1000,7 @@ impl BudgetLimit {
         match self {
             Self::Invocations => "invocation_budget_exhausted",
             Self::ReviewRounds => "review_budget_exhausted",
+            Self::Runtime => "runtime_budget_exhausted",
         }
     }
 
@@ -1005,6 +1008,7 @@ impl BudgetLimit {
         match self {
             Self::Invocations => "invocation budget exhausted".into(),
             Self::ReviewRounds => "review round budget exhausted".into(),
+            Self::Runtime => "runtime budget exhausted".into(),
         }
     }
 }
@@ -1024,6 +1028,14 @@ impl Execution {
             return Some(BudgetLimit::ReviewRounds);
         }
         None
+    }
+
+    /// Whether the absolute runtime deadline has passed. The budget
+    /// anchors at first dispatch and is never extended: wall time spent
+    /// `paused` counts against it like any other.
+    pub fn over_runtime(&self, now_unix_seconds: i64) -> bool {
+        self.started_unix_seconds
+            .is_some_and(|s| now_unix_seconds - s > self.budget.runtime_limit_seconds as i64)
     }
 
     /// Whether this Execution may receive a new Invocation request for

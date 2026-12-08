@@ -2061,7 +2061,7 @@ fn decide_resume(
     // reconcile: intents are delivery-bound and the outbox drain would
     // still apply a pending write under a recorded failure. This is the
     // same rule admission and recovery-intent firing apply.
-    if let Some(limit) = execution.budget_exhaustion(&InvocationRole::Coding)
+    if let Some(limit) = paused_exhausted_limit(&execution, now_unix_seconds)
         && defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())?
     {
         return Ok((
@@ -2107,8 +2107,22 @@ fn decide_resume(
     ))
 }
 
+/// The bound a `paused` Execution has exhausted, if any: the coding
+/// budget, or the absolute runtime deadline. Paused wall time counts
+/// against the deadline, so `resume`, recovery-intent firing and the
+/// timed sweep all settle on it instead of requeueing.
+fn paused_exhausted_limit(execution: &Execution, now_unix_seconds: i64) -> Option<BudgetLimit> {
+    execution
+        .budget_exhaustion(&InvocationRole::Coding)
+        .or_else(|| {
+            execution
+                .over_runtime(now_unix_seconds)
+                .then_some(BudgetLimit::Runtime)
+        })
+}
+
 /// Terminal settlement for a `paused` Execution whose coding budget is
-/// spent. Shared by `resume` and recovery-intent firing so both apply
+/// spent or whose runtime deadline has passed. Shared by `resume` and recovery-intent firing so both apply
 /// the identical rule: a spent budget is terminal, never requeueable.
 /// Returns `(effects, committed_at, next_work_version)` when the bound
 /// is exhausted, `None` otherwise.
@@ -2118,9 +2132,22 @@ fn paused_exhaustion_effects(
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<Option<(Vec<Effect>, EventSequence, u64)>, StoreError> {
-    let Some(limit) = execution.budget_exhaustion(&InvocationRole::Coding) else {
+    let Some(limit) = paused_exhausted_limit(execution, now_unix_seconds) else {
         return Ok(None);
     };
+    paused_limit_effects(tx, work, execution, limit, now_unix_seconds).map(Some)
+}
+
+/// The terminal commit for a `paused` Execution that exhausted `limit`:
+/// `failed` recording the limit, the pause closed, pending intents
+/// retired, and the write-resource reservation released.
+fn paused_limit_effects(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    limit: BudgetLimit,
+    now_unix_seconds: i64,
+) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
@@ -2163,7 +2190,7 @@ fn paused_exhaustion_effects(
     effects.push(Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     });
-    Ok(Some((effects, seq, next_version)))
+    Ok((effects, seq, next_version))
 }
 
 /// Whether the current diff target's latest sealed round carries a
@@ -3259,6 +3286,22 @@ pub fn admit_queued_role(
                 execution_id: execution.id.clone(),
             })?;
         }
+        return Ok(None);
+    }
+
+    // The absolute runtime deadline gates a requeued Execution here: one
+    // resumed inside its budget can cross the deadline while `queued`, and
+    // admission runs phases before the sweep, which leaves `queued` alone.
+    // A first dispatch has no anchor yet, so queue time before it stays free.
+    if execution.state == ExecutionState::Queued && execution.over_runtime(now_unix_seconds) {
+        let limit = BudgetLimit::Runtime;
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(None);
+        }
+        fail_terminal(tx, &execution, limit.terminal_code(), &limit.detail())?;
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
         return Ok(None);
     }
 
@@ -9734,10 +9777,7 @@ fn sweep_one(
                     return Ok(SweepOutcome::TerminalFailure);
                 }
             }
-            let over_runtime = execution.started_unix_seconds.is_some_and(|s| {
-                now_unix_seconds - s > execution.budget.runtime_limit_seconds as i64
-            });
-            if over_runtime {
+            if execution.over_runtime(now_unix_seconds) {
                 let mut next = execution.clone();
                 next.state = ExecutionState::Stopping;
                 next.desired_action = Some(DesiredAction::Fail);
@@ -9752,6 +9792,33 @@ fn sweep_one(
         ExecutionState::Queued => {
             // An absolute deadline would be checked here; v0.1 has
             // none configured. Queue time never consumes runtime.
+        }
+        ExecutionState::Paused => {
+            // The runtime deadline is absolute: paused wall time counts
+            // against it, and past it `resume`, recovery-intent firing
+            // and admission all refuse to continue, so the Execution
+            // settles instead of parking. The pause already
+            // proves no writer can act; only an outstanding host write
+            // defers the terminal commit.
+            if execution.over_runtime(now_unix_seconds)
+                && let Some(work) = tx.work(&execution.work_id)?
+            {
+                let limit = BudgetLimit::Runtime;
+                if defer_terminal_while_outstanding(
+                    tx,
+                    &work.id,
+                    &execution.id,
+                    limit.terminal_code(),
+                )? {
+                    return Ok(SweepOutcome::Unchanged);
+                }
+                let (effects, _seq, _version) =
+                    paused_limit_effects(tx, &work, &execution, limit, now_unix_seconds)?;
+                for effect in &effects {
+                    tx.apply(effect)?;
+                }
+                return Ok(SweepOutcome::TerminalFailure);
+            }
         }
         _ => {}
     }
@@ -10315,7 +10382,7 @@ fn fire_requeue_intent(
             failed_terminal: true,
         });
     }
-    if let Some(limit) = execution.budget_exhaustion(&InvocationRole::Coding)
+    if let Some(limit) = paused_exhausted_limit(execution, now)
         && defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())?
     {
         return Ok(FireOutcome::Held("outbox_reconciliation".into()));
