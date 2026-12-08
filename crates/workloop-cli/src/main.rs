@@ -2561,6 +2561,7 @@ mod tests {
             .collect(),
             lanes: Default::default(),
             required_checks: vec![],
+            invariant_set: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2857,7 +2858,12 @@ mod tests {
         let set = dispatch.invariant_set.as_ref().expect("invariant set");
         assert_eq!(set.id, "invariants-1");
         assert_eq!(set.revision, 1);
-        assert_eq!(set.items, vec!["no-todo".to_string()]);
+        assert_eq!(
+            set.items,
+            vec![workloop_core::worker_v2::InvariantItem::Id(
+                "no-todo".into()
+            )]
+        );
         assert_eq!(dispatch.budget.max_turns, 8);
         assert_eq!(
             dispatch.capabilities,

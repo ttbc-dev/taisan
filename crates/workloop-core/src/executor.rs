@@ -1592,7 +1592,14 @@ pub struct VerifyCommandEvidence {
     /// The declared argv verbatim — bound-checked against the digest
     /// and the coordinator's own command set.
     pub argv: Vec<String>,
-    /// `pass` | `fail` | `inconclusive` — the closed outcome set.
+    /// `pass` | `fail` | `inconclusive` | `unavailable` — the closed
+    /// outcome set. `unavailable` names an operational failure on the
+    /// endpoint: the machinery could not run the command (spawn
+    /// failure, typed pre-launch refusal, or relay-reported
+    /// infrastructure fault). It is honest non-evidence, never a
+    /// verdict — the collector records it under the typed
+    /// operational marker, and a forged `unavailable` can only
+    /// *downgrade* a slot, never fabricate a proof (#602 Stage C).
     pub outcome: String,
     /// Bounded refusal/timeout detail — never carries host content
     /// the command could not produce.
@@ -1724,7 +1731,10 @@ impl VerifyResultV1 {
                     member: "argv_digest",
                 });
             }
-            if !matches!(entry.outcome.as_str(), "pass" | "fail" | "inconclusive") {
+            if !matches!(
+                entry.outcome.as_str(),
+                "pass" | "fail" | "inconclusive" | "unavailable"
+            ) {
                 return Err(invalid(format!(
                     "outcome {:?} is outside the closed set",
                     entry.outcome
@@ -2152,6 +2162,36 @@ pub struct VerificationRunRecord {
     pub detail: Option<String>,
     /// Compare-and-set sequence; `0` on a row not yet committed.
     pub updated_seq: i64,
+}
+
+/// The remote verification attempt bound (#383): the drive mints at
+/// most this many run records per artifact — the pending/retryable/
+/// exhausted classes the lane's proof classifier reads (#602) are
+/// defined over it.
+pub const MAX_VERIFY_ATTEMPTS: usize = 3;
+
+impl VerificationRunRecord {
+    /// Whether the run's phase is terminal — no further command the
+    /// drive could issue would advance it. `bound`/`prepared`/
+    /// `started`/`stopping`/`collected` are live (collection and
+    /// result derivation may still be outstanding);
+    /// `acknowledged`/`refused`/`lost` have settled (a `lost` run's
+    /// slot may be re-minted, but the row itself is terminal).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "acknowledged" | "refused" | "lost")
+    }
+
+    /// Whether a `refused` run's recorded detail marks the refusal
+    /// deterministic — re-minting would re-derive the identical
+    /// request, so the attempt bound treats it as spent immediately
+    /// rather than after `MAX_VERIFY_ATTEMPTS`.
+    pub fn deterministic_refusal(&self) -> bool {
+        self.detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .and_then(|v| v.get("deterministic_refusal").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
 }
 
 // ---------------------------------------------------------------------

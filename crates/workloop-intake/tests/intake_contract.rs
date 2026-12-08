@@ -104,6 +104,7 @@ fn config(issue_read: bool) -> WorkloopConfig {
         declared_capabilities: capabilities.into_iter().collect(),
         lanes: Default::default(),
         required_checks: vec![],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,

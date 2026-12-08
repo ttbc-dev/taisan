@@ -78,6 +78,7 @@ fn config() -> WorkloopConfig {
             .collect(),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -479,6 +480,27 @@ fn waiting_with_applied_publish(store: &SqliteStore, key: &str) -> (WorkId, Exec
                     },
                     observed_unix_seconds: NOW,
                 },
+            })?;
+            // The produced revision's durable record (Stage C, M01):
+            // the acknowledged handoff commits the produced commit —
+            // artifact facts alone leave the newest produce in flight.
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{}-coding/artifact.json", eid.0),
+                    invocation_id: InvocationId(format!("{}-coding", eid.0)),
+                    request_id: format!("{}:inv:0", eid.0),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("artifact-digest".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
             })?;
             tx.apply(&Effect::InsertInvocation {
                 invocation: Invocation {

@@ -104,6 +104,7 @@ fn populate(db: &Path) {
             verification_argv: vec![vec!["cargo".into(), "test".into()]],
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: Actor {
@@ -609,6 +610,7 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
             verification_argv: vec![],
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: Actor {

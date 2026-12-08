@@ -675,6 +675,107 @@ impl Default for LanePolicy {
     }
 }
 
+/// One approved invariant — a bare id, or an id carrying a declared
+/// proof binding (`docs/evidence-gates.md`, #602). The untagged member
+/// keeps a bare id serializing to the same string a pre-proof set
+/// recorded, so a set without bindings keeps its wire digest. This is a
+/// durable domain type (`SpecInvariantSet` carries it) that the
+/// `worker_v2` wire module re-exports — never the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InvariantItem {
+    /// A free-text invariant: only a checker verdict can prove it.
+    Id(String),
+    /// An invariant id plus its declared proof binding.
+    Bound(InvariantItemBody),
+}
+
+/// An invariant id carrying the proof it declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantItemBody {
+    pub id: String,
+    pub proof: InvariantProof,
+}
+
+/// The proof an invariant item declares. `mechanical` names the
+/// verification requirements (`verification_argv[N]`) whose bound
+/// `pass` records on the assessed artifact prove the item directly —
+/// every named requirement must carry one, and an empty list proves
+/// nothing. A declared-but-unsatisfied binding leaves the item
+/// machine-owned: a member claim for it is rejected coverage, and
+/// the unresolved requirement is lifecycle-classified instead of
+/// driving the checker — live evidence holds the lane's mints,
+/// exhausted or missing verification paths settle a named
+/// nonpositive disposition, never a model fallback (#602 Stage B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantProof {
+    pub mechanical: Vec<String>,
+}
+
+impl InvariantItem {
+    /// The invariant id either member form carries.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Bound(body) => &body.id,
+        }
+    }
+
+    /// The declared proof binding, when the item carries one.
+    pub fn proof(&self) -> Option<&InvariantProof> {
+        match self {
+            Self::Id(_) => None,
+            Self::Bound(body) => Some(&body.proof),
+        }
+    }
+}
+
+/// The effective items an unapproved invariant set declares: every
+/// `proof:`-bound item degrades to the plain semantic id it names. An
+/// unstamped spec predates machine-verdict authority, so request mint,
+/// collection classification, and report binding all judge this one
+/// contract — a live-config retrofit can never mint a machine verdict
+/// for a spec that never approved one (#602, M03/D14).
+pub fn semantic_only_items(items: &[InvariantItem]) -> Vec<InvariantItem> {
+    items
+        .iter()
+        .map(|item| match item {
+            InvariantItem::Bound(body) => InvariantItem::Id(body.id.clone()),
+            item => item.clone(),
+        })
+        .collect()
+}
+
+impl From<String> for InvariantItem {
+    fn from(id: String) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl From<&str> for InvariantItem {
+    fn from(id: &str) -> Self {
+        Self::Id(id.into())
+    }
+}
+
+/// The approved invariant set a spec snapshot stamps (#602): the
+/// `(id, revision)` pair plus the canonical-body digest every request
+/// and assessment binds, and the declared items the gate resolves.
+/// Stamped once at admission — a changed set is a new spec revision,
+/// never an edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecInvariantSet {
+    pub id: String,
+    pub revision: u64,
+    /// `InvariantSetBody::wire_digest()` of the stamped items — the
+    /// same digest a request's `invariant_set` ref carries.
+    pub digest: String,
+    pub items: Vec<InvariantItem>,
+}
+
 /// The immutable spec snapshot payload. Source snapshots carry the
 /// authoritative `source_revision`/`content_digest` read the boundary
 /// resolver performed before submission; they are compared against
@@ -690,6 +791,35 @@ pub struct SpecPayload {
     /// target before completion.
     pub required_checks: Vec<String>,
     pub lanes: LanePolicy,
+    /// The approval-bound invariant set (#602) — `None` for every spec
+    /// recorded before proof bindings existed and whenever the
+    /// installation declares no set; the lane falls back to the legacy
+    /// checker path either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_set: Option<SpecInvariantSet>,
+}
+
+/// The `verification_argv[N]` slot index a mechanical-proof
+/// requirement names — the same canonical string the
+/// handoff/remote-verify paths mint per declared argv slot
+/// (`format!("verification_argv[{i}]")` over a `usize`). Fail-closed:
+/// a requirement that cannot equal a minted string — leading zeros, a
+/// sign, padding, or one that overflows `usize` — can never satisfy an
+/// item's proof, so it parses to `None`.
+pub fn verification_requirement_index(value: &str) -> Option<usize> {
+    let digits = value
+        .strip_prefix("verification_argv[")?
+        .strip_suffix(']')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `usize`'s `Display` never renders leading zeros, so
+    // `verification_argv[00]` can never match the minted
+    // `verification_argv[0]` the requirement compares verbatim.
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// A stored spec snapshot.
@@ -1139,6 +1269,159 @@ pub enum VerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
+}
+
+/// The artifact ref spelling every custody and verification digest
+/// binds: `refs/taisan/artifacts/<artifact_id>`. Durable evidence
+/// (the §14.5 environment digests) commits to this exact spelling, so
+/// the recipe lives here next to the record that consumes it.
+pub fn artifact_ref(artifact_id: &str) -> String {
+    format!("refs/taisan/artifacts/{artifact_id}")
+}
+
+/// The prefix every bound marker carries. A real `environment_digest`
+/// is exactly 64 lowercase hex characters (`docs/v0.3.md` §3.1); the
+/// prefix makes a marker structurally distinguishable, so recorded
+/// evidence can never present it as a digest of an environment that
+/// never ran.
+pub const BOUND_MARKER_PREFIX: &str = "bound-marker-v1:";
+
+/// The marker digest recorded when the Execution deadline is already
+/// spent. No enforcement hashing or worktree maintenance ran, so the
+/// evidence identifies the checked bound instead: SHA-256 over the
+/// canonical `{"kind":"deadline"}` structure under the
+/// `verification-bound-marker-v1` tag. The shape is
+/// `bound-marker-v1:deadline:<64 lowercase hex>` — never an
+/// `environment_digest` and never a refused/contained identity.
+pub fn deadline_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deadline:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "deadline"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is a bound marker rather than a real
+/// `environment_digest`. Evidence presentation must use this to avoid
+/// mislabelling a marker as an environment identity — and proof
+/// authority must never attach to one (#602): a marker records that no
+/// environment was resolved, so a `Pass` under it is corrupt evidence.
+pub fn is_bound_marker(digest: &str) -> bool {
+    digest.starts_with(BOUND_MARKER_PREFIX)
+}
+
+/// Whether a recorded digest is a remote-placement deferral marker
+/// rather than an environment identity or another bound marker.
+pub fn is_placement_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}placement:"))
+}
+
+/// The marker recorded when verification is remote-placed but the
+/// remote verification machinery (#383) has not run it. No command
+/// ran, so the evidence identifies the deferred executor instead of a
+/// fabricated environment: SHA-256 over the canonical
+/// `{"kind":"placement","executor":…}` structure under the
+/// `verification-bound-marker-v1` tag. The executor identity binds the
+/// deferral to *which* endpoint was owed the run.
+pub fn placement_bound_marker(executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}placement:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "placement",
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The marker digest recorded when the run machinery — not the
+/// command — failed after enforcement resolved (#602 Stage C, M06):
+/// spawn failure, worktree/repository failure, containment refusal,
+/// or egress-relay infrastructure failure. `output` carries the
+/// reason; the digest identifies the checked class so proof
+/// classification reads repair-owed, never a concluded run.
+pub fn operational_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}operational:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "operational"})),
+        )
+    )
+}
+
+/// The marker digest a contested slot records (#602 Stage C, M11):
+/// two terminal verdicts under one binding can never reconcile
+/// silently, so the slot's row is superseded by this marker naming
+/// both verdicts — never usable as positive evidence while the
+/// contradiction stands.
+pub fn conflict_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}conflict:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "conflict"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is the terminal-conflict marker — a
+/// contested slot whose evidence can never satisfy proof under this
+/// binding.
+pub fn is_conflict_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}conflict:"))
+}
+
+/// The marker digest a remote-verification deferral records (#602
+/// Stage C, M05): the remote drive could not progress and the row
+/// names the typed reason — `pin_mismatch`, `drive_unwired`,
+/// `artifact_unavailable`, or `session_unavailable` — bound to the
+/// pinned executor the evidence is owed to. The marker is
+/// per-requirement, dedups through the guarded write, and yields to
+/// real evidence the pass the drive recovers.
+pub fn deferred_bound_marker(class: &str, executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deferred:{class}:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "deferred",
+                "class": class,
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The deferral class a `bound-marker-v1:deferred:<class>:` digest
+/// carries, if any.
+pub fn deferred_marker_class(digest: &str) -> Option<&str> {
+    digest
+        .strip_prefix(&format!("{BOUND_MARKER_PREFIX}deferred:"))
+        .and_then(|rest| rest.rsplit(':').nth(1))
+        .filter(|class| !class.is_empty())
+}
+
+/// The environment digest a §14.5 enforcement refusal records — the
+/// canonical `{"kind":"refused"}` structure over the same
+/// `argv`/`produced`/`ref` binding the resolved-enforcement digests
+/// use. Proof classification reads it to tell "the environment could
+/// not be established" (repair owed) apart from "the command ran and
+/// concluded inconclusively" (honest unproven) (#602 Stage B).
+pub fn refused_verification_env_digest(argv: &[String], produced: &str, reference: &str) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": {"kind": "refused"},
+        })),
+    )
 }
 
 /// One bounded verification run: a declared argv executed on an

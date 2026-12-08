@@ -80,6 +80,7 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -211,10 +212,11 @@ fn record_finished_coding(tx: &mut dyn TxView, eid: &ExecutionId) -> Result<(), 
         .into_iter()
         .find(|request| request.execution_id == *eid)
         .expect("admitted coding request");
+    let coding_invocation = InvocationId(format!("{}-coding", eid.0));
     tx.apply(&Effect::InsertInvocation {
         invocation: Invocation {
-            id: InvocationId(format!("{}-coding", eid.0)),
-            request_id: request.request_id,
+            id: coding_invocation.clone(),
+            request_id: request.request_id.clone(),
             execution_id: eid.clone(),
             role: InvocationRole::Coding,
             state: InvocationState::Done,
@@ -223,6 +225,29 @@ fn record_finished_coding(tx: &mut dyn TxView, eid: &ExecutionId) -> Result<(), 
             evidence_refs: vec![],
             descendants: vec![],
         },
+    })?;
+    // The produced revision's durable record (Stage C, M01): the
+    // acknowledged handoff is what makes the writer's produced commit
+    // the completion/publication basis — `Artifact::Present` facts
+    // alone leave the newest produced revision in flight.
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::UpsertHandoff {
+        handoff: ArtifactHandoff {
+            artifact_id: format!("{}/artifact.json", coding_invocation.0),
+            invocation_id: coding_invocation,
+            request_id: request.request_id,
+            work_id: request.work_id,
+            execution_id: eid.clone(),
+            base: String::new(),
+            produced: Some("artifact-digest".into()),
+            manifest_digest: Some("manifest-digest".into()),
+            state: HandoffState::Acknowledged,
+            invalid_reason: None,
+            attempt: 0,
+            verification_placement: None,
+            recorded_seq: seq,
+        },
+        expected_seq: 0,
     })?;
     // The invariant lane's own durable record: a completed read-only
     // check Invocation after the producing one. Completion and

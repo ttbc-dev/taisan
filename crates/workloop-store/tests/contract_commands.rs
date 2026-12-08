@@ -78,6 +78,7 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -2860,6 +2861,7 @@ fn all_dismiss_judgment_release_settles_on_the_reviewed_head() {
     check.role = InvocationRole::InvariantCheck;
     check.state = InvocationState::Done;
     check.request_id = format!("{}:inv:1", e1.0);
+    let producing = writer.clone();
     apply_effects(
         &store,
         &[
@@ -2913,6 +2915,7 @@ fn all_dismiss_judgment_release_settles_on_the_reviewed_head() {
             },
         ],
     );
+    durable_handoff(&store, &work_id, &e1, &producing);
     emit_work_fact(
         &store,
         &work_id,
@@ -5782,6 +5785,36 @@ fn recorded_invocation(eid: &ExecutionId, id: &str) -> Invocation {
     }
 }
 
+/// The durable produce record completing a writer's `Present`
+/// artifact fact: the acknowledged handoff is what commits the
+/// writer's produced revision — facts alone leave it in flight
+/// (Stage C, M01).
+fn durable_handoff(store: &SqliteStore, w: &WorkId, eid: &ExecutionId, invocation: &Invocation) {
+    for required in &invocation.required_artifacts {
+        apply_effects(
+            store,
+            &[Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{}/{}", invocation.id.0, required.kind),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("artifact-digest".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            }],
+        );
+    }
+}
+
 /// The invariant lane's own durable record: a completed read-only
 /// check Invocation after the producing one — the publish gate and
 /// completion both require it.
@@ -6668,6 +6701,7 @@ fn seed_completion_evidence_minus_assessment(
     check.role = InvocationRole::InvariantCheck;
     check.state = InvocationState::Done;
     check.request_id = format!("{}:inv:1", eid.0);
+    let producing = invocation.clone();
     apply_effects(
         store,
         &[
@@ -6698,6 +6732,7 @@ fn seed_completion_evidence_minus_assessment(
             },
         ],
     );
+    durable_handoff(store, w, eid, &producing);
     seed_publish_and_lane_evidence(store, w, eid, key);
 }
 
@@ -7705,7 +7740,7 @@ fn sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence() {
         &format!("{}:inv:1", e1.0),
         "uc1-check",
         artifact,
-        "produced-commit",
+        "artifact-digest",
         &[judged],
     );
     // The check's accepted `success` report and its bound incomplete
@@ -7773,7 +7808,7 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &format!("{}:inv:1", e1.0),
         "uc2-check",
         artifact1,
-        "produced-commit",
+        "artifact-digest",
         &[judged],
     );
     record_check_report(
@@ -7809,7 +7844,7 @@ fn the_invariant_lane_does_not_remint_without_newer_conclusive_evidence() {
         &format!("{}:inv:1", e2.0),
         "uc3-check",
         artifact2,
-        "produced-commit",
+        "artifact-digest",
         &[judged],
     );
     record_check_report(
@@ -7891,7 +7926,7 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
         &format!("{}:inv:1", e1.0),
         "uc4-check",
         artifact,
-        "produced-commit",
+        "artifact-digest",
         &[judged],
     );
     record_check_report(
@@ -9180,6 +9215,28 @@ fn completion_requires_artifacts_publication_and_resolved_writers() {
                         tx.apply(&Effect::InsertInvocation { invocation: check })?;
                         tx.apply(&Effect::InsertObservation {
                             observation: check_exit_observation(&eid, "check"),
+                        })?;
+                        // The produced revision's durable record
+                        // (Stage C, M01): the acknowledged handoff
+                        // commits the produced commit — artifact facts
+                        // alone leave the newest produce in flight.
+                        tx.apply(&Effect::UpsertHandoff {
+                            handoff: ArtifactHandoff {
+                                artifact_id: "coding/artifact.json".into(),
+                                invocation_id: InvocationId("coding".into()),
+                                request_id: format!("{}:inv:0", eid.0),
+                                work_id: w.clone(),
+                                execution_id: eid.clone(),
+                                base: "base-sha".into(),
+                                produced: Some("artifact-digest".into()),
+                                manifest_digest: Some("manifest-digest".into()),
+                                state: HandoffState::Acknowledged,
+                                invalid_reason: None,
+                                attempt: 0,
+                                verification_placement: None,
+                                recorded_seq: 0,
+                            },
+                            expected_seq: 0,
                         })?;
                     }
                     if scenario != "missing" {

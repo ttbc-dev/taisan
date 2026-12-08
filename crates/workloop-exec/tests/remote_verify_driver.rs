@@ -113,6 +113,7 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -1275,6 +1276,7 @@ fn evidence_naming_a_foreign_artifact_is_refused() {
         started(),
         stopped(INCARNATION),
         collected("col-1", &evidence),
+        acknowledged(),
     ]);
     drive(&fixture, &drive_with(&fixture, driver));
 
@@ -1453,6 +1455,7 @@ fn evidence_reporting_foreign_egress_invalidates_the_record() {
         started(),
         stopped(INCARNATION),
         collected("col-1", &evidence),
+        acknowledged(),
     ]);
     drive(&fixture, &drive_with(&fixture, driver));
 
@@ -2282,4 +2285,226 @@ fn a_deterministic_refusal_recovers_when_the_material_now_builds() {
     assert_eq!(run.phase, "acknowledged");
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+// #604 independent Stage C verification probes (report.md P05–P06).
+// Recovered verbatim from the independent review.
+#[test]
+fn independent_review_terminal_result_does_not_strand_ack() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("terminal-ack-retry", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // An inconclusive outcome: Pass/Fail rows were already dedup
+    // keys, this exercises the identical-row replay path.
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+
+    // Pass 1: collection lands, the acknowledge mint faults — the run
+    // holds durable evidence but never tombstoned.
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver.clone()));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "collected");
+    let rows_after_collect = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap()
+        .len();
+    assert_eq!(rows_after_collect, 1);
+
+    // Pass 2: evidence re-derives — the identical row is a replay,
+    // not a second record — then the acknowledge lands.
+    factory.feed(vec![acknowledged()]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "acknowledged");
+    let rows = fixture
+        .store
+        .transact(|tx| tx.verification_results(aid))
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a retried record lands no duplicate evidence rows"
+    );
+    assert!(matches!(rows[0].result, VerificationOutcome::Pass));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn independent_review_conflicting_remote_terminal_is_not_silently_ignored() {
+    let argv = vec![
+        vec!["cargo".into(), "test".into()],
+        vec!["cargo".into(), "check".into()],
+    ];
+    let fixture = fixture("contradictory-terminal", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let produce = |attempt: &str, outcomes: [&str; 2]| {
+        let raw = verify_result(attempt, aid, &fixture.produced, &argv, "pass");
+        let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+        for (item, outcome) in proof.results.iter_mut().zip(outcomes) {
+            item.outcome = outcome.into();
+            item.exit_code = match outcome {
+                "pass" => Some(0),
+                "fail" => Some(1),
+                _ => None,
+            };
+        }
+        proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+        proof.to_canonical_bytes().unwrap()
+    };
+    let first = produce(&format!("verify/{aid}"), ["pass", "inconclusive"]);
+    let second = produce(&format!("verify/{aid}/1"), ["fail", "pass"]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert_eq!(runs(&fixture).len(), 1);
+    assert_eq!(runs(&fixture)[0].phase, "acknowledged");
+    assert_eq!(
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+        VerificationOutcome::Inconclusive
+    );
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    let outcomes = [
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+    ];
+    assert_ne!(
+        outcomes,
+        [VerificationOutcome::Pass, VerificationOutcome::Pass],
+        "the second authenticated result disagrees on slot 0: {:?}; run phases {:?}",
+        outcomes,
+        runs(&fixture)
+            .iter()
+            .map(|run| &run.phase)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// An endpoint `unavailable` outcome — the machinery could not run
+/// that command (#602 Stage C, M06/M16) — records the typed
+/// operational marker, never a verdict, and never takes the sibling's
+/// real evidence down with it: the wire validator admits the
+/// vocabulary the endpoint emits, so the bound body parses and every
+/// command lands on its own slot.
+#[test]
+fn an_unavailable_outcome_records_the_operational_marker_and_keeps_siblings() {
+    let argv = vec![
+        vec!["cargo".into(), "test".into()],
+        vec!["cargo".into(), "check".into()],
+    ];
+    let fixture = fixture("unavailable-outcome", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let raw = verify_result(&verification_id, aid, &fixture.produced, &argv, "pass");
+    let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+    proof.results[1].outcome = "unavailable".into();
+    proof.results[1].exit_code = None;
+    proof.results[1].detail = "spawn: No such file or directory (os error 2)".into();
+    proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+    let evidence = proof.to_canonical_bytes().unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "the bound body parses and the run settles: {run:?}"
+    );
+    let parsed = VerifyResultV1::parse(&evidence, 64).unwrap();
+    let sibling = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(sibling.result, VerificationOutcome::Pass);
+    assert_eq!(
+        sibling.environment_digest, parsed.environment_digest,
+        "the sibling keeps its real environment, never the marker"
+    );
+    let unavailable = result_for(&fixture, "verification_argv[1]").unwrap();
+    assert_eq!(unavailable.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        unavailable.environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "unavailable records the operational marker, never a verdict"
+    );
+    assert!(
+        unavailable.output.contains("spawn:"),
+        "the operational detail is durable evidence: {:?}",
+        unavailable.output
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// A durably recorded collection body that can never parse still
+/// terminates bounded (#602 Stage D, W1): rejecting the body and
+/// ending the collection are separate contracts — the run
+/// acknowledges the collection receipt (releasing the endpoint's
+/// staged set), then refuses, and the same parse fault never
+/// replays on a later pass.
+#[test]
+fn an_unparseable_collection_acknowledges_then_refuses() {
+    let argv = vec![vec!["cargo".into(), "test".into()]];
+    let fixture = fixture("unparseable-collect", argv.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", b"not-a-verify-result-body"),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "refused",
+        "the unparseable body settles refused, never held collected: {run:?}"
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "the collection receipt was acknowledged — the endpoint released its staged set"
+    );
+    let row = result_for(&fixture, "verification_argv[0]").expect("the terminal row");
+    assert_eq!(row.result, VerificationOutcome::Inconclusive);
+    assert!(
+        is_bound_marker(&row.environment_digest),
+        "no usable evidence — the row records the typed marker: {row:?}"
+    );
+
+    // A second pass never re-derives the same body's fault — the
+    // first run is terminal; the unsettled requirement owes a bounded
+    // retry under a fresh attempt identity, converging to the
+    // attempt bound rather than replaying the parse forever.
+    let (replay, _f2) = ScriptedFactory::up(vec![]);
+    drive(&fixture, &drive_with(&fixture, replay));
+    let all = runs(&fixture);
+    assert_eq!(all.len(), 2, "one bounded retry mints: {all:?}");
+    assert_eq!(all[0].phase, "refused", "the faulted run stays refused");
+    assert_ne!(
+        all[0].phase, "collected",
+        "the parse fault never wedges the run"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
 }

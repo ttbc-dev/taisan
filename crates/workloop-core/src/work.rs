@@ -12,6 +12,7 @@ use crate::command::{
     FindingChoice, RejectionCode, WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
+use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
     HostActorRef, HostBinding, HostCapability, HostInstanceId, IssueRef, RepositoryRef,
@@ -22,9 +23,11 @@ use crate::mergeability::{
     MergeabilityState, bound_conflict_paths, bound_reason_text, conflict_payload, plan_conflict,
 };
 use crate::observation::{
-    ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
-    NormalizedEffectFact, Observation, ObservationFact, Outcome, ProcessStateFact, RefRelation,
+    ArtifactFact, AssessmentItem, BranchState, CheckConclusion, Completeness, HostActionStatus,
+    IssueState, NormalizedEffectFact, Observation, ObservationFact, Outcome, ProcessStateFact,
+    RefRelation,
 };
+use crate::placement::PlacementTarget;
 use crate::store::{
     Effect, HostAction, HostActionIntent, IntakeSettingsRecord, ReadView, RecoveryIntent,
     RecoveryIntentState, Store, StoreError, TxView,
@@ -65,6 +68,12 @@ pub struct WorkloopConfig {
     /// Named host checks the completion gate requires on the current
     /// target; stamped into every spec snapshot.
     pub required_checks: Vec<String>,
+    /// The approved invariant set stamped into every spec snapshot
+    /// (#602) — the approval-bound set the gate resolves, `None` when
+    /// the installation declares none. Requests mint the body from the
+    /// stamp when it exists, so configuration drift after admission
+    /// can never re-scope what a check judges.
+    pub invariant_set: Option<SpecInvariantSet>,
     pub allowed_effects: AllowedEffects,
     pub budget: ExecutionBudget,
     /// The Work-wide recovery policy stamped at acceptance.
@@ -1208,6 +1217,34 @@ fn decide_adopt(
             vec![],
         ));
     }
+    // An adopted Work's assessed artifact is the adopted-head
+    // provenance row — no verification machinery writes to it, so a
+    // spec stamped with proof-bound items could never satisfy proof
+    // (#602 Stage B, D-2). Refuse the combination at admission — before
+    // any claim or external effect — rather than admitting a Work that
+    // can only settle unsupported. Semantic-only adopted Works are
+    // unaffected; independent adopted-head verification is tracked
+    // follow-up.
+    if config.lanes.invariant_check
+        && config
+            .invariant_set
+            .as_ref()
+            .is_some_and(|s| s.items.iter().any(|i| i.proof().is_some()))
+    {
+        return Ok((
+            rejected(
+                tx,
+                RejectionCode::UnsupportedCapability,
+                None,
+                vec![
+                    "adopted works cannot carry mechanical-proof-bound invariant \
+                     items: no verification path writes adopted-head artifacts"
+                        .into(),
+                ],
+            )?,
+            vec![],
+        ));
+    }
     // The head/base pair pins exact commit objects — the values the
     // review/fix diff compares against. A symbolic name or a short id
     // cannot name "the observed head" and would surface only later as
@@ -1448,6 +1485,7 @@ fn admit_work(
         verification_argv: verification_argv.to_vec(),
         required_checks: config.required_checks.clone(),
         lanes: config.lanes.clone(),
+        invariant_set: config.invariant_set.clone(),
     };
     let payload_json = serde_json::to_value(&spec_payload).map_err(|e| StoreError::Internal {
         detail: format!("spec payload: {e}"),
@@ -6373,6 +6411,973 @@ fn lane_assessment<'o>(
     })
 }
 
+/// One declared invariant item's machine verdict (#602): resolved by
+/// durable `VerificationResult` rows on the assessed artifact, never
+/// by a model claim or a worker self-report.
+enum MechanicalVerdict {
+    /// Every named requirement's newest bound row is `Pass`; the
+    /// proving evidence records.
+    Positive(Vec<EvidenceRef>),
+    /// A named requirement's newest bound row is `Fail` — conclusive
+    /// negative machine evidence; the refs name the failing rows.
+    Negative(Vec<EvidenceRef>),
+    /// The item carries no binding (the model path owes its verdict),
+    /// or its binding is unsatisfied (pending, inconclusive,
+    /// bound-marker, absent, or produced-moved evidence — it waits on
+    /// machine evidence alone).
+    Unresolved,
+}
+
+/// The newest recorded result for one requirement on one produced
+/// commit — the store keeps one row per `(artifact_id, requirement)`
+/// and a retry upserts over the previous record, so `recorded_seq`
+/// ordering is the whole supersession rule: a bound-marker
+/// `Inconclusive` always yields to the real row that lands after it,
+/// and the producers never write past a terminal `Pass`/`Fail` for
+/// the same argv and produced commit. `argv` is a binding dimension
+/// (#602): a row recorded under a different argv — a spec revision
+/// that changed the slot's command — is foreign evidence, ignored.
+fn newest_result_for<'r>(
+    results: &'r [crate::domain::VerificationResult],
+    requirement: &str,
+    argv: &[String],
+    produced: &str,
+) -> Option<&'r crate::domain::VerificationResult> {
+    results
+        .iter()
+        .filter(|r| r.requirement == requirement && r.argv == argv && r.produced == produced)
+        .max_by_key(|r| r.recorded_seq)
+}
+
+/// What one guarded `InsertVerificationResult` write settled to
+/// (#602 Stage B, D-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationRecordOutcome {
+    /// The row was inserted.
+    Recorded,
+    /// The slot already held fully-identical content — a re-delivery
+    /// changed nothing.
+    Idempotent,
+    /// A recorded terminal `Pass`/`Fail` for the same argv and
+    /// produced commit stands over the incoming evidence — the
+    /// terminal row was preserved and nothing was written.
+    Preserved,
+    /// The incoming terminal contradicts the recorded terminal under
+    /// the same binding — the slot is superseded by a conflict-marker
+    /// `Inconclusive` naming both verdicts (#602 Stage C, M11): the
+    /// contradiction is durable, never silently reconciled, and the
+    /// contested slot is never usable as positive evidence.
+    Contested,
+}
+
+/// The single `InsertVerificationResult` write path (#602 Stage B,
+/// D-5): terminal finality is enforced *inside* the same transaction
+/// that writes, so the guarantee no longer rests on producer
+/// discipline alone. The rules, all scoped to the upsert slot
+/// `(artifact_id, requirement)` and the binding `(argv, produced)`:
+///
+/// - fully-identical content → `Idempotent` (no write);
+/// - recorded terminal + same binding + incoming non-terminal →
+///   `Preserved` (the terminal row wins);
+/// - recorded terminal + same binding + incoming terminal with the
+///   same verdict → `Idempotent` (first terminal's provenance stands);
+/// - recorded terminal + same binding + incoming terminal with a
+///   *different* verdict → `Contested` (#602 Stage C, M11): the slot
+///   is superseded by an `Inconclusive` row under the conflict bound
+///   marker naming both verdicts — two terminal claims about one run
+///   can never silently reconcile, and neither may stand as positive
+///   evidence while the contradiction is unresolved;
+/// - recorded conflict-marker row + incoming under the same binding →
+///   `Preserved` — the contest is sticky: no evidence under the
+///   contested binding resolves it; only a different argv or produced
+///   commit (a new binding) writes again;
+/// - recorded terminal + incoming under a *different* argv or
+///   produced commit → the slot's evidence legitimately supersedes
+///   (a spec revision re-bound the slot), the write proceeds;
+/// - recorded non-terminal → the write proceeds (a bound marker or
+///   inconclusive row yields to whatever lands next).
+///
+/// Legitimate verification for a new artifact/head/requirement is
+/// unconstrained — those are different slots. Returns the row that
+/// stands in the slot afterwards (the inserted row, or the recorded
+/// row the write preserved/deduplicated against).
+pub fn record_verification_result(
+    store: &impl Store,
+    mut result: crate::domain::VerificationResult,
+) -> Result<(VerificationRecordOutcome, crate::domain::VerificationResult), StoreError> {
+    store.transact(|tx| {
+        let recorded = tx
+            .verification_results(&result.artifact_id)?
+            .into_iter()
+            .find(|r| r.requirement == result.requirement);
+        if let Some(recorded) = recorded {
+            let identical = recorded.argv == result.argv
+                && recorded.produced == result.produced
+                && recorded.environment_digest == result.environment_digest
+                && recorded.result == result.result
+                && recorded.output == result.output;
+            if identical {
+                return Ok((VerificationRecordOutcome::Idempotent, recorded));
+            }
+            let same_binding = recorded.argv == result.argv && recorded.produced == result.produced;
+            // A contested slot is sticky (#602 Stage C, M11): under the
+            // same binding nothing un-contests it — not a replay of the
+            // recorded verdict, not a third run's fresh claim. A new
+            // binding (different argv or produced commit) writes fresh.
+            if crate::domain::is_conflict_bound_marker(&recorded.environment_digest) && same_binding
+            {
+                return Ok((VerificationRecordOutcome::Preserved, recorded));
+            }
+            // A bound-marker row is never terminal verdict evidence:
+            // the marker records that no environment resolved — the
+            // machinery never ran — so whatever outcome field it
+            // carries cannot hold the slot against a later genuine
+            // verdict under the same binding (#602 Stage D final, L1;
+            // the remote `unavailable` path's `Inconclusive` marker
+            // rows already read non-terminal here).
+            let recorded_terminal =
+                matches!(
+                    recorded.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !crate::domain::is_bound_marker(&recorded.environment_digest);
+            if recorded_terminal && same_binding {
+                match result.result {
+                    VerificationOutcome::Inconclusive => {
+                        return Ok((VerificationRecordOutcome::Preserved, recorded));
+                    }
+                    outcome if outcome == recorded.result => {
+                        return Ok((VerificationRecordOutcome::Idempotent, recorded));
+                    }
+                    _ => {
+                        // Contradicting terminal under the same binding:
+                        // the slot resolves to contested — an
+                        // `Inconclusive` conflict-marker row naming both
+                        // verdicts supersedes, so neither terminal can
+                        // stand as positive evidence.
+                        let contested = crate::domain::VerificationResult {
+                            environment_digest: crate::domain::conflict_bound_marker(),
+                            result: VerificationOutcome::Inconclusive,
+                            output: format!(
+                                "terminal verdict conflict under one binding: \
+                                 recorded {:?} (row {}), incoming {:?} — \
+                                 contested evidence is never proof",
+                                recorded.result, recorded.id, result.result
+                            ),
+                            ..result
+                        };
+                        let mut contested = contested;
+                        contested.recorded_seq = tx.alloc_seq()?;
+                        contested.id = tx.alloc_id("verify")?;
+                        tx.apply(&Effect::InsertVerificationResult {
+                            result: contested.clone(),
+                        })?;
+                        return Ok((VerificationRecordOutcome::Contested, contested));
+                    }
+                }
+            }
+        }
+        result.recorded_seq = tx.alloc_seq()?;
+        result.id = tx.alloc_id("verify")?;
+        tx.apply(&Effect::InsertVerificationResult {
+            result: result.clone(),
+        })?;
+        Ok((VerificationRecordOutcome::Recorded, result))
+    })
+}
+
+/// Resolve one item against its named requirements (#602): conjunctive
+/// coverage — `Fail` on any named requirement is conclusive negative
+/// evidence; every named requirement `Pass` is positive; anything else
+/// leaves the item unresolved. A requirement names a
+/// `verification_argv[N]` slot of the stamped spec: rows recorded under
+/// a different argv never bind, and a requirement that resolves to no
+/// declared slot can never satisfy proof. The `refs` order follows the
+/// declared requirement order, pass or fail — an `EvidenceRef` carries
+/// the result row's id and a digest over its recorded content so the
+/// verdict names exactly what it was derived from.
+fn mechanical_item_verdict(
+    item: &InvariantItem,
+    spec_argv: &[Vec<String>],
+    produced: &str,
+    results: &[crate::domain::VerificationResult],
+) -> MechanicalVerdict {
+    let Some(proof) = item.proof() else {
+        return MechanicalVerdict::Unresolved;
+    };
+    let mut positive = Vec::with_capacity(proof.mechanical.len());
+    let mut failing = Vec::new();
+    for requirement in &proof.mechanical {
+        let argv = crate::domain::verification_requirement_index(requirement)
+            .and_then(|index| spec_argv.get(index));
+        let evidence_ref = |r: &crate::domain::VerificationResult| EvidenceRef {
+            id: format!("verification:{}", r.id),
+            digest: sha256_hex(
+                "verification-result-v1",
+                &canonical_json(&serde_json::to_value(r).unwrap_or_default()),
+            ),
+        };
+        match argv.and_then(|argv| newest_result_for(results, requirement, argv, produced)) {
+            // A `Pass` recorded under a bound-marker `environment_digest`
+            // proves nothing: the marker records that no environment was
+            // resolved, so the row is corrupt evidence — never authority
+            // (#602 Stage B, D-7).
+            Some(r)
+                if r.result == VerificationOutcome::Pass
+                    && !is_bound_marker(&r.environment_digest) =>
+            {
+                positive.push(evidence_ref(r))
+            }
+            // The marker guard mirrors the `Pass` arm: a bound-marker
+            // `environment_digest` records that no environment was
+            // resolved — the machinery never ran the command, so a
+            // `Fail` under it is corrupt evidence, never conclusive
+            // negative (#602 Stage D final, L1).
+            Some(r)
+                if r.result == VerificationOutcome::Fail
+                    && !is_bound_marker(&r.environment_digest) =>
+            {
+                failing.push(evidence_ref(r))
+            }
+            _ => {}
+        }
+    }
+    if !failing.is_empty() {
+        return MechanicalVerdict::Negative(failing);
+    }
+    if !proof.mechanical.is_empty() && positive.len() == proof.mechanical.len() {
+        return MechanicalVerdict::Positive(positive);
+    }
+    MechanicalVerdict::Unresolved
+}
+
+/// The artifact the invariant lane's subjects bind plus the
+/// verification context the lifecycle classifier reads (#602 Stage B):
+/// whether verification was remote-pinned on the handoff row, and
+/// whether the artifact is an adopted-head row no verification
+/// machinery writes to.
+struct LaneArtifact {
+    artifact_id: String,
+    produced: String,
+    remote_verify: bool,
+    adopted: bool,
+}
+
+/// What the newest producing writer's artifact evidence says (Stage
+/// C, M01): publication, settlement, and completion share this one
+/// basis — an older acknowledged handoff can never stand in while the
+/// newest writer's produced revision is still in flight.
+enum ProducingArtifactState {
+    /// The writer's produced revision is durably acknowledged — this
+    /// exact artifact is the basis.
+    Durable(Box<ArtifactHandoff>),
+    /// Produce evidence exists but the produced revision is not yet
+    /// durable — a handoff row in flight, or artifact facts recorded
+    /// without any acknowledged row.
+    Pending,
+    /// The writer recorded no produce evidence — an empty or
+    /// unfulfillable produce, owned by the requeue/refusal paths.
+    Absent,
+}
+
+/// One producing writer's artifact evidence: every declared artifact's
+/// handoff `Acknowledged` with an exact produced revision is durable;
+/// any row in flight, or produce facts without a row at all, is
+/// pending.
+fn producing_artifact_state(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    writer: &Invocation,
+) -> Result<ProducingArtifactState, StoreError> {
+    let mut durable: Option<ArtifactHandoff> = None;
+    let mut in_flight = false;
+    for required in &writer.required_artifacts {
+        let artifact_id = format!("{}/{}", writer.id.0, required.kind);
+        match tx.artifact_handoff(&artifact_id)? {
+            Some(row)
+                if row.state == HandoffState::Acknowledged
+                    && row.produced.is_some()
+                    && row.manifest_digest.is_some() =>
+            {
+                if durable
+                    .as_ref()
+                    .is_none_or(|d| row.recorded_seq > d.recorded_seq)
+                {
+                    durable = Some(row);
+                }
+            }
+            Some(_) => in_flight = true,
+            None => {}
+        }
+    }
+    if in_flight {
+        return Ok(ProducingArtifactState::Pending);
+    }
+    if let Some(row) = durable {
+        return Ok(ProducingArtifactState::Durable(Box::new(row)));
+    }
+    if !artifact_digests(tx, execution_id, writer)?.is_empty() {
+        // A v1 file-only dispatch never minted a `worker_request_body`
+        // and never stages an `artifact_handoffs` row — its produce
+        // facts can never ripen into the lane's durable basis, so it
+        // reads as no lane subject, the same as an empty produce. The
+        // legacy contract's own completion path (the semantic
+        // checker) keeps it (#602 Stage D, R1).
+        if tx.worker_request_body(&writer.request_id)?.is_none() {
+            return Ok(ProducingArtifactState::Absent);
+        }
+        return Ok(ProducingArtifactState::Pending);
+    }
+    Ok(ProducingArtifactState::Absent)
+}
+
+/// The newest producing writer's artifact basis, Work-wide (Stage C,
+/// M01): writers scan newest → oldest and the first with any produce
+/// evidence owns the basis — a `Done` writer that recorded nothing
+/// retracts nothing.
+fn newest_producing_artifact(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<ProducingArtifactState, StoreError> {
+    for execution in tx.executions_for_work(work_id)?.iter().rev() {
+        for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
+            if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix)
+                || writer.state != InvocationState::Done
+            {
+                continue;
+            }
+            match producing_artifact_state(tx, &execution.id, writer)? {
+                ProducingArtifactState::Absent => continue,
+                state => return Ok(state),
+            }
+        }
+    }
+    Ok(ProducingArtifactState::Absent)
+}
+
+/// What the lane can assess (Stage C, M01): `PendingNewest` while the
+/// newest producing writer's produced revision is still in flight —
+/// no lane verdict, no publishability judgment, no completion may
+/// settle on an older artifact.
+enum LaneArtifactReadiness {
+    Ready(LaneArtifact),
+    PendingNewest,
+}
+
+/// The artifact the invariant lane's subjects bind: the newest
+/// producing writer's durable artifact (produce/fix — its `produced`
+/// is the pending or current head), or the adopted-head provenance row
+/// for an adopted Work with no producing writer yet (#382). `None`
+/// while nothing is assessable; `PendingNewest` while a newer produced
+/// revision is not yet durable (Stage C, M01).
+fn lane_assessed_artifact(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<LaneArtifactReadiness>, StoreError> {
+    match newest_producing_artifact(tx, &work.id)? {
+        ProducingArtifactState::Durable(handoff) => {
+            let remote_verify = handoff
+                .verification_placement
+                .is_some_and(|p| p.target == PlacementTarget::Remote);
+            return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
+                artifact_id: handoff.artifact_id,
+                produced: handoff.produced.expect("durable has produced"),
+                remote_verify,
+                adopted: false,
+            })));
+        }
+        ProducingArtifactState::Pending => {
+            return Ok(Some(LaneArtifactReadiness::PendingNewest));
+        }
+        ProducingArtifactState::Absent => {}
+    }
+    // "Adopted" for lane purposes is the codebase's own union test
+    // (§8398): the `adopt` command arms `change_binding` but leaves
+    // `provenance == Lane`; only the arm-side adopt path marks the
+    // provenance row. Either shape owns an adopted-head artifact.
+    if (work.provenance == WorkProvenance::Adopted || work.change_binding.is_some())
+        && let Some(target) = current_target(tx, &work.id)?
+    {
+        let artifact_id = format!(
+            "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
+            work.id.0, target.head.object
+        );
+        return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
+            artifact_id,
+            produced: target.head.object,
+            remote_verify: false,
+            adopted: true,
+        })));
+    }
+    Ok(None)
+}
+
+/// The verification-lifecycle class one unresolved bound requirement
+/// sits in (#602 Stage B, D-1 — `mechanical-proof-decision.md` §3a).
+/// Read from the durable run records, the pinned placement, and the
+/// recorded rows — never from marker existence alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequirementLifecycle {
+    /// Evidence can still arrive: a live run, a retry owed under the
+    /// attempt bound, or the local drive's next pass.
+    Pending,
+    /// The means ran to exhaustion without proof — honestly
+    /// unproven, the `invariant_unproven` terminal class.
+    Unproven,
+    /// Environment or custody repair is owed before verification can
+    /// run — the `invariant_verification_unavailable` repair class.
+    Unavailable,
+    /// Two terminal verdicts under one binding contradict — the
+    /// `invariant_verification_conflict` repair class (#602 Stage C,
+    /// M11): contested evidence is never proof in either direction.
+    Contested,
+    /// No supported verification path exists for the requirement —
+    /// the `invariant_verification_unsupported` repair class.
+    Unsupported,
+}
+
+/// The nonpositive aggregation precedence (#602 Stage D, R2):
+/// repair-owed classes outrank the honest-exhaustion terminal, and
+/// among repairs a contradiction outranks a mere environment fault —
+/// the operator must resolve the evidence's meaning before its
+/// plumbing. `Pending` is not a nonpositive class; it outranks every
+/// settlement while concrete progress is still possible.
+fn repair_rank(class: RequirementLifecycle) -> u8 {
+    match class {
+        RequirementLifecycle::Contested => 0,
+        RequirementLifecycle::Unavailable => 1,
+        RequirementLifecycle::Unsupported => 2,
+        RequirementLifecycle::Unproven => 3,
+        RequirementLifecycle::Pending => 4,
+    }
+}
+
+/// Classify one unresolved named requirement against the verification
+/// lifecycle. Remote-pinned artifacts are classified by their run
+/// records plus the newest deferred-marker row (live → pending; a
+/// `bound-marker-v1:deferred:<class>` row names its class —
+/// `session_unavailable` stays pending while pin/drive/artifact
+/// classes are repair-owed `unavailable`; exhausted attempts resolve
+/// through the recorded row, identical to the local read). Rows: deadline marker →
+/// unproven; refused-enforcement digest → unavailable; conflict
+/// marker → contested; any other bound marker → unavailable; a
+/// concluded inconclusive under a resolved environment → unproven;
+/// nothing recorded → the drive's next pass → pending (locally), or
+/// unavailable (remote-exhausted: evidence owed never landed).
+fn mechanical_requirement_lifecycle(
+    requirement: &str,
+    argv: &[String],
+    artifact: &LaneArtifact,
+    runs: &[VerificationRunRecord],
+    results: &[crate::domain::VerificationResult],
+) -> RequirementLifecycle {
+    if artifact.remote_verify {
+        // A contested slot is settled evidence before any run-phase
+        // question — no resend under the same binding can un-contest
+        // it, so neither a live run nor an owed retry holds it
+        // pending (#602 Stage D, A2).
+        if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+            && crate::domain::is_conflict_bound_marker(&r.environment_digest)
+        {
+            return RequirementLifecycle::Contested;
+        }
+        let mut attempts: Vec<&VerificationRunRecord> = runs.iter().collect();
+        attempts.sort_by_key(|r| r.updated_seq);
+        if attempts.last().is_some_and(|r| !r.is_terminal()) {
+            return RequirementLifecycle::Pending;
+        }
+        let exhausted = attempts.len() >= MAX_VERIFY_ATTEMPTS
+            || attempts
+                .last()
+                .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal());
+        if !exhausted {
+            // A terminal run with attempts remaining — the drive owes
+            // a bounded retry. The newest deferred-marker row refines
+            // why the retry cannot currently run: a session fault is
+            // transient and stays pending; a pin, drive, or artifact
+            // problem is repair-owed unavailable (#602 Stage C, M05).
+            if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+                && let Some(class) = crate::domain::deferred_marker_class(&r.environment_digest)
+            {
+                return match class {
+                    "session_unavailable" => RequirementLifecycle::Pending,
+                    _ => RequirementLifecycle::Unavailable,
+                };
+            }
+            return RequirementLifecycle::Pending;
+        }
+        // Attempts exhausted: the recorded row decides — a refusal or
+        // deferral marker means the machinery never ran the command
+        // (repair owed), the conflict marker contests the binding,
+        // and a resolved-environment inconclusive is honest unproven.
+        // No row at all: an `acknowledged` last attempt means the
+        // machinery ran the command to collection and produced no
+        // verdict — honest unproven; a `refused`/`lost` last attempt
+        // left the evidence owed — repair-owed unavailable.
+        return match newest_result_for(results, requirement, argv, &artifact.produced) {
+            None if attempts.last().is_some_and(|r| r.phase == "acknowledged") => {
+                RequirementLifecycle::Unproven
+            }
+            None => RequirementLifecycle::Unavailable,
+            Some(r) => requirement_row_lifecycle(r, argv, artifact),
+        };
+    }
+    match newest_result_for(results, requirement, argv, &artifact.produced) {
+        Some(r) => requirement_row_lifecycle(r, argv, artifact),
+        // Nothing recorded — the drive runs each pass.
+        None => RequirementLifecycle::Pending,
+    }
+}
+
+/// The lifecycle one recorded row reads as (#602 Stage C): conflict
+/// marker → contested; refused-enforcement → unavailable; deadline →
+/// unproven; any other bound marker → unavailable; a resolved-
+/// environment row → unproven.
+fn requirement_row_lifecycle(
+    r: &crate::domain::VerificationResult,
+    argv: &[String],
+    artifact: &LaneArtifact,
+) -> RequirementLifecycle {
+    if crate::domain::is_conflict_bound_marker(&r.environment_digest) {
+        return RequirementLifecycle::Contested;
+    }
+    if r.environment_digest == deadline_bound_marker() {
+        return RequirementLifecycle::Unproven;
+    }
+    if r.environment_digest
+        == refused_verification_env_digest(
+            argv,
+            &artifact.produced,
+            &artifact_ref(&artifact.artifact_id),
+        )
+    {
+        return RequirementLifecycle::Unavailable;
+    }
+    if is_bound_marker(&r.environment_digest) {
+        // A non-deadline marker row (placement deferral, operational
+        // failure) — no environment ever resolved: repair owed.
+        return RequirementLifecycle::Unavailable;
+    }
+    // A concluded row under a resolved environment: the command ran
+    // and could not prove — honest unproven.
+    RequirementLifecycle::Unproven
+}
+
+/// The lane's mechanical resolution over the approval-bound set
+/// (#602): the stamped `SpecInvariantSet` — never live configuration —
+/// evaluated against the durable verification rows on the assessed
+/// artifact. `None` when the lane is off, the spec predates stamping,
+/// or nothing assessable exists yet.
+struct MechanicalResolution {
+    /// Every item the machine resolved, in declared order — positive
+    /// items carry their proving refs, negative items the failing
+    /// records.
+    items: Vec<AssessmentItem>,
+    /// Every declared item resolved `Positive` — only possible when
+    /// the whole set is proof-bound and proven.
+    all_positive: bool,
+    /// Some declared item resolved `Negative` — conclusive machine
+    /// evidence that settles the lane without a model pass.
+    any_negative: bool,
+    /// Some unresolved bound item's evidence can still arrive — the
+    /// lane holds (no check mints) until the lifecycle decides.
+    any_pending: bool,
+    /// The first unresolved bound item whose requirements can no
+    /// longer deliver proof, with its lifecycle class — the named
+    /// nonpositive disposition the settle records.
+    blocked: Option<(RequirementLifecycle, String)>,
+    /// The stamped set digest the minted fact binds.
+    set_digest: String,
+}
+
+fn mechanical_lane_resolution(
+    tx: &dyn ReadView,
+    work: &Work,
+    spec: &SpecSnapshot,
+) -> Result<Option<MechanicalResolution>, StoreError> {
+    if !spec.payload.lanes.invariant_check {
+        return Ok(None);
+    }
+    let Some(set) = &spec.payload.invariant_set else {
+        return Ok(None);
+    };
+    let artifact = match lane_assessed_artifact(tx, work)? {
+        Some(LaneArtifactReadiness::Ready(artifact)) => artifact,
+        // The newest produced revision is still in flight: its bound
+        // evidence cannot exist yet, so every item is pending by
+        // construction — the same hold pending evidence produces
+        // (Stage C, M01).
+        Some(LaneArtifactReadiness::PendingNewest) => {
+            return Ok(Some(MechanicalResolution {
+                items: Vec::new(),
+                all_positive: false,
+                any_negative: false,
+                any_pending: true,
+                blocked: None,
+                set_digest: set.digest.clone(),
+            }));
+        }
+        None => return Ok(None),
+    };
+    let results = tx.verification_results(&artifact.artifact_id)?;
+    let runs = tx.verification_runs_for_artifact(&artifact.artifact_id)?;
+    let mut items = Vec::new();
+    let mut positives = 0usize;
+    let mut any_negative = false;
+    let mut any_pending = false;
+    let mut blocked: Option<(RequirementLifecycle, String)> = None;
+    for item in &set.items {
+        let (verdict, refs) = match mechanical_item_verdict(
+            item,
+            &spec.payload.verification_argv,
+            &artifact.produced,
+            &results,
+        ) {
+            MechanicalVerdict::Positive(refs) => {
+                positives += 1;
+                (crate::observation::AssessmentVerdict::Positive, refs)
+            }
+            MechanicalVerdict::Negative(refs) => {
+                any_negative = true;
+                (crate::observation::AssessmentVerdict::Negative, refs)
+            }
+            MechanicalVerdict::Unresolved => {
+                let Some(proof) = item.proof() else {
+                    continue;
+                };
+                // Classify the item's unresolved requirements: pending
+                // anywhere holds the item; otherwise the item's
+                // nonpositive class is its *highest-precedence*
+                // unresolved class, never the first declared — repair-
+                // owed classes (contested, unavailable, unsupported)
+                // outrank the honest-exhaustion `unproven` terminal so
+                // a repairable requirement is never hidden behind a
+                // sibling that merely ran out (#602 Stage D, R2). A
+                // proven requirement never enters the lifecycle — a
+                // sibling's Pass can neither overwrite nor be
+                // overwritten by the unresolved requirement's
+                // disposition (#602 Stage C, M04).
+                let mut pending = false;
+                let mut class: Option<RequirementLifecycle> = None;
+                for requirement in &proof.mechanical {
+                    let state = if artifact.adopted {
+                        RequirementLifecycle::Unsupported
+                    } else {
+                        match crate::domain::verification_requirement_index(requirement)
+                            .and_then(|i| spec.payload.verification_argv.get(i))
+                        {
+                            Some(argv) if !argv.is_empty() => {
+                                if newest_result_for(
+                                    &results,
+                                    requirement,
+                                    argv,
+                                    &artifact.produced,
+                                )
+                                .is_some_and(|r| {
+                                    r.result == VerificationOutcome::Pass
+                                        && !is_bound_marker(&r.environment_digest)
+                                }) {
+                                    continue;
+                                }
+                                mechanical_requirement_lifecycle(
+                                    requirement,
+                                    argv,
+                                    &artifact,
+                                    &runs,
+                                    &results,
+                                )
+                            }
+                            _ => RequirementLifecycle::Unsupported,
+                        }
+                    };
+                    if state == RequirementLifecycle::Pending {
+                        pending = true;
+                    } else if class.is_none_or(|c| repair_rank(state) < repair_rank(c)) {
+                        class = Some(state);
+                    }
+                }
+                if pending {
+                    any_pending = true;
+                } else {
+                    let candidate = (
+                        class.unwrap_or(RequirementLifecycle::Unsupported),
+                        item.id().to_string(),
+                    );
+                    if blocked
+                        .as_ref()
+                        .is_none_or(|(c, _)| repair_rank(candidate.0) < repair_rank(*c))
+                    {
+                        blocked = Some(candidate);
+                    }
+                }
+                continue;
+            }
+        };
+        items.push(AssessmentItem {
+            id: item.id().to_string(),
+            verdict,
+            refs,
+        });
+    }
+    Ok(Some(MechanicalResolution {
+        all_positive: !set.items.is_empty() && positives == set.items.len(),
+        any_negative,
+        any_pending,
+        blocked,
+        items,
+        set_digest: set.digest.clone(),
+    }))
+}
+
+/// Record the Core-minted `Assessment` a conclusive mechanical
+/// resolution earns (#602): the same fact shape the deferred binder
+/// produces, but `invocation_id: None` — the authority is the durable
+/// verification rows the refs name, not any Invocation's report. The
+/// fact binds the accepted target the produced commit became — a
+/// pending produced revision never gets a pre-bound fact, the same
+/// rule the report binder applies (`target.head == artifact.produced`
+/// or nothing binds). Minting is content-deduplicated: a replayed or
+/// re-driven pass that derives the identical fact records nothing.
+fn mint_mechanical_assessment(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    resolution: &MechanicalResolution,
+    artifact_produced: &str,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(());
+    };
+    if target.head.object != artifact_produced {
+        return Ok(());
+    }
+    let complete = resolution.all_positive;
+    let fact = ObservationFact::Assessment {
+        target: target.clone(),
+        set_digest: resolution.set_digest.clone(),
+        complete,
+        items: resolution.items.clone(),
+        invocation_id: None,
+    };
+    let exists = tx.observations_for_work(&work.id)?.iter().any(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Assessment {
+                target: t,
+                set_digest,
+                complete: c,
+                items: recorded,
+                invocation_id: None,
+            } if t == &target
+                && set_digest == &resolution.set_digest
+                && c == &complete
+                && recorded == &resolution.items
+        )
+    });
+    if exists {
+        return Ok(());
+    }
+    let event_id = sha256_hex(
+        "mechanical-assessment-v1",
+        format!(
+            "{}/{}",
+            work.id.0,
+            serde_json::to_string(&fact).unwrap_or_default()
+        )
+        .as_bytes(),
+    );
+    tx.apply(&Effect::InsertObservation {
+        observation: Observation {
+            delivery: Some(crate::observation::DeliveryId {
+                scope: crate::observation::DeliveryScope::Local,
+                source: "core".into(),
+                event_id: format!("mech-assessment:{event_id}"),
+            }),
+            subject_work_id: Some(work.id.clone()),
+            subject_execution_id: Some(execution.id.clone()),
+            fact,
+            observed_unix_seconds: now_unix_seconds,
+        },
+    })?;
+    Ok(())
+}
+
+/// The invariant lane's mechanical settlement outcome (#602 Stage B):
+/// how the machine-owned portion of the stamped set resolved this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MechanicalSettle {
+    /// Every declared item resolved `Positive` — the minted Assessment
+    /// satisfies the lane with no checker at all.
+    Proven,
+    /// A bound item resolved `Negative` — the `invariant_violation`
+    /// repair pause was recorded.
+    Violated,
+    /// Bound evidence can still arrive — verification is scheduled,
+    /// running, or retryable under its bounds. The lane must mint no
+    /// `invariant_check` while this holds: machine-owned unresolved is
+    /// never a reason for LLM re-evaluation (D-1).
+    Hold,
+    /// Bound items can no longer deliver proof — the named nonpositive
+    /// disposition (`invariant_unproven` terminal or a repair pause)
+    /// was recorded.
+    Nonpositive,
+    /// Lane off, no stamped set, nothing assessable, or unresolved
+    /// bound items leave semantic work the checker owes — the whole
+    /// checker path stays in force.
+    Checker,
+}
+
+/// The invariant lane's mechanical settlement (#602): when every
+/// declared item resolves `Positive` on the assessed artifact the lane
+/// is satisfied without an `invariant_check` Invocation — the durable
+/// record is the minted `Assessment` plus the bound verification rows,
+/// never a fabricated checker pass. A resolved `Negative` settles the
+/// same `invariant_violation` repair pause a negative report would.
+/// Unresolved bound items are lifecycle-classified: pending evidence
+/// holds the lane's mints; a definitively unavailable, unsupported, or
+/// exhausted path settles a named nonpositive disposition — never an
+/// empty check and never a semantic fallback (Stage B, D-1/D-2).
+/// `Checker` leaves the whole checker path in force.
+fn mechanical_lane_settle(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<MechanicalSettle, StoreError> {
+    let spec = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "work without approved spec".into(),
+        })?;
+    let Some(resolution) = mechanical_lane_resolution(tx, work, &spec)? else {
+        return Ok(MechanicalSettle::Checker);
+    };
+    let artifact = match lane_assessed_artifact(tx, work)? {
+        Some(LaneArtifactReadiness::Ready(artifact)) => artifact,
+        // PendingNewest already surfaced as `any_pending` in the
+        // resolution; anything still pending here holds identically.
+        Some(LaneArtifactReadiness::PendingNewest) => return Ok(MechanicalSettle::Hold),
+        None => return Ok(MechanicalSettle::Checker),
+    };
+    if resolution.all_positive {
+        mint_mechanical_assessment(
+            tx,
+            work,
+            execution,
+            &resolution,
+            &artifact.produced,
+            now_unix_seconds,
+        )?;
+        return Ok(MechanicalSettle::Proven);
+    }
+    if resolution.any_negative {
+        mint_mechanical_assessment(
+            tx,
+            work,
+            execution,
+            &resolution,
+            &artifact.produced,
+            now_unix_seconds,
+        )?;
+        pause_for_repair(
+            tx,
+            execution,
+            "invariant_violation",
+            "invariant item's bound verification recorded a failure",
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(MechanicalSettle::Violated);
+    }
+    // Conclusive negative outranks pending evidence; a pending item
+    // outranks a sibling's nonpositive class — the pending requirement
+    // may still resolve negative and reclaim precedence.
+    if resolution.any_pending {
+        return Ok(MechanicalSettle::Hold);
+    }
+    if let Some((class, item_id)) = &resolution.blocked {
+        match class {
+            // The means ran to exhaustion without proof — the honest
+            // unproven terminal, same class #575 names for semantic
+            // items a completed assessment cannot prove.
+            RequirementLifecycle::Unproven => {
+                fail_terminal(
+                    tx,
+                    execution,
+                    "invariant_unproven",
+                    &format!(
+                        "mechanical proof exhausted; bound item {item_id} \
+                         could not be proven within its verification bounds"
+                    ),
+                )?;
+            }
+            // The verification path exists but the environment or
+            // custody it needs is broken — an operator repair class.
+            RequirementLifecycle::Unavailable => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_unavailable",
+                    &format!(
+                        "bound item {item_id}'s verification is unavailable: \
+                         environment or custody repair required"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // Two terminal verdicts under one binding contradict —
+            // neither may stand as positive evidence; an operator
+            // resolves the contradiction (#602 Stage C, M11).
+            RequirementLifecycle::Contested => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_conflict",
+                    &format!(
+                        "bound item {item_id}'s verification recorded \
+                         conflicting terminal verdicts under one binding"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // No supported verification path exists (adopted-head
+            // artifact, unrecorded requirement index, empty argv
+            // slot) — explicit unsupported, never a semantic fallback.
+            RequirementLifecycle::Unsupported => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_unsupported",
+                    &format!(
+                        "bound item {item_id} has no supported verification \
+                         path on the assessed artifact"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            RequirementLifecycle::Pending => {
+                return Ok(MechanicalSettle::Hold);
+            }
+        }
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(MechanicalSettle::Nonpositive);
+    }
+    Ok(MechanicalSettle::Checker)
+}
+
 /// The invariant lane's advance-or-hold decision over `trailing`, the
 /// invocations recorded after the producing one — or, for an adopted
 /// Work with no producing writer yet, every recorded invocation, so the
@@ -6409,6 +7414,17 @@ fn invariant_lane_gate(
     trailing: &[Invocation],
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
+    // Mechanical settlement outranks every report class (#602): a
+    // fully-proven set needs no checker at all, a bound `Fail` settles
+    // the violation pause without waiting on an in-flight check, and
+    // pending machine evidence holds every check mint — machine-owned
+    // unresolved is never a reason for LLM re-evaluation (Stage B, D-1).
+    let hold = match mechanical_lane_settle(tx, config, work, execution, now_unix_seconds)? {
+        MechanicalSettle::Proven => return Ok(true),
+        MechanicalSettle::Violated | MechanicalSettle::Nonpositive => return Ok(false),
+        MechanicalSettle::Hold => true,
+        MechanicalSettle::Checker => false,
+    };
     let check = trailing
         .iter()
         .rev()
@@ -6463,6 +7479,9 @@ fn invariant_lane_gate(
                 return Ok(false);
             }
             Some(ReportClassification::Invalid { .. } | ReportClassification::Absent) => {
+                if hold {
+                    return Ok(false);
+                }
                 return recheck_invariant_lane(
                     tx,
                     config,
@@ -6476,6 +7495,9 @@ fn invariant_lane_gate(
                 );
             }
             Some(ReportClassification::Unavailable) => {
+                if hold {
+                    return Ok(false);
+                }
                 return recheck_invariant_lane(
                     tx,
                     config,
@@ -6494,6 +7516,9 @@ fn invariant_lane_gate(
                 let unjudged = unjudged_conclusive_evidence(tx, &work.id, check, v2)?;
                 match check_subject(tx, work, &execution.id, producing, check)? {
                     CheckSubject::Stale => {
+                        if hold {
+                            return Ok(false);
+                        }
                         return recheck_invariant_lane(
                             tx,
                             config,
@@ -6507,6 +7532,9 @@ fn invariant_lane_gate(
                         );
                     }
                     CheckSubject::SupersededHead => {
+                        if hold {
+                            return Ok(false);
+                        }
                         // The check judged the accepted head, but the
                         // publish would land a newer pending revision
                         // it never judged — the lane owes the pending
@@ -6524,6 +7552,9 @@ fn invariant_lane_gate(
                         );
                     }
                     CheckSubject::PendingProduced => {
+                        if hold {
+                            return Ok(false);
+                        }
                         if unjudged {
                             return recheck_invariant_lane(
                                 tx,
@@ -6653,7 +7684,7 @@ fn invariant_lane_gate(
         return Ok(false);
     }
     let incomplete = assessment_incomplete(tx, &work.id, bound_to)?;
-    if checked && !unjudged && !incomplete {
+    if checked && !unjudged && !incomplete && !hold {
         if !v2 {
             // A v1 dispatch keeps its legacy semantics: `Done`+exit0
             // alone is `checked`, and publication/completion read the
@@ -6702,6 +7733,9 @@ fn invariant_lane_gate(
             "invariant check did not settle",
         )
     };
+    if hold {
+        return Ok(false);
+    }
     recheck_invariant_lane(
         tx,
         config,
@@ -7848,6 +8882,17 @@ fn assess_completion(
             return Ok(());
         }
     }
+    // The newest producing writer's produced revision must be durable
+    // before anything settles (Stage C, M01): a newer `Done` writer
+    // whose handoff is still in flight means an uncommitted revision
+    // exists — an older acknowledged artifact can never carry
+    // `succeeded` over it, whatever the lane configuration says.
+    if matches!(
+        newest_producing_artifact(tx, &work.id)?,
+        ProducingArtifactState::Pending
+    ) {
+        return Ok(());
+    }
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -7998,7 +9043,40 @@ fn assess_completion(
     // subject waits for the recheck), and the counted assessment is
     // the one bound to the check's own Invocation. A v1 dispatch has
     // no report surface and keeps the legacy unbound read.
-    if spec.payload.lanes.invariant_check {
+    //
+    // Mechanical settlement is evaluated ahead of the checker gate
+    // (#602): a fully proof-bound set whose stamped items all resolve
+    // `Positive` on durable verification rows is satisfied with no
+    // `invariant_check` Invocation owed — the minted `Assessment` is
+    // the durable record — and a conclusive bound `Fail` records the
+    // same repair pause a negative report earns. Anything unresolved
+    // leaves the whole checker gate in force.
+    let mechanical = mechanical_lane_settle(tx, config, &work, execution, now_unix_seconds)?;
+    match mechanical {
+        // A recorded nonpositive disposition or a pending-evidence hold
+        // ends the completion read for this pass — and pending machine
+        // evidence is never a reason to consult the checker path
+        // (Stage B, D-1).
+        MechanicalSettle::Violated | MechanicalSettle::Nonpositive | MechanicalSettle::Hold => {
+            return Ok(());
+        }
+        MechanicalSettle::Proven | MechanicalSettle::Checker => {}
+    }
+    // A `Proven` resolution answers for the newest producing
+    // Invocation's produced revision — it satisfies this gate only
+    // once that revision is the accepted target head. A produced
+    // commit whose republish is still outstanding (a failed push
+    // under persisted retry backoff, or a stage mint not yet driven)
+    // holds completion the same deferred way a pending-produced
+    // check does — never a `succeeded` recorded at the previous head
+    // while the newest artifact never shipped (#602).
+    let mechanical_satisfied = mechanical == MechanicalSettle::Proven
+        && matches!(
+            lane_assessed_artifact(tx, &work)?,
+            Some(LaneArtifactReadiness::Ready(artifact))
+                if artifact.produced == target.head.object
+        );
+    if spec.payload.lanes.invariant_check && !mechanical_satisfied {
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
                 && i.state == InvocationState::Done
@@ -8307,6 +9385,55 @@ fn completion_evidence(
             id: format!("round:{}", round.id),
             digest: round.set_digest.clone(),
         });
+    }
+    // Stage C, M14: the verdict's lane evidence is traceable — the
+    // `Assessment` fact the lane's judgment bound and the bound
+    // `VerificationResult` rows the machine proof read are named in
+    // the Outcome's evidence set.
+    if spec.payload.lanes.invariant_check
+        && let Some(set) = &spec.payload.invariant_set
+    {
+        let observations = tx.observations_for_work(&work.id)?;
+        if let Some(fact) = lane_assessment(&observations, target, None) {
+            refs.push(EvidenceRef {
+                id: format!("assessment:{}:{}", work.id.0, target.head.object),
+                digest: sha256_hex(
+                    "assessment-v1",
+                    &canonical_json(&serde_json::to_value(fact).unwrap_or_default()),
+                ),
+            });
+        }
+        if let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)? {
+            let results = tx.verification_results(&artifact.artifact_id)?;
+            let mut used: BTreeMap<&str, &crate::domain::VerificationResult> = BTreeMap::new();
+            for item in &set.items {
+                let Some(proof) = item.proof() else {
+                    continue;
+                };
+                for requirement in &proof.mechanical {
+                    let Some(argv) = crate::domain::verification_requirement_index(requirement)
+                        .and_then(|index| spec.payload.verification_argv.get(index))
+                    else {
+                        continue;
+                    };
+                    if let Some(row) =
+                        newest_result_for(&results, requirement, argv, &target.head.object)
+                        && row.result == VerificationOutcome::Pass
+                    {
+                        used.insert(row.id.as_str(), row);
+                    }
+                }
+            }
+            for row in used.values() {
+                refs.push(EvidenceRef {
+                    id: format!("verification_result:{}", row.id),
+                    digest: sha256_hex(
+                        "verification-result-v1",
+                        &canonical_json(&serde_json::to_value(row).unwrap_or_default()),
+                    ),
+                });
+            }
+        }
     }
     Ok(refs)
 }

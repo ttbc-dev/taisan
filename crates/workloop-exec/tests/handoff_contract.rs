@@ -78,6 +78,7 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -2442,6 +2443,105 @@ fn contained_verification_refuses_when_the_containment_gate_fails() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A real relay listen failure on the local verify path is
+/// operational, never a terminal `Fail` (#602 Stage D final, L1):
+/// the spawned `taisan-executor __sandbox-relay` fails its bind,
+/// emits the typed `TAISAN-RELAY-STATUS:listen-failed` sentinel into
+/// the command log, and exits nonzero — the recorded row carries the
+/// operational bound marker with `Inconclusive`, the same shape the
+/// remote collector records for `unavailable`. Machinery failure is
+/// never a legitimate negative verdict.
+#[test]
+fn a_local_relay_operational_failure_is_not_a_terminal_fail() {
+    let root = tmp_root("relayop");
+    let (store, layout, scratch, aid) = acknowledged(&root, "relayop");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = blocker.local_addr().unwrap().to_string();
+    let relay = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/taisan-executor")
+        .to_string_lossy()
+        .into_owned();
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            relay,
+            "__sandbox-relay".into(),
+            scratch.join("proxy.sock").to_string_lossy().into_owned(),
+            listen,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 0".into(),
+        ],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(
+        res.result,
+        VerificationOutcome::Inconclusive,
+        "an operational failure is never a terminal Fail: {res:?}"
+    );
+    assert_eq!(
+        res.environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "the operational marker, not a resolved environment: {res:?}"
+    );
+    assert!(
+        res.output.contains("TAISAN-RELAY-STATUS:listen-failed"),
+        "the relay's typed class is the retained evidence: {}",
+        res.output
+    );
+    drop(blocker);
+
+    // Legitimate sibling evidence is untouched: a genuine pass and a
+    // genuine fail record under their real resolved environments.
+    let pass = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[1]",
+        &["sh".into(), "-c".into(), "exit 0".into()],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(pass.result, VerificationOutcome::Pass);
+    assert!(
+        !workloop_core::domain::is_bound_marker(&pass.environment_digest),
+        "a genuine run resolves a real environment: {pass:?}"
+    );
+    let fail = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[2]",
+        &["sh".into(), "-c".into(), "exit 1".into()],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(fail.result, VerificationOutcome::Fail);
+    assert!(
+        !workloop_core::domain::is_bound_marker(&fail.environment_digest),
+        "a genuine fail keeps its real environment: {fail:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The separate verification placement (#379): a remote-placed
 /// verification never runs the local runner — each declared
 /// requirement records one bounded `Inconclusive` naming the bound
@@ -2470,7 +2570,7 @@ fn remote_placed_verification_records_the_bound_marker_without_running() {
     let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
     assert_eq!(h.state, HandoffState::Acknowledged);
 
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
     assert_eq!(results.len(), 2, "one bounded record per requirement");
     for (i, r) in results.iter().enumerate() {
@@ -2578,7 +2678,7 @@ fn remote_placement_pin_survives_config_reload_and_executor_change() {
             executor: "edge-1".into(),
         })
     );
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     assert_eq!(
         store.transact(|tx| tx.verification_results(&aid)).unwrap()[0].environment_digest,
         marker
@@ -2729,7 +2829,7 @@ fn legacy_remote_pending_row_refuses_a_changed_placement() {
     s.verification_argv = vec![vec!["true".into()]];
 
     handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
 
     // Simulate a row written before the pin existed.
     let mut legacy = row(&store, &aid).unwrap();
@@ -2992,7 +3092,7 @@ fn a_concurrent_pin_backfill_is_not_overwritten() {
     assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
     assert_eq!(
         results[0].environment_digest,
-        handoff::placement_bound_marker("edge-1")
+        workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1")
     );
     let _ = std::fs::remove_dir_all(&root);
 }

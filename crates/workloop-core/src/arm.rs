@@ -1414,6 +1414,7 @@ fn adopt_change(
             invariant_check: false,
             code_review: true,
         },
+        invariant_set: None,
     };
     let payload_json = serde_json::to_value(&payload).map_err(|e| StoreError::Internal {
         detail: format!("adopted spec payload: {e}"),

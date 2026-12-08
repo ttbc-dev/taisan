@@ -14,12 +14,13 @@ use std::time::Duration;
 use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
 use workloop_core::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
-    FindingDecision,
+    FindingDecision, RejectionCode,
 };
 use workloop_core::domain::*;
 use workloop_core::executor::{
     EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCollection,
-    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, collection_digest,
+    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, MAX_VERIFY_ATTEMPTS,
+    VerificationRunRecord, collection_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -27,14 +28,16 @@ use workloop_core::observation::{
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
     ProcessStateFact, RefRelation,
 };
+use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::ProcessControlPort;
 use workloop_core::store::{
-    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntentState, Store, StoreError,
-    TxView,
+    BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntent, RecoveryIntentState, Store,
+    StoreError, TxView,
 };
 use workloop_core::work::{
-    HostTemplate, WorkloopConfig, admit_queued, admit_queued_role, classify_failure,
-    handle_command, handle_observation, material_progress_basis, sweep,
+    HostTemplate, VerificationRecordOutcome, WorkloopConfig, admit_queued, admit_queued_role,
+    classify_failure, handle_command, handle_observation, material_progress_basis,
+    record_verification_result, sweep,
 };
 use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
@@ -121,6 +124,7 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -589,6 +593,64 @@ fn done_writer_with_handoff(
     artifact_id
 }
 
+/// The v1 file-only counterpart of `done_writer_with_handoff`: the
+/// finished writer leaves only its Invocation row and `Present`
+/// fact — that pipeline never staged an `artifact_handoffs` row nor
+/// a `worker_request_body`, so nothing downstream may wait on either
+/// (#602 Stage D, R1).
+fn done_writer_fileonly(
+    store: &SqliteStore,
+    _work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    _base: &str,
+    _produced: &str,
+) -> String {
+    let invocation_id = "inv-prev".to_string();
+    let artifact_id = format!("{invocation_id}/artifact.json");
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.clone()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId(invocation_id.clone()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "ab".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    artifact_id
+}
+
 /// Make `produced` fetchable as the artifact's exact commit: the
 /// handoff repository learns the source objects and the artifact ref
 /// pins `produced`, the same shape `drive_handoffs` leaves behind.
@@ -636,25 +698,32 @@ fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
 /// deliberately not the ids' lexical order, and one output overflows
 /// the evidence tail bound, so the test can observe both.
 fn recorded_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
+    recorded_verification_tagged(store, artifact_id, produced, "vr");
+}
+
+/// `recorded_verification` with an explicit row-id prefix — a second
+/// produced artifact in the same store needs distinct `id`s: the row
+/// key is `(artifact_id, requirement)` but `id` is primary.
+fn recorded_verification_tagged(store: &SqliteStore, artifact_id: &str, produced: &str, tag: &str) {
     store
         .transact(|tx| {
             for (id, requirement, argv, outcome, output) in [
                 (
-                    "vr-b",
+                    format!("{tag}-b"),
                     "verification_argv[0]",
                     vec!["cargo".to_string(), "test".to_string()],
                     VerificationOutcome::Pass,
                     "test result: ok. 4 passed".to_string(),
                 ),
                 (
-                    "vr-a",
+                    format!("{tag}-a"),
                     "verification_argv[1]",
                     vec!["cargo".to_string(), "clippy".to_string()],
                     VerificationOutcome::Fail,
                     "error: lint `needless_borrow` failed".to_string(),
                 ),
                 (
-                    "vr-0",
+                    format!("{tag}-0"),
                     "verification_argv[2]",
                     vec!["cargo".to_string(), "doc".to_string()],
                     VerificationOutcome::Inconclusive,
@@ -664,7 +733,7 @@ fn recorded_verification(store: &SqliteStore, artifact_id: &str, produced: &str)
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::InsertVerificationResult {
                     result: VerificationResult {
-                        id: id.into(),
+                        id,
                         artifact_id: artifact_id.into(),
                         requirement: requirement.into(),
                         argv,
@@ -5119,6 +5188,7 @@ struct AssessRig {
     execution_id: ExecutionId,
     base: String,
     produced: String,
+    artifact_id: String,
     change: ChangeRequestRef,
     head: CommitRevision,
 }
@@ -5133,14 +5203,81 @@ fn assess_rig_cfg(
     with_target: bool,
     cfg: &WorkloopConfig,
 ) -> AssessRig {
+    assess_rig_full(
+        tag,
+        argv,
+        with_target,
+        cfg,
+        vec!["no-todo".into(), "tests-pass".into()],
+    )
+}
+
+/// `assess_rig_cfg` with an explicit invariant set — mechanical-proof
+/// tests bind items the shared `dispatch_profile` does not declare.
+fn assess_rig_full(
+    tag: &str,
+    argv: Vec<String>,
+    with_target: bool,
+    cfg: &WorkloopConfig,
+    items: Vec<InvariantItem>,
+) -> AssessRig {
+    assess_rig_driven(
+        tag,
+        argv,
+        with_target,
+        cfg,
+        items,
+        None,
+        done_writer_with_handoff,
+    )
+}
+
+/// The same rig with an optional wired remote-verify drive — sweeps
+/// exercising the collection leg through `drive_handoffs_scoped`
+/// wire a scripted or never-answering dispatch port — and an explicit
+/// producing-writer seed (`done_writer_with_handoff` for the v2
+/// handoff shape, `done_writer_fileonly` for v1).
+fn assess_rig_driven(
+    tag: &str,
+    argv: Vec<String>,
+    with_target: bool,
+    cfg: &WorkloopConfig,
+    items: Vec<InvariantItem>,
+    remote_verify: Option<workloop_exec::remote_verify::RemoteVerifyDrive>,
+    seed_writer: fn(&SqliteStore, &WorkId, &ExecutionId, &str, &str, &str) -> String,
+) -> AssessRig {
     let root = tmp_root(tag);
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
     let store = SqliteStore::in_memory(1).unwrap();
     let (src, base, produced) = git_source(&root);
-    let (w, e, rid0) = admit_ex_cfg(&store, &format!("v2-assess-{tag}"), vec![], vec![], cfg);
-    let sup = supervisor_v2_argv(&root, &state_root, &src, argv);
-    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    // The spec's declared `verification_argv` — the durable evidence
+    // rows name `verification_argv[N]` slots of it, and a bound
+    // requirement binds the slot's argv exactly (#602).
+    let spec_argv = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+        vec!["cargo".to_string(), "doc".to_string()],
+    ];
+    let (w, e, rid0) = admit_ex_cfg(&store, &format!("v2-assess-{tag}"), vec![], spec_argv, cfg);
+    let mut handoff = layout(&root);
+    handoff.remote_verify = remote_verify;
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut dispatch = dispatch_profile(&state_root, &src);
+    dispatch
+        .invariant_set
+        .as_mut()
+        .expect("invariant set")
+        .items = items;
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        argv,
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(dispatch);
+    let artifact_id = seed_writer(&store, &w, &e, &rid0, &base, &produced);
     publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
     let change = ChangeRequestRef {
         repository: repo(),
@@ -5158,6 +5295,7 @@ fn assess_rig_cfg(
         execution_id: e,
         base,
         produced,
+        artifact_id,
         change,
         head,
     }
@@ -5245,7 +5383,12 @@ const IC_CONFORMS: &str =
 fn an_invariant_check_binds_assessment_only_once_its_artifact_is_the_current_head() {
     // No accepted target yet: the check ran pre-publication, so its
     // evidence cannot bind — and must not be lost either.
-    let rig = assess_rig("ic-bind", ic_argv(IC_CONFORMS), false);
+    let rig = assess_rig_cfg(
+        "ic-bind",
+        ic_argv(IC_CONFORMS),
+        false,
+        &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
+    );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
     assert!(
         assessment_facts(&rig.store, &rig.work_id).is_empty(),
@@ -5368,12 +5511,13 @@ fn an_invariant_check_with_unknown_or_duplicate_members_is_invalid() {
 /// a Negative classification is never a complete assessment.
 #[test]
 fn invariant_item_verdicts_map_to_assessment_verdicts() {
-    let rig = assess_rig(
+    let rig = assess_rig_cfg(
         "ic-verdicts",
         ic_argv(
             r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
         ),
         true,
+        &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
     );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
     let facts = assessment_facts(&rig.store, &rig.work_id);
@@ -5389,6 +5533,2690 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
             ("tests-pass".to_string(), AssessmentVerdict::Inconclusive),
         ]
     );
+}
+
+/// The set the mechanical-proof tests bind: `tests-pass` declares
+/// `proof: mechanical(verification_argv[0])` — a bound `pass` on
+/// `verification_argv[0]` proves it without a member claim (#602).
+fn mechanical_set() -> Vec<InvariantItem> {
+    mechanical_set_on("verification_argv[0]")
+}
+
+fn mechanical_set_on(requirement: &str) -> Vec<InvariantItem> {
+    vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: vec![requirement.into()],
+            },
+        }),
+    ]
+}
+
+/// A bound `pass` on the declared requirement proves the item
+/// directly: the report never claims `tests-pass`, the assessment is
+/// complete, and the item lands positive with the bound evidence as
+/// its supporting references.
+#[test]
+fn a_mechanically_proven_item_is_positive_without_a_member_claim() {
+    let rig = assess_rig_full(
+        "ic-mech",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &stamped_cfg(&mechanical_set()),
+        mechanical_set(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        facts[0].0,
+        "mechanical proof plus the unproven claim is exact coverage"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Positive),
+            ("tests-pass".to_string(), AssessmentVerdict::Positive),
+        ],
+        "the proven item is positive in declared order"
+    );
+    // The machine verdict's references are the bound evidence, never
+    // worker-supplied text.
+    let items = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .find_map(|o| match o.fact {
+            ObservationFact::Assessment { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let proven = items
+        .iter()
+        .find(|i| i.id == "tests-pass")
+        .expect("proven item recorded");
+    assert_eq!(proven.refs.len(), 1, "the proving record is the ref");
+    assert_eq!(proven.refs[0].id, "vr-b");
+}
+
+/// A semantic claim's supporting `refs` resolve and retain verbatim
+/// on the bound assessment item (#660 M13): the mechanical evidence
+/// path adds `verification:*` refs for proven items and never relaxes
+/// or displaces the references a semantic claim carries.
+#[test]
+fn a_semantic_claims_supporting_refs_bind_verbatim() {
+    let rig = assess_rig(
+        "ic-refs",
+        ic_argv(
+            r#"[{"id":"no-todo","verdict":"conforms","refs":[{"id":"log:stdout","digest":"d1"},{"id":"artifact:manifest","digest":"d2"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+        ),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let items = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::Assessment { items, .. } => Some(items),
+            _ => None,
+        })
+        .next()
+        .expect("assessment bound");
+    let item = items
+        .iter()
+        .find(|i| i.id == "no-todo")
+        .expect("claim item");
+    assert_eq!(
+        item.refs
+            .iter()
+            .map(|r| (r.id.as_str(), r.digest.as_str()))
+            .collect::<Vec<_>>(),
+        [("log:stdout", "d1"), ("artifact:manifest", "d2")],
+        "claim refs bind verbatim"
+    );
+}
+
+/// A declared binding with no bound `pass` — a `fail` record, or no
+/// record at all — keeps the item unresolved: a model claim on a
+/// proof-declared item has no authority (#602), so the item owes
+/// machine evidence the assessment cannot record without it.
+#[test]
+fn an_unsatisfied_mechanical_binding_stays_unresolved() {
+    for (tag, set, items_json, expect_fact) in [
+        // `verification_argv[1]` recorded `fail` — no proof: the bind
+        // records an incomplete assessment (the machine item has no
+        // claim slot and is not proven).
+        (
+            "ic-mech-fail",
+            mechanical_set_on("verification_argv[1]"),
+            r#"[{"id":"no-todo","verdict":"conforms"}]"#,
+            true,
+        ),
+        // Same unsatisfied binding with a model claim on the item —
+        // the claim is rejected coverage: a bound item is
+        // machine-judged only, satisfied or not. The envelope refuses
+        // the claim set (`invalid`) and nothing binds.
+        (
+            "ic-mech-fail-claimed",
+            mechanical_set_on("verification_argv[1]"),
+            IC_CONFORMS,
+            false,
+        ),
+        // A requirement no recorded result names never proves.
+        (
+            "ic-mech-absent",
+            mechanical_set_on("verification_argv[9]"),
+            r#"[{"id":"no-todo","verdict":"conforms"}]"#,
+            true,
+        ),
+    ] {
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full(tag, ic_argv(items_json), true, &cfg, set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let facts = assessment_facts(&rig.store, &rig.work_id);
+        // Every recorded fact — the lane's own mechanical assessment
+        // included — is incomplete while the binding stays unresolved.
+        assert!(
+            facts.iter().all(|(complete, _)| !*complete),
+            "{tag}: an unsatisfied binding never seals complete: {facts:?}"
+        );
+        // The semantic claim binds only when the envelope verified
+        // it: a claim that names a bound item is rejected coverage —
+        // `invalid` at ingestion — so no claim-derived item exists.
+        let bound = facts
+            .iter()
+            .any(|(_, items)| items.iter().any(|(id, _)| id == "no-todo"));
+        assert_eq!(
+            bound, expect_fact,
+            "{tag}: the claim evidence binds exactly when coverage verified: {facts:?}"
+        );
+        assert!(
+            facts.iter().all(|(_, items)| {
+                items.iter().all(|(id, verdict)| {
+                    !(id == "tests-pass" && *verdict == AssessmentVerdict::Positive)
+                })
+            }),
+            "{tag}: the machine item is never model-proven: {:?}",
+            facts
+        );
+    }
+}
+
+/// A member claim for a mechanically-proven item is rejected
+/// coverage — machine evidence is never silently contradicted (#602).
+/// The envelope refuses the claim set (`invalid`,
+/// `report.unverifiable`): a `violates` claim on a machine-owned item
+/// is never a `negative` classification, so no `invariant_violation`
+/// can ride it, and claims that never verified bind no assessment
+/// (#660/#661 unified contract). The lane takes the bounded recheck.
+#[test]
+fn a_member_claim_for_a_proven_item_is_rejected_coverage() {
+    for (tag, items_json) in [
+        (
+            "ic-mech-extra",
+            r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"conforms"}]"#,
+        ),
+        (
+            "ic-mech-contra",
+            r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"violates"}]"#,
+        ),
+    ] {
+        let rig = assess_rig_full(
+            tag,
+            ic_argv(items_json),
+            true,
+            &stamped_cfg(&mechanical_set()),
+            mechanical_set(),
+        );
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let reports = report_facts(&rig.store, &rig.execution_id);
+        let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+            unreachable!()
+        };
+        let ReportClassification::Invalid { reasons } = classification else {
+            panic!("{tag}: a claim on a machine-owned item is invalid, got {classification:?}")
+        };
+        assert!(
+            reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+            "{tag}: rejected coverage is the recorded reason: {reasons:?}"
+        );
+        assert!(
+            assessment_facts(&rig.store, &rig.work_id).is_empty(),
+            "{tag}: rejected coverage binds no assessment"
+        );
+        // The lane's disposition: a bounded recheck — never an
+        // `invariant_violation` minted off a machine-owned claim,
+        // never a publish.
+        for _ in 0..3 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+        }
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap();
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "invariant_violation"),
+            "{tag}: no violation rides a machine-owned claim: {decisions:?}"
+        );
+        assert!(
+            !work_intents(&rig)
+                .iter()
+                .any(|i| matches!(i.action, HostAction::PushRef { .. })),
+            "{tag}: rejected coverage never publishes"
+        );
+    }
+}
+
+/// A multi-requirement proof resolves conjunctively (#602, T8/T10):
+/// every named requirement needs its own bound `pass` — a sibling
+/// `fail` is conclusive negative, an out-of-range requirement is
+/// unsupported, a concluded inconclusive is unproven, and an absent
+/// row is pending evidence the lane holds for; all-pass proves with
+/// every bound record as its refs.
+#[test]
+fn multi_requirement_proof_resolves_conjunctively() {
+    let multi = |reqs: &[&str]| -> Vec<InvariantItem> {
+        vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: reqs.iter().map(|r| r.to_string()).collect(),
+            },
+        })]
+    };
+    let drive = |rig: &AssessRig, cfg: &WorkloopConfig| {
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, cfg, NOW).unwrap();
+        }
+    };
+
+    // pass + sibling fail → conjunctive negative: the violated pause
+    // and the machine-minted Negative verdict, no checker.
+    {
+        let set = multi(&["verification_argv[0]", "verification_argv[1]"]);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full("ic-multi-fail", ic_argv("[]"), true, &cfg, set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        drive(&rig, &cfg);
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "the bound failure settles the lane to the repair hold: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                .unwrap()
+                .iter()
+                .any(|d| d.classification == "invariant_violation")
+        );
+        let (complete, bound_to, verdicts) =
+            newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
+        assert!(!complete);
+        assert_eq!(bound_to, None);
+        assert_eq!(
+            verdicts.as_slice(),
+            [("tests-pass".to_string(), AssessmentVerdict::Negative)]
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+
+    // pass + out-of-range requirement → the item can never satisfy
+    // proof: explicit unsupported pause, no checker, no verdict.
+    {
+        let set = multi(&["verification_argv[0]", "verification_argv[9]"]);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full("ic-multi-absent", ic_argv("[]"), true, &cfg, set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        drive(&rig, &cfg);
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "an unsupported requirement pauses for repair: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                .unwrap()
+                .iter()
+                .any(|d| d.classification == "invariant_verification_unsupported")
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+
+    // pass + concluded inconclusive → the means ran and could not
+    // prove: honest unproven terminal, never a checker fallback.
+    {
+        let set = multi(&["verification_argv[0]", "verification_argv[2]"]);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full("ic-multi-inc", ic_argv("[]"), true, &cfg, set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        drive(&rig, &cfg);
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Failed,
+            "a concluded inconclusive settles unproven: {e:?}"
+        );
+        assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+
+    // pass + absent row → pending evidence: the lane holds — no mint,
+    // no pause, no terminal settle.
+    {
+        let set = multi(&["verification_argv[0]", "verification_argv[1]"]);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full("ic-multi-pending", ic_argv("[]"), true, &cfg, set);
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verification_row(
+            &rig.store,
+            "vr-p0",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        );
+        drive(&rig, &cfg);
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Waiting,
+            "pending bound evidence holds the lane: {e:?}"
+        );
+        assert!(
+            newest_assessment(&rig.store, &rig.work_id).is_none(),
+            "a held lane mints no assessment"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+
+    // every requirement bound-pass → proven, refs = all records.
+    {
+        let set = multi(&["verification_argv[0]", "verification_argv[2]"]);
+        let cfg = stamped_cfg(&set);
+        let rig = assess_rig_full("ic-multi-all", ic_argv("[]"), true, &cfg, set);
+        recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+        // Upsert argv[2] with a pass — the newest row for
+        // (artifact, requirement) is the evidence of record.
+        seed_verification_row(
+            &rig.store,
+            "vr-x2",
+            &rig.artifact_id,
+            "verification_argv[2]",
+            &["cargo", "doc"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        );
+        drive(&rig, &cfg);
+        let (complete, bound_to, verdicts) =
+            newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
+        assert!(complete, "all requirements proven");
+        assert_eq!(bound_to, None);
+        assert_eq!(
+            verdicts.as_slice(),
+            [("tests-pass".to_string(), AssessmentVerdict::Positive)]
+        );
+        let items = rig
+            .store
+            .transact(|tx| tx.observations_for_work(&rig.work_id))
+            .unwrap()
+            .into_iter()
+            .find_map(|o| match o.fact {
+                ObservationFact::Assessment { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let refs = &items.iter().find(|i| i.id == "tests-pass").unwrap().refs;
+        assert_eq!(refs.len(), 2, "both bound records are the refs");
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+/// A `WorkloopConfig` whose approved invariant set admission stamps
+/// into the spec snapshot (#602): id/revision/items plus the
+/// canonical-body digest the request's `invariant_set` ref must equal.
+fn stamped_cfg(items: &[InvariantItem]) -> WorkloopConfig {
+    let mut cfg = config();
+    cfg.invariant_set = Some(SpecInvariantSet {
+        id: "invariants-1".into(),
+        revision: 1,
+        digest: InvariantSetBody::new("invariants-1", 1, items.to_vec()).wire_digest(),
+        items: items.to_vec(),
+    });
+    cfg
+}
+
+/// A single bound item — the all-Mechanical set shape (#602).
+fn bound_only_set(requirement: &str) -> Vec<InvariantItem> {
+    vec![InvariantItem::Bound(InvariantItemBody {
+        id: "tests-pass".into(),
+        proof: InvariantProof {
+            mechanical: vec![requirement.into()],
+        },
+    })]
+}
+
+/// A mixed set — one proof-bound item beside a semantic item the
+/// checker must still judge (#602 Stage B).
+fn mixed_set(requirement: &str) -> Vec<InvariantItem> {
+    vec![
+        InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: vec![requirement.into()],
+            },
+        }),
+        InvariantItem::Id("no-todo".into()),
+    ]
+}
+
+/// Pin the rig's acknowledged handoff to remote verification — the
+/// durable placement row, not any config, is what routes the
+/// lifecycle classifier to the run records (#602 Stage B). The test
+/// layout carries no `remote_verify` session config, so the drive
+/// never executes: remote-pinned requirements stay exactly as
+/// pending as the seeded run records make them.
+fn pin_remote_verification(store: &SqliteStore, artifact_id: &str) {
+    store
+        .transact(|tx| {
+            let mut handoff = tx
+                .artifact_handoff(artifact_id)?
+                .expect("the rig handoff exists");
+            handoff.verification_placement = Some(VerificationPlacement {
+                target: PlacementTarget::Remote,
+                executor: "executor-a".into(),
+            });
+            let expected_seq = handoff.recorded_seq;
+            handoff.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff,
+                expected_seq,
+            })
+        })
+        .unwrap();
+}
+
+/// A durable remote-verify run row seeded at a phase — what the
+/// lifecycle classifier reads, never marker existence (#602 Stage B,
+/// D-1). `attempt` 0 mints `verify/<aid>`; later attempts carry
+/// `verify/<aid>/<attempt>` exactly as the drive names them.
+fn seed_verify_run(
+    store: &SqliteStore,
+    artifact_id: &str,
+    attempt: usize,
+    phase: &str,
+    detail: Option<&str>,
+) {
+    let verification_id = if attempt == 0 {
+        format!("verify/{artifact_id}")
+    } else {
+        format!("verify/{artifact_id}/{attempt}")
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id,
+                    artifact_id: artifact_id.into(),
+                    endpoint_id: "executor-a".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: phase.into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: detail.map(str::to_string),
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// A `VerificationResult` row seeded directly — fixtures record
+/// evidence rows, not invocations of the guarded write helper.
+#[allow(clippy::too_many_arguments)]
+fn seed_verification_row(
+    store: &SqliteStore,
+    id: &str,
+    artifact_id: &str,
+    requirement: &str,
+    argv: &[&str],
+    produced: &str,
+    env: &str,
+    result: VerificationOutcome,
+) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: id.into(),
+                    artifact_id: artifact_id.into(),
+                    requirement: requirement.into(),
+                    argv: argv.iter().map(|s| s.to_string()).collect(),
+                    produced: produced.into(),
+                    environment_digest: env.into(),
+                    result,
+                    output: "seeded".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// No `InvariantCheck` invocation or pending request ever existed for
+/// the Execution — the D-1 hold assertion.
+fn assert_no_check_minted(store: &SqliteStore, execution_id: &ExecutionId) {
+    let invocations = store
+        .transact(|tx| tx.invocations_for_execution(execution_id))
+        .unwrap();
+    assert!(
+        invocations
+            .iter()
+            .all(|i| i.role != InvocationRole::InvariantCheck),
+        "pending machine evidence must never mint a check: {invocations:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no checker request ever mints"
+    );
+}
+
+type NewestAssessment = (bool, Option<InvocationId>, Vec<(String, AssessmentVerdict)>);
+
+/// `(complete, invocation binding, per-item verdicts)` for the Work's
+/// newest `Assessment` fact — a Core-minted mechanical assessment
+/// carries `invocation_id: None` by contract.
+fn newest_assessment(store: &SqliteStore, work_id: &WorkId) -> Option<NewestAssessment> {
+    store
+        .transact(|tx| tx.observations_for_work(work_id))
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::Assessment {
+                complete,
+                items,
+                invocation_id,
+                ..
+            } => Some((
+                complete,
+                invocation_id,
+                items
+                    .into_iter()
+                    .map(|i| (i.id, i.verdict))
+                    .collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+}
+
+/// The terminal process fact a finished writer leaves: the durable
+/// `ready → waiting|reconciliation` transition that runs the lane
+/// gate — the rig's pre-inserted `Done` writer never carried one.
+fn writer_exited(store: &SqliteStore, work_id: &WorkId, execution_id: &ExecutionId) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-prev".into()),
+                process_identity: "4242@10".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Admission stamps the approved set — items, revision, and the
+/// canonical-body digest — into the spec snapshot; the gate resolves
+/// the stamp, never live configuration (#602).
+#[test]
+fn admission_stamps_the_approved_invariant_set_into_the_spec() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let items = mechanical_set();
+    let cfg = stamped_cfg(&items);
+    let (w, _e, _rid) = admit_ex_cfg(&store, "v2-stamp", vec![], vec![], &cfg);
+    let stamped = store
+        .transact(|tx| Ok(tx.spec(&w, Some(1))?.map(|s| s.payload.invariant_set)))
+        .unwrap()
+        .expect("spec exists")
+        .expect("the approved set is stamped");
+    assert_eq!(stamped.id, "invariants-1");
+    assert_eq!(stamped.revision, 1);
+    assert_eq!(stamped.items, items);
+    assert_eq!(
+        stamped.digest,
+        InvariantSetBody::new("invariants-1", 1, items).wire_digest(),
+        "the stamp binds the canonical-body digest"
+    );
+}
+
+/// An all-Mechanical set owes no `invariant_check` Invocation at all
+/// (#602): every stamped item resolves `Positive` on the durable
+/// verification rows, the Core-minted `Assessment` is the gate's
+/// durable record — `invocation_id: None`, never a fabricated checker
+/// pass — and the publish gate opens on the machine evidence alone.
+#[test]
+fn an_all_mechanical_set_settles_with_no_invariant_check_invocation() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-all", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    let (complete, bound_to, verdicts) =
+        newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
+    assert!(complete, "every stamped item resolved positive");
+    assert_eq!(
+        bound_to, None,
+        "the fact binds no Invocation — machine evidence is the record"
+    );
+    assert_eq!(
+        verdicts.as_slice(),
+        [("tests-pass".to_string(), AssessmentVerdict::Positive)]
+    );
+    let invocations = rig
+        .store
+        .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+        .unwrap();
+    assert!(
+        invocations
+            .iter()
+            .all(|i| i.role != InvocationRole::InvariantCheck),
+        "no checker Invocation exists: {invocations:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no checker request ever mints"
+    );
+    // The lane's verdict satisfied the gate — the Execution keeps
+    // `waiting` on publication's capability evidence, never paused
+    // for a verdict the machine already settled.
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the machine verdict satisfied the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "invariant_violation"),
+        "no violation was recorded for a proven set"
+    );
+}
+
+/// A bound `Fail` is conclusive negative machine evidence (#602): the
+/// lane records the violation — a `Negative` verdict item on the
+/// Core-minted fact — and pauses for the same operator decision a
+/// negative report earns, without an `invariant_check` Invocation.
+#[test]
+fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
+    // `verification_argv[1]` is the fixture's `fail` row.
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-neg", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the bound failure settles the lane to the repair hold: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the decision ledger names the violation: {decisions:?}"
+    );
+    let (complete, bound_to, verdicts) =
+        newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
+    assert!(!complete, "a conclusive negative is never complete");
+    assert_eq!(bound_to, None);
+    assert_eq!(
+        verdicts.as_slice(),
+        [("tests-pass".to_string(), AssessmentVerdict::Negative)],
+        "the failing machine evidence is the verdict"
+    );
+    let invocations = rig
+        .store
+        .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+        .unwrap();
+    assert!(
+        invocations
+            .iter()
+            .all(|i| i.role != InvocationRole::InvariantCheck),
+        "the violation never owed a checker: {invocations:?}"
+    );
+}
+
+/// A fully proven produced revision that never published never
+/// completes the Work at the previous head (#602): the fix writer's
+/// new commit resolves every stamped item `Positive` on its own
+/// verification rows, but its republish failed and sits under
+/// persisted retry backoff — a `Failed` intent leaves no *pending*
+/// host intent for the outstanding-writes guard to hold on.
+/// `succeeded` recorded at the previous head would certify "verified
+/// target P1" beside a fix that never shipped: the machine
+/// settlement binds the accepted target, so produced ≠ target head
+/// holds completion exactly as a pending-produced check does — until
+/// the landed republish moves the target and the deferred mint
+/// binds the Assessment to it.
+#[test]
+fn an_unpublished_proven_revision_never_completes_at_the_previous_head() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-unpub", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+
+    // The fix writer resolves `Done` having produced a new commit —
+    // the newest acknowledged handoff, hence the artifact the lane
+    // assesses — carrying its own `Present` produce evidence and a
+    // bound `pass` row for the stamped slot.
+    let fix_produced = "head-fix".to_string();
+    let fix_head = CommitRevision::new(repo(), fix_produced.clone()).unwrap();
+    let fix_artifact = "inv-fix/artifact.json";
+    insert_writer(
+        &rig.store,
+        &rig.execution_id,
+        "inv-fix",
+        "req-fix",
+        InvocationState::Done,
+    );
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: fix_artifact.into(),
+                    invocation_id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    base: rig.base.clone(),
+                    produced: Some(fix_produced.clone()),
+                    manifest_digest: Some("cd".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-fix".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    recorded_verification_tagged(&rig.store, fix_artifact, &fix_produced, "vr-fix");
+
+    // The first revision shipped — an applied `push_ref` whose
+    // `RefPublished` read-back binds the accepted head — while the
+    // fix's republish failed and owns a persisted retry intent: the
+    // publish chain waits out the backoff, so no stage re-mint
+    // covers the gap.
+    rig.store
+        .transact(|tx| {
+            let seq_a = tx.alloc_seq()?;
+            let seq_b = tx.alloc_seq()?;
+            let seq_c = tx.alloc_seq()?;
+            let work = tx.work(&rig.work_id)?.expect("work recorded");
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p1".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq: seq_a,
+                },
+            })?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p2".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        expected_prior: Some(rig.head.clone()),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "transport lost".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: seq_b,
+                },
+            })?;
+            tx.apply(&Effect::InsertRecoveryIntent {
+                intent: RecoveryIntent {
+                    intent_id: "ri-retry-p2".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    kind: "retry".into(),
+                    due_at_unix_seconds: NOW + 60,
+                    generation: work.version,
+                    evidence_basis: "push_ref transport failure".into(),
+                    state: RecoveryIntentState::Pending,
+                    retirement_reason: None,
+                    retirement_generation: None,
+                    scheduled_seq: seq_c,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the unpublished produced revision holds completion: {e:?}"
+    );
+    assert!(
+        newest_assessment(&rig.store, &rig.work_id).is_none(),
+        "a produced commit that is not the accepted target never \
+         carries a bound Assessment"
+    );
+
+    // The republish landing moves the accepted target to the fix
+    // commit: the same resolution now mints its bound Assessment and
+    // the gate settles — deferred, never stale-bound.
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p2b".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        expected_prior: Some(rig.head.clone()),
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: fix_head.clone(),
+                        observed: fix_head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: fix_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "once the proven revision is the accepted head the lane settles: {e:?}"
+    );
+    let mech_facts: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::Assessment {
+                target,
+                invocation_id: None,
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mech_facts.len(),
+        1,
+        "the mint is dedupe-idempotent: {mech_facts:?}"
+    );
+    assert_eq!(mech_facts[0].head, fix_head, "the fact binds the fix head");
+}
+
+/// A `succeeded` Outcome's evidence set names the lane evidence the
+/// verdict actually used (Stage C, M14): the bound `Assessment` fact
+/// and the proving `VerificationResult` rows are referenced by their
+/// durable identities.
+#[test]
+fn a_succeeded_outcome_references_the_used_assessment_and_verification_rows() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises the
+    // mechanical lane's outcome record alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-outcome", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    assert!(
+        newest_assessment(&rig.store, &rig.work_id).is_some(),
+        "the mechanical settle minted the lane's assessment"
+    );
+    // The revision landed: an applied `push_ref` whose `RefPublished`
+    // read-back names the produced commit.
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-outcome".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "the proven, published revision completes: {e:?}"
+    );
+    let refs = e
+        .outcome
+        .expect("succeeded carries an outcome")
+        .evidence_refs;
+    let ids: Vec<&str> = refs.iter().map(|r| r.id.as_str()).collect();
+    assert!(
+        ids.iter().any(|id| id.starts_with("assessment:")),
+        "the used lane assessment is referenced: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id.starts_with("verification_result:")),
+        "the used verification rows are referenced: {ids:?}"
+    );
+}
+
+/// A bound `pass` recorded on a superseded produced commit, or under an
+/// argv the stamped spec never declared for the slot, is stale or
+/// foreign proof (#602): the item stays unresolved, no mechanical
+/// Assessment lands, and the lane falls back to its ordinary checker
+/// mint — which binds the approval-stamped set, never live
+/// configuration.
+#[test]
+fn a_stale_produced_pass_proves_nothing_and_the_stamped_set_governs() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    // The store keeps one row per `(artifact_id, requirement)` — each
+    // case runs its own rig so the second insert cannot upsert over
+    // the first and leave one negative case unexercised.
+    for (tag, id, argv, produced) in [
+        // A `pass` on a superseded commit — stale proof.
+        (
+            "ic-mech-stale",
+            "vr-stale",
+            vec!["cargo".to_string(), "test".to_string()],
+            "old-superseded-commit".to_string(),
+        ),
+        // A `pass` on the live commit recorded under a foreign
+        // argv — the slot's command is not what the stamped
+        // spec declares, so it binds nothing either (#602).
+        (
+            "ic-mech-foreign-argv",
+            "vr-foreign",
+            vec!["cargo".to_string(), "build".to_string()],
+            String::new(),
+        ),
+    ] {
+        // The dispatch profile's configured set deliberately
+        // disagrees — the stamped set is the binding either way.
+        let rig = assess_rig_full(
+            tag,
+            ic_argv("[]"),
+            true,
+            &cfg,
+            vec![InvariantItem::Id("other".into())],
+        );
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        rig.store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertVerificationResult {
+                    result: VerificationResult {
+                        id: id.into(),
+                        artifact_id: rig.artifact_id.clone(),
+                        requirement: "verification_argv[0]".into(),
+                        argv,
+                        produced: if produced.is_empty() {
+                            rig.produced.clone()
+                        } else {
+                            produced
+                        },
+                        environment_digest: "env-1".into(),
+                        result: VerificationOutcome::Pass,
+                        output: "test result: ok".into(),
+                        recorded_seq: seq,
+                    },
+                })
+            })
+            .unwrap();
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..10 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        // The stale/foreign row binds nothing — the item is machine-
+        // owned and pending, so the lane HOLDS: no machine verdict,
+        // no checker mint even for the semantic sibling (D-1).
+        assert!(
+            newest_assessment(&rig.store, &rig.work_id)
+                .is_none_or(|(_, bound_to, _)| bound_to.is_some()),
+            "{tag}: stale or foreign evidence never mints a machine verdict"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+        // Fresh bound evidence lands — the pending item resolves and
+        // the semantic item's ordinary check mints on the stamped set.
+        seed_verification_row(
+            &rig.store,
+            &format!("{id}-fresh"),
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        );
+        let mut check_request = None;
+        for _ in 0..20 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            check_request = rig
+                .store
+                .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+                .unwrap()
+                .iter()
+                .find(|i| i.role == InvocationRole::InvariantCheck)
+                .map(|i| i.request_id.clone());
+            if check_request.is_some() {
+                break;
+            }
+        }
+        let request_id = check_request.expect("resolved proof releases the semantic check");
+        rig.sup.consume_requests(&rig.store, NOW).unwrap();
+        let body = rig
+            .store
+            .transact(|tx| tx.worker_request_body(&request_id))
+            .unwrap()
+            .expect("the v2 request materialized");
+        let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+        let TaskBody::InvariantCheck { invariant_set, .. } = &wire.task else {
+            panic!("expected invariant_check task: {:?}", wire.task)
+        };
+        assert_eq!(invariant_set.id, "invariants-1", "{tag}");
+        assert_eq!(
+            invariant_set.digest,
+            InvariantSetBody::new("invariants-1", 1, mixed_set("verification_argv[0]"))
+                .wire_digest(),
+            "{tag}: the request judges the approval-stamped set, not the configured one"
+        );
+    }
+}
+
+// -------------------------------------------------------------------
+// #602 Stage B — unresolved-requirement lifecycle dispositions (D-1):
+// pending verification holds every check mint, exhausted/unavailable/
+// unsupported paths settle their named nonpositive dispositions, and
+// late-arriving bound evidence releases the lane without a model pass.
+// -------------------------------------------------------------------
+
+/// Pending bound evidence holds the whole lane — no `InvariantCheck`
+/// mints while machine-owned requirements can still deliver proof,
+/// including for a mixed set's semantic sibling (D-1). When the bound
+/// evidence lands, the machine verdict mints and the lane proceeds
+/// with no checker ever having run.
+#[test]
+fn a_pending_mechanical_binding_holds_then_releases_on_evidence() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-hold", ic_argv("[]"), true, &cfg, items);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    // The remote arm writes placement markers and — with no session
+    // configured — owes a run that never arrives: pending forever.
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds, never settles: {e:?}"
+    );
+    assert!(
+        newest_assessment(&rig.store, &rig.work_id).is_none(),
+        "no machine verdict while evidence is pending"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .is_empty(),
+        "pending evidence spends no recheck budget and mints no repair decision"
+    );
+
+    // The bound row lands through the guarded write path — the lane
+    // resolves mechanically on the next pass.
+    let (outcome, _) = record_verification_result(
+        &rig.store,
+        VerificationResult {
+            id: String::new(),
+            artifact_id: rig.artifact_id.clone(),
+            requirement: "verification_argv[0]".into(),
+            argv: vec!["cargo".to_string(), "test".to_string()],
+            produced: rig.produced.clone(),
+            environment_digest: "env-1".into(),
+            result: VerificationOutcome::Pass,
+            output: "test result: ok".into(),
+            recorded_seq: 0,
+        },
+    )
+    .expect("marker rows yield to real evidence");
+    assert_eq!(outcome, VerificationRecordOutcome::Recorded);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    let (complete, bound_to, _) =
+        newest_assessment(&rig.store, &rig.work_id).expect("evidence released the settle");
+    assert!(complete);
+    assert_eq!(bound_to, None);
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A pending requirement on a remote-pinned artifact reads the run
+/// records: a live (non-terminal) run is evidence in flight — the
+/// lane holds exactly as for an owed run.
+#[test]
+fn a_live_remote_run_is_pending_evidence() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-live", ic_argv("[]"), true, &cfg, items);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(&rig.store, &rig.artifact_id, 0, "started", None);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a live run is pending evidence, never a settle: {e:?}"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A terminal run with attempts remaining is still pending — the
+/// drive owes the bounded retry. Once every attempt is acknowledged
+/// without proof, the requirement is honestly unproven: the named
+/// nonpositive terminal, no model call, no checker.
+#[test]
+fn an_exhausted_remote_verification_settles_unproven() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    // Arm 1 — one acknowledged run out of three attempts: pending.
+    {
+        let rig = assess_rig_full("ic-mech-retry", ic_argv("[]"), true, &cfg, items.clone());
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verify_run(&rig.store, &rig.artifact_id, 0, "acknowledged", None);
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..10 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Waiting,
+            "attempts remain — the bounded retry is owed: {e:?}"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+    // Arm 2 — every attempt acknowledged without proof: unproven.
+    {
+        let rig = assess_rig_full("ic-mech-exh", ic_argv("[]"), true, &cfg, items);
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        for attempt in 0..MAX_VERIFY_ATTEMPTS {
+            seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+        }
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Failed,
+            "exhausted verification settles nonpositively: {e:?}"
+        );
+        assert_eq!(
+            e.terminal_code.as_deref(),
+            Some("invariant_unproven"),
+            "exhaustion is the unproven class, not a repair pause"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+/// A deterministically refused remote run can never deliver proof no
+/// matter how many attempts remain — the refusal is a custody or
+/// environment defect: the `invariant_verification_unavailable`
+/// repair pause, not the unproven terminal.
+#[test]
+fn a_deterministically_refused_remote_verification_pauses_for_repair() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-ref", ic_argv("[]"), true, &cfg, items);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":true}"#),
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a deterministic refusal pauses for repair: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "the ledger names the unavailable class"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A requirement naming a slot the spec never declared has no
+/// supported verification path — the explicit `unsupported` repair
+/// pause, never a semantic fallback and never a checker mint.
+#[test]
+fn an_unsupported_requirement_pauses_without_a_check() {
+    let items = bound_only_set("verification_argv[9]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-unsup", ic_argv("[]"), true, &cfg, items);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "an unsupported requirement pauses for repair: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unsupported"),
+        "the ledger names the unsupported class"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no supported verification path")),
+        "{:?}",
+        e.pause_reason
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A contested slot is settled evidence — no resend under the same
+/// binding can un-contest it, so neither a run whose attempt bound
+/// is not yet spent nor a live run holds it `Pending` (#602 Stage
+/// D, A2). Both run shapes settle the conflict repair class.
+#[test]
+fn a_contested_remote_binding_is_settled_evidence_not_pending() {
+    for (tag, phase) in [("refused", "refused"), ("live", "started")] {
+        let items = bound_only_set("verification_argv[0]");
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(
+            &format!("ic-mech-contested-{tag}"),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            items,
+        );
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verify_run(&rig.store, &rig.artifact_id, 0, phase, None);
+        seed_verification_row(
+            &rig.store,
+            "v-conflict",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            &conflict_bound_marker(),
+            VerificationOutcome::Inconclusive,
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{tag}: a contested slot settles repair — run state never holds it pending: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                .unwrap()
+                .iter()
+                .any(|d| d.classification == "invariant_verification_conflict"),
+            "{tag}: the ledger names the contested class"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+/// Repair-owed classes outrank the honest-exhaustion terminal in
+/// either declaration order — an unproven sibling never hides a
+/// repairable one (#602 Stage D, R2). `{unproven, unavailable}`
+/// settles `invariant_verification_unavailable` and `{unproven,
+/// contested}` settles `invariant_verification_conflict`, both
+/// independent of which requirement the spec declares first.
+#[test]
+fn an_unproven_requirement_never_hides_a_repairable_sibling() {
+    // (sibling marker, expected repair classification)
+    for (sibling_env, expected_class) in [
+        (
+            operational_bound_marker(),
+            "invariant_verification_unavailable",
+        ),
+        (conflict_bound_marker(), "invariant_verification_conflict"),
+    ] {
+        for order in [
+            ["verification_argv[0]", "verification_argv[1]"],
+            ["verification_argv[1]", "verification_argv[0]"],
+        ] {
+            let items = vec![InvariantItem::Bound(InvariantItemBody {
+                id: "tests-pass".into(),
+                proof: InvariantProof {
+                    mechanical: order.iter().map(|r| r.to_string()).collect(),
+                },
+            })];
+            let cfg = stamped_cfg(&items);
+            let rig = assess_rig_full(
+                &format!(
+                    "ic-mix-{}-{}",
+                    expected_class.trim_start_matches("invariant_verification_"),
+                    order[0].contains("[1]") as usize
+                ),
+                ic_argv("[]"),
+                true,
+                &cfg,
+                items,
+            );
+            // `verification_argv[0]` concluded inconclusively under a
+            // resolved environment — honest unproven; `[1]` carries
+            // the repairable sibling's marker.
+            seed_verification_row(
+                &rig.store,
+                "v-0",
+                &rig.artifact_id,
+                "verification_argv[0]",
+                &["cargo", "test"],
+                &rig.produced,
+                "env-resolved",
+                VerificationOutcome::Inconclusive,
+            );
+            seed_verification_row(
+                &rig.store,
+                "v-1",
+                &rig.artifact_id,
+                "verification_argv[1]",
+                &["cargo", "clippy"],
+                &rig.produced,
+                &sibling_env,
+                VerificationOutcome::Inconclusive,
+            );
+            writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+            for _ in 0..15 {
+                rig.sup.run_once(&rig.store, NOW).unwrap();
+                sweep(&rig.store, &cfg, NOW).unwrap();
+                if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                    break;
+                }
+            }
+            let e = execution(&rig.store, &rig.execution_id);
+            assert_eq!(
+                e.state,
+                ExecutionState::Paused,
+                "{expected_class} order {order:?}: the repair class outranks unproven: {e:?}"
+            );
+            assert!(
+                rig.store
+                    .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.classification == expected_class),
+                "order {order:?}: the ledger names the repairable class"
+            );
+            assert_no_check_minted(&rig.store, &rig.execution_id);
+        }
+    }
+}
+
+/// A `Fail` recorded under a bound-marker `environment_digest` is
+/// never genuine negative evidence (#602 Stage D final, L1): the
+/// marker says the machinery never ran the command, so the row is
+/// corrupt as a verdict — the lane settles the repair-owed
+/// `invariant_verification_unavailable`, never `invariant_violation`.
+/// The read side must refuse the negative mint even when such a row
+/// exists in the store (the recorder's own parity is proven by the
+/// real-relay probe in `handoff_contract`).
+#[test]
+fn a_fail_under_an_operational_marker_is_never_a_negative() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-markerfail", ic_argv("[]"), true, &cfg, items);
+    // The corrupt shape: outcome `Fail` under the operational marker —
+    // the machinery's own signature, so no genuine verdict possible.
+    seed_verification_row(
+        &rig.store,
+        "v-opfail",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &operational_bound_marker(),
+        VerificationOutcome::Fail,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a marker-bound row settles repair, never a violation: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "the repair-owed class, not the violation: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "machinery failure is never certified negative: {decisions:?}"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// A v1 file-only produce leaves only its Invocation row and
+/// `Present` fact — that pipeline never staged an
+/// `artifact_handoffs` row nor a `worker_request_body`, so the lane
+/// must not hold `PendingNewest` for a row that can never exist
+/// (#602 Stage D, R1). It falls through to the checker path the
+/// legacy contract owns.
+#[test]
+fn a_v1_file_only_produce_does_not_hold_for_a_handoff() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_driven(
+        "ic-v1-fileonly",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+        None,
+        done_writer_fileonly,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let minted = rig
+            .store
+            .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+            .unwrap()
+            .iter()
+            .any(|i| i.role == InvocationRole::InvariantCheck)
+            || rig
+                .store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .any(|r| r.role == InvocationRole::InvariantCheck);
+        if minted {
+            return;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    panic!("a v1 file-only produce fell through to the checker lane, never held pending: {e:?}")
+}
+
+/// A live verification run survives its Execution's terminal
+/// settle — the endpoint's staged collection set stays reserved
+/// until the run's acknowledge issues, so the handoff sweep keeps
+/// driving live runs on acknowledged rows whatever the Execution's
+/// state (#602 Stage D, R3). The seeded run names a different
+/// endpoint than the configured drive: the drive records the
+/// pin-mismatch deferral, observable without any session.
+#[test]
+fn a_terminal_executions_live_verification_run_is_still_driven() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let drive = workloop_exec::remote_verify::RemoteVerifyDrive {
+        port: std::sync::Arc::new(NeverDispatch),
+        endpoint: workloop_core::placement::BoundEndpoint {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            kind: "ssh".into(),
+            host: "executor.internal".into(),
+            port: 22,
+            expected_identity_digest: "e".repeat(64),
+            endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+            coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+            allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        },
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        },
+        scratch_root: tmp_root("ic-r3-drive").join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    };
+    let rig = assess_rig_driven(
+        "ic-live-run",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+        Some(drive),
+        done_writer_with_handoff,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    // A live run bound to a *different* endpoint — its staged
+    // collection set stays reserved until the acknowledge issues.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: format!("verify/{}", rig.artifact_id),
+                    artifact_id: rig.artifact_id.clone(),
+                    endpoint_id: "executor-b".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // The Execution settles terminal while the run stays live.
+    rig.store
+        .transact(|tx| {
+            let mut exec = tx.execution(&rig.execution_id)?.expect("execution");
+            let expected_state = exec.state.clone();
+            exec.state = ExecutionState::Failed;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state,
+            })
+        })
+        .unwrap();
+    rig.sup
+        .drive_handoffs_scoped(&rig.store, None, &mut || NOW, None)
+        .unwrap();
+    let rows = rig
+        .store
+        .transact(|tx| tx.verification_results(&rig.artifact_id))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| deferred_marker_class(&r.environment_digest) == Some("pin_mismatch")),
+        "the live run drove and recorded its deferral even on a terminal Execution: {rows:?}"
+    );
+}
+
+/// The dispatch port a test drive never calls — the pin-mismatch
+/// deferral records before any session opens.
+struct NeverDispatch;
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for NeverDispatch {
+    fn dispatch(
+        &self,
+        _store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        _request: &InvocationRequest,
+        _invocation_id: &InvocationId,
+        _body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(workloop_exec::remote_dispatch::RemoteDispatchError::Fault(
+            "no dispatch in this test".into(),
+        ))
+    }
+
+    fn session(
+        &self,
+        _endpoint: &workloop_core::placement::BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "no session in this test".into(),
+            },
+        )
+    }
+}
+
+/// D-7: a `pass` whose `environment_digest` is a bound marker records
+/// that no environment was ever resolved — it is corrupt evidence,
+/// never proof authority. The deadline marker additionally names the
+/// spent deadline: the settle is the honest `invariant_unproven`
+/// terminal, not the positive the row claims.
+#[test]
+fn a_bound_marker_pass_carries_no_proof_authority() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-mark", ic_argv("[]"), true, &cfg, items);
+    seed_verification_row(
+        &rig.store,
+        "vr-mark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "a marker-bound pass is never authority: {e:?}"
+    );
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "the spent-deadline marker settles unproven"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// D-7 companion: a placement bound-marker row on a locally verified
+/// artifact records a placement that once pinned remote and moved —
+/// no environment ever resolved, so the settle is the repair class.
+#[test]
+fn a_displaced_placement_marker_pauses_for_repair() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-pmark", ic_argv("[]"), true, &cfg, items);
+    seed_verification_row(
+        &rig.store,
+        "vr-pmark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &placement_bound_marker("executor-a"),
+        VerificationOutcome::Inconclusive,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a displaced placement marker pauses for repair: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "the ledger names the unavailable class"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// Precedence (decision doc §6): pending evidence outranks a sibling
+/// requirement's nonpositive class — the pending requirement may yet
+/// resolve negative — while conclusive negative outranks pending.
+#[test]
+fn lifecycle_precedence_negative_over_pending_over_nonpositive() {
+    // Pending outranks nonpositive: argv[0] remote-pending +
+    // argv[9] unsupported → hold, no pause.
+    {
+        let items = vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: vec![
+                    "verification_argv[0]".to_string(),
+                    "verification_argv[9]".to_string(),
+                ],
+            },
+        })];
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full("ic-mech-prec1", ic_argv("[]"), true, &cfg, items);
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Waiting,
+            "pending outranks a sibling's unsupported class: {e:?}"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+    // Negative outranks pending: argv[1] fail + argv[0] remote-pending
+    // → violated pause, the lane never waits on the pending row.
+    {
+        let items = vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: vec![
+                    "verification_argv[0]".to_string(),
+                    "verification_argv[1]".to_string(),
+                ],
+            },
+        })];
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full("ic-mech-prec2", ic_argv("[]"), true, &cfg, items);
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verification_row(
+            &rig.store,
+            "vr-neg",
+            &rig.artifact_id,
+            "verification_argv[1]",
+            &["cargo", "clippy"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Fail,
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "conclusive negative settles ahead of pending: {e:?}"
+        );
+        assert!(
+            rig.store
+                .transact(|tx| tx.recovery_decisions(&rig.work_id))
+                .unwrap()
+                .iter()
+                .any(|d| d.classification == "invariant_violation")
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+// -------------------------------------------------------------------
+// #602 Stage B — adopted Work dispositions (D-2): admission refuses
+// the unsupported combination before any claim; an already-approved
+// adopted Work under a bound set settles the explicit unsupported
+// repair pause; a semantic-only adopted Work is untouched.
+// -------------------------------------------------------------------
+
+/// Admission refuses `adopt` + proof-bound set — before any Work,
+/// claim, or external effect exists (D-2).
+#[test]
+fn adopt_with_a_proof_bound_set_is_refused() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-bound");
+    let (_src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-bound"),
+        display_number: Some(6),
+    };
+    let d = handle_command(
+        &store,
+        &stamped_cfg(&bound_only_set("verification_argv[0]")),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-adopt-bound".into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectionCode::UnsupportedCapability)
+        }
+        other => panic!("the adopted + bound combination must be refused: {other:?}"),
+    }
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "refusal happens before any Work exists"
+    );
+}
+
+/// An already-approved adopted Work whose approved spec revision is
+/// upgraded to a bound set (the pre-refusal configuration, replayed)
+/// settles the explicit unsupported repair pause — machine-owned
+/// items on an adopted-head artifact have no verification path, so
+/// no check mints and no semantic fallback runs (D-2).
+#[test]
+fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
+    let root = tmp_root("adopt-upg");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-upg"),
+        display_number: Some(7),
+    };
+    // The review lane discharges ahead of the invariant lane — drop
+    // it so the gate itself is what this test exercises.
+    let mut adopt_cfg = config();
+    adopt_cfg.lanes.code_review = false;
+    let d = handle_command(
+        &store,
+        &adopt_cfg,
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-adopt-upg".into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head.clone()).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let (w, e1) = match d {
+        CommandDecision::Accepted {
+            work_id: Some(work_id),
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => (work_id, execution_id),
+        other => panic!("semantic-only adopt is unaffected: {other:?}"),
+    };
+    // The spec revision upgrade re-approves the Work under a bound set
+    // — the shape an installation stamped before the admission refusal
+    // existed.
+    let bound_set = SpecInvariantSet {
+        id: "invariants-1".into(),
+        revision: 1,
+        digest: InvariantSetBody::new("invariants-1", 1, bound_only_set("verification_argv[0]"))
+            .wire_digest(),
+        items: bound_only_set("verification_argv[0]"),
+    };
+    store
+        .transact(|tx| {
+            let mut spec = tx.spec(&w, Some(1))?.expect("spec exists");
+            spec.payload.invariant_set = Some(bound_set);
+            spec.revision = 2;
+            let payload_json = serde_json::to_value(&spec.payload).unwrap();
+            spec.digest = sha256_hex("spec-v1", &canonical_json(&payload_json));
+            spec.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertSpec { spec })?;
+            let mut work = tx.work(&w)?.expect("work exists");
+            let expected = work.version;
+            work.spec = 2;
+            work.approved_spec = 2;
+            work.version += 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv("clean-exit", &["--report-mode", "success"]),
+    );
+    publish_predecessor(&layout(&root), &src, "adopted/artifact.json", &head);
+    // Adopt arms `next_role: Review`; the invariant gate reads the
+    // recorded invocations once the lane drives — the same staging
+    // the #653 adopted regression test uses. The request binds the
+    // upgraded spec revision — a stale-revision request refuses at
+    // dispatch before any worker exists — and the id clears the
+    // minted review request's slot.
+    let rid = format!("{}:inv:9", e1.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    placement: None,
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    spec_revision: 2,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                },
+            })?;
+            let exec = tx.execution(&e1)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.invocations_used += 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    std::fs::create_dir_all(sup.workspace_of(&w)).unwrap();
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e1)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&store, NOW).unwrap();
+    for _ in 0..100 {
+        sup.run_once(&store, NOW).unwrap();
+        if invocation_state(&store, &rid) == Some(InvocationState::Done) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        invocation_state(&store, &rid),
+        Some(InvocationState::Done),
+        "the staged check resolved"
+    );
+    // The mechanical settle evaluates on the waiting pass — a finished
+    // check leaves the Execution ready, so park it where publication
+    // re-reads the lane.
+    park_waiting(&store, &e1);
+    for _ in 0..15 {
+        sup.run_once(&store, NOW).unwrap();
+        sweep(&store, &config(), NOW).unwrap();
+        if execution(&store, &e1).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&store, &e1);
+    eprintln!(
+        "DEBUG decisions={:?} state={:?} reason={:?}",
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .map(|d| (d.classification.clone(), d.detail.clone()))
+            .collect::<Vec<_>>(),
+        e.state,
+        e.pause_reason
+    );
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "an adopted bound item settles the explicit unsupported pause: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unsupported"),
+        "the ledger names the unsupported class"
+    );
+    // The machine-owned unresolved item minted no further check —
+    // the manually driven one is the only InvariantCheck the lane
+    // ever carried.
+    let checks = store
+        .transact(|tx| tx.invocations_for_execution(&e1))
+        .unwrap()
+        .iter()
+        .filter(|i| i.role == InvocationRole::InvariantCheck)
+        .count();
+    assert_eq!(checks, 1, "the settle minted no replacement check");
+}
+
+/// A semantic-only adopted Work is untouched by the refusal:
+/// admission accepts it (D-2 compatibility; the adopted check lane
+/// itself is covered by the #653 regression test).
+#[test]
+fn an_adopted_semantic_set_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-sem");
+    let (_src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-sem"),
+        display_number: Some(8),
+    };
+    let d = handle_command(
+        &store,
+        &stamped_cfg(&[InvariantItem::Id("no-todo".into())]),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-adopt-sem".into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Accepted { work_id, .. } => {
+            assert!(work_id.is_some(), "a semantic set adopts normally")
+        }
+        other => panic!("a semantic-only set is never refused: {other:?}"),
+    }
+}
+
+// -------------------------------------------------------------------
+// #602 Stage B — terminal-finality of mechanical evidence (D-5): the
+// guarded in-transaction write helper deduplicates identical terminal
+// deliveries, preserves recorded terminal rows against weaker
+// incoming states, and refuses a contradictory terminal.
+// -------------------------------------------------------------------
+
+/// Build a `VerificationResult` the way a producer would hand it to
+/// the guarded writer — `id`/`recorded_seq` are assigned inside the
+/// transaction.
+fn evidence_row(
+    artifact_id: &str,
+    requirement: &str,
+    argv: &[&str],
+    produced: &str,
+    env: &str,
+    result: VerificationOutcome,
+) -> VerificationResult {
+    VerificationResult {
+        id: String::new(),
+        artifact_id: artifact_id.into(),
+        requirement: requirement.into(),
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        produced: produced.into(),
+        environment_digest: env.into(),
+        result,
+        output: "out".into(),
+        recorded_seq: 0,
+    }
+}
+
+/// Terminal evidence is final: an identical redelivery deduplicates,
+/// a weaker incoming state preserves the recorded terminal row, a
+/// contradictory terminal is a typed conflict — while evidence under
+/// a fresh binding and writes over non-terminal rows still land.
+#[test]
+fn terminal_verification_evidence_is_final() {
+    // The rows key on a real artifact — the store enforces the
+    // handoff FK — so the cases run against a rig's durable artifact.
+    let rig = assess_rig_full(
+        "ic-d5",
+        ic_argv("[]"),
+        true,
+        &config(),
+        vec![InvariantItem::Id("no-todo".into())],
+    );
+    let store = &rig.store;
+    let aid = rig.artifact_id.as_str();
+    let produced = rig.produced.as_str();
+
+    // Idempotent: the identical terminal row replays without writing.
+    let first = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        ),
+    )
+    .unwrap();
+    assert_eq!(first.0, VerificationRecordOutcome::Recorded);
+    let replay = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        ),
+    )
+    .unwrap();
+    assert_eq!(replay.0, VerificationRecordOutcome::Idempotent);
+    assert_eq!(replay.1.id, first.1.id, "the recorded row stands");
+
+    // Preserved: an inconclusive for the same binding never
+    // overwrites the recorded terminal.
+    let weaker = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            produced,
+            "env-9",
+            VerificationOutcome::Inconclusive,
+        ),
+    )
+    .unwrap();
+    assert_eq!(weaker.0, VerificationRecordOutcome::Preserved);
+    assert_eq!(weaker.1.result, VerificationOutcome::Pass);
+
+    // Contested (#602 Stage C, M11): a different terminal verdict for
+    // the same binding supersedes the slot with a conflict-marker
+    // Inconclusive — two terminal claims never reconcile silently,
+    // and neither stands as positive evidence.
+    let conflict = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            produced,
+            "env-2",
+            VerificationOutcome::Fail,
+        ),
+    )
+    .unwrap();
+    assert_eq!(conflict.0, VerificationRecordOutcome::Contested);
+    assert_eq!(conflict.1.result, VerificationOutcome::Inconclusive);
+    assert!(
+        workloop_core::domain::is_conflict_bound_marker(&conflict.1.environment_digest),
+        "the contested slot records the conflict marker: {conflict:?}"
+    );
+
+    // Sticky: nothing under the same binding un-contests the slot —
+    // not a replay of the recorded verdict, not a fresh run's claim.
+    for verdict in [VerificationOutcome::Pass, VerificationOutcome::Fail] {
+        let blocked = record_verification_result(
+            store,
+            evidence_row(
+                aid,
+                "verification_argv[0]",
+                &["cargo", "test"],
+                produced,
+                "env-3",
+                verdict,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.0,
+            VerificationRecordOutcome::Preserved,
+            "a contested binding stays contested: {blocked:?}"
+        );
+        assert!(workloop_core::domain::is_conflict_bound_marker(
+            &blocked.1.environment_digest
+        ));
+    }
+
+    // Supersede: the same requirement re-bound to a fresh produced
+    // commit is legitimately new evidence — the write proceeds.
+    let rebound = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            "p2",
+            "env-1",
+            VerificationOutcome::Pass,
+        ),
+    )
+    .unwrap();
+    assert_eq!(rebound.0, VerificationRecordOutcome::Recorded);
+
+    // Non-terminal yields: a marker row is overwritten by real
+    // evidence for the same binding.
+    let marker = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[1]",
+            &["cargo", "clippy"],
+            produced,
+            &placement_bound_marker("executor-a"),
+            VerificationOutcome::Inconclusive,
+        ),
+    )
+    .unwrap();
+    assert_eq!(marker.0, VerificationRecordOutcome::Recorded);
+    let landed = record_verification_result(
+        store,
+        evidence_row(
+            aid,
+            "verification_argv[1]",
+            &["cargo", "clippy"],
+            produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        ),
+    )
+    .unwrap();
+    assert_eq!(landed.0, VerificationRecordOutcome::Recorded);
+}
+
+// -------------------------------------------------------------------
+// #602 Stage B — cross-component contract (D-3, D-8): the proof-item
+// capability gates dispatch of the full item grammar, and the staged
+// evidence order prefers the rows the bound requirements name.
+// -------------------------------------------------------------------
+
+/// A minted `invariant_check` request over a bound set declares
+/// `invariant_set_proof_items` in `required_capabilities`, and
+/// negotiation refuses a worker that never declared it — before
+/// dispatch, never mid-run (D-3).
+#[test]
+fn an_invariant_check_requiring_proof_items_names_the_capability() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-cap", ic_argv(IC_CONFORMS), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    let mut check_request = None;
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        check_request = rig
+            .store
+            .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+            .unwrap()
+            .iter()
+            .find(|i| i.role == InvocationRole::InvariantCheck)
+            .map(|i| i.request_id.clone());
+        if check_request.is_some() {
+            break;
+        }
+    }
+    let request_id = check_request.expect("the resolved bound item mints the semantic check");
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let body = rig
+        .store
+        .transact(|tx| tx.worker_request_body(&request_id))
+        .unwrap()
+        .expect("the v2 request materialized");
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert!(
+        wire.required_capabilities
+            .capabilities
+            .iter()
+            .any(|c| c == INVARIANT_SET_PROOF_ITEMS_CAPABILITY),
+        "the full item grammar is a declared dispatch requirement: {:?}",
+        wire.required_capabilities.capabilities
+    );
+    // A worker that never declared the grammar is refused before any
+    // process exists — it carries every other required capability so
+    // the refusal isolates the missing proof grammar.
+    let rest: Vec<&str> = wire
+        .required_capabilities
+        .capabilities
+        .iter()
+        .filter(|c| *c != INVARIANT_SET_PROOF_ITEMS_CAPABILITY)
+        .map(String::as_str)
+        .collect();
+    let undeclared: WorkerDeclarationV1 =
+        serde_json::from_str(&v2_decl(&["invariant_check"], &rest)).unwrap();
+    let refusal = undeclared
+        .negotiate_v2(&wire)
+        .expect_err("an undeclared worker must fail negotiation");
+    assert!(
+        format!("{refusal:?}").contains(INVARIANT_SET_PROOF_ITEMS_CAPABILITY),
+        "the refusal names the missing capability: {refusal:?}"
+    );
+}
+
+/// D-8: the staged `verification_evidence` prefers the rows the bound
+/// requirements name — under the retained bound the proof rows never
+/// drop behind unrelated evidence.
+#[test]
+fn invariant_check_evidence_prefers_bound_requirement_rows() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-evorder", ic_argv(IC_CONFORMS), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    let mut check_request = None;
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        check_request = rig
+            .store
+            .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+            .unwrap()
+            .iter()
+            .find(|i| i.role == InvocationRole::InvariantCheck)
+            .map(|i| i.request_id.clone());
+        if check_request.is_some() {
+            break;
+        }
+    }
+    let request_id = check_request.expect("the check minted");
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let body = rig
+        .store
+        .transact(|tx| tx.worker_request_body(&request_id))
+        .unwrap()
+        .expect("the v2 request materialized");
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        panic!("expected invariant_check task: {:?}", wire.task)
+    };
+    assert!(
+        !verification_evidence.is_empty(),
+        "the staged evidence rides the request"
+    );
+    // The bound requirement's row leads; the unbound evidence fills
+    // the remaining slack. `recorded_verification`'s ids: `vr-b` is
+    // the argv[0] row, `vr-a`/`vr-0` the others.
+    assert_eq!(
+        verification_evidence[0].evidence_id, "vr-b",
+        "the bound requirement's evidence leads the stage: {verification_evidence:?}"
+    );
+    assert_eq!(verification_evidence.len(), 3, "all rows fit the bound");
+}
+
+// -------------------------------------------------------------------
+// #602 Stage B — spec persistence round-trip (T3/T20): a stamped spec
+// serializes the full item grammar and a legacy spec without the
+// field parses with `invariant_set: None`.
+// -------------------------------------------------------------------
+
+/// T3/T20: the stamped `SpecPayload` round-trips the full item
+/// grammar, and a payload serialized before the field existed parses
+/// with `invariant_set: None` — the upgrade keeps old stores valid.
+#[test]
+fn the_stamped_spec_round_trips_and_legacy_specs_parse() {
+    let items = mixed_set("verification_argv[0]");
+    let payload = SpecPayload {
+        intent: "prove it".into(),
+        sources: vec![],
+        constraints: vec![],
+        verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+        required_checks: vec![],
+        lanes: LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        },
+        invariant_set: Some(SpecInvariantSet {
+            id: "invariants-1".into(),
+            revision: 1,
+            digest: InvariantSetBody::new("invariants-1", 1, items.clone()).wire_digest(),
+            items,
+        }),
+    };
+    let json = serde_json::to_value(&payload).unwrap();
+    let back: SpecPayload = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        back.invariant_set.as_ref().unwrap().items,
+        payload.invariant_set.unwrap().items
+    );
+    // The bound item is an object on the wire — the full grammar.
+    let wire_items = json["invariant_set"]["items"].as_array().unwrap();
+    assert!(
+        wire_items[0].is_object(),
+        "bound items serialize as objects"
+    );
+    assert!(wire_items[1].is_string(), "legacy items stay strings");
+
+    // A spec payload recorded before stamping existed: the field is
+    // absent and parses to `None` — T20's upgrade arm.
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("invariant_set");
+    let upgraded: SpecPayload = serde_json::from_value(legacy).unwrap();
+    assert!(upgraded.invariant_set.is_none());
 }
 
 /// #660: an `inconclusive`/`completed` report is the
@@ -7282,7 +10110,7 @@ fn assessment_facts_bind_identically_with_lanes_disabled() {
     // both lanes off the spec records it, and the same durable report
     // still binds the same evidence — the gate alone decides whether
     // the lane requires it.
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
     cfg.lanes = LanePolicy {
         invariant_check: false,
         code_review: false,
@@ -9970,4 +12798,662 @@ fn v2_verification_timeout_is_bounded_by_the_execution_deadline() {
     // The deadline is spent: no command may run at all.
     assert_eq!(bounds(deadline), Duration::ZERO);
     assert_eq!(bounds(deadline + 600), Duration::ZERO);
+}
+
+// #604 independent Stage C verification probes (report.md P01–P04).
+// Recovered verbatim from the independent review; each asserts the
+// publication/lifecycle contract the named finding violated.
+#[test]
+fn independent_review_done_fix_with_present_artifact_waits_for_ack() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    // The review lane is orthogonal evidence — this test exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-mech-unpub", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+
+    // The fix writer resolves `Done` having produced a new commit —
+    // the newest acknowledged handoff, hence the artifact the lane
+    // assesses — carrying its own `Present` produce evidence and a
+    // bound `pass` row for the stamped slot.
+    let fix_artifact = "inv-fix/artifact.json";
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                },
+            })
+        })
+        .unwrap();
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: fix_artifact.into(),
+                    invocation_id: InvocationId("inv-fix".into()),
+                    request_id: "req-fix".into(),
+                    work_id: rig.work_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    base: rig.base.clone(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::ExportStarted,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-fix".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    // The first revision shipped — an applied `push_ref` whose
+    // `RefPublished` read-back binds the accepted head — while the
+    // fix's republish failed and owns a persisted retry intent: the
+    // publish chain waits out the backoff, so no stage re-mint
+    // covers the gap.
+    rig.store
+        .transact(|tx| {
+            let seq_a = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-p1".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq: seq_a,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+
+    for _ in 0..20 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the unpublished produced revision holds completion: {e:?}"
+    );
+}
+
+#[test]
+fn independent_review_passing_sibling_does_not_hide_unavailable_requirement() {
+    for (tag, requirements) in [
+        (
+            "unavailable-first",
+            ["verification_argv[0]", "verification_argv[1]"],
+        ),
+        (
+            "unavailable-last",
+            ["verification_argv[1]", "verification_argv[0]"],
+        ),
+    ] {
+        let items = vec![InvariantItem::Bound(InvariantItemBody {
+            id: "tests-pass".into(),
+            proof: InvariantProof {
+                mechanical: requirements.iter().map(|id| id.to_string()).collect(),
+            },
+        })];
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+        let reference = workloop_core::domain::artifact_ref(&rig.artifact_id);
+        let argv = vec!["cargo".to_string(), "test".to_string()];
+        let refused_digest = workloop_core::domain::refused_verification_env_digest(
+            &argv,
+            &rig.produced,
+            &reference,
+        );
+        seed_verification_row(
+            &rig.store,
+            "vr-refused",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            &refused_digest,
+            VerificationOutcome::Inconclusive,
+        );
+        seed_verification_row(
+            &rig.store,
+            "vr-pass",
+            &rig.artifact_id,
+            "verification_argv[1]",
+            &["cargo", "clippy"],
+            &rig.produced,
+            "env-1",
+            VerificationOutcome::Pass,
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        let result = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            result.state,
+            ExecutionState::Paused,
+            "{tag}: only the unavailable requirement remains unresolved: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn independent_review_unstamped_work_rejects_unapproved_proof_retrofit() {
+    let rig = assess_rig_full(
+        "legacy-retrofit",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &config(),
+        mixed_set("verification_argv[0]"),
+    );
+    let unstamped = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.unwrap();
+            Ok::<_, workloop_core::store::StoreError>(
+                tx.spec(&work.id, Some(work.approved_spec))?
+                    .unwrap()
+                    .payload
+                    .invariant_set
+                    .is_none(),
+            )
+        })
+        .unwrap();
+    assert!(unstamped);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts.iter().any(|(complete, items)| *complete
+            && items.contains(&("tests-pass".into(), AssessmentVerdict::Positive))),
+        "a retained spec never approved a machine verdict for tests-pass: {facts:?}"
+    );
+}
+
+#[test]
+fn independent_review_pending_mixed_checks_coverage_before_push() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "mixed-uncovered-push",
+        ic_argv(r#"[{"id":"tests-pass","verdict":"conforms"}]"#),
+        false,
+        &cfg,
+        items,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let pushed = rig
+        .store
+        .transact(|tx| {
+            Ok(tx.action_intents()?.into_iter().any(|intent| {
+                intent.work_id == rig.work_id && matches!(intent.action, HostAction::PushRef { .. })
+            }))
+        })
+        .unwrap();
+    assert!(
+        !pushed,
+        "success envelope cannot publish with missing semantic coverage and a prohibited machine claim"
+    );
+}
+
+/// The spec the rig admitted carries no stamped invariant set — the
+/// legacy shape every unstamped-spec contract reads.
+fn assert_unstamped(rig: &AssessRig) {
+    let unstamped = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.unwrap();
+            Ok::<_, workloop_core::store::StoreError>(
+                tx.spec(&work.id, Some(work.approved_spec))?
+                    .unwrap()
+                    .payload
+                    .invariant_set
+                    .is_none(),
+            )
+        })
+        .unwrap();
+    assert!(unstamped, "the rig's spec must be the unstamped shape");
+}
+
+/// Unstamped-spec consistency: the effective invariant set an
+/// unapproved spec grants is fixed at request mint — the shipped body
+/// is the semantic-only set, so the worker, the collection classifier,
+/// and the binder all judge the same contract and no proof-item
+/// capability is demanded.
+#[test]
+fn an_unstamped_spec_mints_the_semantic_only_set() {
+    let rig = assess_rig_full(
+        "legacy-semset",
+        ic_argv(IC_CONFORMS),
+        true,
+        &config(),
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let body = request_body(&rig.store, &rid);
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::InvariantCheck { invariant_set, .. } = wire.task else {
+        panic!("expected invariant_check task: {:?}", wire.task)
+    };
+    let degraded = InvariantSetBody::new(
+        invariant_set.id.clone(),
+        invariant_set.revision,
+        vec![
+            InvariantItem::Id("tests-pass".into()),
+            InvariantItem::Id("no-todo".into()),
+        ],
+    );
+    assert_eq!(
+        invariant_set.digest,
+        degraded.wire_digest(),
+        "an unstamped spec ships the semantic-only set"
+    );
+    assert!(
+        !wire
+            .required_capabilities
+            .capabilities
+            .iter()
+            .any(|c| c == INVARIANT_SET_PROOF_ITEMS_CAPABILITY),
+        "an unapproved set demands no proof grammar: {:?}",
+        wire.required_capabilities.capabilities
+    );
+}
+
+/// Complete semantic claims on the unstamped set publish and complete
+/// — the same contract the classifier judged at ingestion.
+#[test]
+fn an_unstamped_spec_publishes_on_complete_semantic_claims() {
+    let mut cfg = config();
+    // The review lane is orthogonal evidence — this probe exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "legacy-publish",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, items)| *complete
+            && items.contains(&("tests-pass".into(), AssessmentVerdict::Positive))
+            && items.contains(&("no-todo".into(), AssessmentVerdict::Positive))),
+        "complete semantic claims bind a complete assessment: {facts:?}"
+    );
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "complete claims publish the produced revision"
+    );
+    apply_push_intent(&rig);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Succeeded,
+        "complete claims publish and the work completes"
+    );
+}
+
+/// Incomplete semantic claims never mint a PushRef — missing coverage
+/// stays unproven, never a partial pass.
+#[test]
+fn an_unstamped_spec_never_publishes_on_incomplete_claims() {
+    let cfg = config();
+    let rig = assess_rig_full(
+        "legacy-partial",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts.iter().any(|(complete, _)| *complete),
+        "missing coverage is never a complete assessment: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "incomplete claims never publish"
+    );
+}
+
+/// The same contract on the pending-produced subject: the check
+/// judged the produced revision while the accepted head is still the
+/// base — the pre-publication shape the `PendingProduced` arm routes.
+/// Incomplete claims classify `invalid` at ingestion (coverage is
+/// part of the claim the classification verifies), so the lane owes
+/// the subject a bounded recheck, never a PushRef.
+#[test]
+fn an_unstamped_spec_never_publishes_a_pending_subject_on_incomplete_claims() {
+    let cfg = config();
+    let rig = assess_rig_full(
+        "legacy-pending-incomp",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        false,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    // The produced revision is pending: the accepted head is the base.
+    open_change_target(
+        &rig.store,
+        &rig.work_id,
+        &rig.change,
+        &CommitRevision::new(repo(), rig.base.clone()).unwrap(),
+        "main",
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_eq!(
+        check_bound_produced(&rig, &rid),
+        rig.produced,
+        "the check judges the pending produced revision"
+    );
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "incomplete claims never publish the pending subject: {:?}",
+        work_intents(&rig)
+    );
+}
+
+/// The mirror for complete claims on the pending subject: the check's
+/// `success` verdict authorizes the publish — it judged the exact
+/// revision the publish lands — and once the published revision is
+/// the head the deferred bind lands, the lane reads the complete
+/// positive assessment, and the work completes. This is the
+/// publish-then-bind order the `PendingProduced` arm documents.
+#[test]
+fn an_unstamped_spec_publishes_a_pending_subject_on_complete_claims() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "legacy-pending-pub",
+        ic_argv(IC_CONFORMS),
+        false,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    open_change_target(
+        &rig.store,
+        &rig.work_id,
+        &rig.change,
+        &CommitRevision::new(repo(), rig.base.clone()).unwrap(),
+        "main",
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_eq!(
+        check_bound_produced(&rig, &rid),
+        rig.produced,
+        "the check judges the pending produced revision"
+    );
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "the judged pending revision publishes: {:?}",
+        work_intents(&rig)
+    );
+    apply_push_intent(&rig);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| *complete),
+        "the deferred bind lands once the judged revision is the head: {facts:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Succeeded,
+        "the work completes on the bound assessment"
+    );
+}
+
+/// Marker-authority parity (r4834732847): a `Pass` recorded under a
+/// bound-marker `environment_digest` proves nothing binder-side either
+/// — the same exclusion `mechanical_item_verdict` applies at the gate.
+/// A marker-bound row bound as request evidence can never complete an
+/// assessment, so the lane never publishes on it.
+#[test]
+fn a_marker_bound_pass_proves_nothing_at_bind() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "ic-markpass-bind",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        items,
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-mark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| !*complete),
+        "the binder ran and recorded the incomplete assessment — the refusal \
+         is the binder's own verdict, not only the gate's: {facts:?}"
+    );
+    assert!(
+        !facts
+            .iter()
+            .any(|(complete, items)| *complete && items.iter().any(|i| i.0 == "tests-pass")),
+        "a marker-bound pass is never proven at bind: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "a marker-bound pass never publishes"
+    );
+}
+
+/// The mirror: a `Fail` under a bound marker is corrupt evidence too —
+/// it binds no mechanical Negative item and never publishes.
+#[test]
+fn a_marker_bound_fail_binds_no_negative_item() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "ic-markfail-bind",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        items,
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-mark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Fail,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| !*complete),
+        "the binder ran and recorded the incomplete assessment — the refusal \
+         is the binder's own verdict, not only the gate's: {facts:?}"
+    );
+    assert!(
+        !facts.iter().any(|(_, items)| items
+            .iter()
+            .any(|i| i.0 == "tests-pass" && i.1 == AssessmentVerdict::Negative)),
+        "a marker-bound fail is never a negative at bind: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "a marker-bound fail never publishes"
+    );
 }

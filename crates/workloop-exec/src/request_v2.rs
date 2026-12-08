@@ -32,12 +32,12 @@ use workloop_core::identity::{
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
-    FixOrigin, GoalRef, GroupedIssue, InvariantSetBody, InvariantSetRef, IssueBodyRef,
-    IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities, ReviewSourceBody,
-    ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef, ReviewSourceRound, SpecRef,
-    TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence, VerificationEvidenceBody,
-    WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository, WorkerRequestBody, WorkerRequestV2,
-    goal_body_bytes, goal_body_digest,
+    FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
+    IssueBodyRef, IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities,
+    ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef,
+    ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence,
+    VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository,
+    WorkerRequestBody, WorkerRequestV2, goal_body_bytes, goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -88,12 +88,13 @@ pub struct V2BudgetBounds {
 
 /// The installation-approved invariant set an InvariantCheck request
 /// binds. A changed set is a new `(id, revision)` pair — the retained
-/// body is immutable once written.
+/// body is immutable once written. An item may declare a mechanical
+/// proof (`docs/evidence-gates.md`, #602).
 #[derive(Debug, Clone)]
 pub struct InvariantSetConfig {
     pub id: String,
     pub revision: u64,
-    pub items: Vec<String>,
+    pub items: Vec<InvariantItem>,
 }
 
 /// The v2 dispatch profile the composition root supplies: where the
@@ -995,6 +996,11 @@ pub fn build_request_body(
     };
 
     // --- task body ------------------------------------------------------
+    // Set inside the `InvariantCheck` arm when the approved set the
+    // request ships carries `proof`-bound items — the dispatch then
+    // requires `invariant_set_proof_items` at capability negotiation
+    // (#602 Stage B, D-3).
+    let mut invariant_set_has_proof_items = false;
     let task = match request.role {
         InvocationRole::Coding => TaskBody::Coding {
             goal: goal.expect("coding always builds a goal"),
@@ -1149,14 +1155,57 @@ pub fn build_request_body(
                 .predecessor
                 .as_ref()
                 .expect("invariant check requires a predecessor — gathered above");
-            let set = dispatch.invariant_set.as_ref().ok_or_else(|| {
-                refusal(DispatchRefusal::InvariantSetMissing {
-                    detail: "no approved invariant set is configured".into(),
-                })
-            })?;
-            let body = InvariantSetBody::new(set.id.clone(), set.revision, set.items.clone());
+            // The set the check judges is the one the Work's approved
+            // spec stamped at admission (#602): configuration read at
+            // dispatch time may have drifted since approval, and the
+            // approved set — never live configuration — is the binding.
+            // A spec recorded before stamping (or under an installation
+            // with no set declared) still falls back to the configured
+            // set for the request's declared coverage — but an
+            // unstamped spec predates machine-proof authority, so the
+            // effective set fixed at mint is the semantic-only set:
+            // `proof:` items degrade to the ids they name, the worker
+            // claims every item, and the binder's `authorized_set`
+            // judges the same contract downstream — a live-config
+            // retrofit can never mint a machine verdict for it (#602
+            // Stage C, M03/D14).
+            let stamped = durable.spec.payload.invariant_set.as_ref();
+            let configured = dispatch.invariant_set.as_ref();
+            let (set_id, set_revision, set_items) = match stamped {
+                Some(stamped) => (stamped.id.clone(), stamped.revision, stamped.items.clone()),
+                None => {
+                    let set = configured.ok_or_else(|| {
+                        refusal(DispatchRefusal::InvariantSetMissing {
+                            detail: "no approved invariant set is configured".into(),
+                        })
+                    })?;
+                    (
+                        set.id.clone(),
+                        set.revision,
+                        workloop_core::domain::semantic_only_items(&set.items),
+                    )
+                }
+            };
+            invariant_set_has_proof_items = set_items.iter().any(|i| i.proof().is_some());
+            // Bound-requirement identities ship evidence first under
+            // the wire bound (D-8) — collected before `set_items` is
+            // consumed by the body build.
+            let bound_requirements: std::collections::BTreeSet<String> = set_items
+                .iter()
+                .filter_map(|i| i.proof())
+                .flat_map(|p| p.mechanical.iter().cloned())
+                .collect();
+            let body = InvariantSetBody::new(set_id.clone(), set_revision, set_items);
             let bytes = body.canonical_bytes();
             let digest = body.wire_digest();
+            // The stamp's recorded digest is the body recomputation:
+            // a disagreement means the durable snapshot is corrupt —
+            // the set resolved does not match the set approved.
+            if stamped.is_some_and(|s| s.digest != digest) {
+                return Err(refusal(DispatchRefusal::InvariantSetStale {
+                    detail: "stamped invariant set digest does not recompute".into(),
+                }));
+            }
             let resolved = retain_derived(
                 &dispatch.bodies,
                 catalog,
@@ -1177,15 +1226,49 @@ pub fn build_request_body(
             // artifact, retained immutably and bound by digest — the
             // workspace snapshot alone could never replay a test run.
             // The wire bound is the same `max_verification_commands`
-            // the producing request's argv was checked against; a
-            // durable table that somehow holds more (a v1-produced
-            // artifact under a larger spec argv) degrades to the
-            // newest recorded results rather than refusing every
-            // check dispatch as `request.invalid` forever.
+            // the producing request's argv was checked against.
+            // Bound-requirement rows ship first (#602 Stage B, D-8):
+            // the rows that can carry mechanical-proof authority
+            // binder-side are the ones bound to this produced commit
+            // and the spec's argv slot — a bound row under any other
+            // binding is evidence context, never proof. When even
+            // those authoritative rows cannot fit the wire bound, the
+            // check can never prove and the dispatch refuses with a
+            // typed deficit rather than minting a check that re-mints
+            // with the same missing evidence forever (Stage C, M07).
             let keep = dispatch.budget.max_verification_commands as usize;
-            let skip = durable.verification.len().saturating_sub(keep);
+            let artifact = artifact_ref(predecessor)?;
+            let spec_argv = &durable.spec.payload.verification_argv;
+            let authoritative = |r: &&workloop_core::domain::VerificationResult| {
+                bound_requirements.contains(r.requirement.as_str())
+                    && r.produced == artifact.produced
+                    && workloop_core::domain::verification_requirement_index(&r.requirement)
+                        .and_then(|index| spec_argv.get(index))
+                        .is_some_and(|argv| *argv == r.argv)
+            };
+            let bound_rows: Vec<&workloop_core::domain::VerificationResult> =
+                durable.verification.iter().filter(authoritative).collect();
+            if bound_rows.len() > keep {
+                return Err(refusal(DispatchRefusal::BodyOversize {
+                    detail: format!(
+                        "{} bound verification rows exceed the wire bound {keep} — \
+                         the check can never carry its required proof",
+                        bound_rows.len()
+                    ),
+                }));
+            }
+            let other_rows: Vec<&workloop_core::domain::VerificationResult> = durable
+                .verification
+                .iter()
+                .filter(|r| !authoritative(r))
+                .collect();
+            let slack = keep - bound_rows.len();
+            let staged: Vec<&workloop_core::domain::VerificationResult> = bound_rows
+                .into_iter()
+                .chain(other_rows.iter().rev().take(slack).rev().copied())
+                .collect();
             let mut verification_evidence = Vec::new();
-            for result in &durable.verification[skip..] {
+            for result in staged {
                 let body = VerificationEvidenceBody {
                     format: VERIFICATION_EVIDENCE_FORMAT.into(),
                     work_id: durable.work.id.0.clone(),
@@ -1228,10 +1311,10 @@ pub fn build_request_body(
                 });
             }
             TaskBody::InvariantCheck {
-                artifact: artifact_ref(predecessor)?,
+                artifact,
                 invariant_set: InvariantSetRef {
-                    id: set.id.clone(),
-                    revision: set.revision,
+                    id: set_id,
+                    revision: set_revision,
                     digest,
                 },
                 verification_evidence,
@@ -1346,6 +1429,17 @@ pub fn build_request_body(
         // adapter that lacks it must fail negotiation, not launch a
         // check or review it never agreed to contain.
         capabilities.push("workspace_read_only".into());
+    }
+    if invariant_set_has_proof_items
+        && !capabilities
+            .iter()
+            .any(|c| c == workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY)
+    {
+        // The shipped set body carries `proof`-bound item objects —
+        // only a worker that declared the full item grammar may
+        // receive it (D-3): negotiation refuses an unamended worker
+        // before dispatch, never after a parse failure mid-run.
+        capabilities.push(workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY.into());
     }
     let required_capabilities = RequiredCapabilities {
         role: request.role.clone(),

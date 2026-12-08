@@ -424,6 +424,23 @@ where
     writer.shutdown_write();
 }
 
+/// The typed status line the relay emits on its own infrastructure
+/// failures, before exiting its reserved code (#602 Stage C, M16):
+/// the line separates the relay's failure from the child argv's own
+/// exit — a child can never be assigned `127`/`2` as *the relay's*
+/// verdict. A forged line in child output can only downgrade a
+/// genuine `Fail` to `Inconclusive`, never fabricate a `Pass`, so
+/// scanning for it is fail-safe.
+pub const RELAY_STATUS_PREFIX: &str = "TAISAN-RELAY-STATUS:";
+
+/// The relay-reported infrastructure class in captured output, if
+/// any — `listen-failed`, `spawn-failed`, or `no-command`.
+pub fn relay_status(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(RELAY_STATUS_PREFIX))
+}
+
 /// The in-sandbox relay entry point (`taisan __sandbox-relay`). Binds
 /// `listen` on loopback inside the sandbox's network namespace, then
 /// spawns `command` as its child — the relay is the sandbox's init
@@ -433,13 +450,20 @@ where
 /// supervisor's contained env) points at `listen`.
 ///
 /// Returns the child's exit code, or 127 when the child cannot start.
+/// Every relay-side failure emits its typed `TAISAN-RELAY-STATUS:*`
+/// line first so the settle reader separates machinery failure from
+/// the command's own verdict.
 pub fn relay_main(proxy_sock: &Path, listen: &str, command: &[String]) -> i32 {
     let Some(program) = command.first() else {
+        eprintln!("{RELAY_STATUS_PREFIX}no-command");
         return 2;
     };
     let listener = match TcpListener::bind(listen) {
         Ok(listener) => listener,
-        Err(_) => return 2,
+        Err(_) => {
+            eprintln!("{RELAY_STATUS_PREFIX}listen-failed");
+            return 2;
+        }
     };
     let sock = proxy_sock.to_path_buf();
     std::thread::spawn(move || {
@@ -462,7 +486,10 @@ pub fn relay_main(proxy_sock: &Path, listen: &str, command: &[String]) -> i32 {
             Ok(status) => status.code().unwrap_or(1),
             Err(_) => 1,
         },
-        Err(_) => 127,
+        Err(_) => {
+            eprintln!("{RELAY_STATUS_PREFIX}spawn-failed");
+            127
+        }
     }
 }
 
