@@ -464,6 +464,23 @@ impl Runner {
                 format!("input {total} bytes exceed the endpoint storage bound"),
             ));
         }
+        // The storage bound also covers the produced output this
+        // request retains beside its staged input (`gather_collection`
+        // computes `min(max_output_bytes, max_state - staged)`). A
+        // request whose declared output bound cannot fit beside its
+        // own — now final — input bytes could never honor its sealed
+        // limits, so it refuses here, before any request record or
+        // process exists (#670). Saturating arithmetic: an oversized
+        // output bound still lands the verdict, never wraps.
+        if total.saturating_add(record.limits.max_output_bytes) > self.max_state_bytes {
+            return Err(Refusal::new(
+                "limit_exceeded",
+                format!(
+                    "input {total} bytes plus the {}-byte output bound exceed the endpoint storage bound",
+                    record.limits.max_output_bytes
+                ),
+            ));
+        }
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging)
             .map_err(|e| Refusal::new("unavailable", e.to_string()))?;
@@ -2445,6 +2462,62 @@ impl Runner {
         }
     }
 
+    /// Persist the over-bound verdict as the request's
+    /// `collection-over-bound` marker *before* the over-limit bodies
+    /// are reclaimed (#670): the marker lands first so a write
+    /// failure leaves `out/` in place and the next gather re-derives
+    /// the same refusal — reclaim follows only a durable marker, so a
+    /// permanent verdict can never degrade into
+    /// `collection_incomplete`. The marker carries bounded diagnostic
+    /// identity — request/invocation ids, the over-bound member, the
+    /// measured size against the applied bound — plus, where the
+    /// handoff manifest was parsed, the *worker-claimed* commits
+    /// (labeled `claimed_*`, never presented as verified artifact
+    /// identity). Returns the refusal detail for the `Incomplete`
+    /// outcome either way: the verdict is returned this pass even
+    /// when persisting the marker failed.
+    fn refuse_collection_over_bound(
+        &self,
+        record: &RequestRecord,
+        member: &str,
+        member_bytes: u64,
+        remaining_bound: u64,
+        output_bound: u64,
+        claimed_commits: Option<(&str, &str)>,
+    ) -> String {
+        let detail = format!(
+            "{member} is {member_bytes} bytes; {remaining_bound} remain inside the output bound"
+        );
+        let dir = self.request_dir(record);
+        let mut marker = serde_json::json!({
+            "format_version": "taisan.executor.collection-over-bound/1",
+            "request_id": record.request_id,
+            "invocation_id": record.invocation_id,
+            "member": member,
+            "member_bytes": member_bytes,
+            "remaining_bound_bytes": remaining_bound,
+            "output_bound_bytes": output_bound,
+            "detail": detail,
+        });
+        if let Some((base, produced)) = claimed_commits {
+            marker["claimed_base_commit"] = serde_json::json!(base);
+            marker["claimed_produced_commit"] = serde_json::json!(produced);
+        }
+        // The bodies are reclaimed only once the verdict is durable:
+        // a lost marker with `out/` intact re-derives the identical
+        // refusal on the next gather; a lost marker with `out/` gone
+        // would misread stripped members as a transient incompleteness.
+        if write_atomic(
+            &dir.join(COLLECTION_OVER_BOUND),
+            marker.to_string().as_bytes(),
+        )
+        .is_ok()
+        {
+            let _ = std::fs::remove_dir_all(dir.join("out"));
+        }
+        detail
+    }
+
     /// The worker-task gather half of `ensure_collection`: read and
     /// validate the whitelisted members plus the produced object
     /// bundle, then commit the sealed record.
@@ -2507,12 +2580,19 @@ impl Runner {
                 // buffered — and the over-limit bodies are reclaimed
                 // so the storage bound holds on disk, not only on the
                 // wire. The tombstone keeps the verdict durable for
-                // every later collect or declare replay.
+                // every later collect or declare replay — and lands
+                // before the reclaim, so a lost marker can never turn
+                // a permanent refusal into `collection_incomplete`
+                // (#670).
                 Err(ReadFailure::OverBound { bytes, bound }) => {
-                    let detail =
-                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
-                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
-                    let _ = std::fs::remove_dir_all(&out_dir);
+                    let detail = self.refuse_collection_over_bound(
+                        record,
+                        name,
+                        bytes,
+                        bound,
+                        output_bound,
+                        None,
+                    );
                     Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
                         detail,
@@ -2592,11 +2672,19 @@ impl Runner {
                     ));
                 }
                 Err(BundleFailure::OverBound { bytes, bound }) => {
-                    let detail = format!(
-                        "produced object bundle is {bytes} bytes; {bound} remain inside the output bound"
+                    let detail = self.refuse_collection_over_bound(
+                        record,
+                        OBJECTS_ITEM,
+                        bytes,
+                        bound,
+                        output_bound,
+                        // The manifest passed identity binding, but its
+                        // commits are still the worker's claim — the
+                        // artifact custody verdict never ran — so the
+                        // tombstone records them under `claimed_*`,
+                        // never as verified identity (#670).
+                        Some((&manifest.base_commit, &manifest.produced_commit)),
                     );
-                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
-                    let _ = std::fs::remove_dir_all(&out_dir);
                     return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
                         detail,
@@ -2768,10 +2856,14 @@ impl Runner {
                     }
                 }
                 Err(ReadFailure::OverBound { bytes, bound }) => {
-                    let detail =
-                        format!("{name} is {bytes} bytes; {bound} remain inside the output bound");
-                    let _ = write_atomic(&dir.join(COLLECTION_OVER_BOUND), detail.as_bytes());
-                    let _ = std::fs::remove_dir_all(&out_dir);
+                    let detail = self.refuse_collection_over_bound(
+                        record,
+                        name,
+                        bytes,
+                        bound,
+                        output_bound,
+                        None,
+                    );
                     return Err(CollectOutcome::Incomplete {
                         code: "limit_exceeded",
                         detail,

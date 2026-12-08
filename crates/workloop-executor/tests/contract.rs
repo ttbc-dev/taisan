@@ -1314,12 +1314,66 @@ fn an_overbound_reclaim_replays_limit_exceeded() {
 
 #[test]
 fn produced_output_shares_the_endpoint_storage_bound() {
-    let dir = test_dir("state-bound");
+    // #670's prepare boundary refuses a declared output bound that can
+    // never fit beside the request's own final staged bytes, so the
+    // fixture seals a small `max_output_bytes` that prepares — and a
+    // produced body that overruns the effective
+    // `min(max_output_bytes, max_state_bytes - staged)` bound the
+    // collect path still derives.
+    let fx = fixture_with_state_bound("state-bound", 8192);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+
+    let deadline = now_seconds() + 3600;
+    let mut config = launch_config(deadline);
+    config["limits"]["max_output_bytes"] = json!(2048);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(request_dir.join("out/report.json"), vec![b'x'; 4096]).expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
+/// A fixture whose endpoint storage bound is `bound` bytes.
+fn fixture_with_state_bound(name: &str, bound: u64) -> Fixture {
+    let dir = test_dir(name);
     write_credentials(&dir);
     let mut config = endpoint_config(&dir);
-    // Small enough that a modest produced body overruns it while
-    // staying under the launch's max_output_bytes.
-    config.max_state_bytes = 4096;
+    config.max_state_bytes = bound;
     let port = ScriptedProcessControl::new();
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
@@ -1328,19 +1382,137 @@ fn produced_output_shares_the_endpoint_storage_bound() {
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
     let state = EndpointState::open(dir.join("state")).expect("state");
-    let request_dir = state.request_path(REQUEST_ID);
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
 
+/// #670 — the endpoint storage bound covers the produced output a
+/// request retains beside its staged input (`gather_collection`
+/// clamps to `min(max_output_bytes, max_state - staged)`). A request
+/// whose sealed output bound cannot fit beside its own — now final —
+/// input bytes can never honor its limits, so `prepare` refuses it
+/// before any request record, prepared tree, or process exists. The
+/// boundary reads the actual staged input bytes plus the declared
+/// output bound — saturating, never wrapping.
+#[test]
+fn an_output_bound_that_cannot_fit_beside_its_input_refuses_at_prepare() {
+    // The launch's 1 MiB output bound plus any nonzero staged input
+    // overruns a 1 MiB endpoint bound.
+    let fx = fixture_with_state_bound("prepare-bound", 1024 * 1024);
+    let receipt = prepare(&fx.service, "op-prepare", now_seconds() + 3600);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    // The refusal predates every effect: no durable request record,
+    // no staged tree, no Worker ever spawns.
+    assert!(
+        fx.state.request(REQUEST_ID).unwrap().is_none(),
+        "a refused prepare commits no request record"
+    );
+    assert!(!fx.state.request_path(REQUEST_ID).join("prepared").exists());
+    assert_eq!(fx.port.spawn_calls(), 0, "a refused prepare never spawns");
+}
+
+/// The same boundary admits a request whose declared output bound
+/// fits beside its staged input — the check refuses only what the
+/// endpoint could never honor, never a configuration that was always
+/// valid (#670).
+#[test]
+fn an_output_bound_that_fits_beside_its_input_prepares() {
+    // 1 MiB output bound + the small staged set fits under
+    // 1 MiB + 64 KiB.
+    let fx = fixture_with_state_bound("prepare-bound-fits", 1024 * 1024 + 64 * 1024);
+    let receipt = prepare(&fx.service, "op-prepare", now_seconds() + 3600);
+    assert_eq!(
+        receipt.result["status"], "prepared",
+        "prepare refused: {}",
+        receipt.result
+    );
+}
+
+/// The chunked-input path crosses the same boundary at `finalize` —
+/// the single stage-and-commit seam — so an over-capacity declaration
+/// is refused there identically, never deferred to a paid run (#670).
+#[test]
+fn a_chunked_prepare_refuses_the_same_capacity_mismatch_at_finalize() {
+    let fx = fixture_with_state_bound("prepare-bound-chunked", 1024 * 1024);
     let deadline = now_seconds() + 3600;
-    let _ = prepare(&service, "op-prepare", deadline);
-    port.push_plan(SpawnPlan::Resident);
-    let _ = start(&service, "op-start", deadline);
+    let config = launch_config(deadline);
+    let request = request_body();
+    let input = b"chunked-input".to_vec();
+    let manifest = test_manifest(
+        "tr-in-bound",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-seed.txt", "input/seed.txt", &input),
+        ],
+    );
+    let receipt = send_declare(&fx.service, "op-declare", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    for (item_id, _, body) in [
+        ("request", "", request.as_slice()),
+        ("input-seed.txt", "", input.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        fx.state.request(REQUEST_ID).unwrap().is_none(),
+        "a refused finalize commits no request record"
+    );
+    assert_eq!(fx.port.spawn_calls(), 0, "a refused finalize never spawns");
+}
+
+/// #670 D6 — an over-bound gather's refusal tombstones durable
+/// diagnostic identity before `out/` is reclaimed: the request and
+/// Invocation ids, the over-bound member, and the measured size
+/// against the applied bound — so the verdict a replay re-derives is
+/// attributable, never just a bare detail string. A whitelist member
+/// over-bound never reached the manifest, so the tombstone claims no
+/// commits.
+#[test]
+fn an_overbound_refusal_tombstones_the_verdict_identity() {
+    let fx = fixture("overbound-tombstone");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
     std::fs::create_dir_all(request_dir.join("out")).expect("out");
-    std::fs::write(request_dir.join("out/report.json"), vec![b'x'; 4096]).expect("report");
-    let receipt = issue(&service, "op-stop", OperationKind::RequestStop, json!({})).expect("stop");
-    assert_eq!(receipt.result["status"], "stopped");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
 
     let receipt = issue(
-        &service,
+        &fx.service,
         "op-collect",
         OperationKind::Collect,
         json!({"stop_proof_receipt": receipt.receipt_digest}),
@@ -1348,6 +1520,247 @@ fn produced_output_shares_the_endpoint_storage_bound() {
     .expect("collect");
     assert_eq!(receipt.result["status"], "incomplete");
     assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    let marker: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(request_dir.join("collection-over-bound")).expect("tombstone"),
+    )
+    .expect("tombstone parses");
+    assert_eq!(
+        marker["format_version"],
+        "taisan.executor.collection-over-bound/1"
+    );
+    assert_eq!(marker["request_id"], REQUEST_ID);
+    assert_eq!(marker["invocation_id"], INVOCATION_ID);
+    assert_eq!(marker["member"], "report.json");
+    assert_eq!(marker["member_bytes"], 2 * 1024 * 1024);
+    // The launch's sealed output bound — the endpoint storage bound
+    // never tightened it for this request.
+    assert_eq!(marker["output_bound_bytes"], 1024 * 1024);
+    assert_eq!(marker["remaining_bound_bytes"], 1024 * 1024);
+    assert!(marker.get("claimed_base_commit").is_none());
+    assert!(marker.get("claimed_produced_commit").is_none());
+    assert!(!request_dir.join("out").exists());
+}
+
+/// #670 D6 — the tombstone persists *before* `out/` reclaims: when
+/// the marker write cannot land, the produced tree stays in place and
+/// every later collect re-derives the identical `limit_exceeded`
+/// verdict — a lost marker can never degrade the permanent refusal
+/// into `collection_incomplete` over a stripped tree. Once writes
+/// land again the next collect tombstones first and only then
+/// reclaims, and the verdict keeps replaying.
+#[test]
+#[cfg(unix)]
+fn an_overbound_verdict_survives_a_failed_tombstone_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("overbound-tombstone-write-fail");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    let proof = receipt.receipt_digest.clone();
+
+    // The request dir cannot accept the marker — the verdict is
+    // returned anyway and `out/` is deliberately retained.
+    let original = std::fs::metadata(&request_dir).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o500);
+    std::fs::set_permissions(&request_dir, read_only).unwrap();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        request_dir.join("out/report.json").exists(),
+        "a lost tombstone write never reclaims the produced tree"
+    );
+    assert!(!request_dir.join("collection-over-bound").exists());
+
+    // Writes land again: the next collect re-derives the identical
+    // verdict, tombstones it, and only then reclaims.
+    std::fs::set_permissions(&request_dir, original).unwrap();
+    let receipt = issue(
+        &fx.service,
+        "op-collect-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect again");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(request_dir.join("collection-over-bound").exists());
+    assert!(!request_dir.join("out").exists());
+}
+
+/// #670 D6 — when the manifest parsed far enough to name commits,
+/// the tombstone records them under `claimed_*`: the worker's own
+/// declaration, never the verified artifact identity the custody
+/// check would have produced — that check never ran. The bundle
+/// body's measured size and the remaining bound sit beside them so
+/// the refusal is attributable end to end.
+#[test]
+fn an_overbound_bundle_refusal_tombstones_the_claimed_commits() {
+    let dir = test_dir("overbound-commits");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    // Report and handoff fit an 8 KiB output bound; the produced
+    // object closure cannot.
+    config["limits"]["max_output_bytes"] = json!(8192);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": [
+            {
+                "item_id": "request",
+                "dest": "request",
+                "path": "",
+                "digest": item_content_digest(&body),
+                "bytes": body.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+            },
+            {
+                "item_id": "source-bundle",
+                "dest": "workspace",
+                "path": "source.bundle",
+                "digest": item_content_digest(&bundle),
+                "bytes": bundle.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+            },
+        ],
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The worker's produced tree: a large incompressible blob on the
+    // managed branch — the produced commit the manifest will claim.
+    // Chained content digests give deterministic but uncompressible
+    // bytes, so the object bundle stays over the 8 KiB bound.
+    let ws = request_dir.join("workspace");
+    let mut blob = Vec::new();
+    let mut counter = 0u64;
+    while blob.len() < 48 * 1024 {
+        let hex = item_content_digest(&counter.to_le_bytes());
+        for pair in hex.as_bytes().chunks(2) {
+            blob.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        counter += 1;
+    }
+    std::fs::write(ws.join("big.bin"), &blob).expect("blob");
+    git(&ws, &["config", "user.email", "fixture@example"]);
+    git(&ws, &["config", "user.name", "fixture"]);
+    git(&ws, &["checkout", "-B", "work/w-fixture"]);
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-qm", "produced"]);
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        b"{\"status\":\"success\"}",
+    )
+    .expect("report");
+    let handoff = json!({
+        "format_version": "taisan.remote.handoff/1",
+        "request_id": REQUEST_ID,
+        "invocation_id": INVOCATION_ID,
+        "repository": {"host": "fixture", "repository": "repo"},
+        "base_commit": base,
+        "produced_commit": produced,
+        "artifacts": []
+    });
+    std::fs::write(
+        request_dir.join("out/handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .expect("handoff");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    let marker: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(request_dir.join("collection-over-bound")).expect("tombstone"),
+    )
+    .expect("tombstone parses");
+    assert_eq!(marker["member"], "objects.bundle");
+    assert_eq!(marker["claimed_base_commit"], base);
+    assert_eq!(marker["claimed_produced_commit"], produced);
+    assert!(
+        marker["member_bytes"].as_u64().unwrap()
+            > marker["remaining_bound_bytes"].as_u64().unwrap(),
+        "the tombstone records the measured body over the remaining bound"
+    );
+    assert!(!request_dir.join("out").exists());
 }
 
 /// The chunked-output pull (#650, contract §6): a collection past
