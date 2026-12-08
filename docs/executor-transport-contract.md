@@ -611,6 +611,38 @@ the launch configuration digest. A missing, zero, negative, or unsupported
 required limit refuses preparation. Installation defaults must be finite and
 versioned; later config edits do not change a bound request.
 
+The installation's versioned limits resolve per endpoint: the installation
+record's `placement.endpoint.limits` carries `max_input_bytes`,
+`max_output_bytes`, `max_item_count`, and `operation_timeout_ms`, each
+optional and each required to be nonzero when present; an absent field — and
+a placement binding recorded before the field existed — resolves to the
+documented defaults, so an existing installation's bound never changes
+implicitly. The bound endpoint descriptor carries the resolved limits into
+every placement binding it mints, and the remote-verification drive resolves
+the same descriptor — one limits path for both drives, so a verify request
+never runs under bounds an Invocation to the same endpoint would refuse.
+
+The endpoint applies the limits at the earliest boundary that knows the
+input is final: before a prepare commits its request record, a request whose
+staged input bytes plus its declared `max_output_bytes` exceed the
+endpoint's storage bound is refused `limit_exceeded` on both the inline and
+the chunked-transfer prepare path — a request whose declared output bound
+cannot fit beside its own input refuses at prepare, never after the run it
+would have paid for. The check is a per-request admission bound, not a disk
+reservation or a concurrency guarantee, and it never weakens the existing
+storage bound. An over-bound collection refusal is durable before its
+bodies are reclaimed: the endpoint's tombstone lands ahead of `out/`
+removal and retains bounded diagnostic identity (request and Invocation
+ids, the over-bound member, measured bytes against the applied bound, and
+the worker-*claimed* produced/base commits where the manifest parsed —
+claims, never verified artifact identity), so a later collect or pull
+`declare` replays the same `limit_exceeded` verdict across restarts. A
+refusal durably sealed for `limit_exceeded` alone is permanent under the
+request's sealed binding; the coordinator settles it `failed`
+(`collection_limit_exceeded`) under the normal terminal path rather than
+parking the Execution for operator repair — recovery is a bound change
+plus a formal retry, which mints a new request carrying the new limits.
+
 The executor command carries the absolute deadline, coordinator send time, and
 remaining runtime measured against the coordinator's monotonic clock. These
 are executor transport fields. They do not change the Worker request body.

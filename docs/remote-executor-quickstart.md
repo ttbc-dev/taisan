@@ -280,7 +280,8 @@ remote-bound role without it refuses `placement_unavailable`.
     "expected_identity_digest": "<digest from §4.5>",
     "endpoint_credential_ref": "file:/home/operator/.config/taisan/executor/endpoint.cred",
     "coordinator_credential_ref": "file:/home/operator/.config/taisan/executor/coordinator.cred",
-    "allowed_protocols": ["taisan.executor/1"]
+    "allowed_protocols": ["taisan.executor/1"],
+    "limits": { "max_output_bytes": 67108864 }
   },
   "roles": { "coding": "remote" }
 }
@@ -301,6 +302,20 @@ record (fixture adapter — no model, no GitHub). Notes:
 - Unknown keys anywhere in `placement` are refused at the dispatch
   boundary with a bounded config error — a misspelled role never
   silently degrades the policy.
+- `endpoint.limits` is optional (#670): `max_input_bytes`,
+  `max_output_bytes`, `max_item_count`, `operation_timeout_ms`, each
+  nonzero when present and each defaulting to the documented values
+  (64 MiB input, 16 MiB output, 4096 items, 120 s operation timeout)
+  when absent — leave the table out to keep the defaults; the example
+  raises only the output bound. The resolved limits seal into every
+  binding the endpoint mints: raising the bound later affects only
+  requests admitted (or formally retried) after the change. The
+  endpoint itself also refuses at prepare when staged input plus the
+  declared output bound exceeds its `max_state_bytes`, so an
+  impossible combination fails before the run it would have paid for.
+  A permanently-refused collection settles the Execution `failed`
+  (`collection_limit_exceeded`) — recovery is a bound change plus
+  `retry`, not an in-place repair.
 - The `selector` section in the example enables deterministic
   `propose --snapshot` admission (§6); omit it to refuse selector
   admission.
