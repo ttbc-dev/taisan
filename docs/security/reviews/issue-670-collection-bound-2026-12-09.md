@@ -1,6 +1,8 @@
 # Per-change security review — issue #670 (remote collection bound and settlement)
 
-- **Reviewed head**: `37b979ff` (branch `issue-670-agent`).
+- **Reviewed head**: `1e309615` (branch `issue-670-agent`); an
+  earlier pass covered `37b979ff`, with the sealed-verify-limits
+  follow-up reviewed at this head.
 - **Reviewer**: per-change review pass, 2026-12-09, against
   `docs/security/audit-checklist.md` and the `AGENTS.md` invariants,
   restricted to the surfaces the diff touches.
@@ -12,7 +14,10 @@
   `ExecutorBindingFields.limits`/`launch_config_digest`
   (`crates/workloop-core/src/placement.rs`, `executor.rs`), dispatch
   consumption in `crates/workloop-exec/src/supervisor.rs` and
-  `crates/workloop-cli/src/main.rs` (`RemoteVerifyDrive`), the
+  `crates/workloop-cli/src/main.rs` (`RemoteVerifyDrive`), the verify
+  run's own sealed limits (`RunDetail.limits`, read back by every
+  in-flight consumption point in
+  `crates/workloop-exec/src/remote_verify.rs`), the
   endpoint prepare capacity check and over-bound tombstone in
   `crates/workloop-executor/src/runner.rs` (`Runner::stage`,
   `gather_collection`, `refuse_collection_over_bound`), the
@@ -54,7 +59,27 @@
   (`crates/workloop-exec/tests/placement_dispatch.rs::a_retry_after_a_bound_change_seals_the_new_endpoint_limits`).
   Pre-change `BoundEndpoint` records deserialize under the defaults
   (`#[serde(default)]`), so retained bindings replay under their
-  sealed values.
+  sealed values. Remote verification holds the same retained-binding
+  rule on its own record: `RunDetail.limits` seals the minted
+  `ExecutorLimits` and every in-flight consumption point — the
+  bound-phase rebuild (`fields_for`/`build_material`, launch config
+  and its digest), inline and chunked prepare, the chunked collect
+  `TransferBound`, and the materialized body's byte/item checks —
+  reads the sealed value, never live config. The rebuilt launch
+  config's digest is checked against the sealed
+  `launch_config_digest` at resume, so a seal that cannot re-derive
+  it marks the run `lost` rather than driving under a repaired or
+  default-fallback value; a pre-#670 record (no `limits` member)
+  resolves the fixed `ExecutorLimits::default()` the old code read
+  off the drive, keeping existing sealed digests consistent
+  (`crates/workloop-exec/src/remote_verify.rs`; regression coverage:
+  `a_verify_run_resumes_under_its_sealed_limits_after_a_bound_change`,
+  `a_verify_run_pulls_its_evidence_under_the_sealed_bound_when_live_config_shrinks`,
+  `a_faulted_chunked_prepare_resumes_under_the_sealed_limits`,
+  `a_legacy_run_record_resumes_under_the_fixed_default_limits`,
+  `a_run_with_a_corrupt_limits_seal_fails_closed` in
+  `crates/workloop-exec/tests/remote_verify_driver.rs` — all
+  FAIL-before / PASS-after verified).
 - **Bounds hold before allocation.** The prepare capacity check
   runs at the earliest boundary where the input is final —
   `Runner::stage` after `stage_and_commit`, before the request
@@ -89,7 +114,7 @@
   an already-terminal Execution structurally ignores the late
   verdict (settlement paths gate on `ExecutionState::Waiting`), so
   a late refusal never rewrites a recorded outcome
-  (`crates/workloop-exec/tests/remote_producing_driver.rs::a_late_limit_exceeded_verdict_never_rewrites_a_terminal_execution`).
+  (`crates/workloop-exec/tests/remote_producing_driver.rs::a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded`).
   Only the `limit_exceeded`-only Invalid is terminal: mixed-reason
   Invalids, transient `incomplete`, and the inline-bound refusals
   the chunked pull rescues are untouched.
@@ -106,6 +131,7 @@
 | Silent clamp at gather: `min(max_output, max_state - staged)` meant a declared bound was quietly tightened at collect | Resolved in-change — the same check moved to the prepare boundary as an explicit `limit_exceeded` refusal on both inline and chunked prepare; the clamp can no longer fire on an admitted request | `crates/workloop-executor/src/runner.rs` `Runner::stage` |
 | Over-bound reclaim dropped all diagnostic identity — operator could not tell which member blew which bound, and the produced-commit claim was lost | Resolved in-change — tombstone carries request/invocation ids, member, measured vs applied bound, and `claimed_*` commits | `refuse_collection_over_bound` |
 | Config docs did not name the memory amplification posture for large configured bounds | Resolved in-change — `installation-config.md` states the bounds are the per-request memory envelope, size-checked before allocation, streamed in bounded chunks | `docs/installation-config.md` |
+| The verify drive read `remote.limits` (live config) at every consumption point — a bound change could move an in-flight run's digests, refuse a collect the minted binding admitted, or silently rebind a corrupted seal | Resolved in-change — `RunDetail.limits` seals the minted `ExecutorLimits`; live config is read only at run mint; resume re-derives and re-checks the sealed launch-config digest; corrupt seals mark the run `lost` (fail-closed), and legacy records resolve the documented fixed defaults | `crates/workloop-exec/src/remote_verify.rs` (`RunDetail::sealed_limits`, `mint_run`, `build_material`, `drive_run`, `drive_collect_pull`, `verified_collect_bodies`) |
 
 ## Residual risk
 
