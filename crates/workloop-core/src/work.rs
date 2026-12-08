@@ -8417,12 +8417,16 @@ enum TerminalReport {
 /// `WorkerReportConflict`, never an overwrite), and every other
 /// classification (`success`/`negative`/`invalid`/`absent`) is the
 /// lane's own evidence question, so it returns `None` — except the
-/// undeliverable-collection wedge (#650): a durable `invalid` row
-/// sealed solely for `limit_exceeded` means the collection exists
-/// but could not be delivered under the bound (a transitional
-/// refusal for endpoints without `chunked_collect`), so the
-/// Execution pauses for operator repair instead of parking
-/// `waiting|reconciliation` on a capacity slot it can never fill.
+/// permanent collection refusal (#670): a durable `invalid` row
+/// sealed solely for `limit_exceeded` means the produced collection
+/// exists but can never be delivered under the request's sealed
+/// binding. Every seal path tombstones durable state the operator
+/// cannot repair in place — the only recovery is a bound change plus
+/// a formal retry that mints a new request — so the Execution
+/// settles `failed(collection_limit_exceeded)` rather than parking
+/// `waiting|reconciliation` on a capacity slot it can never fill. A
+/// mixed-reason `invalid` is not this class: a second refusal reason
+/// is its own evidence question and keeps the no-disposition wait.
 fn terminal_report_outcome(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,

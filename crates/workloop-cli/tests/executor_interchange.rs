@@ -2828,7 +2828,7 @@ fn a_member_at_the_exact_remaining_bound_is_admitted() {
     // process-global and shared with other tests — if it widens a
     // digit between probe and boundary run, the report the boundary
     // run embeds grows a byte and the pair recalibrates.
-    let mut boundary = |ep: &mut Endpoint, log_of: &dyn Fn(u64) -> u64, tag: &str| -> Value {
+    let boundary = |ep: &mut Endpoint, log_of: &dyn Fn(u64) -> u64, tag: &str| -> Value {
         for attempt in 0..12 {
             let (remaining, id_len) = probe_remaining(ep, &format!("{tag}-cal{attempt}"));
             ep.rebind(argv(log_of(remaining)));

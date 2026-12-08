@@ -106,7 +106,9 @@ pub struct RemoteVerifyDrive {
     /// The verification executor descriptor the run binds — the
     /// placement policy's endpoint, pinned when the row bound remote.
     pub endpoint: BoundEndpoint,
-    /// The remote launch limits every minted command binds.
+    /// The endpoint's live launch limits — read only when a new run
+    /// mints; an in-flight run drives under the limits sealed into
+    /// its detail, so a config reload can never move a sealed run.
     pub limits: ExecutorLimits,
     /// Coordinator scratch root the source bundle stages under.
     pub scratch_root: PathBuf,
@@ -182,12 +184,30 @@ struct RunDetail {
     /// re-deriving the same fault from the same bytes.
     #[serde(default)]
     evidence_fault: Option<String>,
+    /// The transfer limits the run minted under — sealed once, then
+    /// re-derived byte-identically on every resumed pass (#670, D8):
+    /// a config change after mint never rebinds a live run. `None`
+    /// is a record minted before the field existed — those runs
+    /// bound the documented fixed defaults, so `None` resolves to
+    /// exactly `ExecutorLimits::default()` as the explicit legacy
+    /// seal; a malformed value fails the whole-detail parse, and the
+    /// rebuilt material's digest mismatch against the row's sealed
+    /// digests lands `lost` — never a silently repaired seal.
+    #[serde(default)]
+    limits: Option<ExecutorLimits>,
 }
 
 impl RunDetail {
     fn decode(raw: Option<&str>) -> Self {
         raw.and_then(|d| serde_json::from_str(d).ok())
             .unwrap_or_default()
+    }
+
+    /// The limits this run's commands and material re-derive under —
+    /// the mint-time seal, or the legacy fixed defaults for a
+    /// pre-#670 record.
+    fn sealed_limits(&self) -> ExecutorLimits {
+        self.limits.clone().unwrap_or_default()
     }
 }
 
@@ -562,6 +582,7 @@ fn attempt_material(
         repository,
         (timeout, output_cap),
         deadline,
+        &remote.limits,
     )?;
     Ok(AttemptMaterial {
         verification_id,
@@ -613,6 +634,9 @@ fn mint_run(
     let detail = RunDetail {
         timeout_ms: task.bounds.per_command_timeout_ms,
         output_cap: task.bounds.output_cap_bytes,
+        // Mint is the only point live-config limits are read — every
+        // resumed pass re-derives from this seal (#670, D8).
+        limits: Some(remote.limits.clone()),
         note: refusal.clone(),
         // A material refusal derives identically on every attempt —
         // the refusal is durable knowledge, not a retryable fault.
@@ -684,6 +708,7 @@ fn build_material(
     repository: HandoffRepository,
     bounds: (Duration, u64),
     deadline_unix_seconds: i64,
+    limits: &ExecutorLimits,
 ) -> Result<Material, HandoffError> {
     let egress_hosts = declared_egress(seed);
     let task = VerifyTaskV1 {
@@ -716,10 +741,10 @@ fn build_material(
         "deadline_unix_seconds": deadline_unix_seconds,
         "stop_grace_ms": VERIFY_STOP_GRACE_MS,
         "limits": {
-            "max_input_bytes": remote.limits.max_input_bytes,
-            "max_output_bytes": remote.limits.max_output_bytes,
-            "max_item_count": remote.limits.max_item_count,
-            "operation_timeout_ms": remote.limits.operation_timeout_ms,
+            "max_input_bytes": limits.max_input_bytes,
+            "max_output_bytes": limits.max_output_bytes,
+            "max_item_count": limits.max_item_count,
+            "operation_timeout_ms": limits.operation_timeout_ms,
         },
         "required_capabilities": ["artifact_verification"],
         "runtime_auth_mount": false,
@@ -768,14 +793,14 @@ fn build_material(
     let bundle_path = stage_source_bundle(layout, handoff, produced, verification_id)?;
     let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
     let total = task_bytes.len() as u64 + bundle_bytes;
-    if total > remote.limits.max_input_bytes {
+    if total > limits.max_input_bytes {
         return Ok(Material::Refused {
             task,
             launch_config,
             reason: format!(
                 "staged input {total} bytes (task {} + bundle {bundle_bytes}) exceeds the declared input bound {}",
                 task_bytes.len(),
-                remote.limits.max_input_bytes
+                limits.max_input_bytes
             ),
         });
     }
@@ -1058,8 +1083,8 @@ fn drive_run(
     recorded: &HashMap<String, VerificationResult>,
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
-    let fields = fields_for(run, &remote.endpoint, &remote.limits);
     let mut detail = RunDetail::decode(run.detail.as_deref());
+    let fields = fields_for(run, &remote.endpoint, &detail.sealed_limits());
     let produced = handoff.produced.clone().unwrap_or_default();
     // At most this many stage advances per pass — a fresh observe
     // mint per pass keeps a long verifier's polling bounded.
@@ -1083,9 +1108,9 @@ fn drive_run(
             }
             "bound" => {
                 // Rebuild the staged material byte-identically: the
-                // sealed bounds live in the run's detail and the
-                // sealed deadline on the row, so a resumed prepare is
-                // the same payload a crash interrupted.
+                // sealed bounds and limits live in the run's detail
+                // and the sealed deadline on the row, so a resumed
+                // prepare is the same payload a crash interrupted.
                 let (_, repository) = request_anchor(store, handoff)?;
                 let material = build_material(
                     remote,
@@ -1098,6 +1123,7 @@ fn drive_run(
                     repository,
                     (Duration::from_millis(detail.timeout_ms), detail.output_cap),
                     run.deadline_unix_seconds,
+                    &detail.sealed_limits(),
                 )?;
                 let material = match material {
                     Material::Ready(m) => m,
@@ -1122,6 +1148,19 @@ fn drive_run(
                 {
                     run.phase = "lost".into();
                     detail.note = Some("rebuilt task no longer matches the sealed digest".into());
+                    persist_run(store, run, &detail)?;
+                    continue;
+                }
+                // The sealed launch config — including its limits —
+                // re-derives identically or the run cannot proceed:
+                // a detail whose seal no longer produces the sealed
+                // digest is `lost`, never driven under a repaired one.
+                let canonical_config = executor_canonical_json(&material.launch_config)
+                    .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
+                if launch_config_digest(&canonical_config) != run.launch_config_digest {
+                    run.phase = "lost".into();
+                    detail.note =
+                        Some("rebuilt launch config no longer matches the sealed digest".into());
                     persist_run(store, run, &detail)?;
                     continue;
                 }
@@ -1873,7 +1912,7 @@ fn drive_collect_pull(
         .join("remote-collect-transfer")
         .join(crate::isolation::sanitize_key(&run.verification_id));
     let transfers = TransferStore::new(store_root);
-    let bound = TransferBound::output(&remote.limits);
+    let bound = TransferBound::output(&detail.sealed_limits());
     let stop_receipt = detail.stop_receipt.clone();
 
     // declare — the endpoint commits (or replays) its durable
@@ -2052,7 +2091,7 @@ fn drive_collect_pull(
     if status != "collected" {
         return Ok(collect_leg_refusal(&receipt, &status));
     }
-    match verified_collect_bodies(&receipt, &manifest, &staged_dir, remote) {
+    match verified_collect_bodies(&receipt, &manifest, &staged_dir, &detail.sealed_limits()) {
         Ok(bodies) => {
             let Some((_, body)) = bodies.iter().find(|(id, _)| id == VERIFICATION_JSON_ITEM) else {
                 return Ok(CollectLeg::Refused {
@@ -2130,7 +2169,7 @@ fn verified_collect_bodies(
     receipt: &ExecutorReceiptV1,
     manifest: &ExecutorTransferV1,
     dir: &Path,
-    remote: &RemoteVerifyDrive,
+    limits: &ExecutorLimits,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let items = receipt
         .result
@@ -2138,7 +2177,7 @@ fn verified_collect_bodies(
         .and_then(|i| i.as_array())
         .cloned()
         .unwrap_or_default();
-    if items.len() as u64 > remote.limits.max_item_count {
+    if items.len() as u64 > limits.max_item_count {
         return Err("limit_exceeded".into());
     }
     let mut bodies = Vec::with_capacity(items.len());
@@ -2155,7 +2194,7 @@ fn verified_collect_bodies(
         let body = std::fs::read(item_path(dir, item_id))
             .map_err(|e| format!("staged collection body {item_id:?}: {e}"))?;
         total = total.saturating_add(body.len() as u64);
-        if total > remote.limits.max_output_bytes {
+        if total > limits.max_output_bytes {
             return Err("limit_exceeded".into());
         }
         let digest = item_content_digest(&body);

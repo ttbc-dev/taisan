@@ -2509,3 +2509,284 @@ fn an_unparseable_collection_acknowledges_then_refuses() {
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// #670: a run's `ExecutorLimits` seal onto its detail at mint — a
+/// config reload afterwards rebinds the drive's live limits but can
+/// never move the sealed run: the bound-phase rebuild re-derives the
+/// minted launch config under the sealed bound, and the resume's
+/// digest still names it (before the seal, the rebuild adopted live
+/// limits and the endpoint refused the resume).
+#[test]
+fn a_verify_run_resumes_under_its_sealed_limits_after_a_bound_change() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("sealed-limits", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // Mint under a 1 MiB output bound — the transport faults the
+    // prepare send, leaving the run `bound` with its limits sealed.
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let mut remote = drive_with(&fixture, driver);
+    remote.limits.max_output_bytes = 1024 * 1024;
+    drive(&fixture, &remote);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "bound", "{run:?}");
+    let sealed_digest = run.launch_config_digest.clone();
+    let minted = &factory.sent()[0];
+    assert_eq!(
+        minted.payload["launch_config"]["limits"]["max_output_bytes"],
+        json!(1024 * 1024),
+        "the minted launch config carries the minted bound"
+    );
+
+    // A config reload widens the bound — the live run keeps its seal.
+    remote.limits.max_output_bytes = 64 * 1024 * 1024;
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+    assert_eq!(
+        run.launch_config_digest, sealed_digest,
+        "the sealed digest never moved"
+    );
+    let resent = &factory.sent()[1];
+    assert_eq!(resent.operation_kind, OperationKind::Prepare);
+    assert_eq!(
+        resent.payload["launch_config"]["limits"]["max_output_bytes"],
+        json!(1024 * 1024),
+        "the resume rebuilds under the sealed bound, not the live one"
+    );
+    assert_eq!(
+        resent.payload["launch_config_digest"],
+        json!(sealed_digest),
+        "the resumed command binds the sealed config"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #670: the reverse direction — a run minted under a generous bound
+/// keeps it when the live config shrinks mid-pull: the chunked
+/// collection's transfer bound and the materialized body's byte/item
+/// checks both price against the sealed `max_output_bytes`, not the
+/// endpoint's current one (before the seal, a shrunken live bound
+/// refused a collect the minted run had every right to).
+#[test]
+fn a_verify_run_pulls_its_evidence_under_the_sealed_bound_when_live_config_shrinks() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("sealed-shrink", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let manifest = verify_output_manifest(&verification_id, &evidence);
+    let (driver, factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collect_limit_exceeded(),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    let mut remote = drive_with(&fixture, driver);
+    remote.limits.max_output_bytes = 64 * 1024 * 1024;
+    drive(&fixture, &remote);
+    assert_ne!(
+        runs(&fixture).pop().unwrap().phase,
+        "refused",
+        "the pull opened under the sealed bound"
+    );
+
+    // The live bound shrinks to a single byte mid-pull — the resumed
+    // legs and the staged body's validation still price against the
+    // sealed 64 MiB.
+    remote.limits.max_output_bytes = 1;
+    factory.feed(vec![
+        collect_declared(&manifest),
+        collect_chunk(&manifest, "verification.json", 0, &evidence),
+        collected_descriptors(&manifest.collection_id, &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    assert_eq!(
+        runs(&fixture).pop().unwrap().phase,
+        "acknowledged",
+        "the sealed bound validates the body"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #670: a chunked prepare resumes mid-sequence under the sealed
+/// bound — a live config shrunk below the staged input cannot re-price
+/// a minted run (before the seal the rebuild refused `payload_too_large`
+/// on a run minted while the bound still admitted it).
+#[test]
+fn a_faulted_chunked_prepare_resumes_under_the_sealed_limits() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("sealed-chunked", argv_set.clone(), vec![], BIG_FILL);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let transfer_id = input_transfer_id(&verification_id);
+    let (driver, factory) = ScriptedFactory::capable(
+        // declare + the request item's chunk land; the bundle's first
+        // chunk answers then the wire goes silent mid-sequence.
+        vec![
+            transfer_pending(&transfer_id, 0),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            transfer_pending(&transfer_id, 384 * 1024),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    let mut remote = drive_with(&fixture, driver);
+    remote.limits.max_input_bytes = 64 * 1024 * 1024;
+    drive(&fixture, &remote);
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "bound");
+
+    // The live input bound shrinks below the staged bundle mid-pull —
+    // the resume rebuilds under the sealed 64 MiB, journals forward,
+    // and the run completes.
+    remote.limits.max_input_bytes = 1;
+    factory.feed(vec![
+        transfer_pending(&transfer_id, 384 * 1024),
+        transfer_pending(&transfer_id, u64::MAX / 2),
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    assert_eq!(
+        runs(&fixture).pop().unwrap().phase,
+        "acknowledged",
+        "the sealed bound admits the resume the live bound would refuse"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #670: a run row minted before limits sealed onto the detail
+/// resolves the fixed `ExecutorLimits::default()` — the same values
+/// the old code read off the drive — so its launch config re-derives
+/// byte-identically and the row drives on under any live bound.
+#[test]
+fn a_legacy_run_record_resumes_under_the_fixed_default_limits() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("legacy-run", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // Mint under the legacy fixed bound so the sealed launch config
+    // matches what a pre-#670 build produced.
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let mut remote = drive_with(&fixture, driver);
+    remote.limits = ExecutorLimits::default();
+    drive(&fixture, &remote);
+    let mut run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "bound", "{run:?}");
+    let minted_digest = run.launch_config_digest.clone();
+
+    // Strip the seal — the shape a pre-#670 row carries.
+    let mut detail: Value =
+        serde_json::from_str(run.detail.as_deref().expect("the sealed detail")).unwrap();
+    detail.as_object_mut().unwrap().remove("limits");
+    run.detail = Some(detail.to_string());
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: run.clone(),
+                expected_seq: run.updated_seq,
+            })
+        })
+        .unwrap();
+
+    // A wider live bound must not move it: the default's 16 MiB
+    // output limit still seals the rebuilt launch config.
+    remote.limits.max_output_bytes = 64 * 1024 * 1024;
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+    assert_eq!(run.launch_config_digest, minted_digest);
+    let resent = &factory.sent()[1];
+    assert_eq!(
+        resent.payload["launch_config"]["limits"]["max_output_bytes"],
+        json!(ExecutorLimits::default().max_output_bytes),
+        "the legacy row resolves the fixed default bound"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #670: a detail whose sealed limits no longer re-derive the sealed
+/// launch config fails closed — the run is `lost`, never driven under
+/// a repaired or default-fallback seal.
+#[test]
+fn a_run_with_a_corrupt_limits_seal_fails_closed() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("corrupt-seal", argv_set.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    let mut run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "bound", "{run:?}");
+    let minted = factory.sent().len();
+
+    // A structurally valid but wrong seal: the detail parses and the
+    // staged input still fits, yet the launch config it re-derives no
+    // longer matches the sealed digest.
+    let mut detail: Value =
+        serde_json::from_str(run.detail.as_deref().expect("the sealed detail")).unwrap();
+    detail["limits"]["max_output_bytes"] = json!(1);
+    run.detail = Some(detail.to_string());
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: run.clone(),
+                expected_seq: run.updated_seq,
+            })
+        })
+        .unwrap();
+
+    factory.feed(vec![prepared()]);
+    drive(&fixture, &remote);
+
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("launch config"),
+        "the lost note names the digest mismatch: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        minted,
+        "no command mints under the corrupt seal"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
