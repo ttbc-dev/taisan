@@ -1,0 +1,123 @@
+# Per-change security review — issue #670 (remote collection bound and settlement)
+
+- **Reviewed head**: `37b979ff` (branch `issue-670-agent`).
+- **Reviewer**: per-change review pass, 2026-12-09, against
+  `docs/security/audit-checklist.md` and the `AGENTS.md` invariants,
+  restricted to the surfaces the diff touches.
+- **Scope**: per-endpoint transfer limits as operator configuration —
+  `crates/workloop-config/src/lib.rs` (`placement.endpoint.limits`,
+  `PlacementEndpointLimitsSection`, resolution at
+  `Installation::placement_endpoint`), the sealed path
+  `BoundEndpoint.limits` → `PlacementBinding` →
+  `ExecutorBindingFields.limits`/`launch_config_digest`
+  (`crates/workloop-core/src/placement.rs`, `executor.rs`), dispatch
+  consumption in `crates/workloop-exec/src/supervisor.rs` and
+  `crates/workloop-cli/src/main.rs` (`RemoteVerifyDrive`), the
+  endpoint prepare capacity check and over-bound tombstone in
+  `crates/workloop-executor/src/runner.rs` (`Runner::stage`,
+  `gather_collection`, `refuse_collection_over_bound`), the
+  `Invalid{limit_exceeded}` → `fail_terminal` settlement in
+  `crates/workloop-core/src/work.rs` (`terminal_report_outcome`,
+  `invariant_lane_gate`, `assess_completion` /
+  `assess_review_arm_discharge`), and normative text in
+  `docs/executor-transport-contract.md` §8 and
+  `docs/installation-config.md`.
+- **Required tier**: `review-policy.md` "Review required" —
+  `runner.rs` (staging and lifecycle) and contract §8 /
+  `installation-config.md` (normative security text) are named
+  surfaces, and the diff changes how worker-visible capacity is
+  admitted and how its refusal settles.
+- **Verdict**: **approved-with-findings** — findings resolved
+  in-change with regression coverage; residual risks are named
+  below with their bounds.
+
+## Invariants checked at the settling code
+
+- **Configured limits are trusted input, fail-closed at the
+  boundary.** `placement.endpoint.limits` fields are optional and
+  each present-but-zero value refuses at
+  `Installation::placement_endpoint` naming the field; unknown keys
+  refuse under the section's `deny_unknown_fields`, and an absent
+  table resolves the documented `ExecutorLimits` defaults — an
+  existing installation's bound never changes implicitly
+  (`crates/workloop-config/src/lib.rs`; regression coverage in
+  `crates/workloop-config/tests/placement_contract.rs`).
+- **One sealed limits path, replay-stable.** The resolved limits
+  travel `BoundEndpoint` → `PlacementBinding` and are sealed into
+  `ExecutorBindingFields.limits` and `launch_config_digest` at
+  request mint; dispatch and collect re-derive them from the
+  durable request's own placement, never from live config, and the
+  verify drive resolves the same descriptor
+  (`crates/workloop-exec/src/remote_driver.rs`). A bound change
+  therefore applies only to requests minted after it — a formal
+  `retry` re-resolves and mints a new binding
+  (`crates/workloop-exec/tests/placement_dispatch.rs::a_retry_after_a_bound_change_seals_the_new_endpoint_limits`).
+  Pre-change `BoundEndpoint` records deserialize under the defaults
+  (`#[serde(default)]`), so retained bindings replay under their
+  sealed values.
+- **Bounds hold before allocation.** The prepare capacity check
+  runs at the earliest boundary where the input is final —
+  `Runner::stage` after `stage_and_commit`, before the request
+  record or any spawn — and computes
+  `staged_input.saturating_add(max_output) > max_state_bytes`, so
+  arithmetic overflow cannot invert the comparison
+  (`crates/workloop-executor/src/runner.rs`). Output reads stay
+  `symlink_metadata`-gated before allocation and capped reads
+  (`read_bounded_file`), and the chunked pull streams bounded
+  slices — the configured `max_output_bytes` is a per-request
+  envelope, never an unbounded allocation.
+- **Identity before effect on the verdict.** The over-bound
+  tombstone commits (`write_atomic`) *before* `out/` reclaim; if
+  the write fails the gather returns `Err` without reclaiming, so
+  the next collect re-derives the verdict instead of reading a
+  stripped tree as `collection_incomplete`
+  (`refuse_collection_over_bound`). The tombstone names request and
+  Invocation ids, the over-bound member, measured bytes against the
+  applied bound, and the produced/base commits under `claimed_*`
+  naming — worker-claimed identity is never presented as verified
+  artifact identity.
+- **Worker-produced content stays untrusted.** The tombstone is
+  written by the endpoint over already-gathered metadata; the
+  `claimed_produced_commit`/`claimed_base_commit` fields carry the
+  worker manifest's own claims, used for diagnosis only — no
+  control flow trusts them, and no body bytes are retained beyond
+  the reclaimed `out/`.
+- **A durable permanent refusal settles terminal without shortcut.**
+  `Invalid{limit_exceeded}` goes through the existing
+  `fail_terminal` path — `defer_terminal_while_outstanding`, slot
+  and reservation release, and terminal precedence are unchanged;
+  an already-terminal Execution structurally ignores the late
+  verdict (settlement paths gate on `ExecutionState::Waiting`), so
+  a late refusal never rewrites a recorded outcome
+  (`crates/workloop-exec/tests/remote_producing_driver.rs::a_late_limit_exceeded_verdict_never_rewrites_a_terminal_execution`).
+  Only the `limit_exceeded`-only Invalid is terminal: mixed-reason
+  Invalids, transient `incomplete`, and the inline-bound refusals
+  the chunked pull rescues are untouched.
+- **No secret material, no new Worker-visible surface.** The
+  limits are byte counts and a timeout; the tombstone carries ids
+  and byte counts only. The prepare check adds no new file read —
+  it reuses the staging walk's own byte count.
+
+## Findings and dispositions
+
+| Finding | Disposition | Settling code |
+| --- | --- | --- |
+| `max_output_bytes` hardcoded at 16 MiB on both drive paths — real producing runs (~20 MiB) permanently refuse, and `RepairPause` parks the Execution until the runtime deadline because no repair can ever admit the collection | Resolved in-change — limits resolve per endpoint from config and seal per request; the durable `Invalid{limit_exceeded}` settles `failed(collection_limit_exceeded)` through `fail_terminal` in the producing, invariant-check, and review lanes | `crates/workloop-config/src/lib.rs`, `crates/workloop-core/src/work.rs` (`terminal_report_outcome`, `invariant_lane_gate`, review arms) |
+| Silent clamp at gather: `min(max_output, max_state - staged)` meant a declared bound was quietly tightened at collect | Resolved in-change — the same check moved to the prepare boundary as an explicit `limit_exceeded` refusal on both inline and chunked prepare; the clamp can no longer fire on an admitted request | `crates/workloop-executor/src/runner.rs` `Runner::stage` |
+| Over-bound reclaim dropped all diagnostic identity — operator could not tell which member blew which bound, and the produced-commit claim was lost | Resolved in-change — tombstone carries request/invocation ids, member, measured vs applied bound, and `claimed_*` commits | `refuse_collection_over_bound` |
+| Config docs did not name the memory amplification posture for large configured bounds | Resolved in-change — `installation-config.md` states the bounds are the per-request memory envelope, size-checked before allocation, streamed in bounded chunks | `docs/installation-config.md` |
+
+## Residual risk
+
+- **The prepare check is a per-request admission bound, not a disk
+  reservation**: concurrent requests can still overrun real disk —
+  declared explicitly in contract §8 and unchanged from the
+  pre-existing `max_state_bytes` posture.
+- **An absurdly large configured bound is admitted deliberately**:
+  the values are operator configuration; the endpoint storage bound
+  still refuses impossible capacity at prepare, and no read
+  allocates beyond the sealed value.
+- **A `waiting`-gated settle means a sealed refusal on a
+  non-`Waiting` lane state is skipped**: same precondition the
+  pre-change `RepairPause` arm had — the verdict stays durable and
+  a late re-drive reads it, never a rewrite of terminal state.
