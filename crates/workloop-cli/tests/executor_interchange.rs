@@ -2836,6 +2836,10 @@ fn a_member_at_the_exact_remaining_bound_is_admitted() {
             bound.limits.max_output_bytes = bound_bytes;
             let seeded = seed_coding(&rig, &format!("{tag}-{attempt}"), Some(bound));
             if seeded.request_id.len() != id_len {
+                // The embedded ids grew a byte — run this seed out so
+                // its Execution goes terminal and frees the slot,
+                // then recalibrate against a same-width probe.
+                drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
                 continue;
             }
             drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
