@@ -7532,6 +7532,9 @@ fn invariant_lane_gate(
                         );
                     }
                     CheckSubject::SupersededHead => {
+                        if hold {
+                            return Ok(false);
+                        }
                         // The check judged the accepted head, but the
                         // publish would land a newer pending revision
                         // it never judged — the lane owes the pending
