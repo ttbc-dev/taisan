@@ -13125,7 +13125,13 @@ fn an_unstamped_spec_mints_the_semantic_only_set() {
 /// — the same contract the classifier judged at ingestion.
 #[test]
 fn an_unstamped_spec_publishes_on_complete_semantic_claims() {
-    let cfg = config();
+    let mut cfg = config();
+    // The review lane is orthogonal evidence — this probe exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
     let rig = assess_rig_full(
         "legacy-publish",
         ic_argv(IC_CONFORMS),
@@ -13154,6 +13160,35 @@ fn an_unstamped_spec_publishes_on_complete_semantic_claims() {
             HostAction::PushRef { produced, .. } if produced.object == rig.produced
         )),
         "complete claims publish the produced revision"
+    );
+    apply_push_intent(&rig);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Succeeded,
+        "complete claims publish and the work completes"
     );
 }
 
@@ -13187,6 +13222,136 @@ fn an_unstamped_spec_never_publishes_on_incomplete_claims() {
             .iter()
             .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
         "incomplete claims never publish"
+    );
+}
+
+/// The same contract on the pending-produced subject: the check
+/// judged the produced revision while the accepted head is still the
+/// base — the pre-publication shape the `PendingProduced` arm routes.
+/// Incomplete claims classify `invalid` at ingestion (coverage is
+/// part of the claim the classification verifies), so the lane owes
+/// the subject a bounded recheck, never a PushRef.
+#[test]
+fn an_unstamped_spec_never_publishes_a_pending_subject_on_incomplete_claims() {
+    let cfg = config();
+    let rig = assess_rig_full(
+        "legacy-pending-incomp",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        false,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    // The produced revision is pending: the accepted head is the base.
+    open_change_target(
+        &rig.store,
+        &rig.work_id,
+        &rig.change,
+        &CommitRevision::new(repo(), rig.base.clone()).unwrap(),
+        "main",
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_eq!(
+        check_bound_produced(&rig, &rid),
+        rig.produced,
+        "the check judges the pending produced revision"
+    );
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "incomplete claims never publish the pending subject: {:?}",
+        work_intents(&rig)
+    );
+}
+
+/// The mirror for complete claims on the pending subject: the check's
+/// `success` verdict authorizes the publish — it judged the exact
+/// revision the publish lands — and once the published revision is
+/// the head the deferred bind lands, the lane reads the complete
+/// positive assessment, and the work completes. This is the
+/// publish-then-bind order the `PendingProduced` arm documents.
+#[test]
+fn an_unstamped_spec_publishes_a_pending_subject_on_complete_claims() {
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "legacy-pending-pub",
+        ic_argv(IC_CONFORMS),
+        false,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    open_change_target(
+        &rig.store,
+        &rig.work_id,
+        &rig.change,
+        &CommitRevision::new(repo(), rig.base.clone()).unwrap(),
+        "main",
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_eq!(
+        check_bound_produced(&rig, &rid),
+        rig.produced,
+        "the check judges the pending produced revision"
+    );
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "the judged pending revision publishes: {:?}",
+        work_intents(&rig)
+    );
+    apply_push_intent(&rig);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| *complete),
+        "the deferred bind lands once the judged revision is the head: {facts:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Succeeded,
+        "the work completes on the bound assessment"
     );
 }
 
@@ -13224,6 +13389,11 @@ fn a_marker_bound_pass_proves_nothing_at_bind() {
         sweep(&rig.store, &cfg, NOW).unwrap();
     }
     let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| !*complete),
+        "the binder ran and recorded the incomplete assessment — the refusal \
+         is the binder's own verdict, not only the gate's: {facts:?}"
+    );
     assert!(
         !facts
             .iter()
@@ -13269,6 +13439,11 @@ fn a_marker_bound_fail_binds_no_negative_item() {
         sweep(&rig.store, &cfg, NOW).unwrap();
     }
     let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, _)| !*complete),
+        "the binder ran and recorded the incomplete assessment — the refusal \
+         is the binder's own verdict, not only the gate's: {facts:?}"
+    );
     assert!(
         !facts.iter().any(|(_, items)| items
             .iter()
