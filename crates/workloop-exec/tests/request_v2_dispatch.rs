@@ -7286,6 +7286,7 @@ fn a_terminal_executions_live_verification_run_is_still_driven() {
             endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
             coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: ExecutorLimits::default(),
         },
         limits: ExecutorLimits {
             max_input_bytes: 64 * 1024 * 1024,

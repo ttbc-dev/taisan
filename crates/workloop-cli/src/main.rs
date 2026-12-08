@@ -2446,13 +2446,12 @@ fn build_supervisor(
         .flatten()
         .map(|endpoint| workloop_exec::remote_verify::RemoteVerifyDrive {
             port: remote_port.clone(),
+            // The endpoint descriptor carries the limits an Invocation
+            // to the same endpoint would seal (contract §8, #670): one
+            // resolution path for both drives, so a remote verify can
+            // never run under bounds a remote request would refuse.
+            limits: endpoint.limits.clone(),
             endpoint,
-            limits: workloop_core::executor::ExecutorLimits {
-                max_input_bytes: 64 * 1024 * 1024,
-                max_output_bytes: 16 * 1024 * 1024,
-                max_item_count: 4096,
-                operation_timeout_ms: 120_000,
-            },
             scratch_root: workloop_exec::request_v2::invocation_io_root(&workspace_root),
             profile_id: isolation_profile.id.to_string(),
         });

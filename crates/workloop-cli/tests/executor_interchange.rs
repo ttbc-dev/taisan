@@ -39,8 +39,8 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1, ExecutorLimits,
-    ExecutorOperation, ExecutorReceiptV1, OperationKind, endpoint_identity_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1,
+    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, endpoint_identity_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -391,6 +391,7 @@ impl Endpoint {
             endpoint_credential_ref: format!("file:{}", self.endpoint_cred.display()),
             coordinator_credential_ref: format!("file:{}", self.coordinator_cred.display()),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: limits(),
         }
     }
 
@@ -804,7 +805,6 @@ fn remote_supervisor(
     .with_handoff(layout)
     .with_v2_dispatch(v2_dispatch(rig))
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 /// A local supervisor bound to one Worker argv — the same dispatch
@@ -2489,6 +2489,387 @@ fn acknowledgement_reclaims_retained_output() {
             );
         }
     }
+}
+
+// =====================================================================
+// The sealed output bound (#670): the request's `limits` travel in the
+// placement binding — a real endpoint enforces them to the byte at
+// gather, and a durable `invalid{limit_exceeded}` row settles the
+// Execution `failed|collection_limit_exceeded`.
+// =====================================================================
+
+/// The endpoint's durable over-bound verdict — the tombstone that
+/// survives `out/` reclaim (contract §6, #670).
+fn over_bound_marker(ep: &Endpoint, request_id: &str) -> Option<Value> {
+    let path = ep.request_dir(request_id).join("collection-over-bound");
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// The durable collection row — state, closed reason, sealed entries.
+fn collection_row(
+    store: &SqliteStore,
+    request_id: &str,
+) -> workloop_core::executor::ExecutorCollection {
+    store
+        .transact(|tx| tx.executor_collection(request_id))
+        .unwrap()
+        .expect("a durable collection row exists")
+}
+
+/// The transfer phases the request's `collect` ops declared on the
+/// wire — `declare` + `chunk`* + `finalize` when the pull ran
+/// chunked, empty for an inline or refused collect.
+fn collect_phases(store: &SqliteStore, request_id: &str) -> Vec<String> {
+    ops(store, request_id)
+        .iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .filter_map(|o| ExecutorCommandV1::parse(&o.command_body).ok())
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// #670's real scale: a producing run whose collected output is ~20
+/// MiB crosses the real endpoint's chunked pull inside a 64 MiB
+/// sealed bound — the same output under a 16 MiB sealed bound is
+/// refused at gather, the `collection-over-bound` tombstone lands
+/// before `out/` is reclaimed, and the Execution settles
+/// `failed|collection_limit_exceeded` instead of parking for a repair
+/// that can never come.
+#[test]
+fn a_produced_output_respects_the_sealed_output_bound() {
+    // The fixture worker pads `runtime.log` to an exact size —
+    // `--log-bytes` is its flag, so this scenario is bound to that
+    // implementation alone.
+    let imp = &WORKER_IMPLS[0];
+    let log_bytes = 20 * 1024 * 1024u64;
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+
+    // 16 MiB sealed bound — the inv-83/inv-84 refusal shape.
+    {
+        let rig = rig("scale-refuse");
+        let ep = endpoint(&tmp_root("scale-refuse-ep"), ENDPOINT_ID, argv(log_bytes));
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = 16 * 1024 * 1024;
+        let seeded = seed_coding(&rig, "scale-refuse", Some(bound));
+        let (driver, _factory) = UnixFactory::up(&[&ep]);
+        let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+
+        let row = collection_row(&rig.store, &seeded.request_id);
+        assert_eq!(
+            (row.state, row.invalid_reason.as_deref()),
+            (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+            "the over-bound output seals the durable refusal"
+        );
+        let marker = over_bound_marker(&ep, &seeded.request_id)
+            .expect("the tombstone precedes the out/ reclaim");
+        assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+        assert_eq!(marker["member_bytes"].as_u64(), Some(log_bytes));
+        assert_eq!(
+            marker["output_bound_bytes"].as_u64(),
+            Some(16 * 1024 * 1024),
+            "the tombstone names the applied bound"
+        );
+        let execution = rig
+            .store
+            .transact(|tx| tx.execution(&seeded.execution_id))
+            .unwrap()
+            .expect("execution row");
+        assert_eq!(
+            (execution.state, execution.terminal_code.as_deref()),
+            (ExecutionState::Failed, Some("collection_limit_exceeded")),
+            "the permanent refusal settles terminal — never a repair pause"
+        );
+    }
+
+    // 64 MiB sealed bound — the same output acknowledges over the
+    // real chunked pull.
+    let rig = rig("scale-collect");
+    let ep = endpoint(&tmp_root("scale-collect-ep"), ENDPOINT_ID, argv(log_bytes));
+    let seeded = seed_coding(&rig, "scale-collect", Some(ep.bound()));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+    drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "a 20 MiB output collects inside the 64 MiB bound"
+    );
+    let phases = collect_phases(&rig.store, &seeded.request_id);
+    assert_eq!(phases.first().map(String::as_str), Some("declare"));
+    assert_eq!(phases.last().map(String::as_str), Some("finalize"));
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| p == "chunk"),
+        "the real chunked pull carried the body: {phases:?}"
+    );
+    assert!(
+        phases.len() > 4,
+        "a 20 MiB collection takes multiple chunk legs: {phases:?}"
+    );
+}
+
+/// The bound is enforced to the byte: a bound that lands exactly on
+/// the last byte-stable member admits everything before it and starves
+/// the next member at zero remaining; one byte under starves that
+/// member by one byte; and a bound with headroom admits the whole
+/// collection. `report.json`, `runtime.log`, and `handoff.json` are
+/// byte-stable across same-shape runs; `objects.bundle` drifts ±1
+/// because a fresh produced commit compresses differently — the exact
+/// cutoffs are placed on the stable members only.
+#[test]
+fn the_output_bound_boundary_is_exact() {
+    let imp = &WORKER_IMPLS[0];
+    let log_bytes = 2 * 1024 * 1024u64;
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+
+    let ep = endpoint(&tmp_root("bound-edge-ep"), ENDPOINT_ID, argv(log_bytes));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+
+    // Each run is its own coordinator store over the same live
+    // endpoint — a `waiting` Execution never dispatches a new request,
+    // and the store admits one live Execution at a time.
+    let drive_run = |tag: &str, output_bound: u64| -> (Rig, Seeded) {
+        let run_rig = rig(tag);
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = output_bound;
+        let run = seed_coding(&run_rig, tag, Some(bound));
+        let run_sup = remote_supervisor(&run_rig, driver.clone(), handoff_layout(&run_rig));
+        drive_remote_until(
+            &run_rig,
+            &run_sup,
+            driver.as_ref(),
+            &sweep_env(&run_rig),
+            &run,
+        );
+        (run_rig, run)
+    };
+
+    // One boundary case: a calibration run with a generous bound
+    // measures this attempt's members exactly, then a second run
+    // applies the bound derived from them. The request-id counter is
+    // process-global and shared with other tests — if it widens a
+    // digit between the pair the embedded ids grow a byte and the
+    // pair recalibrates.
+    let mut shape_checked = false;
+    let mut boundary =
+        |tag: &str, bound_of: &dyn Fn(u64, u64) -> u64| -> (Rig, Seeded, Vec<CollectionEntry>) {
+            for attempt in 0..12 {
+                // 64 MiB is far above this collection and below the
+                // endpoint's `max_state_bytes`, so prepare admits it.
+                let (rig_cal, cal) = drive_run(&format!("{tag}-cal{attempt}"), 64 * 1024 * 1024);
+                let row = collection_row(&rig_cal.store, &cal.request_id);
+                assert_eq!(
+                    row.state,
+                    ExecutorCollectionState::Acknowledged,
+                    "calibration collects: {row:?}"
+                );
+                let entries = row.record().expect("sealed record").entries;
+                if !shape_checked {
+                    shape_checked = true;
+                    assert_eq!(
+                        entries
+                            .iter()
+                            .map(|e| e.item_id.as_str())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            "report.json",
+                            "runtime.log",
+                            "handoff.json",
+                            "objects.bundle"
+                        ],
+                        "producing member shape: {entries:?}"
+                    );
+                }
+                let member = |id: &str| -> u64 {
+                    entries
+                        .iter()
+                        .find(|e| e.item_id == id)
+                        .map(|e| e.bytes)
+                        .expect("member present")
+                };
+                let stable = member("report.json") + member("runtime.log") + member("handoff.json");
+                let bound = bound_of(stable, member("objects.bundle"));
+                let (rig_b, seeded_b) = drive_run(tag, bound);
+                if seeded_b.request_id.len() == cal.request_id.len() {
+                    return (rig_b, seeded_b, entries);
+                }
+            }
+            panic!("request ids kept changing width between calibration and boundary runs");
+        };
+
+    // Bound == the stable members' exact extent: report + log +
+    // handoff admitted to the last byte, the bundle starves at zero
+    // remaining — the cutoff is exact regardless of bundle drift.
+    let (rig_edge, seeded_edge, _entries) = boundary("bound-edge-exact", &|stable, _bundle| stable);
+    let row = collection_row(&rig_edge.store, &seeded_edge.request_id);
+    assert_eq!(
+        (row.state, row.invalid_reason.as_deref()),
+        (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+        "a bound at the stable members' extent refuses the bundle"
+    );
+    let marker = over_bound_marker(&ep, &seeded_edge.request_id).expect("tombstone");
+    assert_eq!(marker["member"].as_str(), Some("objects.bundle"));
+    assert_eq!(
+        marker["remaining_bound_bytes"].as_u64(),
+        Some(0),
+        "the bound ends exactly where the stable members end"
+    );
+
+    // Bound one byte under: the last stable member starves by one
+    // byte — the tombstone's measured size is exactly
+    // `remaining + 1` for that run's own applied bound.
+    let (rig_under, seeded_under, _entries) =
+        boundary("bound-edge-minus", &|stable, _bundle| stable - 1);
+    let row = collection_row(&rig_under.store, &seeded_under.request_id);
+    assert_eq!(
+        (row.state, row.invalid_reason.as_deref()),
+        (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+        "one byte under the stable extent refuses at handoff"
+    );
+    let marker = over_bound_marker(&ep, &seeded_under.request_id).expect("tombstone");
+    assert_eq!(marker["member"].as_str(), Some("handoff.json"));
+    assert_eq!(
+        marker["member_bytes"].as_u64(),
+        marker["remaining_bound_bytes"].as_u64().map(|r| r + 1),
+        "handoff starves by exactly one byte"
+    );
+
+    // Bound with headroom over the whole collection: the run
+    // acknowledges and its sealed stable members are byte-identical.
+    let (rig_over, seeded_over, entries) =
+        boundary("bound-edge-plus", &|stable, bundle| stable + bundle + 4096);
+    let row = collection_row(&rig_over.store, &seeded_over.request_id);
+    assert_eq!(
+        row.state,
+        ExecutorCollectionState::Acknowledged,
+        "a bound above the collection admits it: {row:?}"
+    );
+    let run_entries = row.record().expect("sealed record").entries;
+    for entry in &entries {
+        let b = run_entries
+            .iter()
+            .find(|e| e.item_id == entry.item_id)
+            .map(|e| e.bytes)
+            .expect("member present");
+        if entry.item_id == "objects.bundle" {
+            // A fresh produced commit compresses differently — the
+            // bundle is stable only within a small drift.
+            assert!(
+                b.abs_diff(entry.bytes) <= 64,
+                "the produced closure stays within drift: {} vs {b}",
+                entry.bytes
+            );
+        } else {
+            assert_eq!(b, entry.bytes, "stable member is byte-stable");
+        }
+    }
+}
+
+/// The member-level boundary: a `runtime.log` padded to exactly the
+/// remaining bound is admitted — the refusal then lands on the next
+/// member — while one byte over is refused at the log itself. Each
+/// case calibrates from a probe run's own tombstone: the tombstone's
+/// `remaining_bound` is `output_bound - report`, so a probe that
+/// refuses at the log names the exact bound the next run's log must
+/// meet.
+#[test]
+fn a_member_at_the_exact_remaining_bound_is_admitted() {
+    let imp = &WORKER_IMPLS[0];
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+    let bound_bytes = 4 * 1024 * 1024u64;
+
+    let rig = rig("member-edge");
+    let mut ep = endpoint(&tmp_root("member-edge-ep"), ENDPOINT_ID, argv(bound_bytes));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+
+    // A probe whose log is the whole bound refuses at the log member
+    // itself; its tombstone names the exact remaining bound that run
+    // shape's report leaves. Returns the bound plus the probe's
+    // request-id width — the boundary run must share the width or the
+    // report's embedded id shifts the measured bound by a byte.
+    let probe_remaining = |ep: &mut Endpoint, tag: &str| -> (u64, usize) {
+        // A boundary run shrinks the endpoint's log argv — restore the
+        // probe's own oversized log before probing again.
+        ep.rebind(argv(bound_bytes));
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = bound_bytes;
+        let seeded = seed_coding(&rig, tag, Some(bound));
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+        let marker = over_bound_marker(ep, &seeded.request_id).expect("tombstone");
+        assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+        (
+            marker["remaining_bound_bytes"]
+                .as_u64()
+                .expect("the tombstone records the applied member bound"),
+            seeded.request_id.len(),
+        )
+    };
+
+    // One boundary case: probe, rebind the log to `log_of(remaining)`,
+    // run, and read the tombstone. The request-id counter is
+    // process-global and shared with other tests — if it widens a
+    // digit between probe and boundary run, the report the boundary
+    // run embeds grows a byte and the pair recalibrates.
+    let boundary = |ep: &mut Endpoint, log_of: &dyn Fn(u64) -> u64, tag: &str| -> Value {
+        for attempt in 0..12 {
+            let (remaining, id_len) = probe_remaining(ep, &format!("{tag}-cal{attempt}"));
+            ep.rebind(argv(log_of(remaining)));
+            let mut bound = ep.bound();
+            bound.limits.max_output_bytes = bound_bytes;
+            let seeded = seed_coding(&rig, &format!("{tag}-{attempt}"), Some(bound));
+            if seeded.request_id.len() != id_len {
+                // The embedded ids grew a byte — run this seed out so
+                // its Execution goes terminal and frees the slot,
+                // then recalibrate against a same-width probe.
+                drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+                continue;
+            }
+            drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+            return over_bound_marker(ep, &seeded.request_id).expect("tombstone");
+        }
+        panic!("request ids kept changing width between probe and boundary runs");
+    };
+
+    // Equality: the log is exactly the remaining bound — it is
+    // admitted, so the refusal moves to the next member, starved to
+    // a zero bound.
+    let marker = boundary(&mut ep, &|remaining| remaining, "member-edge-equal");
+    assert_eq!(
+        marker["member"].as_str(),
+        Some("handoff.json"),
+        "the exactly-sized log was admitted — the refusal moves to the next member: {marker}"
+    );
+    assert_eq!(marker["remaining_bound_bytes"].as_u64(), Some(0));
+
+    // One byte over: the log member itself refuses — the tombstone's
+    // measured size is exactly `remaining_bound + 1` for the run's
+    // own applied bound.
+    let marker = boundary(&mut ep, &|remaining| remaining + 1, "member-edge-plus");
+    assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+    let remaining_now = marker["remaining_bound_bytes"].as_u64().unwrap();
+    assert_eq!(
+        marker["member_bytes"].as_u64(),
+        Some(remaining_now + 1),
+        "the member is over its applied bound by exactly one byte"
+    );
 }
 
 // =====================================================================

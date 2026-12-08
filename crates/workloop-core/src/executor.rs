@@ -1881,6 +1881,22 @@ pub struct ExecutorLimits {
     pub operation_timeout_ms: u64,
 }
 
+impl Default for ExecutorLimits {
+    /// The documented installation defaults (contract §8): the values
+    /// every request bound before per-endpoint `limits` configuration
+    /// existed ran under — an absent `limits` on a retained record or
+    /// an absent `limits` table in configuration both resolve here, so
+    /// neither replay nor reload silently changes an established bound.
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 16 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        }
+    }
+}
+
 /// The complete immutable first binding for one remote request
 /// (contract §2): endpoint identity and incarnation, selected protocol
 /// version, capability-set digest, launch-configuration digest,

@@ -367,6 +367,7 @@ mod tests {
             endpoint_credential_ref: endpoint_ref,
             coordinator_credential_ref: coordinator_ref,
             allowed_protocols: vec!["taisan.executor/1".into()],
+            limits: workloop_core::executor::ExecutorLimits::default(),
         }
     }
 

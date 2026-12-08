@@ -1315,11 +1315,6 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// `request.placement_unavailable`, the bound verdict, rather than
     /// ever taking the local launch path.
     pub remote_dispatch: Option<std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>>,
-    /// The finite per-Invocation bounds remote bindings seal
-    /// (contract §8): input/output bytes, item count, operation
-    /// timeout. Defaults to the documented remote limits; a fixture
-    /// tightens them to exercise the bound paths.
-    pub remote_limits: workloop_core::executor::ExecutorLimits,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1355,12 +1350,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
             runtime_boundary: None,
             body_store: None,
             remote_dispatch: None,
-            remote_limits: workloop_core::executor::ExecutorLimits {
-                max_input_bytes: 64 * 1024 * 1024,
-                max_output_bytes: 16 * 1024 * 1024,
-                max_item_count: 4096,
-                operation_timeout_ms: 120_000,
-            },
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1437,14 +1426,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         port: std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>,
     ) -> Self {
         self.remote_dispatch = Some(port);
-        self
-    }
-
-    /// The finite per-Invocation bounds remote executor bindings
-    /// seal (contract §8) — a fixture tightens them to exercise the
-    /// bound paths.
-    pub fn with_remote_limits(mut self, limits: workloop_core::executor::ExecutorLimits) -> Self {
-        self.remote_limits = limits;
         self
     }
 
@@ -3140,13 +3121,26 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     .saturating_mul(1000)
             })
             .unwrap_or(now_unix_seconds.saturating_mul(1000));
+        // The request's own bound endpoint descriptor carries the
+        // limits this request was admitted under (contract §8, #670):
+        // sealed at admission, so a config reload never rewrites an
+        // in-flight binding — and the same resolution
+        // `RemoteVerifyDrive` applies keeps one limits source for
+        // both drives.
+        let default_limits = workloop_core::executor::ExecutorLimits::default();
+        let limits = request
+            .placement
+            .as_ref()
+            .and_then(|p| p.endpoint.as_ref())
+            .map(|e| &e.limits)
+            .unwrap_or(&default_limits);
         let launch = crate::remote_dispatch::RemoteLaunch {
             dispatch,
             handoff_repo: self.handoff.as_ref().map(|h| h.repository.as_path()),
             scratch_root: &crate::request_v2::invocation_io_root(&self.workspace_root),
             profile_id: self.isolation_profile.id,
             deadline_unix_ms,
-            limits: &self.remote_limits,
+            limits,
             // The boundary is installed unconditionally (its gate
             // identity feeds the local containment path), but a
             // declaration carrying no §7 member is no boundary at

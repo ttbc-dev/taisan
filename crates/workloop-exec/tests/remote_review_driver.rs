@@ -180,6 +180,7 @@ fn bound_endpoint() -> BoundEndpoint {
         endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: limits(),
     }
 }
 
@@ -299,7 +300,6 @@ fn remote_supervisor_bounded(
         verification_egress_hosts: vec![],
     })
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 // ---------------------------------------------------------------------
@@ -2620,6 +2620,21 @@ fn an_over_bound_collection_records_limit_exceeded() {
         report_classifications(&rig.store, &seeded.execution_id),
         vec!["Invalid { reasons: [\"limit_exceeded\"] }".to_string()],
         "a produced-but-undeliverable report is Invalid evidence, never Absent"
+    );
+
+    // #670: the sealed refusal is permanent under the bound — the
+    // Execution settles `failed` naming it rather than parking on a
+    // round that can never land.
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(execution.state, ExecutionState::Failed);
+    assert_eq!(
+        execution.terminal_code.as_deref(),
+        Some("collection_limit_exceeded"),
+        "the terminal code names the durable refusal"
     );
 
     // The durable verdict replays: another pass collects nothing.

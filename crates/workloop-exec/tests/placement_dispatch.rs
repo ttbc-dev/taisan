@@ -71,6 +71,7 @@ fn bound_endpoint() -> BoundEndpoint {
         endpoint_credential_ref: "env:TAISAN_ENDPOINT_KEY".into(),
         coordinator_credential_ref: "env:TAISAN_COORDINATOR_KEY".into(),
         allowed_protocols: vec!["taisan.executor/1".into()],
+        limits: workloop_core::executor::ExecutorLimits::default(),
     }
 }
 
@@ -1182,4 +1183,123 @@ fn a_faulted_remote_dispatch_resumes_under_the_recorded_body() {
         "the resume bound the Invocation identity the body was built under"
     );
     assert!(!pending_ids(&store).contains(&rid));
+}
+
+/// #670 D1/D8 — a bound change plus a formal `retry` seals the new
+/// limits into the successor's request binding: admission resolves
+/// `placement.endpoint.limits` from the *current* policy, while the
+/// retained request keeps the bound it sealed under — durable
+/// bindings never mutate in place, and the sealed-limits rule is the
+/// same for the verify drive's resolution.
+#[test]
+fn a_retry_after_a_bound_change_seals_the_new_endpoint_limits() {
+    use workloop_core::executor::ExecutorLimits;
+
+    let store = SqliteStore::in_memory(1).unwrap();
+    let limits_a = ExecutorLimits {
+        max_output_bytes: 8 * 1024 * 1024,
+        ..ExecutorLimits::default()
+    };
+    let limits_b = ExecutorLimits {
+        max_output_bytes: 64 * 1024 * 1024,
+        ..ExecutorLimits::default()
+    };
+    let policy_with = |limits: &ExecutorLimits| {
+        let mut endpoint = bound_endpoint();
+        endpoint.limits = limits.clone();
+        let mut policy = PlacementPolicy {
+            endpoint: Some(endpoint),
+            coding: PlacementTarget::Remote,
+            ..PlacementPolicy::default()
+        };
+        policy.config_digest = policy.digest();
+        policy
+    };
+
+    let (w, e, rid) = admit(&store, "limits-retry", &config(policy_with(&limits_a)));
+
+    // The producing attempt fails terminal — the #670 settlement
+    // class a permanent collection refusal now records — releasing
+    // the reservations `fail_terminal` would have.
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Failed;
+            next.terminal_code = Some("collection_limit_exceeded".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })?;
+            let keys: Vec<String> = tx
+                .reservations()?
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        &r.holder,
+                        ReservationHolder::Execution { execution_id } if execution_id == &e
+                    )
+                })
+                .map(|r| r.resource_key.clone())
+                .collect();
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: keys,
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })
+        })
+        .unwrap();
+
+    // The operator raises the bound and retries — the successor
+    // admits under the new policy.
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config(policy_with(&limits_b)),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "limits-retry-1".into(),
+            body: CommandBody::Retry {
+                work_id: w.clone(),
+                expected_work_version: version,
+                expected_execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let e2 = match d {
+        CommandDecision::Accepted { effect, .. } => match effect {
+            CommandEffect::ExecutionCreated { execution_id } => execution_id,
+            other => panic!("unexpected retry effect {other:?}"),
+        },
+        other => panic!("retry rejected: {other:?}"),
+    };
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &config(policy_with(&limits_b)), &e2, NOW))
+        .unwrap();
+    assert!(admitted.is_some(), "the successor admits");
+
+    let old = request_of(&store, &rid)
+        .placement
+        .and_then(|p| p.endpoint)
+        .expect("retained binding endpoint");
+    assert_eq!(
+        old.limits, limits_a,
+        "the retained request keeps the limits it sealed under"
+    );
+    let new_rid = format!("{}:inv:0", e2.0);
+    let new = request_of(&store, &new_rid)
+        .placement
+        .and_then(|p| p.endpoint)
+        .expect("successor binding endpoint");
+    assert_eq!(
+        new.limits, limits_b,
+        "the retry mints a new binding under the raised bound"
+    );
 }

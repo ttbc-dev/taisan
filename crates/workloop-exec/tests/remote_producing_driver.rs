@@ -186,6 +186,7 @@ fn bound_endpoint() -> BoundEndpoint {
         endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: limits(),
     }
 }
 
@@ -289,7 +290,6 @@ fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<Posix
         verification_egress_hosts: vec![],
     })
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 // ---------------------------------------------------------------------
@@ -1623,6 +1623,15 @@ fn remote_coding_dispatch_prepares_the_writable_git_workspace() {
     assert_eq!(config["workspace_grant"], json!("writable"));
     assert_eq!(config["workspace_git"], json!(true));
     assert_eq!(config["runtime_auth_mount"], json!(false));
+    // #670 D1/D8 — the sealed launch limits are exactly the bound
+    // endpoint's `placement.endpoint.limits`, minted once into the
+    // request's durable binding — never a supervisor-local constant,
+    // and the same resolution `RemoteVerifyDrive` reads.
+    assert_eq!(
+        config["limits"],
+        serde_json::to_value(limits()).unwrap(),
+        "the dispatched launch seals the bound endpoint's limits"
+    );
 
     // A Coding request pins the source head as its base — the
     // workspace rebuilds exactly there, never at a stale revision.
@@ -4525,11 +4534,13 @@ fn a_pending_collect_on_a_non_capable_endpoint_mints_no_transfer_legs() {
 /// An endpoint that does not declare `chunked_collect` never sees a
 /// `transfer` member — the `limit_exceeded` collect stays on the
 /// closed inline vocabulary, seals the terminal `invalid` row, and
-/// the produced-but-undeliverable report pauses the Execution for
-/// operator repair instead of parking `waiting|reconciliation` on a
-/// capacity slot it could never fill (the inv-40 wedge, #650).
+/// the produced-but-undeliverable report settles the Execution as
+/// `failed|collection_limit_exceeded`: the sealed refusal is permanent
+/// under the bound, so parking it for operator repair would only burn
+/// the runtime bound before the same failure (the inv-40 wedge, #650;
+/// the permanence premise was removed by #670).
 #[test]
-fn a_limit_exceeded_collect_without_the_capability_pauses_for_repair() {
+fn a_limit_exceeded_collect_without_the_capability_fails_the_execution() {
     let rig = rig("collect-no-cap");
     let seeded = seed_remote_coding(&rig, "remote-collect-no-cap");
     let (driver, factory) =
@@ -4584,16 +4595,106 @@ fn a_limit_exceeded_collect_without_the_capability_pauses_for_repair() {
         .expect("execution row");
     assert_eq!(
         execution.state,
-        ExecutionState::Paused,
-        "the Execution pauses for repair, never parks waiting|reconciliation"
+        ExecutionState::Failed,
+        "a durable permanent refusal settles the Execution, it never parks"
     );
     assert_eq!(
-        execution.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision]
+        execution.terminal_code.as_deref(),
+        Some("collection_limit_exceeded"),
+        "the terminal code names the real cause"
+    );
+}
+
+/// e-44 (#670): an Execution that already settled `failed|stopped`
+/// keeps its recorded outcome when a permanent collection refusal
+/// lands afterward. The work-wide time bound recorded `stopping|fail`
+/// before the writer's collection verdict arrived; the late `invalid`
+/// row is durable evidence under its own closed class, never a
+/// rewrite of the already-recorded terminal outcome.
+#[test]
+fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
+    let rig = rig("late-invalid");
+    let seeded = seed_remote_coding(&rig, "remote-late-invalid");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started(), stopped(INCARNATION)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    // The `automatic_time_exhausted` mint's own shape: the Execution
+    // records `stopping|fail` ahead of the stop proof.
+    let exec = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    let mut stopping = exec.clone();
+    stopping.state = ExecutionState::Stopping;
+    stopping.desired_action = Some(DesiredAction::Fail);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: stopping,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    // The bound stop proof settles `failed|stopped` — before the
+    // collect question is ever answered, exactly the e-44 ordering.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        (execution.state, execution.terminal_code.as_deref()),
+        (ExecutionState::Failed, Some("stopped")),
+        "the stop proof settles the recorded failure first"
+    );
+    // The late answer: the endpoint seals the permanent refusal —
+    // durable evidence, and the invocation's report slot still
+    // resolves to its own closed class.
+    factory.feed(vec![
+        json!({"status": "incomplete", "reason": "limit_exceeded"}),
+    ]);
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.state, ExecutorCollectionState::Invalid);
+    assert_eq!(row.invalid_reason.as_deref(), Some("limit_exceeded"));
+    assert_eq!(
+        report_classifications(&rig.store, &seeded.execution_id),
+        vec!["Invalid { reasons: [\"limit_exceeded\"] }".to_string()],
+        "the report slot still resolves to the row's own class"
+    );
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(
+        (execution.state.clone(), execution.terminal_code.clone()),
+        (ExecutionState::Failed, Some("stopped".to_string())),
+        "the late refusal never rewrites a terminal outcome: {execution:?}"
     );
     assert_eq!(
-        execution.pause_reason.as_deref(),
-        Some("produced collection exceeded the deliverable bound; operator repair required")
+        execution.outcome.as_ref().map(|o| o.code.as_deref()),
+        Some(Some("stopped")),
+        "the recorded outcome keeps its own cause"
     );
 }
 
@@ -4933,8 +5034,12 @@ fn a_degenerate_chunk_size_seals_limit_exceeded() {
         .expect("execution row");
     assert_eq!(
         execution.state,
-        ExecutionState::Paused,
-        "the undeliverable collection pauses for repair"
+        ExecutionState::Failed,
+        "the undeliverable collection settles terminal"
+    );
+    assert_eq!(
+        execution.terminal_code.as_deref(),
+        Some("collection_limit_exceeded")
     );
 }
 

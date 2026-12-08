@@ -7442,8 +7442,9 @@ fn mechanical_lane_settle(
 /// `invalid` row sealed solely for `limit_exceeded` (#650's
 /// undeliverable-collection wedge): the check's report exists but
 /// could not be delivered under the bound, and a recheck re-runs the
-/// same pass only to re-seal the same refusal, so the lane pauses
-/// for operator repair like the producing writer's identical row.
+/// same pass only to re-seal the same refusal, so the lane settles
+/// `failed` naming the bound — the producing writer's identical row
+/// resolves the same way (#670).
 /// `success`/`negative` wait for the deferred bind unless the bound
 /// subject is stale or pre-publication. A check with no report yet
 /// waits on the collection. A v1 dispatch has no report surface and
@@ -7505,20 +7506,28 @@ fn invariant_lane_gate(
             Some(ReportClassification::Invalid { reasons })
                 if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") =>
             {
-                pause_for_repair(
+                // The refusal sealed under the check's immutable
+                // binding is permanent — a recheck re-runs the same
+                // pass only to re-seal the same refusal — so the lane
+                // settles `failed` naming the bound rather than
+                // pausing on evidence that can never arrive (#670).
+                // The producing writer's identical row resolves the
+                // same way through `terminal_report_outcome`.
+                if defer_terminal_while_outstanding(
+                    tx,
+                    &work.id,
+                    &execution.id,
+                    "collection_limit_exceeded",
+                )? {
+                    return Ok(false);
+                }
+                fail_terminal(
                     tx,
                     execution,
                     "collection_limit_exceeded",
                     "invariant check report exceeded the deliverable bound; \
-                     operator repair required",
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
+                     a bound change plus retry mints new limits",
                 )?;
-                if let Some(current) = tx.execution(&execution.id)?
-                    && current.state == ExecutionState::Stopping
-                {
-                    settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-                }
                 return Ok(false);
             }
             Some(ReportClassification::Invalid { .. } | ReportClassification::Absent) => {
@@ -8408,12 +8417,16 @@ enum TerminalReport {
 /// `WorkerReportConflict`, never an overwrite), and every other
 /// classification (`success`/`negative`/`invalid`/`absent`) is the
 /// lane's own evidence question, so it returns `None` — except the
-/// undeliverable-collection wedge (#650): a durable `invalid` row
-/// sealed solely for `limit_exceeded` means the collection exists
-/// but could not be delivered under the bound (a transitional
-/// refusal for endpoints without `chunked_collect`), so the
-/// Execution pauses for operator repair instead of parking
-/// `waiting|reconciliation` on a capacity slot it can never fill.
+/// permanent collection refusal (#670): a durable `invalid` row
+/// sealed solely for `limit_exceeded` means the produced collection
+/// exists but can never be delivered under the request's sealed
+/// binding. Every seal path tombstones durable state the operator
+/// cannot repair in place — the only recovery is a bound change plus
+/// a formal retry that mints a new request — so the Execution
+/// settles `failed(collection_limit_exceeded)` rather than parking
+/// `waiting|reconciliation` on a capacity slot it can never fill. A
+/// mixed-reason `invalid` is not this class: a second refusal reason
+/// is its own evidence question and keeps the no-disposition wait.
 fn terminal_report_outcome(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
@@ -8437,13 +8450,23 @@ fn terminal_report_outcome(
                     detail: "worker report classified unavailable; environment repair required"
                         .to_string(),
                 }),
+                // A collection refusal sealed solely for
+                // `limit_exceeded` is permanent under the request's
+                // sealed binding: every seal path tombstones durable
+                // state the operator cannot repair in place — the only
+                // recovery is a bound change plus a formal retry that
+                // mints a new request. It settles `failed` naming the
+                // bound rather than parking on the runtime bound
+                // (#670). A mixed-reason Invalid is not this class: a
+                // second refusal reason is its own evidence question
+                // and keeps the existing no-disposition wait.
                 ReportClassification::Invalid { reasons }
                     if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") =>
                 {
-                    Some(TerminalReport::RepairPause {
-                        classification: "collection_limit_exceeded",
+                    Some(TerminalReport::Failure {
+                        code: "collection_limit_exceeded",
                         detail: "produced collection exceeded the deliverable \
-                                 bound; operator repair required"
+                                 bound; a bound change plus retry mints new limits"
                             .to_string(),
                     })
                 }
@@ -8467,6 +8490,59 @@ fn terminal_report_outcome(
 /// outrun the report's own verdict. Returns `true` when the
 /// Execution's outcome was decided — a deferral included, since the
 /// outstanding intent still owns the wait.
+/// A `Done` review Invocation whose accepted `WorkerReport`
+/// classified `Invalid` solely for `limit_exceeded` — the durable
+/// permanent collection refusal every lane settles `failed` under
+/// (#670). The newest review Invocation decides: a refusal recorded
+/// under a superseded attempt is stale fact, never the current
+/// lane's verdict. A mixed-reason `Invalid` is not this class — a
+/// second refusal reason is its own evidence question.
+fn review_limit_exceeded(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+) -> Result<bool, StoreError> {
+    let Some(review) = invocations
+        .iter()
+        .rev()
+        .find(|i| i.role == InvocationRole::Review)
+    else {
+        return Ok(false);
+    };
+    if review.state != InvocationState::Done {
+        return Ok(false);
+    }
+    Ok(matches!(
+        check_report_classification(tx, execution_id, review)?,
+        Some(ReportClassification::Invalid { ref reasons })
+            if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded")
+    ))
+}
+
+/// The review lane's completion rule for one target: the current
+/// sealed complete round has zero occurrences, or every occurrence
+/// is dispositioned accept/dismiss in a judgment on that round.
+fn review_lane_satisfied(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(round) = latest_round_for_target(tx, work_id, target)? else {
+        return Ok(false);
+    };
+    if round.completeness != "complete" {
+        return Ok(false);
+    }
+    let occurrences = tx.occurrences(&round.id)?;
+    Ok(occurrences.is_empty()
+        || tx.judgment_for_round(&round.id)?.is_some_and(|judgment| {
+            judgment
+                .decisions
+                .iter()
+                .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
+        }))
+}
+
 fn settle_terminal_report(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -8903,6 +8979,35 @@ fn assess_completion(
             return requeue_empty_produce(tx, config, execution, &writer.role, now_unix_seconds);
         }
     }
+    // A `Done` review Invocation whose accepted report classified
+    // `Invalid` solely for `limit_exceeded` can never land its declared
+    // set or its round — the refusal is permanent under the request's
+    // sealed binding, so the declared-set gate below would park the
+    // Execution `waiting` until the runtime bound for evidence that
+    // cannot arrive (#670). The producing and invariant-check lanes'
+    // identical rows settle the same way, under the same defer rule
+    // every terminal settle applies. A lane already satisfied by a
+    // sealed complete round is never displaced by a later refusal.
+    if review_limit_exceeded(tx, &execution.id, &invocations)?
+        && let Some(target) = current_target(tx, &work.id)?
+        && !review_lane_satisfied(tx, &work.id, &target)?
+    {
+        if defer_terminal_while_outstanding(
+            tx,
+            &work.id,
+            &execution.id,
+            "collection_limit_exceeded",
+        )? {
+            return Ok(());
+        }
+        return fail_terminal(
+            tx,
+            execution,
+            "collection_limit_exceeded",
+            "review collection exceeded the deliverable bound; \
+             a bound change plus retry mints new limits",
+        );
+    }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
     // (WC-REV-01) — the obligation moved to the successor that
@@ -9047,26 +9152,8 @@ fn assess_completion(
     // Review lane: the current sealed complete round for this target has
     // zero occurrences, or every occurrence is dispositioned
     // accept/dismiss in a judgment on that round.
-    if spec.payload.lanes.code_review {
-        let Some(round) = latest_round_for_target(tx, &work.id, &target)? else {
-            return Ok(());
-        };
-        if round.completeness != "complete" {
-            return Ok(());
-        }
-        let occurrences = tx.occurrences(&round.id)?;
-        if !occurrences.is_empty() {
-            let Some(judgment) = tx.judgment_for_round(&round.id)? else {
-                return Ok(());
-            };
-            let all_resolved = judgment
-                .decisions
-                .iter()
-                .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss));
-            if !all_resolved {
-                return Ok(());
-            }
-        }
+    if spec.payload.lanes.code_review && !review_lane_satisfied(tx, &work.id, &target)? {
+        return Ok(());
     }
     // Invariant lane: the *latest* assessment on the current target is
     // complete with every item positive AND the newest invariant-check
@@ -9260,7 +9347,40 @@ fn assess_review_arm_discharge(
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
     };
-    let Some(round) = latest_round_for_target(tx, &work.id, &target)? else {
+    // A sealed complete round is the discharge's evidence — it is
+    // not owed by a refused collection: a review whose own
+    // collection sealed `Invalid` solely for `limit_exceeded` can
+    // never land that round (the refusal is permanent under the
+    // sealed binding), so the arm settles `failed` naming the bound
+    // instead of parking on the runtime bound (#670). The bound ship
+    // is already terminal and unaffected; this is the arm vehicle's
+    // own outcome, under the same defer rule every terminal settle
+    // applies.
+    let round = latest_round_for_target(tx, &work.id, &target)?;
+    if !round.as_ref().is_some_and(|r| r.completeness == "complete")
+        && review_limit_exceeded(
+            tx,
+            &execution.id,
+            &tx.invocations_for_execution(&execution.id)?,
+        )?
+    {
+        if defer_terminal_while_outstanding(
+            tx,
+            &work.id,
+            &execution.id,
+            "collection_limit_exceeded",
+        )? {
+            return Ok(());
+        }
+        return fail_terminal(
+            tx,
+            execution,
+            "collection_limit_exceeded",
+            "review arm collection exceeded the deliverable bound; \
+             a bound change plus retry mints new limits",
+        );
+    }
+    let Some(round) = round else {
         return Ok(());
     };
     if round.completeness != "complete" {
