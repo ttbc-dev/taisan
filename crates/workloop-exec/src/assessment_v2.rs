@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, HandoffState, Invocation, InvocationRequest,
-    InvocationRole, VerificationOutcome, Work, WorkId,
+    InvocationRole, VerificationOutcome, Work, WorkId, is_bound_marker, semantic_only_items,
 };
 use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot, EvidenceRef};
 use workloop_core::observation::{
@@ -625,15 +625,7 @@ fn authorized_set(
             InvariantSetBody::new(
                 set.id.clone(),
                 set.revision,
-                set.items
-                    .iter()
-                    .map(|item| match item {
-                        workloop_core::domain::InvariantItem::Bound(b) => {
-                            workloop_core::domain::InvariantItem::Id(b.id.clone())
-                        }
-                        item => item.clone(),
-                    })
-                    .collect(),
+                semantic_only_items(&set.items),
             )
         }),
     }
@@ -681,10 +673,16 @@ fn mechanically_proven(
             else {
                 break;
             };
+            // A `Pass` recorded under a bound-marker `environment_digest`
+            // proves nothing — the marker records that no environment was
+            // resolved, so the row is corrupt evidence, never authority.
+            // The same exclusion `mechanical_item_verdict` applies at the
+            // gate (#602 Stage B, D-7; bind-side parity r4834732847).
             let Some(result) = results.iter().find(|r| {
                 r.requirement == *requirement
                     && r.argv == *argv
                     && r.result == VerificationOutcome::Pass
+                    && !is_bound_marker(&r.environment_digest)
                     && r.produced == artifact.produced
                     && bound.contains_key(r.id.as_str())
             }) else {

@@ -13056,3 +13056,229 @@ fn independent_review_pending_mixed_checks_coverage_before_push() {
         "success envelope cannot publish with missing semantic coverage and a prohibited machine claim"
     );
 }
+
+/// The spec the rig admitted carries no stamped invariant set — the
+/// legacy shape every unstamped-spec contract reads.
+fn assert_unstamped(rig: &AssessRig) {
+    let unstamped = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.unwrap();
+            Ok::<_, workloop_core::store::StoreError>(
+                tx.spec(&work.id, Some(work.approved_spec))?
+                    .unwrap()
+                    .payload
+                    .invariant_set
+                    .is_none(),
+            )
+        })
+        .unwrap();
+    assert!(unstamped, "the rig's spec must be the unstamped shape");
+}
+
+/// Unstamped-spec consistency: the effective invariant set an
+/// unapproved spec grants is fixed at request mint — the shipped body
+/// is the semantic-only set, so the worker, the collection classifier,
+/// and the binder all judge the same contract and no proof-item
+/// capability is demanded.
+#[test]
+fn an_unstamped_spec_mints_the_semantic_only_set() {
+    let rig = assess_rig_full(
+        "legacy-semset",
+        ic_argv(IC_CONFORMS),
+        true,
+        &config(),
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    let rid = run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let body = request_body(&rig.store, &rid);
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::InvariantCheck { invariant_set, .. } = wire.task else {
+        panic!("expected invariant_check task: {:?}", wire.task)
+    };
+    let degraded = InvariantSetBody::new(
+        invariant_set.id.clone(),
+        invariant_set.revision,
+        vec![
+            InvariantItem::Id("tests-pass".into()),
+            InvariantItem::Id("no-todo".into()),
+        ],
+    );
+    assert_eq!(
+        invariant_set.digest,
+        degraded.wire_digest(),
+        "an unstamped spec ships the semantic-only set"
+    );
+    assert!(
+        !wire
+            .required_capabilities
+            .capabilities
+            .iter()
+            .any(|c| c == INVARIANT_SET_PROOF_ITEMS_CAPABILITY),
+        "an unapproved set demands no proof grammar: {:?}",
+        wire.required_capabilities.capabilities
+    );
+}
+
+/// Complete semantic claims on the unstamped set publish and complete
+/// — the same contract the classifier judged at ingestion.
+#[test]
+fn an_unstamped_spec_publishes_on_complete_semantic_claims() {
+    let cfg = config();
+    let rig = assess_rig_full(
+        "legacy-publish",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, items)| *complete
+            && items.contains(&("tests-pass".into(), AssessmentVerdict::Positive))
+            && items.contains(&("no-todo".into(), AssessmentVerdict::Positive))),
+        "complete semantic claims bind a complete assessment: {facts:?}"
+    );
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "complete claims publish the produced revision"
+    );
+}
+
+/// Incomplete semantic claims never mint a PushRef — missing coverage
+/// stays unproven, never a partial pass.
+#[test]
+fn an_unstamped_spec_never_publishes_on_incomplete_claims() {
+    let cfg = config();
+    let rig = assess_rig_full(
+        "legacy-partial",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        mixed_set("verification_argv[0]"),
+    );
+    assert_unstamped(&rig);
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts.iter().any(|(complete, _)| *complete),
+        "missing coverage is never a complete assessment: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "incomplete claims never publish"
+    );
+}
+
+/// Marker-authority parity (r4834732847): a `Pass` recorded under a
+/// bound-marker `environment_digest` proves nothing binder-side either
+/// — the same exclusion `mechanical_item_verdict` applies at the gate.
+/// A marker-bound row bound as request evidence can never complete an
+/// assessment, so the lane never publishes on it.
+#[test]
+fn a_marker_bound_pass_proves_nothing_at_bind() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "ic-markpass-bind",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        items,
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-mark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts
+            .iter()
+            .any(|(complete, items)| *complete && items.iter().any(|i| i.0 == "tests-pass")),
+        "a marker-bound pass is never proven at bind: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "a marker-bound pass never publishes"
+    );
+}
+
+/// The mirror: a `Fail` under a bound marker is corrupt evidence too —
+/// it binds no mechanical Negative item and never publishes.
+#[test]
+fn a_marker_bound_fail_binds_no_negative_item() {
+    let items = mixed_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full(
+        "ic-markfail-bind",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &cfg,
+        items,
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-mark",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Fail,
+    );
+    authorize_push(&rig.store);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    park_waiting(&rig.store, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        !facts.iter().any(|(_, items)| items
+            .iter()
+            .any(|i| i.0 == "tests-pass" && i.1 == AssessmentVerdict::Negative)),
+        "a marker-bound fail is never a negative at bind: {facts:?}"
+    );
+    assert!(
+        !work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
+        "a marker-bound fail never publishes"
+    );
+}

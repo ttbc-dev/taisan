@@ -732,6 +732,22 @@ impl InvariantItem {
     }
 }
 
+/// The effective items an unapproved invariant set declares: every
+/// `proof:`-bound item degrades to the plain semantic id it names. An
+/// unstamped spec predates machine-verdict authority, so request mint,
+/// collection classification, and report binding all judge this one
+/// contract — a live-config retrofit can never mint a machine verdict
+/// for a spec that never approved one (#602, M03/D14).
+pub fn semantic_only_items(items: &[InvariantItem]) -> Vec<InvariantItem> {
+    items
+        .iter()
+        .map(|item| match item {
+            InvariantItem::Bound(body) => InvariantItem::Id(body.id.clone()),
+            item => item.clone(),
+        })
+        .collect()
+}
+
 impl From<String> for InvariantItem {
     fn from(id: String) -> Self {
         Self::Id(id)

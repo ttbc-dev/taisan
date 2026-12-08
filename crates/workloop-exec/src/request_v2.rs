@@ -1161,11 +1161,14 @@ pub fn build_request_body(
             // approved set — never live configuration — is the binding.
             // A spec recorded before stamping (or under an installation
             // with no set declared) still falls back to the configured
-            // set for the request's declared coverage — but the binder
-            // grants it semantic authority only: `proof:` items on an
-            // unstamped spec carry no machine-verdict authority, so a
-            // live-config retrofit can never mint one (#602 Stage C,
-            // M03).
+            // set for the request's declared coverage — but an
+            // unstamped spec predates machine-proof authority, so the
+            // effective set fixed at mint is the semantic-only set:
+            // `proof:` items degrade to the ids they name, the worker
+            // claims every item, and the binder's `authorized_set`
+            // judges the same contract downstream — a live-config
+            // retrofit can never mint a machine verdict for it (#602
+            // Stage C, M03/D14).
             let stamped = durable.spec.payload.invariant_set.as_ref();
             let configured = dispatch.invariant_set.as_ref();
             let (set_id, set_revision, set_items) = match stamped {
@@ -1176,7 +1179,11 @@ pub fn build_request_body(
                             detail: "no approved invariant set is configured".into(),
                         })
                     })?;
-                    (set.id.clone(), set.revision, set.items.clone())
+                    (
+                        set.id.clone(),
+                        set.revision,
+                        workloop_core::domain::semantic_only_items(&set.items),
+                    )
                 }
             };
             invariant_set_has_proof_items = set_items.iter().any(|i| i.proof().is_some());
