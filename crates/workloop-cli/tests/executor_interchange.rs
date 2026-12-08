@@ -2823,17 +2823,31 @@ fn a_member_at_the_exact_remaining_bound_is_admitted() {
         )
     };
 
+    // One boundary case: probe, rebind the log to `log_of(remaining)`,
+    // run, and read the tombstone. The request-id counter is
+    // process-global and shared with other tests — if it widens a
+    // digit between probe and boundary run, the report the boundary
+    // run embeds grows a byte and the pair recalibrates.
+    let mut boundary = |ep: &mut Endpoint, log_of: &dyn Fn(u64) -> u64, tag: &str| -> Value {
+        for attempt in 0..12 {
+            let (remaining, id_len) = probe_remaining(ep, &format!("{tag}-cal{attempt}"));
+            ep.rebind(argv(log_of(remaining)));
+            let mut bound = ep.bound();
+            bound.limits.max_output_bytes = bound_bytes;
+            let seeded = seed_coding(&rig, &format!("{tag}-{attempt}"), Some(bound));
+            if seeded.request_id.len() != id_len {
+                continue;
+            }
+            drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+            return over_bound_marker(ep, &seeded.request_id).expect("tombstone");
+        }
+        panic!("request ids kept changing width between probe and boundary runs");
+    };
+
     // Equality: the log is exactly the remaining bound — it is
     // admitted, so the refusal moves to the next member, starved to
     // a zero bound.
-    let (remaining, id_len) = probe_remaining(&mut ep, "member-edge-cal-eq");
-    ep.rebind(argv(remaining));
-    let mut bound = ep.bound();
-    bound.limits.max_output_bytes = bound_bytes;
-    let seeded = seed_coding(&rig, "member-edge-equal", Some(bound));
-    assert_eq!(seeded.request_id.len(), id_len);
-    drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
-    let marker = over_bound_marker(&ep, &seeded.request_id).expect("tombstone");
+    let marker = boundary(&mut ep, &|remaining| remaining, "member-edge-equal");
     assert_eq!(
         marker["member"].as_str(),
         Some("handoff.json"),
@@ -2844,14 +2858,7 @@ fn a_member_at_the_exact_remaining_bound_is_admitted() {
     // One byte over: the log member itself refuses — the tombstone's
     // measured size is exactly `remaining_bound + 1` for the run's
     // own applied bound.
-    let (remaining, id_len) = probe_remaining(&mut ep, "member-edge-cal-plus");
-    ep.rebind(argv(remaining + 1));
-    let mut bound = ep.bound();
-    bound.limits.max_output_bytes = bound_bytes;
-    let seeded = seed_coding(&rig, "member-edge-plus", Some(bound));
-    assert_eq!(seeded.request_id.len(), id_len);
-    drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
-    let marker = over_bound_marker(&ep, &seeded.request_id).expect("tombstone");
+    let marker = boundary(&mut ep, &|remaining| remaining + 1, "member-edge-plus");
     assert_eq!(marker["member"].as_str(), Some("runtime.log"));
     let remaining_now = marker["remaining_bound_bytes"].as_u64().unwrap();
     assert_eq!(
