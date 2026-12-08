@@ -8849,10 +8849,12 @@ fn nonpositive_check_reports_recheck_the_lane() {
 /// undeliverable-collection wedge on the check's own report: the
 /// report exists but could not be delivered under the bound, so a
 /// recheck only re-runs the same pass to re-seal the same refusal.
-/// The lane takes the producing writer's disposition instead — an
-/// operator repair pause, never a doomed recheck mint.
+/// The lane takes the producing writer's disposition instead — since
+/// #670 the sealed refusal is permanent under the bound, so the
+/// Execution fails terminal as `collection_limit_exceeded`, never a
+/// doomed recheck mint, never a pause that only burns the runtime bound.
 #[test]
-fn an_over_bound_check_report_pauses_for_repair() {
+fn an_over_bound_check_report_fails_terminal() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (w, e1) = check_wedge(&store, "rc-limit");
     emit_check_report(
@@ -8868,19 +8870,19 @@ fn an_over_bound_check_report_pauses_for_repair() {
     let e = read_execution(&store, &e1);
     assert_eq!(
         e.state,
-        ExecutionState::Paused,
-        "the undeliverable check report settles to a named operator hold"
+        ExecutionState::Failed,
+        "the undeliverable check report settles the Execution terminal"
     );
     assert_eq!(
-        e.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision],
-        "the hold requires an operator decision"
+        e.terminal_code.as_deref(),
+        Some("collection_limit_exceeded"),
+        "the terminal code names the durable refusal"
     );
     let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
     assert!(
         decisions
             .iter()
-            .any(|d| d.classification == "collection_limit_exceeded"),
+            .any(|d| d.detail.contains("collection_limit_exceeded")),
         "the decision ledger names the classification: {decisions:?}"
     );
     assert!(
