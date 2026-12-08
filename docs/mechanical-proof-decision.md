@@ -285,36 +285,49 @@ Done fix + `Present` + `ExportStarted` ⇒ `Waiting`, no `succeeded`
 outcome. Done / Present / ExportStarted / acknowledged combinations
 each take their matrix row.
 
-### 8b. Invariant-report coverage at envelope acceptance (M02)
+### 8b. Invariant-report coverage at envelope acceptance (M02; vocabulary unified with #661)
 
-**Invariant.** An `invariant_check` report's `success` classification
-is recordable only when its `invariant_items` claims cover the
-request's bound set exactly — the same coverage contract the deferred
-bind applies post-publish: every unbound approved id claimed exactly
-once, every `proof`-bound id satisfied by bound machine evidence, no
-unknown ids, no duplicates, no claim on a bound (machine-owned) item.
-Coverage is judged at report acceptance — before any classification
-fact can mint effects — so the gate and the binder can never disagree
-on whether a `success` envelope carried authority.
+**Invariant.** An `invariant_check` report's *judgment* classification
+(`success`/`negative`/`inconclusive`) is recordable only when its
+`invariant_items` claims exactly cover the **semantic ids** of the
+request's bound set — every unbound approved id claimed exactly once,
+no unknown ids, no duplicates, no claim on a bound (machine-owned)
+item. Coverage is judged at report acceptance — before any
+classification fact can mint effects — so the gate and the binder can
+never disagree on whether an envelope carried authority. The shared
+classifier additionally derives the member verdict (`violates` ⇒
+`negative`, `inconclusive` ⇒ `unproven`) and refuses statuses that
+claim more than the verified members show (`report.contradictory`);
+non-judgment statuses (`failed`, `unavailable`, `refused`, …) are
+recorded set-independently (#661).
 
 | Envelope + coverage | Recorded class | Gate/binder read |
 | --- | --- | --- |
-| `success` + exact coverage | `Success` | PendingProduced → publish authorized; CurrentHead → binder assesses |
-| `success` + broken coverage (missing / unknown / duplicate / machine-owned claim) | `Invalid{report.invariant_coverage}` | No push intent; the `incomplete` shape owns it — PendingProduced → bounded recheck (`invariant_assessment_incomplete`), CurrentHead → the binder still records the `complete:false` Assessment for the audit trail and the same bounded-recheck routing |
-| `negative` / `inconclusive`-shaped envelopes | Unchanged classes | Unchanged routing |
+| judgment status + exact semantic coverage | member-derived `Success`/`Negative`/`Unproven` | PendingProduced → `Success` authorizes publish (`Unproven` fails `invariant_unproven`, `Negative` pauses); CurrentHead → binder assesses |
+| judgment status + broken coverage (missing / unknown / duplicate / machine-owned claim) | `Invalid{report.unverifiable: invariant_items do not exactly cover the approved set}` | No push intent; the `Invalid│Absent` arm owns the bounded recheck (`invariant_check_unsatisfied`); the binder records nothing — an `invalid` report's retained bytes are the audit, never a parsed claim |
+| Bound set unresolvable at acceptance (body reclaimed, digest mismatch) | `Invalid{report.unverifiable: the approved invariant set did not resolve}`; a corrupt/unsafe/unreadable set body names the fault (`report.unverifiable: <detail>`) | Set-independent classes still record; judgment statuses carry no authority on unverifiable coverage |
 | `absent` / `failure` / `unavailable` / grammar `invalid` | Unchanged | Unchanged |
-| Bound set unresolvable at acceptance (body reclaimed, digest mismatch) | `Invalid{report.invariant_coverage}` | Success authority can never rest on unverifiable coverage |
 
-**Shared rule.** One coverage predicate serves the acceptance-time
-check and the binder's `assess_items`: same member parse, same
-proven-evidence map (`verification_results` rows bound by the
-request's `verification_evidence`), same approved-set resolution.
+The machine-evidence half of full-set completeness lives where it has
+verdict authority: the lane's `mechanical_lane_settle` (pre-publish —
+a pending or unresolved bound item suppresses the check path before
+the envelope's class matters) and the binder's `coverage_exact`
+(post-publish — the shared claim predicate over semantic ids plus the
+bound-evidence clause, so a report is never `success` at ingestion and
+incomplete at bind).
+
+**Shared rule.** One predicate — `invariant_coverage_exact`, verbatim
+— serves the collection-time classifier and the binder's
+`coverage_exact`; the bound-evidence clause is the only addition, and
+it exists only at the binder and the lane.
 
 **Verification.** P02
 (`independent_review_pending_mixed_checks_coverage_before_push`):
 mixed set, report claims only the bound item (missing semantic claim
 + prohibited machine claim) ⇒ no `PushRef` intent minted. Missing,
-unknown, duplicate, and machine-owned claims each produce `Invalid`.
+unknown, duplicate, and machine-owned claims each produce `Invalid`
+(`an_invariant_check_with_*_is_invalid*`); the machine-owned-claim
+form is `a_member_claim_for_a_proven_item_is_rejected_coverage`.
 
 ### 8c. Outcome evidence traceability (M14)
 
@@ -704,10 +717,10 @@ this work owns — and must preserve across the #661 merge — are:
    resolved by a bound `Pass` row on the exact produced commit (§8b);
    either side missing means the item is incomplete, never positive.
 3. **No publish intent may rest on incomplete or non-positive
-   semantic claims.** A `success` envelope over broken coverage
-   records `Invalid{report.invariant_coverage}` at acceptance — the
-   `incomplete` shape owns routing, so no gate can mint a `PushRef`
-   off claims the bind would reject (§8b).
+   semantic claims.** A judgment-status envelope over broken coverage
+   records `Invalid{report.unverifiable: …}` at acceptance — the
+   `Invalid│Absent` arm owns the bounded recheck, so no gate can mint
+   a `PushRef` off claims the bind would reject (§8b).
 4. **Outcome evidence names the records settlement actually used.**
    A `succeeded` Outcome references the lane's used `Assessment` fact
    and the `verification_result:*` rows the proof consumed (§8c).
@@ -736,3 +749,132 @@ settles its own repair/pending/terminal dispositions from
 `VerificationResult` rows and never publishes on mechanical evidence
 alone — publication always passes through the semantic judgement's
 complete-set contract.
+
+## 11. Integration record — #661 contract-preserving merge
+
+Integration inputs: this PR's verified head `7cb74ef0e1d794364c4712f7297f846980470535`
+and `origin/main` `4ca6be7eecf937e2e322d66ec1969109d0adbc72` (which carries
+#661 merged at `d759080d`). The merge is contract-preserving on both sides:
+no approved contract from either PR is weakened, and overlapping judgements
+collapse onto one authority per concern.
+
+### 11a. Contract Ownership Matrix
+
+| Surface | Owner | Disposition in the merge |
+| --- | --- | --- |
+| Envelope validation (`classify_report`: identity, version, byte/member bounds, malformed grammar) | #661 | Unchanged — the pure binding check, set-independent |
+| Judgment-status classification (`success`/`negative`/`inconclusive` on `invariant_check`: member-derived verdict, contradiction demotion, `report.unverifiable` invalidation) | #661 | Unchanged predicate; the set it verifies against is the *semantic subset* of the bound set (§11c D2) |
+| Exact coverage predicate (`invariant_coverage_exact`, `verify_invariant_claims`, `ReportBinding`) | #661 | Signature `&[String]` kept verbatim — no grammar knowledge leaks into the shared predicate |
+| Subject identity and selection (`CheckSubject::{PendingProduced, CurrentHead, SupersededHead, Stale}`) | #661 | Unchanged; `Unproven` on `PendingProduced` fails terminal (adopted verbatim) |
+| Per-subject bounded recheck (`recheck_invariant_lane`, `INVARIANT_RECHECK_LIMIT`) | #661 | Unchanged; the mechanical `hold` only suppresses new mints while machine evidence is pending |
+| Collection fault isolation (`resolve_invariant_set_typed` → `SetResolution`, `classify_collected_report`, per-invocation sweep fault record) | #661 | Unchanged — adopted as the single classify entry at every collection surface |
+| Publication preconditions (`invariant_lane_gate` ordering, `maybe_publish`) | #661 shared | The mechanical settle evaluates first (§11c D4); all subject/classification routing is #661's |
+| Stamp-bound mechanical authority (`authorized_set` — approved-spec stamp gates `proof:` item semantics) | #604 | Retained at the binder; a live-config retrofit still degrades `proof:` items to semantic |
+| Machine-owned evidence binding (`mechanically_proven`, bound `VerificationResult` rows on the exact produced commit) | #604 | Retained; feeds `assess_items` proven map and the gate's mechanical settle |
+| Verification execution lifecycle (`requirement_row_lifecycle`, `MechanicalSettle`, contested/unavailable/unsupported/unproven precedence, conflict-marker-first ordering, exhausted→None) | #604 | Unchanged |
+| Operational evidence semantics (bound-marker rows are never Positive/Negative, never terminal-final; local `operational` ≡ remote `unavailable` → `Inconclusive`) | #604 | Unchanged |
+| Collection settlement (ack-first settle, post-terminal live-run drive, chunked-pull repair classify) | #604/#661 | #661's `classify_collected_report` is the classify call inside #604's settlement shapes |
+
+### 11b. Evidence authority
+
+- **Model (semantic) claims** are authoritative only over items the set
+  declares without `proof:` — and only after the closed member grammar,
+  exact coverage, and the member-derived verdict agree (the #661
+  classifier contract).
+- **Machine-owned items** (`proof: mechanical(…)` on a stamp-authorized
+  set) are judged only by bound `VerificationResult` rows the request's
+  own `verification_evidence` list names, recorded on the exact produced
+  commit. A worker `conforms`/`violates`/`inconclusive` claim on one is
+  rejected coverage — it invalidates the envelope (`report.unverifiable`)
+  and binds nothing.
+- **Mixed set**: the assessment is complete only when every semantic item
+  is claimed exactly once *and* every bound item is proven; a report can
+  never be `success` at ingestion and incomplete at bind because the
+  binder applies the envelope's predicate verbatim (extended with the
+  proven clause), and the gate cannot read an incomplete fact as
+  positive.
+- **Precedence**: an outstanding mechanical settlement suppresses every
+  check-path disposition (`Hold`), a bound `Fail` outranks any pending
+  sibling (`Violated`), and only when machine evidence has no live path
+  does the named nonpositive class settle (`Nonpositive`). The semantic
+  path's own precedence (`Contested > Unavailable > Unsupported >
+  Unproven` in `repair_rank`; conflict-marker-first in the requirement
+  classifier) is untouched.
+
+### 11c. Integration Decision Table
+
+| # | Decision | Choice | Rationale |
+| --- | --- | --- | --- |
+| D1 | Single classify entry per collection surface | `classify_collected_report` at the local out-dir read, the remote live receipt, and the remote chunked-pull repair — everywhere a report body lands | #661's shared classify is strictly richer (member-derived classes, M06 fault isolation); #604's post-classify pass duplicated its coverage half |
+| D2 | How the bound set reaches the classifier | `classify_collected_report` resolves the set once, then hands `classify_report` the **semantic ids only** (`items.filter(proof none).map(id)`) | `ReportBinding`/`verify_invariant_claims` keep their `&[String]` signatures verbatim; "claims must exactly cover the semantic items and a claim on a machine-owned item is rejected" falls out of the predicate unchanged — no grammar fork inside #661's pure function |
+| D3 | `enforce_invariant_coverage` | Deleted | Superseded by D1+D2: envelope coverage is the classifier's own judgement; the proven clause it added for `success` is enforced where it has authority — the lane's mechanical settle (pre-publish) and the bind's `assess_items` (post-publish) |
+| D4 | Gate ordering | `mechanical_lane_settle` first, then #661's classification/subject routing | Machine-owned unresolved can never be a reason for LLM re-evaluation (D-1); an unstamped or all-resolved lane falls through to `Checker` and the #661 path runs byte-identically |
+| D5 | `Invalid{report.invariant_coverage}` arm in `invariant_lane_gate` | Deleted | Dead vocabulary — the merged classifier never emits that reason; coverage-invalid reports are `Invalid{report.unverifiable: …}` and reach the existing `Invalid│Absent` bounded-recheck arm, which is the identical disposition |
+| D6 | Binder set resolution | `authorized_set(stamped, request_ref, resolve_invariant_set_typed(…))` | #661's fault-isolating resolution feeds #604's stamp gate: a catalogue fault still binds `complete:false` (M06), an unstamped spec still degrades `proof:` items (M03) |
+| D7 | Untyped `resolve_invariant_set` | Deleted | Its only callers were D3/D6's predecessors |
+| D8 | Worker-side coverage cross-check | `taisan-worker-claude` verifies its members against the semantic subset — the same ids the coordinator's classifier will use | A worker-side reject matches the coordinator-side reject exactly; the worker's prompt already tells the model a claim on a machine-owned item is rejected |
+| D9 | `ReportBinding` construction inside `classify_collected_report` | First pass keeps `invariant_set: None` to detect judgment statuses; second pass carries the semantic ids | Preserves #661's two-pass shape (envelope-first, set only when a judgment status claims one) |
+| D10 | `Unproven` on `PendingProduced` | `fail_terminal("invariant_unproven")` — adopted verbatim | Settled evidence on the pending revision never authorizes its publish; rechecking re-judges the same bound revision |
+| D11 | Audit-binding a coverage-invalid report's claims | Retired — an `Invalid` report binds nothing | #661's approved contract: an `invalid` report's retained bytes are evidence but never a parsed claim; minting claim-derived `AssessmentItem`s from it would re-ingress rejected claims. The machine-owned item's verdict still records through `mint_mechanical_assessment` — the authoritative channel — so no evidence is lost. **Expectation change recorded:** `a_member_claim_for_a_proven_item_is_rejected_coverage` and `an_unsatisfied_mechanical_binding_stays_unresolved` now assert the `invalid`-at-ingestion disposition (no bound fact, no `invariant_violation`, no `PushRef`) instead of a `complete:false` audit bind; the lane's bounded recheck is identical to the `incomplete` shape's routing |
+| D12 | Test-fixture produced-revision tokens | The check's bound `produced` names the writer's acknowledged-handoff `produced` (`"artifact-digest"`) | #604's `durable_handoff` commits the produced revision as `"artifact-digest"`; #660's tests bind `"produced-commit"`, which on main matched the lazy handoff `record_verification_result` seeds — but `durable_handoff` pre-empts that lazy seed, so `"produced-commit"` classified `Stale`/`SupersededHead` where main saw `PendingProduced`. **Fixture change recorded (contract_commands.rs):** the check bodies in `sweep_remints_the_invariant_check_on_unjudged_conclusive_evidence`, `the_invariant_lane_does_not_remint_without_newer_conclusive_evidence`, and `an_older_unbound_conclusive_result_does_not_remint` now bind `"artifact-digest"` — the same pending-produced subject shape main exercises — so `Unproven` still settles `invariant_unproven` and unjudged conclusive evidence still remints through the intended arm |
+
+### 11d. Judgment paths
+
+**Pre-integration (#604 alone):** `classify_report` (envelope only) →
+`enforce_invariant_coverage` (success-only, stamp-gated, coverage incl.
+the proven clause) → `Invalid{report.invariant_coverage}` on breakage →
+gate arm minted a coverage recheck. Non-success envelopes carried no
+coverage verification at acceptance.
+
+**Post-integration:** one classify entry — envelope validation →
+set resolution (fault-isolated) → member-claim verification against the
+semantic subset → member-derived class. A coverage-invalid report is
+`Invalid` for *every* judgment status, not only `success` (#661's richer
+contract; the recheck disposition is unchanged). The proven clause lives
+in the two places with verdict authority: `mechanical_lane_settle`
+(suppresses/short-circuits the check path while machine evidence is
+live) and `assess_items` (bind completeness). Nothing routes around
+either.
+
+**Legacy boundary:** an unstamped spec never acquires mechanical
+authority — `authorized_set` degrades `proof:` items to bare ids at the
+binder, and the semantic path for an all-`Id` set is the #661 predicate
+verbatim. No mechanical constraint is retroactively imposed on a legacy
+approval.
+
+### 11e. Derived verification cases
+
+From the union of both contracts, the integration must demonstrate:
+
+1. **A1 (both forms)** — a `success` envelope whose members fail the
+   semantic coverage can never mint a `PushRef`; a `violates` claim on a
+   machine-owned item is rejected coverage (`Invalid`), never a
+   `Negative` classification minting `invariant_violation`.
+2. **M13** — semantic supporting refs: a positive semantic item's
+   `refs` pass through to the bound `AssessmentItem` unchanged; the
+   mechanical path adds only `verification:*` refs for proven items.
+3. **M14** — outcome evidence selection: a `succeeded` Outcome still
+   names the lane's used Assessment and the bound verification rows the
+   proof consumed.
+4. **Mixed-set exact coverage** — full positive requires semantic
+   coverage AND every bound item proven; either half missing binds
+   `complete:false`.
+5. **Machine-owned claim refusal** — envelope and binder agree that a
+   claim on a `proof:` item is rejected coverage, not a verdict.
+6. **Claim envelope negative space** — missing, duplicate, unknown, and
+   malformed members are `Invalid`/`Incomplete`, never a settled class.
+7. **Set resolution faults** — absent body → `report.unverifiable` at
+   envelope, `complete:false` at bind; corrupt/unsafe/read-fault body →
+   `report.unverifiable` naming the fault; a catalogue error propagates
+   (`ExecError::Store`), never a per-invocation wedge.
+8. **Lifecycle-read ordering** — conflict marker reads `Contested`
+   before any run-phase arm; exhausted→`None` still settles the recorded
+   class (`remote_producing_driver`).
+9. **L1 parity** — real relay listen failure records `unavailable`/
+   `Inconclusive` on both paths; marker rows stay non-terminal and
+   genuine verdicts still conflict-detect.
+10. **Managed worker** — the real managed-worker serializer carries an
+    invariant_check with a mixed set through binding to gate
+    disposition; the reference serializer's E2E is unchanged; a worker
+    without `invariant_set_proof_items` capability is refused the
+    mixed-grammar request, which is a safe-refusal, not compatibility.
