@@ -166,7 +166,7 @@ task={"format_version":"taisan.executor.verify-task/1",
  "verification_id":"verify/fixture-672-indep","artifact_id":"fixture-672",
  "repository":{"host":"local","repository":"verify-fixture-672"},
  "base_commit":"","produced_commit":sys.argv[1],
- "argv":[["sh","-c","mkdir -p dist && echo leak > dist/leak && tsc --version"],
+ "argv":[["sh","-c","mkdir -p dist && echo leak > dist/leak && node_modules/.bin/tsc --version"],
         ["sh","-c","test ! -e dist/leak"]],
  "environment":{"profile_id":"fixture-verify-contained","egress_hosts":[],"writable_paths":["dist"]},
  "bounds":{"per_command_timeout_ms":120000,"output_cap_bytes":65536}}
@@ -311,6 +311,9 @@ grep -q "error TS" out-neg/verify-cmd-0.log \
   || fail "negative run lacks a real TypeScript diagnostic"
 
 note "7. hygiene-runner honesty: writable declaration refused uncontained"
+# The verifier writes evidence into a caller-created out dir — the
+# launch owns that create; mint is never invoked for this run.
+mkdir -p out-hyg
 "$VERIFIER_NEW" run --task "$P/task-new.json" --workspace "$P/ws" \
   --out "$P/out-hyg" --enforcement hygiene
 show out-hyg

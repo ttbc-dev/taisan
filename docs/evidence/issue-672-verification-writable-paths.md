@@ -201,3 +201,71 @@ the behavioral rows lands in the Stage B record below.
 | M17 | — | Not real (hygiene + dep-mount unreachable) | Closed as not_real, judgement kept |
 | M18 | nit | `--dep` parser's double `split_once('=')` broke grammar-legal `=` in fields | Fixed: `--dep` takes three positional values |
 | M19 | nit | Refusal battery wrote stderr to `/tmp/mint-err` outside `$P` | Fixed: under `$P` with the rest of the proof workspace |
+
+## Stage B — real Linux/bwrap execution record (post-merge head)
+
+Executed on the production VPS (`taisan-vps`, real `bwrap`) against the
+merged head `a02b4573c8613cc301937c4083ec2af4ecc80dd8` (PR #675 head
+`2dc0eec9` + merge), plus proof.sh fix `b3c218bb`. Earlier rows in
+"Real Linux/bwrap proof" above record the pre-merge head
+`34c28c73`-line runs; everything below is the post-review-round-3
+code.
+
+### B1 — bundled proof.sh
+
+| Item | Result |
+| --- | --- |
+| Binaries | `taisan-verifier` + `mint_verify_spec` built on VPS from `2dc0eec9`; script from `b3c218bb` |
+| Command | `docs/evidence/issue-672/proof.sh` end-to-end under real bwrap |
+| Result | **PROOF PASS** — all 7 phases: PASS-after, per-command output separation, tracked-source and dep-cache write refusals, `src/gen` write+isolation positive case, declaration refusals, real tsc error → `fail`, hygiene refusal |
+| Fixes needed | two script-level: mounted `tsc` invoked via `node_modules/.bin/tsc` (not ambient PATH); the hygiene run's `--out` dir created beforehand (verifier refuses to create it). Both in `b3c218bb` |
+
+### B2 — real-runner paths (example-bypassed coverage)
+
+Three contract tests drive the real code paths the example binary
+never reaches. All PASS on the VPS under real bwrap/AF_UNIX:
+
+| Test | Path exercised | Result |
+| --- | --- | --- |
+| `workloop-executor/tests/contract.rs::a_real_contained_verify_launch_refuses_a_writable_path_covering_a_staged_file` | real `launch_verify` over the endpoint service: a writable path covering a staged file refuses `input_invalid`; an unused path under a staged dir is accepted | PASS (3.9 s) |
+| `workloop-exec/tests/handoff_contract.rs::contained_verification_runs_declared_mounts_under_the_real_bwrap` | local coordinator-side contained verify: declared writable path + provisioned dep mount under real bwrap; success evidence collected | PASS (3.0 s) |
+| `workloop-cli/tests/executor_interchange.rs::remote_contained_verification_runs_declared_mounts_over_the_real_endpoint` | full remote path over a real unix socket: endpoint `launch_verify` → verifier execution → coordinator collect → acknowledged; writable+dep-mount environment recorded | PASS (4.6 s) |
+
+The interchange test initially recorded no pass evidence: the seeded
+Done invocation lacked an `executor_bindings` row, so the drive's
+remote-bound gate skipped minting — fixed by seeding the request via
+`insert_request(..., Some(ep.bound()))` plus an `ExecutorBinding`
+record (same seeding pattern as `remote_reconcile_faults.rs`).
+
+### B3 — production lane (w-55, issue #521, real coding-worker)
+
+Deployment: coordinator + endpoint + verifier binaries at
+`/opt/taisan/current → v0.4.1-a02b4573` — `taisan` sha256
+`7521d56d…`, `taisan-executor` `eb14ae84…`, `taisan-verifier`
+`ccf453a1…`; executor incarnation `inc-3a00f3a3`; dep mount
+`node_modules` provisioned at
+`/opt/taisan/verify-deps/f249a153…/node_modules` keyed by
+`sha256("verify-dep-key", package-lock.json)` per the documented
+recipe.
+
+| Leg | Result |
+| --- | --- |
+| inv-94 (coding, first attempt) | immediate `worker_report_failure(invalid_request)` — the deployed managed-run adapter (`coding-worker` @ `42ab315`) refused `required_capabilities.verification_writable_paths` as an unknown member: the M11 mixed-version cliff observed live. Repaired with a minimal grammar patch on the worker (`/home/taisan/src/coding-worker`, local commit `15ebf3a0`, 20/20 tests green) and redeployed to `/usr/local/coding-worker/dist`; **upstream coding-worker needs the same grammar update** |
+| inv-95 (coding) | real worker run, produced commit `da94550b`, report `negative/checks_failed`, handoff acknowledged, `claimed_head_check agrees:true` |
+| verify/inv-95 (remote) | `status: complete`; environment records `writable_paths:["dist"]`, `dependency_mounts:[{tree_path:"node_modules", key_sha256:"f249a153…", content_digest:"99b8cf97…"}]`, `enforcement:"contained"`. Live `verify-sandbox.json` argv showed per-command `--bind …/verify-scratch-N/tree/dist /workspace/dist` (isolated writable scratch per command) + `--ro-bind …/f249a153…/node_modules /workspace/node_modules` (dep read-only). `npm run lint` pass (59 s, real strict tsc), `npm test` fail — 3342 pass / 6 fail (711 s). Collected → `acknowledged` → `paused_judgment` (designed invariant gate) |
+| inv-96 (fix round 1) | produced `40ca460b` → verify/inv-96: lint pass (52 s), npm test fail 6→1 (675 s) → `paused_judgment` |
+| inv-97 (fix round 2) | produced `b14fc0cf` → verify/inv-97: lint pass (48 s), npm test fail — still the same single failure (567 s) → `paused_judgment`; **run stopped per the same-failure bound** |
+| Residual failure | `capturePatch with baseRef fails closed when the remote stalls past the bound` — reproduced deterministically on the **base tree without the produced diff** under this host's network shape (`git ls-files` killed by the shared abort signal when `10.255.255.1` stalls instead of refusing): a pre-existing coding-worker defect, environment-sensitive, not caused by any produced commit and not a taisan/containment defect |
+| w-55 disposition | `paused_judgment` at e-66 v4 — held for operator judgment; run driver stopped; recoverable via `resume`/`cancel` |
+
+Negative-path confirmation: genuine test failures were recorded as
+`fail` (never `unavailable`/Inconclusive), collections were accepted
+over the real endpoint channel, and the lane gated at
+`paused_judgment` — evidence of the designed gate, not a silent pass.
+
+## Stage D — CI on final head
+
+| Head | Result |
+| --- | --- |
+| merge `a02b4573` on main | `analyze (actions)` + `analyze (rust)` (CodeQL), `checks` (Rust fmt/build/test/clippy), `gitleaks` — all success |
+| `b3c218bb` + this doc/tests commit | see the follow-up PR's checks |
