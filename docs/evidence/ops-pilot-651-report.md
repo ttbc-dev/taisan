@@ -338,6 +338,22 @@ same coordinator path the scheduler drives) ran `intake-47` — the
 capacity-deferred. w-38 (cw#358, p1) is the de-facto Arc work;
 inv-85 (coding) launched 00:38 UTC on the combined, pinned worker.
 
+**inv-85 outcome (e-47:inv:0).** The run executed real work end-to-end
+on the **CommandCode provider** (`commandcode/deepseek/deepseek-v4.1-flash`
+— first paid-run evidence of the new provider; 659 s, 77 turns, no
+socket drop, no refusal). The model produced real edits across src/test
+files, then the managed **commit screen refused**: `staged residue
+embeds credential material (github-token, bearer-token)` — the
+cw#441-class false-positive the task's own subject matter (provider
+error/auth surfaces) provokes almost deterministically. Report
+`failed/internal_error`, no produced head; collection `invalid /
+nothing_produced`; execution settled `failed/worker_report_failure`
+(recorded_seq 26624). The 15,366,399 B objects.bundle + 1.08 MB log
+collected cleanly under 64 MiB — the same byte size that over-bounded
+at 16 MiB on e-44. Per "don't repeat the same paid failure", w-38 is
+not retried; the refusal is evidence for cw#441 (itself queued as
+w-48).
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
