@@ -1802,37 +1802,47 @@ impl Runner {
                         detail: format!("verification.mount_setup_failed: {reason}"),
                     };
                 }
-                // The shared legacy prefix renders the tree-bind-free
-                // plan over the whole `out` dir — a reader that
-                // predates `argv_prefixes` gets exactly the old
-                // read-only behavior, never a shared scratch bind.
-                let base_plan = Self::verify_command_plan(
-                    &workspace,
-                    &scratch_out,
-                    &scratch.join("gitconfig"),
-                    proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
-                    verification.toolchain.clone(),
-                    verification.caches.clone(),
-                    containment::ca_trust_binds(&self.profile),
-                    extra_binds.clone(),
-                    vec![],
-                    self.state.root().to_path_buf(),
+                // The shared legacy prefix is emitted only for a
+                // declaration-free spec (#677): when the per-command
+                // prefixes carry binds it is withheld, so the
+                // tree-bind-free plan is neither rendered nor
+                // denial-checked here — each command's own plan below
+                // still passes the denial gate.
+                let withhold_shared = crate::verify_run::SandboxSpec::withholds_shared_prefix(
+                    &bind_rels,
+                    task.argv.len(),
                 );
-                if let Some(reason) = containment::plan_denial(&base_plan) {
-                    if let Some(proxy) = proxy {
-                        proxy.shutdown();
+                let base_prefix = if withhold_shared {
+                    Vec::new()
+                } else {
+                    let base_plan = Self::verify_command_plan(
+                        &workspace,
+                        &scratch_out,
+                        &scratch.join("gitconfig"),
+                        proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
+                        verification.toolchain.clone(),
+                        verification.caches.clone(),
+                        containment::ca_trust_binds(&self.profile),
+                        extra_binds.clone(),
+                        vec![],
+                        self.state.root().to_path_buf(),
+                    );
+                    if let Some(reason) = containment::plan_denial(&base_plan) {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::KnownNotStarted {
+                            code: "capability_missing",
+                            detail: format!("mount plan denied: {reason}"),
+                        };
                     }
-                    return LaunchOutcome::KnownNotStarted {
-                        code: "capability_missing",
-                        detail: format!("mount plan denied: {reason}"),
-                    };
-                }
-                let base_prefix = containment::bwrap_args(
-                    primitive,
-                    &base_plan,
-                    &[],
-                    containment::SANDBOX_WORKSPACE,
-                );
+                    containment::bwrap_args(
+                        primitive,
+                        &base_plan,
+                        &[],
+                        containment::SANDBOX_WORKSPACE,
+                    )
+                };
                 // One plan per command — each carries that command's
                 // own `out` dir and writable-scratch tree binds, so a
                 // produced-tree command can never read a sibling's
@@ -1955,35 +1965,13 @@ impl Runner {
                         containment::SANDBOX_WORKSPACE,
                     ));
                 }
-                let spec = crate::verify_run::SandboxSpec {
-                    format: crate::verify_run::SANDBOX_SPEC_FORMAT.to_string(),
-                    // #677: a declaration-bearing spec withholds the
-                    // legacy shared prefix — a pre-#672 verifier
-                    // ignores `argv_prefixes` and would silently run
-                    // every command under the tree-bind-free read-only
-                    // plan, minting fail verdicts for an environment
-                    // that was never applied. The empty shared prefix
-                    // refuses that reader at spec parse instead; a
-                    // declaration-free run keeps the fallback intact.
-                    argv_prefix: if bind_rels.is_empty() {
-                        base_prefix
-                    } else {
-                        Vec::new()
-                    },
+                let spec = crate::verify_run::SandboxSpec::for_launch(
+                    &bind_rels,
+                    base_prefix,
                     argv_prefixes,
                     relay_exe,
-                    dependency_mounts: dep_mounts
-                        .iter()
-                        .map(
-                            |mount| workloop_core::executor::VerifyDependencyMountReport {
-                                tree_path: mount.tree_path.clone(),
-                                key_file: mount.key_file.clone(),
-                                key_sha256: mount.key_sha256.clone(),
-                                content_digest: mount.content_digest.clone(),
-                            },
-                        )
-                        .collect(),
-                };
+                    &dep_mounts,
+                );
                 let spec_path = scratch.join("verify-sandbox.json");
                 if let Err(e) = spec.write(&spec_path) {
                     if let Some(proxy) = proxy {
@@ -4118,6 +4106,7 @@ mod tests {
         // TreeBind{writable} → verify_command_plan → bwrap_args)
         // against a real git tree.
         let dir = std::env::temp_dir().join(format!("verify-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/main.ts"), b"export {}").unwrap();

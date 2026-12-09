@@ -72,13 +72,16 @@ pub const SANDBOX_SPEC_FORMAT: &str = "taisan.verify-sandbox/1";
 /// command set, and it takes precedence over the shared
 /// `argv_prefix`. When the launch's plan carries per-command binds at
 /// all (a declared writable path or a resolved dependency mount), the
-/// shared `argv_prefix` is emitted empty (#677): a reader that
-/// predates `argv_prefixes` would otherwise silently run every
-/// command under the tree-bind-free read-only plan, minting verdicts
-/// for an environment that was never applied — the empty prefix
-/// refuses that reader at spec parse instead. `dependency_mounts` is
-/// the resolved dependency identity the launch bound — echoed into
-/// the environment report so the evidence binds what the commands
+/// shared `argv_prefix` is emitted empty (#677): EVERY reader
+/// predating #678 — including the #672 generation that honors
+/// `argv_prefixes` — refuses the spec at parse with a typed exit,
+/// where silently running the tree-bind-free read-only plan would
+/// mint verdicts for an environment that was never applied. The
+/// refusal is deliberate: a stale verifier paired with a #678
+/// launcher is a deployment skew, and a loud refusal surfaces it
+/// where a degrade never would. `dependency_mounts` is the resolved
+/// dependency identity the launch bound — echoed into the
+/// environment report so the evidence binds what the commands
 /// actually read.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SandboxSpec {
@@ -102,7 +105,8 @@ impl SandboxSpec {
     }
 
     /// Read and validate a spec — a malformed body, an unknown format
-    /// tag, or an empty prefix is a refusal, never a partial spec.
+    /// tag, or a spec carrying neither prefix form is a refusal,
+    /// never a partial spec.
     pub fn read(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let spec: Self =
@@ -119,6 +123,52 @@ impl SandboxSpec {
             return Err("sandbox spec: argv_prefixes carries an empty prefix".into());
         }
         Ok(spec)
+    }
+
+    /// Whether a spec of this shape withholds the shared
+    /// `argv_prefix` — true only when per-command binds exist AND
+    /// there is at least one command to prefix. The launch consults
+    /// the same predicate to skip building the tree-bind-free plan a
+    /// withheld spec would never emit; both decisions live here so
+    /// they cannot drift.
+    pub fn withholds_shared_prefix(bind_rels: &[PathBuf], command_count: usize) -> bool {
+        !bind_rels.is_empty() && command_count > 0
+    }
+
+    /// The spec body a launch hands the verifier — the single writer
+    /// the remote launch and `mint_verify_spec` both assemble through,
+    /// so the shared-prefix withholding cannot drift between them
+    /// (#677). `bind_rels` is the resolved set of per-command bind
+    /// destinations (declared writable paths plus dependency mounts);
+    /// `base_prefix` is the tree-bind-free shared plan — pass
+    /// `Vec::new()` when `withholds_shared_prefix` says it will not be
+    /// emitted anyway.
+    pub fn for_launch(
+        bind_rels: &[PathBuf],
+        base_prefix: Vec<String>,
+        argv_prefixes: Vec<Vec<String>>,
+        relay_exe: Option<String>,
+        dep_mounts: &[workloop_exec::verify_mounts::ResolvedDependencyMount],
+    ) -> Self {
+        Self {
+            format: SANDBOX_SPEC_FORMAT.to_string(),
+            argv_prefix: if Self::withholds_shared_prefix(bind_rels, argv_prefixes.len()) {
+                Vec::new()
+            } else {
+                base_prefix
+            },
+            argv_prefixes,
+            relay_exe,
+            dependency_mounts: dep_mounts
+                .iter()
+                .map(|mount| VerifyDependencyMountReport {
+                    tree_path: mount.tree_path.clone(),
+                    key_file: mount.key_file.clone(),
+                    key_sha256: mount.key_sha256.clone(),
+                    content_digest: mount.content_digest.clone(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -869,6 +919,38 @@ mod tests {
         let read =
             SandboxSpec::read(&spec_path).expect("per-command prefixes satisfy the spec contract");
         assert!(read.argv_prefix.is_empty());
+        // The launch's own writer emits the same withheld shape — the
+        // spec is read back through the wire contract, not the struct.
+        let launch_spec = SandboxSpec::for_launch(
+            &[PathBuf::from("dist")],
+            vec!["/bwrap".into(), "--ro-bind".into()],
+            vec![vec!["/bwrap".into(), "--bind".into()]],
+            None,
+            &[],
+        );
+        let launch_path = dir.join("verify-sandbox-launch.json");
+        launch_spec.write(&launch_path).unwrap();
+        let relaunch =
+            SandboxSpec::read(&launch_path).expect("the launch-written withheld spec parses");
+        assert!(relaunch.argv_prefix.is_empty());
+        // Declaration-free and zero-command specs keep the shared
+        // prefix — a pre-#678 reader must still parse them.
+        let plain = SandboxSpec::for_launch(
+            &[],
+            vec!["/bwrap".into()],
+            vec![vec!["/bwrap".into()]],
+            None,
+            &[],
+        );
+        assert_eq!(plain.argv_prefix, vec!["/bwrap".to_string()]);
+        let idle = SandboxSpec::for_launch(
+            &[PathBuf::from("dist")],
+            vec!["/bwrap".into()],
+            vec![],
+            None,
+            &[],
+        );
+        assert_eq!(idle.argv_prefix, vec!["/bwrap".to_string()]);
         let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
         let mut params = stage(&dir, &task);
         params.sandbox = Some(spec_path);
