@@ -5983,22 +5983,30 @@ fn a_real_contained_verify_launch_applies_declared_mounts_and_staged_rules() {
     );
 
     // The real verifier exits on its own — observe until the endpoint
-    // records the stop.
-    let mut receipt;
-    for _ in 0..600 {
-        receipt = issue_verify(
+    // records the stop. Every poll needs a fresh operation id: the
+    // replay fence answers a re-issued identical command with its
+    // recorded receipt instead of re-inspecting, so one fixed id can
+    // only ever report the first poll's outcome. Whichever observe
+    // first reports `stopped` is the stop's proving operation —
+    // collect names ITS recorded receipt, not a later operation's.
+    let mut proof = None;
+    for i in 0..600 {
+        let receipt = issue_verify(
             &service,
             &task_bytes,
-            "op-observe",
+            &format!("op-observe-{i}"),
             OperationKind::Observe,
             json!({}),
         )
         .expect("observe");
         if receipt.result["status"] == "stopped" {
+            proof = Some(receipt.receipt_digest.clone());
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let proof = proof.expect("the verifier never recorded a stop");
+    // A fresh observe still answers the proven stop.
     let receipt = issue_verify(
         &service,
         &task_bytes,
@@ -6012,7 +6020,6 @@ fn a_real_contained_verify_launch_applies_declared_mounts_and_staged_rules() {
         "verifier did not stop: {}",
         receipt.result
     );
-    let proof = receipt.receipt_digest.clone();
 
     let receipt = issue_verify(
         &service,
