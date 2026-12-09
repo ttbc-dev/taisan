@@ -5773,3 +5773,366 @@ fn a_writable_declaration_under_a_planless_run_refuses() {
     assert_eq!(workloop_executor::verify_run::run(&params), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------
+// #672 Stage B2: the real contained verify launch — a real
+// `ExecutorService::boot`, the real `taisan-verifier` binary, and the
+// host's real `bwrap`. Linux-only; skips where the primitive is
+// absent. This is the executable counterpart of the scripted-launch
+// contract above: launch_verify resolves the declared writable paths
+// and provisioned dependency mounts against the produced tree and the
+// staged workspace items, then runs the verifier for real.
+// ---------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn real_verifier_path() -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/taisan-verifier");
+    path.is_file().then_some(path)
+}
+
+/// A produced commit whose tree carries the files `files` lists —
+/// the dep key file and tracked source the mount resolution reads —
+/// exported as the staged `source.bundle` item.
+#[cfg(target_os = "linux")]
+fn verify_bundle_with_files(dir: &Path, files: &[(&str, &[u8])]) -> (String, Vec<u8>) {
+    let src = dir.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["config", "user.email", "fixture@example"]);
+    git(&src, &["config", "user.name", "fixture"]);
+    for (path, bytes) in files {
+        let full = src.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    git(
+        &src,
+        &["update-ref", "refs/taisan/export/produced", &produced],
+    );
+    let bundle_path = dir.join("produced.bundle");
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "refs/taisan/export/produced",
+        ],
+    );
+    (produced, std::fs::read(&bundle_path).unwrap())
+}
+
+/// A contained verify prepare payload with extra staged workspace
+/// items — the overlay `build_verify_workspace` lays on top of the
+/// produced checkout and `check_against_staged` answers for.
+#[cfg(target_os = "linux")]
+fn verify_prepare_payload_with_workspace(
+    task: &[u8],
+    bundle: &[u8],
+    config: &serde_json::Value,
+    workspace_items: &[(&str, &[u8])],
+) -> serde_json::Value {
+    let mut payload = verify_prepare_payload(task, bundle, config);
+    let items = payload["items"].as_array_mut().unwrap();
+    for (i, (path, bytes)) in workspace_items.iter().enumerate() {
+        items.push(json!({
+            "item_id": format!("ws-{i}"),
+            "dest": "workspace",
+            "path": path,
+            "digest": item_content_digest(bytes),
+            "bytes": bytes.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(bytes),
+        }));
+    }
+    payload
+}
+
+#[cfg(target_os = "linux")]
+fn contained_verify_endpoint(dir: &Path, source_root: &Path) -> EndpointConfig {
+    let mut config = endpoint_config(dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    config.verification = Some(workloop_executor::config::VerificationConfig {
+        verifier_argv: vec![
+            real_verifier_path()
+                .expect("verifier built")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        egress_allowlist: vec![],
+        toolchain: None,
+        caches: vec![],
+        dependency_mounts: vec![workloop_executor::config::DependencyMountConfig {
+            tree_path: "deps".into(),
+            key_file: "dep.key".into(),
+            source_root: source_root.to_path_buf(),
+        }],
+    });
+    config
+}
+
+/// The full remote-side verify lifecycle over the REAL primitives:
+/// prepare stages the task, bundle, and a workspace overlay; start
+/// resolves `writable_paths`/`dependency_mounts` against the real
+/// produced tree and the staged items, spawns the real verifier which
+/// wraps the declared command in real bwrap; collect serves the
+/// `verification.json` the verifier itself wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_contained_verify_launch_applies_declared_mounts_and_staged_rules() {
+    if !Path::new("/usr/bin/bwrap").is_file() || real_verifier_path().is_none() {
+        eprintln!("no real bwrap/verifier on this host — real-containment verify skipped");
+        return;
+    }
+    let dir = test_dir("verify-real-containment");
+    write_credentials(&dir);
+    // The produced tree: a dep key file, a tracked source file, and a
+    // tracked directory — what the mount resolution reads as
+    // authority.
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    let (produced, bundle) = verify_bundle_with_files(
+        &dir,
+        &[
+            ("dep.key", dep_key),
+            ("src/tracked.txt", b"tracked\n"),
+            ("overlay/tracked.txt", b"tracked\n"),
+        ],
+    );
+    // The installation-provisioned subtree keyed by dep.key content.
+    let prov = dir.join("prov");
+    let key_sha = sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    let service =
+        ExecutorService::boot(contained_verify_endpoint(&dir, &prov)).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    // The declared command: reads the dep-mounted marker, writes into
+    // the declared writable area, proves the tracked tree is
+    // read-only, and reads the staged overlay — all inside the real
+    // bwrap sandbox.
+    let argv_set = vec![vec![
+        "sh".into(),
+        "-c".into(),
+        "test -f deps/marker.txt \
+         && echo produced-output > dist/out.txt \
+         && echo extra > overlay/extra/new.txt \
+         && ! touch src/evil.txt \
+         && ! touch deps/evil.txt \
+         && ! touch overlay/keep.txt \
+         && cat overlay/keep.txt >/dev/null \
+         && echo verify-ok"
+            .into(),
+    ]];
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        argv_set,
+        vec![],
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+    );
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    config["required_capabilities"] = json!(["artifact_verification", "verify_writable_paths"]);
+    // The task declares writable `dist` plus `overlay/extra` — an
+    // unused leaf beneath a coordinator-staged overlay directory.
+    let mut task: workloop_core::executor::VerifyTaskV1 =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    task.environment.writable_paths = vec!["dist".into(), "overlay/extra".into()];
+    let task_bytes = task.to_canonical_bytes().expect("task canonicalizes");
+
+    let staged: &[(&str, &[u8])] = &[("overlay/keep.txt", b"staged-keep\n")];
+    let request_dir = state.request_path(VERIFY_ID);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload_with_workspace(&task_bytes, &bundle, &config, staged),
+    )
+    .expect("prepare");
+    assert_eq!(
+        receipt.result["status"], "prepared",
+        "prepare refused: {}",
+        receipt.result
+    );
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the real contained verify launch refused: {}",
+        receipt.result
+    );
+
+    // The real verifier exits on its own — observe until the endpoint
+    // records the stop.
+    let mut receipt;
+    for _ in 0..600 {
+        receipt = issue_verify(
+            &service,
+            &task_bytes,
+            "op-observe",
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("observe");
+        if receipt.result["status"] == "stopped" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(
+        receipt.result["status"], "stopped",
+        "verifier did not stop: {}",
+        receipt.result
+    );
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(
+        receipt.result["status"], "collected",
+        "evidence rejected: {}",
+        receipt.result
+    );
+    let items = receipt.result["items"].as_array().unwrap();
+    let evidence_item = items
+        .iter()
+        .find(|i| i["item_id"] == "verification.json")
+        .expect("verification.json collected");
+    let body =
+        workloop_executor::auth::base64_nopad_decode(evidence_item["data_b64"].as_str().unwrap())
+            .unwrap();
+    let evidence = workloop_core::executor::VerifyResultV1::parse(&body, 64).unwrap();
+    assert_eq!(evidence.status, "complete");
+    assert_eq!(evidence.produced_commit, produced);
+    assert_eq!(evidence.results.len(), 1);
+    assert_eq!(
+        evidence.results[0].outcome, "pass",
+        "the declared command did not pass under real bwrap: {:?}",
+        evidence.results[0].output_tail
+    );
+    assert_eq!(
+        evidence.environment.writable_paths,
+        vec!["dist".to_string(), "overlay/extra".to_string()]
+    );
+    assert_eq!(evidence.environment.dependency_mounts.len(), 1);
+    assert_eq!(evidence.environment.dependency_mounts[0].tree_path, "deps");
+    assert_eq!(
+        evidence.environment.dependency_mounts[0].key_sha256,
+        key_sha
+    );
+    let _ = request_dir;
+}
+
+/// The staged-overlay gate over the same real launch path: a writable
+/// declaration covering a coordinator-staged FILE refuses before any
+/// spawn — `build_verify_workspace` staged it, `check_against_staged`
+/// names the writable class.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_contained_verify_launch_refuses_a_writable_path_covering_a_staged_file() {
+    if !Path::new("/usr/bin/bwrap").is_file() || real_verifier_path().is_none() {
+        eprintln!("no real bwrap/verifier on this host — real-containment verify skipped");
+        return;
+    }
+    let dir = test_dir("verify-real-staged-refuse");
+    write_credentials(&dir);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    let (produced, bundle) = verify_bundle_with_files(
+        &dir,
+        &[("dep.key", dep_key), ("src/tracked.txt", b"tracked\n")],
+    );
+    let prov = dir.join("prov");
+    let key_sha = sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+
+    let service =
+        ExecutorService::boot(contained_verify_endpoint(&dir, &prov)).expect("service boots");
+
+    let argv_set = vec![vec!["sh".into(), "-c".into(), "echo never-runs".into()]];
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        argv_set,
+        vec![],
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+    );
+    let mut task: workloop_core::executor::VerifyTaskV1 =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    // `overlay/keep.txt` will land as a coordinator-staged file —
+    // declaring it writable would shadow the staged input.
+    task.environment.writable_paths = vec!["overlay/keep.txt".into()];
+    let task_bytes = task.to_canonical_bytes().expect("task canonicalizes");
+
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    config["required_capabilities"] = json!(["artifact_verification", "verify_writable_paths"]);
+    let staged: &[(&str, &[u8])] = &[("overlay/keep.txt", b"staged-keep\n")];
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload_with_workspace(&task_bytes, &bundle, &config, staged),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "known_not_started",
+        "a writable path covering a staged file must refuse: {}",
+        receipt.result
+    );
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    let diagnostic = receipt.result["diagnostic"].as_str().unwrap_or("");
+    assert!(
+        diagnostic.contains("writable"),
+        "expected the writable-path staged-cover refusal, got: {}",
+        receipt.result
+    );
+}

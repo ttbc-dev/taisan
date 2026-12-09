@@ -3448,3 +3448,130 @@ fn a_placement_conflict_does_not_starve_later_handoffs() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #672 Stage B2: the LOCAL contained verify path over the host's
+/// real `bwrap` — `handoff::verify` with the profile's primitive
+/// resolved to the real bubblewrap binary, a declared writable path
+/// bound to a fresh per-command scratch, and an
+/// installation-provisioned dependency mount bound read-only. The
+/// command runs for real inside the sandbox: it writes under the
+/// declared area, reads the dep mount, and cannot touch the tracked
+/// tree. Linux-only; skips where `bwrap` is absent.
+#[test]
+#[cfg(target_os = "linux")]
+fn contained_verification_runs_declared_mounts_under_the_real_bwrap() {
+    let bwrap = Path::new("/usr/bin/bwrap");
+    if !bwrap.is_file() {
+        eprintln!("no /usr/bin/bwrap on this host — real-containment local verify skipped");
+        return;
+    }
+    let root = tmp_root("verify-real-bwrap");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-realbwrap");
+    let (mut layout, ws_dir) = layout(&root, &w);
+    // The produced tree carries the dep key file and tracked source —
+    // the mount resolution reads this tree as authority.
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    git(&ws_dir, &["init", "-b", "main"]);
+    git(&ws_dir, &["config", "user.email", "t@t"]);
+    git(&ws_dir, &["config", "user.name", "t"]);
+    std::fs::write(ws_dir.join("seed.txt"), "base").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "base"]);
+    let base = git(&ws_dir, &["rev-parse", "HEAD"]);
+    git(&ws_dir, &["checkout", "-b", &format!("work/{}", w.0)]);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    std::fs::write(ws_dir.join("dep.key"), dep_key).unwrap();
+    std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+    std::fs::write(ws_dir.join("src/tracked.txt"), b"tracked\n").unwrap();
+    std::fs::write(ws_dir.join("artifact.json"), "{\"ok\":true}").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "produced"]);
+    let produced = git(&ws_dir, &["rev-parse", "HEAD"]);
+    let _ = produced;
+
+    let invocation = done_invocation(&e, "inv-realbwrap");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // The provisioned dependency subtree, keyed like production
+    // provisioning: <source_root>/<sha256("verify-dep-key", key)>/<tree_path>.
+    let prov = root.join("prov");
+    let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    layout.verification = Some(workloop_exec::handoff::VerificationSandbox {
+        port: std::sync::Arc::new(PosixProcessControl),
+        profile: contained_profile(bwrap),
+        toolchain: None,
+        caches: vec![],
+        egress_allowlist: vec![],
+        model_api_hosts: vec![],
+        egress_dir: root.join("egress"),
+        // No egress hosts are declared — the relay is never spawned.
+        relay_exe: bwrap.to_path_buf(),
+        dependency_mounts: vec![workloop_core::domain::DependencyMountDecl {
+            tree_path: "deps".into(),
+            key_file: "dep.key".into(),
+            source_root: prov,
+        }],
+    });
+
+    let argv = vec![
+        "sh".into(),
+        "-c".into(),
+        "test -f deps/marker.txt \
+         && echo produced-output > dist/out.txt \
+         && ! touch src/evil.txt \
+         && ! touch deps/evil.txt \
+         && echo verify-ok"
+            .into(),
+    ];
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &argv,
+        &scratch,
+        &[],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(
+        res.result,
+        VerificationOutcome::Pass,
+        "the declared command did not pass under real bwrap: {}",
+        res.output
+    );
+    // The writable landing spot is the per-command scratch, never the
+    // worktree: the command's real output sits under supervisor
+    // custody at `verify-scratch-<tag>/tree/dist/`, while the
+    // worktree's materialized mountpoint stays empty.
+    let tag = format!("{}-verification_argv-0-", aid.replace('/', "-"));
+    let worktree = scratch.join(format!("verify-{tag}"));
+    let scratch_out = scratch.join(format!("verify-scratch-{tag}"));
+    assert!(
+        !worktree.join("dist/out.txt").exists(),
+        "a command's writable output must not persist into the host worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(scratch_out.join("tree/dist/out.txt"))
+            .unwrap()
+            .trim(),
+        "produced-output",
+        "the command's declared-area output lands in the per-command scratch"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -3412,3 +3412,277 @@ fn declared_verification_past_the_inline_bound_verifies_chunked() {
         "no pass evidence on the produced commit {produced}: {results:?}"
     );
 }
+
+// ---------------------------------------------------------------------
+// #672 Stage B2: the remote verification drive over the REAL unix
+// transport into a REAL bwrap-contained endpoint — mint → prepare →
+// launch_verify → real taisan-verifier under real bubblewrap → collect
+// → recorded evidence. Declared writable paths plus an
+// installation-provisioned dependency mount ride the real negotiation
+// (`verify_writable_paths` capability → required_capabilities).
+// Linux-only; skips where the primitive or binaries are absent.
+// ---------------------------------------------------------------------
+
+/// Seed the durable rows a finished producing run leaves: a Done
+/// invocation plus an acknowledged handoff pinned to remote
+/// verification on `endpoint` — the rows `drive_handoffs` then picks
+/// up without ever running the Worker.
+#[cfg(target_os = "linux")]
+fn seed_remote_verify_handoff(
+    rig: &Rig,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+    endpoint: &Endpoint,
+) -> ArtifactHandoff {
+    let invocation = Invocation {
+        id: InvocationId("inv-verify".into()),
+        request_id: request_id.into(),
+        execution_id: execution_id.clone(),
+        role: InvocationRole::Coding,
+        state: InvocationState::Done,
+        process_identity: None,
+        required_artifacts: vec![RequiredArtifact {
+            kind: "patch".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        evidence_refs: vec![],
+        descendants: vec![],
+    };
+    let handoff = ArtifactHandoff {
+        artifact_id: "inv-verify/patch".into(),
+        invocation_id: invocation.id.clone(),
+        request_id: invocation.request_id.clone(),
+        work_id: work_id.clone(),
+        execution_id: execution_id.clone(),
+        base: base.into(),
+        produced: Some(produced.into()),
+        manifest_digest: Some("ab".repeat(32)),
+        state: HandoffState::Acknowledged,
+        invalid_reason: None,
+        attempt: 0,
+        verification_placement: Some(VerificationPlacement {
+            target: PlacementTarget::Remote,
+            executor: endpoint.endpoint_id().to_string(),
+        }),
+        recorded_seq: 0,
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            let mut row = handoff.clone();
+            row.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    handoff
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_contained_verification_runs_declared_mounts_over_the_real_endpoint() {
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        eprintln!("no /usr/bin/bwrap on this host — real-containment verify drive skipped");
+        return;
+    }
+    let verifier =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/taisan-verifier");
+    if !verifier.is_file() {
+        eprintln!("taisan-verifier not built — real-containment verify drive skipped");
+        return;
+    }
+    let rig = rig("verify-wp-remote");
+    let ep_root = tmp_root("verify-wp-remote-ep");
+
+    // The produced tree: dep key file + tracked source — the
+    // endpoint's mount resolution reads this tree as authority.
+    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    std::fs::write(rig.source.join("dep.key"), dep_key).unwrap();
+    std::fs::create_dir_all(rig.source.join("src")).unwrap();
+    std::fs::write(rig.source.join("src/tracked.txt"), b"tracked\n").unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "produced"]);
+    let produced = git(&rig.source, &["rev-parse", "HEAD"]);
+    git(&rig.source, &["checkout", "-q", "main"]);
+
+    // The installation-provisioned dependency subtree, keyed exactly
+    // like production provisioning: <source_root>/<key sha>/<tree_path>.
+    let prov = ep_root.join("prov");
+    let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    let ep = endpoint_full(
+        &ep_root,
+        "epv",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+        Some(VerificationConfig {
+            verifier_argv: vec![verifier.to_string_lossy().into_owned()],
+            egress_allowlist: vec![],
+            toolchain: None,
+            caches: vec![],
+            dependency_mounts: vec![workloop_executor::config::DependencyMountConfig {
+                tree_path: "deps".into(),
+                key_file: "dep.key".into(),
+                source_root: prov,
+            }],
+        }),
+    );
+
+    // The spec declares one command plus the writable output area —
+    // the declared command reads the dep-mounted marker, writes under
+    // `dist`, and proves the tracked tree is read-only inside the
+    // real sandbox.
+    let (work_id, execution_id, request_id) = admit_with_verification(
+        &rig.store,
+        "verify-wp-remote",
+        vec![vec![
+            "sh".into(),
+            "-c".into(),
+            "test -f deps/marker.txt \
+             && echo produced-output > dist/out.txt \
+             && ! touch src/evil.txt \
+             && ! touch deps/evil.txt \
+             && echo verify-ok"
+                .into(),
+        ]],
+        vec!["dist".into()],
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    // The verify drive only picks up Done invocations on remote-bound
+    // requests — mint the producing request against the endpoint like
+    // the real placement path, then mark it collected (consumed) so
+    // the seeded handoff stands for its recorded artifact.
+    let seeded = Seeded {
+        request_id: String::new(),
+        work_id: work_id.clone(),
+        execution_id: execution_id.clone(),
+    };
+    let request_id = insert_request(
+        &rig,
+        &seeded,
+        InvocationRole::Coding,
+        json!({}),
+        Some(ep.bound()),
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            // The bound terminal receipt the drive requires before
+            // seeding a remote writer's artifacts: an executor binding
+            // row proves this request ran remote (`remote_bound`).
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: workloop_core::executor::ExecutorBinding::new(
+                    workloop_core::executor::ExecutorBindingFields {
+                        installation_id: "install-a".into(),
+                        endpoint_id: "epv".into(),
+                        endpoint_identity_digest: "e".repeat(64),
+                        bound_incarnation_id: "boot-1".into(),
+                        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                        capabilities_digest: "c".repeat(64),
+                        launch_config_digest: "d".repeat(64),
+                        request_id: request_id.clone(),
+                        invocation_id: "inv-verify".into(),
+                        request_digest: "r".repeat(64),
+                        deadline_unix_ms: 1_800_000_000_000,
+                        limits: verify_limits(),
+                    },
+                )
+                .unwrap(),
+            })
+        })
+        .unwrap();
+    let handoff = seed_remote_verify_handoff(
+        &rig,
+        &work_id,
+        &execution_id,
+        &request_id,
+        "",
+        &produced,
+        &ep,
+    );
+    git(
+        &rig.source,
+        &[
+            "push",
+            rig.handoff_repo.to_str().unwrap(),
+            &format!("{produced}:{}", handoff::artifact_ref(&handoff.artifact_id)),
+        ],
+    );
+
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let mut layout = handoff_layout(&rig);
+    layout.verification_placement = PlacementTarget::Remote;
+    layout.remote_verification_executor = Some(ep.endpoint_id().to_string());
+    layout.remote_verify = Some(RemoteVerifyDrive {
+        port: driver.clone() as Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch>,
+        endpoint: ep.bound(),
+        limits: verify_limits(),
+        scratch_root: rig.root.join("io"),
+        profile_id: workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into(),
+    });
+    let sup = remote_supervisor(&rig, driver.clone(), layout);
+
+    // Drive to terminal evidence — mint → prepare → launch →
+    // collect → acknowledge across real wire legs, each landing its
+    // own durable advance.
+    for _ in 0..1200 {
+        sup.drive_handoffs(&rig.store).unwrap();
+        let done = rig
+            .store
+            .transact(|tx| tx.verification_results(&handoff.artifact_id))
+            .unwrap()
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let results = rig
+        .store
+        .transact(|tx| tx.verification_results(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.result == VerificationOutcome::Pass && r.produced == produced),
+        "no pass evidence on the produced commit {produced}: {results:?}"
+    );
+    let runs = rig
+        .store
+        .transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        runs.iter().all(|r| r.is_terminal()),
+        "verification run left non-terminal: {runs:?}"
+    );
+}
