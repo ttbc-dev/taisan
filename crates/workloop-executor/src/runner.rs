@@ -1802,37 +1802,47 @@ impl Runner {
                         detail: format!("verification.mount_setup_failed: {reason}"),
                     };
                 }
-                // The shared legacy prefix renders the tree-bind-free
-                // plan over the whole `out` dir — a reader that
-                // predates `argv_prefixes` gets exactly the old
-                // read-only behavior, never a shared scratch bind.
-                let base_plan = Self::verify_command_plan(
-                    &workspace,
-                    &scratch_out,
-                    &scratch.join("gitconfig"),
-                    proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
-                    verification.toolchain.clone(),
-                    verification.caches.clone(),
-                    containment::ca_trust_binds(&self.profile),
-                    extra_binds.clone(),
-                    vec![],
-                    self.state.root().to_path_buf(),
+                // The shared legacy prefix is emitted only for a
+                // declaration-free spec (#677): when the per-command
+                // prefixes carry binds it is withheld, so the
+                // tree-bind-free plan is neither rendered nor
+                // denial-checked here — each command's own plan below
+                // still passes the denial gate.
+                let withhold_shared = crate::verify_run::SandboxSpec::withholds_shared_prefix(
+                    &bind_rels,
+                    task.argv.len(),
                 );
-                if let Some(reason) = containment::plan_denial(&base_plan) {
-                    if let Some(proxy) = proxy {
-                        proxy.shutdown();
+                let base_prefix = if withhold_shared {
+                    Vec::new()
+                } else {
+                    let base_plan = Self::verify_command_plan(
+                        &workspace,
+                        &scratch_out,
+                        &scratch.join("gitconfig"),
+                        proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
+                        verification.toolchain.clone(),
+                        verification.caches.clone(),
+                        containment::ca_trust_binds(&self.profile),
+                        extra_binds.clone(),
+                        vec![],
+                        self.state.root().to_path_buf(),
+                    );
+                    if let Some(reason) = containment::plan_denial(&base_plan) {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::KnownNotStarted {
+                            code: "capability_missing",
+                            detail: format!("mount plan denied: {reason}"),
+                        };
                     }
-                    return LaunchOutcome::KnownNotStarted {
-                        code: "capability_missing",
-                        detail: format!("mount plan denied: {reason}"),
-                    };
-                }
-                let base_prefix = containment::bwrap_args(
-                    primitive,
-                    &base_plan,
-                    &[],
-                    containment::SANDBOX_WORKSPACE,
-                );
+                    containment::bwrap_args(
+                        primitive,
+                        &base_plan,
+                        &[],
+                        containment::SANDBOX_WORKSPACE,
+                    )
+                };
                 // One plan per command — each carries that command's
                 // own `out` dir and writable-scratch tree binds, so a
                 // produced-tree command can never read a sibling's
@@ -1955,23 +1965,13 @@ impl Runner {
                         containment::SANDBOX_WORKSPACE,
                     ));
                 }
-                let spec = crate::verify_run::SandboxSpec {
-                    format: crate::verify_run::SANDBOX_SPEC_FORMAT.to_string(),
-                    argv_prefix: base_prefix,
+                let spec = crate::verify_run::SandboxSpec::for_launch(
+                    &bind_rels,
+                    base_prefix,
                     argv_prefixes,
                     relay_exe,
-                    dependency_mounts: dep_mounts
-                        .iter()
-                        .map(
-                            |mount| workloop_core::executor::VerifyDependencyMountReport {
-                                tree_path: mount.tree_path.clone(),
-                                key_file: mount.key_file.clone(),
-                                key_sha256: mount.key_sha256.clone(),
-                                content_digest: mount.content_digest.clone(),
-                            },
-                        )
-                        .collect(),
-                };
+                    &dep_mounts,
+                );
                 let spec_path = scratch.join("verify-sandbox.json");
                 if let Err(e) = spec.write(&spec_path) {
                     if let Some(proxy) = proxy {
@@ -2072,8 +2072,9 @@ impl Runner {
     }
 
     /// The mount plan every verify command's sandbox binds: the
-    /// produced-commit workspace read-write, the scratch output dir —
-    /// and nothing else writable. The staged request body and the
+    /// produced-commit workspace read-only, the scratch output dir —
+    /// and nothing else writable except the declared `tree_binds`
+    /// shadowing it. The staged request body and the
     /// evidence dir are never mounted: a produced-tree command can
     /// neither read the digest recipe nor author or block the
     /// `verification.json` the host-side verifier writes.
@@ -4093,6 +4094,110 @@ mod tests {
                 .any(|a| a == "/opt/taisan/bin/taisan-verifier"),
             "the declared-egress relay binary is bound at the spec's spelling"
         );
+    }
+
+    #[test]
+    fn a_declared_writable_path_lands_as_a_writable_bind_over_the_workspace() {
+        // #677 regression pin for the w-54/e-64 report: a verify
+        // task's declared writable_paths must reach the per-command
+        // mount plan as writable tree binds shadowing the read-only
+        // workspace — never silently dropped. Replays launch_verify's
+        // assembly (check_writable_paths → materialize_mountpoints →
+        // TreeBind{writable} → verify_command_plan → bwrap_args)
+        // against a real git tree.
+        let dir = std::env::temp_dir().join(format!("verify-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/main.ts"), b"export {}").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "tree"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        // `dist` is untracked in the produced commit — the declared
+        // writable path resolves to a writable destination.
+        let rels = workloop_exec::verify_mounts::check_writable_paths(
+            &workspace.join(".git"),
+            &commit,
+            &["dist".into()],
+        )
+        .expect("an untracked declaration resolves");
+        assert_eq!(rels, vec![PathBuf::from("dist")]);
+        workloop_exec::verify_mounts::materialize_mountpoints(&workspace, &rels)
+            .expect("mount point materializes");
+        assert!(workspace.join("dist").is_dir());
+        // The per-command writable scratch — what launch_verify binds
+        // over /workspace/dist.
+        let host = dir.join("out/verify-scratch-0/tree/dist");
+        std::fs::create_dir_all(&host).unwrap();
+        let plan = Runner::verify_command_plan(
+            &workspace,
+            &dir.join("out/verify-env/cmd-0"),
+            &dir.join("scratch/gitconfig"),
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![containment::TreeBind {
+                host: host.clone(),
+                dest: Path::new(containment::SANDBOX_WORKSPACE).join("dist"),
+                writable: true,
+            }],
+            dir.join("state"),
+        );
+        assert!(
+            matches!(plan.workspace, Some((ref p, true)) if p == &workspace),
+            "the tracked workspace itself stays read-only"
+        );
+        assert_eq!(containment::plan_denial(&plan), None);
+        let prefix = containment::bwrap_args(
+            Path::new("/bwrap"),
+            &plan,
+            &[],
+            containment::SANDBOX_WORKSPACE,
+        );
+        let ws_idx = prefix
+            .iter()
+            .position(|a| a == containment::SANDBOX_WORKSPACE)
+            .expect("workspace mount destination");
+        assert_eq!(prefix[ws_idx - 2].as_str(), "--ro-bind");
+        assert_eq!(
+            prefix[ws_idx - 1].as_str(),
+            workspace.to_string_lossy().as_ref()
+        );
+        let dist_idx = prefix
+            .iter()
+            .position(|a| a == "/workspace/dist")
+            .expect("writable bind for the declared path");
+        assert_eq!(prefix[dist_idx - 2].as_str(), "--bind");
+        assert_eq!(
+            prefix[dist_idx - 1].as_str(),
+            host.to_string_lossy().as_ref()
+        );
+        assert!(
+            dist_idx > ws_idx,
+            "the writable bind renders after the workspace mount it shadows"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use workloop_executor::runner::Runner;
-use workloop_executor::verify_run::{SANDBOX_SPEC_FORMAT, SandboxSpec};
+use workloop_executor::verify_run::SandboxSpec;
 
 struct Args {
     workspace: PathBuf,
@@ -164,30 +164,35 @@ fn run(args: &Args) -> Result<(), String> {
     std::fs::create_dir_all(&scratch_out).map_err(|e| format!("verify scratch dir: {e}"))?;
 
     let extra_binds: Vec<PathBuf> = args.relay_exe.iter().cloned().collect();
-    // The shared legacy prefix renders the tree-bind-free plan — a
-    // reader that predates `argv_prefixes` gets exactly the old
-    // read-only behavior, never a shared scratch bind.
-    let base_plan = Runner::verify_command_plan(
-        &args.workspace,
-        &scratch_out,
-        &args.gitconfig,
-        None,
-        args.toolchain.clone(),
-        args.caches.clone(),
-        vec![],
-        extra_binds.clone(),
-        vec![],
-        args.mask_root.clone(),
-    );
-    if let Some(reason) = workloop_exec::containment::plan_denial(&base_plan) {
-        return Err(format!("mount plan denied: {reason}"));
-    }
-    let base_prefix = workloop_exec::containment::bwrap_args(
-        &args.bwrap,
-        &base_plan,
-        &[],
-        workloop_exec::containment::SANDBOX_WORKSPACE,
-    );
+    // The shared legacy prefix is emitted only for a declaration-free
+    // spec (#677) — a bind-bearing spec withholds it, so the
+    // tree-bind-free plan is skipped entirely.
+    let withhold_shared = SandboxSpec::withholds_shared_prefix(&bind_rels, args.commands);
+    let base_prefix = if withhold_shared {
+        Vec::new()
+    } else {
+        let base_plan = Runner::verify_command_plan(
+            &args.workspace,
+            &scratch_out,
+            &args.gitconfig,
+            None,
+            args.toolchain.clone(),
+            args.caches.clone(),
+            vec![],
+            extra_binds.clone(),
+            vec![],
+            args.mask_root.clone(),
+        );
+        if let Some(reason) = workloop_exec::containment::plan_denial(&base_plan) {
+            return Err(format!("mount plan denied: {reason}"));
+        }
+        workloop_exec::containment::bwrap_args(
+            &args.bwrap,
+            &base_plan,
+            &[],
+            workloop_exec::containment::SANDBOX_WORKSPACE,
+        )
+    };
 
     // One plan per command — each carries that command's own `out`
     // dir and writable-scratch tree binds, matching the launch path
@@ -273,26 +278,15 @@ fn run(args: &Args) -> Result<(), String> {
         ));
     }
 
-    let spec = SandboxSpec {
-        format: SANDBOX_SPEC_FORMAT.to_string(),
-        argv_prefix: base_prefix,
+    let spec = SandboxSpec::for_launch(
+        &bind_rels,
+        base_prefix,
         argv_prefixes,
-        relay_exe: args
-            .relay_exe
+        args.relay_exe
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
-        dependency_mounts: dep_mounts
-            .iter()
-            .map(
-                |mount| workloop_core::executor::VerifyDependencyMountReport {
-                    tree_path: mount.tree_path.clone(),
-                    key_file: mount.key_file.clone(),
-                    key_sha256: mount.key_sha256.clone(),
-                    content_digest: mount.content_digest.clone(),
-                },
-            )
-            .collect(),
-    };
+        &dep_mounts,
+    );
     spec.write(&args.spec_out)
         .map_err(|e| format!("verify sandbox spec: {e}"))?;
     println!("{}", args.spec_out.display());
