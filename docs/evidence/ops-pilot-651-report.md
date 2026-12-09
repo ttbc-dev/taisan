@@ -604,3 +604,42 @@ All currently queued works (w-39 e-63, w-40…w-52, w-53) carry stamped **r1** s
 
 - verify-toolchain on produced artifacts: base `42ab315a` lint clean; inv-88 `8882d162` → 3 tsc errors; inv-86 `c363b79b` → 1 tsc error (real produced-diff defects, not toolchain failures). `package-lock.json` sha256 → verify-cache key `d2f2ce15…` hit, zero downloads, node v22.23.5/npm 10.9.9.
 - These prove toolchain/cache readiness only; supervisor-owned verification runs (minted inside the execution) remain to be demonstrated live on the new work — that is the arc's remaining unobserved path.
+
+## Scoped Mixed Ship run — w-54/e-64 (cw#521, Invariant Set r2)
+
+### Admission and dispatch
+
+- w-53 cancelled (`cancelled while queued`, version 3); `issue_claims` released → cw#521 resubmitted under r2 → **w-54 / e-64** minted (`pilot651-w521-submit-r2`). Stored spec confirmed stamped: `invariant_set.revision: 2`, digest `91ed44b6…`, `verification_argv` `[["npm","run","lint"],["npm","test"]]` — argv indices align with `checks-pass`'s `verification_argv[0]`/`[1]` requirements. `approved_spec: 1` (human actor).
+- e-51/inv-92 reconcile: scoped `run --work w-42 --once` drove the stop proof — `cancelled / writer stop proven`, inv-92 `done`, worker slot freed without touching other works.
+- `taisan run --work w-54` (scoped, coordinator still down): dispatched `e-64:inv:0` coding only — no other work dispatched, no intake.
+
+### inv-93 (coding): negative, produced head `ea6c6291`
+
+- 812s / 52 turns, `status: negative`, `reason: checks_failed` — the worker's own in-sandbox `claimed_checks` recorded `exit 127` for both `npm run lint` and `npm test` (toolchain absent in the worker sandbox, known limitation; supervisor verify is the authoritative path).
+- Produced head `ea6c6291ca6a839ebed8f5e24b6a2a2b56102eb6` (managed residue commit, 6 files, +179/-50).
+
+### Supervisor verification — executed, environment-level false-fail (product defect found)
+
+`verify/inv-93/artifact.json` minted, remote `ep-taisan-vps-1`, sealed limits (64 MiB in/out), `enforcement: contained`, toolchain digest + cache digest recorded, egress to `registry.npmjs.org` confirmed live (npm update notice in captured output). **The supervisor-owned verify path executed end-to-end for the first time** — prepare(43 chunked ops)/start/collect/acknowledge all sealed.
+
+Results: both commands `fail`, `exit 127`, `sh: 1: tsc: not found` (elapsed 2.9s / 2.3s).
+
+**Root cause — `verify_command_plan` mounts the workspace read-only** (`crates/workloop-executor/src/runner.rs:1800`: `workspace: Some((workspace.to_path_buf(), true))` — hardcoded read-only flag). Consequences inside the command sandbox:
+
+1. The toolchain npm wrapper (`/opt/taisan/verify-toolchain/bin/npm`) links `node_modules` into the workspace cwd — `ln -s` fails EROFS on the read-only mount (`|| true` swallows it) → `node_modules` never materializes → `tsc`/`vitest` unresolved → `exit 127`.
+2. `npm run build`/`npm test` could never pass anyway: `tsc -p tsconfig.json` writes `dist/` into the workspace — impossible on a read-only mount.
+
+This contradicts the request's declared `workspace_grant: "writable"` (binding.json `launch_config_body`) and `build_verify_workspace`'s own contract ("a verification run reads **and writes** inside the produced tree"). The normal worker launch path honours the grant (`runner.rs:1032` `record.workspace_grant == "read_only"`); the verify command plan ignores it. **Product defect** (verify sandbox mount plan), not a spec-operations issue this time — reproduced statically and dynamically:
+
+- Manual reproduction with the same bwrap plan **minus** the ro workspace mount: `npm run lint` on the same produced commit resolves `tsc` and reports a **real compile error** (`src/managed/execute.ts(1157,36): error TS2345`) — i.e., head `ea6c6291` also carries a genuine lint defect, so a correct environment would still record `fail`, but with real compile evidence rather than `exit 127`.
+- Endpoint `endpoint.toml` `[verification]` config verified correct (verifier_argv, toolchain, caches, egress allowlist); environment report digests all present.
+
+### Mechanical binding behaviour (contract-correct)
+
+The fail evidence propagated exactly as designed: e-64 `paused` + attention `paused_judgment: invariant item's bound verification recorded a failure`, next_action "submit a judgment or resume" — the machine-bound item's outcome was consumed by the invariant machinery (no model re-judgment of `checks-pass`), proving the binding mechanics. The pause is the honest surface for a bound-verification failure; what requires repair is the environment producing a false `fail` (missing node_modules linkage under ro mount), not the gate.
+
+### State at stop (evidence preserved)
+
+- `taisan run --work w-54` process stopped; coordinator remains down; executor active (stop sweep healthy).
+- w-54/e-64 `paused` pending judgment — owner disposition needed (the sealed `fail` evidence is environment-induced, not a produced-code verdict; options: repair the ro-mount defect upstream, or accept and retry after fix lands).
+- No paid invocation beyond inv-93; no other work touched.
