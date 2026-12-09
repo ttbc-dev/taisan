@@ -419,6 +419,88 @@ per work until the proof-environment question (cw#517 track) is
 resolved. Grinding the queue as-is would repeat the same paid failure
 ~13 more times; held for owner decision (see Blockers).
 
+### Invariant-gate investigation (operator directive, stored-trace analysis)
+
+**Dispatch stop.** `taisan-coordinator` was stopped (quiesces the
+9-phase dispatch loop; no new invocations mint). The one in-flight
+paid run (inv-92, w-42/cw#424 coding, ~4 min in) was terminated at
+process level after `taisan cancel --work w-42` settled the Work —
+run artifacts remain in the request dir for later reconcile; queued
+works stay queued (no blanket cancel). Executor unit left running.
+
+**Root cause — spec-operations, not a product defect.** Trace facts:
+
+- The approved set is `worker_dispatch.invariant_set` →
+  `invariants-1` r1, digest `7904fb2864d7…`, items
+  `["no-todo","tests-pass"]` — **both bare-string `InvariantItem::Id`
+  semantic ids**, no `proof` members.
+- The checker request (`taisan.worker.request/2` for e-49:inv:1)
+  carries `task.invariant_set` as **digest only**; the set body is
+  staged as `invariant-set.json`; `task.artifact.produced` pins the
+  exact commit; `required_capabilities` =
+  `artifact_json, process_control, workspace_read_only`;
+  `verification_egress_hosts: [registry.npmjs.org]`; **no
+  `task.verification_evidence`** on intake works (their
+  `verification_argv` is `[]` → zero verify runs → zero evidence
+  bodies; w-36/w-37's checks had 2 evidence bodies = the refused
+  verify runs).
+- The worker-side prompt (deployed dist, `invariant-check.js
+  buildInvariantPrompt`) instructs: *"Locate each invariant's
+  statement inside the checkout (docs, source, AGENTS.md, invariants
+  manifests, or comments naming the id)"* and *"inconclusive: the
+  statement is absent or cannot be verified from the checkout —
+  never guess conformance"*. refs are optional digest pointers —
+  "omit them when you have no digest to cite — never fabricate".
+- The produced checkout (read-only, no write tools, no node_modules)
+  carries **no normative statement** for either id — only the
+  worker's own unit-test fixtures and mechanism docs
+  (`docs/invariant-set-proof-items.md`, `docs/taisan-managed-worker.md`).
+- Raw model answer (inv-89/inv-91 tails): protocol-exact
+  `INVARIANT_ITEMS` block, both items `inconclusive`, refs `[]` —
+  an honest verdict per the prompt contract, not a model failure.
+  Empty refs follow from inconclusive verdicts (nothing to cite).
+
+So the checker's verdict is **correct**: the set declares two ids that
+cannot be proven in this repository — `no-todo` has no locatable
+statement, `tests-pass` is a mechanical claim that was never bound to
+`verification_argv`. The coordinator's `failed/invariant_unproven` +
+`confirmed_failure` settlement is the designed fail-closed behavior.
+
+**w-53 audit.** Spec carries `verification_argv =
+[["npm","run","lint"],["npm","test"]]` and the same bare r1 set →
+supervisor verify runs would mint (remote placement, sealed 64 MiB,
+toolchain staged), **but** no item binds `verification_argv[N]`, so
+both ids still route to the model → same inconclusive →
+`invariant_unproven`. The deployed worker does declare
+`invariant_set_proof_items` (ready for negotiation), yet capability
+and supervisor evidence are never exercised without a bound item.
+**w-53 as approved cannot produce a positive gate.** A correct mixed
+set for this repo is e.g. revision 2 with
+`{"id":"tests-pass","proof":{"mechanical":["verification_argv[1]"]}}`
+(=`npm test`); `no-todo` needs either a repo-side locatable statement
+or a mechanical binding of its own. New works pick up the new set
+revision at admission — existing specs are immutable by contract.
+
+**Model-free verification readiness (manual sandbox-equivalent).** No
+standalone operator CLI mints a `verify` run — it only exists inside
+an execution. Using the custodied quarantine repo
+(`workspaces/.handoff/repo.git`, which holds all produced commits)
+and the staged verify toolchain on the produced heads directly:
+
+| Artifact | `npm run lint` result |
+| --- | --- |
+| base `42ab315a` (pinned worker) | **clean** (0 errors) |
+| inv-88 head `8882d162` (w-40/cw#405) | **3 tsc errors** in `test/devflow-propose.test.ts` (`base_revision`/`commit` not on `ProposeRecord \| (() => never)`) — introduced by the produced diff |
+| inv-86 head `c363b79b` (w-39/cw#402) | **1 tsc error** (`'bin' declared but never read` in `test/cli-gh-deps.test.ts`) — introduced by the produced diff |
+
+Toolchain mechanics verified end-to-end: node v22.23.5 + npm 10.9.9
+via `/opt/taisan/verify-toolchain`, produced `package-lock.json`
+sha256 `d2f2ce15…` hits the verify-cache key exactly (node_modules
+linked, zero downloads), `tsc` runs real. **A bound `npm run lint` /
+`npm test` verification on these heads would legitimately record
+fail** — the mechanical path would have caught real defects the model
+gate could only call inconclusive.
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
