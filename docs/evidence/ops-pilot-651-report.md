@@ -1,15 +1,13 @@
 # Operational Pilot Report — ops-pilot-651
 
-Status: **on owner hold** — Phase A re-run done (candidate `4fb85d25`
-deployed); egress fix **live-verified** twice more on the unified
-worker dist (inv-77: 1,137 s/119 turns; inv-79: 998 s/60 turns — both
-clean, no socket drop). `verification_evidence` accepted live on
-inv-78/inv-80 (#516 verified). Both works now `paused` at the
-invariant-coverage judgment (inconclusive → `internal_error`, cw#517
-track); w-36 resume held per owner. Phase C originally hit a
-reproducible environmental blocker (cw#515-class provider socket drop)
-on two consecutive real-scale works; the unblock landed as taisan #656
-+ #654 and worker-repo #516.
+Status: **v0.4.1 Final Acceptance in progress** — hold lifted; new
+frozen candidate `8b59bd05` deployed (incarnation `inc-ce3cdd4a…`),
+`max_output_bytes` raised to 64 MiB and confirmed sealing into new
+requests (e-47:inv:0). w-36/w-37 confirmed **unrecoverable**
+(work-wide automatic time limit exhausted; formal `retry` mints
+immediately-exhausted executions — recorded, not bypassed). Phase 2
+Ship Arc opened via the normal intake path (`intake-47`: 15 works
+admitted w-38…w-52); w-38/cw#358 coding invocation inv-85 in flight.
 
 This report covers an owner-authorized operational pilot of the taisan
 VPS deployment (workloop v0.4.0 line). The VPS executor and coordinator
@@ -263,13 +261,82 @@ again.
   pause pattern is now reproduced on two works (w-36, w-37) — tracked
   under worker-repo cw#517 (assigned to an impl agent, not the pilot).
 
-## Owner hold (2026-12-07, post-inv-80)
+## Owner hold (2026-12-07, post-inv-80) — lifted 2026-12-09
 
 Per owner directive: w-36 resume is ON HOLD pending the assigned
 blocker tracks (taisan#658 toolchain, cw#517 inconclusive-vs-failure,
 taisan#602 mechanical proof binding, cw#508 formal merge). Both w-36
 and w-37 sit `paused` at the invariant-coverage judgment; no pilot
 action pending. New paid submissions require owner direction.
+
+## v0.4.1 Final Acceptance — Phase A/0 (2026-12-09 ~01:20 CET)
+
+Hold lifted; frozen candidate set: taisan `8b59bd05` (merge of #671 —
+#670: seal `ExecutorLimits` into verification runs at mint + boundary
+recalibration), coding-worker `42ab315a` (mainline: #509 508-merge +
+#518 inconclusive fix + #522 machine-owned proof items). While the
+pilot held, the deployment was advanced independently: release
+`bf5c6936`, worker dist rebuilt at `42ab315a` (Dec 8 13:24), egress
+allowlist extended with `api.commandcode.ai`, `verify-toolchain`
+staged (`/opt/taisan/verify-toolchain`), npm-registry egress granted
+for verification, and e-41…e-44 ran (all failed; e-43/e-44
+`collection-over-bound` — produced ~15.3 MB bundles vs ~14.2/12.0 MB
+remaining output bound under the default 16 MiB `max_output_bytes`).
+
+**Candidate freeze evidence.** `origin/main` HEAD == `8b59bd057e1b…`;
+CI on the merge green (Rust 8m37s, CodeQL 4m41s, Gitleaks). On-VPS
+build from `/home/taisan/build/v0.4.1-final` (3 m 26 s, one
+pre-existing warning). Binary sha256: taisan
+`c9402c32cfff0e2826aff520c0021294cca65b4e0ee62b607bf948e2f678a8de`,
+taisan-executor `5add0b89728b781f16e8e5c126eec09e7cbba3dc635b17e90189f6b6c90ea1ad`.
+Worker dist pinned: `/home/taisan/src/coding-worker` clean at
+`42ab315a`; deployed dist carries the machine-owned-items and
+inconclusive markers; no rebuild performed (pin verified, per brief).
+
+**Deployment.** Config backups `*.bak-20261208-p041`; prior release
+dirs intact (`v0.4.1-bf5c6936` = rollback). `workloop.config.json`
+gained `placement.endpoint.limits.max_output_bytes = 67108864` (64 MiB;
+input already 64 MiB, `max_state_bytes` 256 MiB consistent). Executor
+restarted first (new incarnation `inc-ce3cdd4a793d4cfb9ccb173d167c5624`),
+then coordinator; `taisan check` all stages pass; loop ticking.
+
+**Limit sealing.** New request e-47:inv:0 bound under the new
+incarnation with sealed `max_output_bytes = 67108864`; retained request
+e-44's binding still shows its sealed `16777216` — seals are immutable
+per request, exactly as the contract requires.
+
+**Verification environment.** `verification_toolchain` +
+`verify-cache` + npm egress are configured; host-level smoke
+(`verify-smoke3`: npm test 3343/3345 pass) shows the toolchain works,
+but in-sandbox proof is still owed — every recent remote verify run
+(inv-71/73/77/79) refused deterministically: `source bundle ~15 MB
+exceeds the staged-item bound 458752`. #670's sealed-limits mint is the
+fix under test; the first verify run on this candidate is the gate.
+
+## Phase 1 — existing-work recovery (w-36/w-37)
+
+Read-only assessment plus two formal `retry` attempts (contract path,
+no DB edits):
+
+- w-36/e-43 (`runtime_budget_exhausted`) → `retry` minted e-45, which
+  failed immediately `automatic_time_exhausted` before any request —
+  the Work-wide automatic time limit is spent.
+- w-37/e-44 (`stopped; recorded failure`) → `retry` minted e-46, same
+  `automatic_time_exhausted`.
+- **Verdict: both works unrecoverable by contract.** Per the brief,
+  the reason is recorded and the proof obligations fold into Phase 2's
+  fresh Arc (w-45 re-admits the same underlying issue cw#437 through
+  normal selection).
+
+## Phase 2 — fresh Issue-to-PR Ship (in flight)
+
+Normal selection + admission: `taisan intake` (manual trigger, the
+same coordinator path the scheduler drives) ran `intake-47` — the
+`public-issue-selector` proposed candidates over `shimpeiws/coding-worker`
+`label:bug`; **15 works admitted** (w-38…w-52 → issues 358, 402, 405,
+424, 434, 435, 436, 437, 438, 439, 441, 442, 443, 445, 456), 11
+capacity-deferred. w-38 (cw#358, p1) is the de-facto Arc work;
+inv-85 (coding) launched 00:38 UTC on the combined, pinned worker.
 
 ## Phase F — rui accumulation
 
