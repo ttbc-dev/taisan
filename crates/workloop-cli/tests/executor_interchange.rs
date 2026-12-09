@@ -852,13 +852,14 @@ fn sweep_env_remote_verify<'a>(rig: &'a Rig, endpoint_id: &str) -> RemoteSweepEn
 // ---------------------------------------------------------------------
 
 fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
-    admit_with_verification(store, key, vec![])
+    admit_with_verification(store, key, vec![], vec![])
 }
 
 fn admit_with_verification(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId, String) {
     let d = handle_command(
         store,
@@ -875,6 +876,7 @@ fn admit_with_verification(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv,
+                verification_writable_paths,
             },
         },
         now(),
@@ -2903,12 +2905,14 @@ fn declared_verification_runs_on_the_endpoint() {
                 egress_allowlist: vec![],
                 toolchain: None,
                 caches: vec![],
+                dependency_mounts: vec![],
             }),
         );
         let (work_id, execution_id, coding_request_id) = admit_with_verification(
             &rig.store,
             &format!("verify-{id}"),
             vec![vec!["/usr/bin/true".into()]],
+            vec![],
         );
         rig.store
             .transact(|tx| {
@@ -3261,12 +3265,14 @@ fn declared_verification_past_the_inline_bound_verifies_chunked() {
             egress_allowlist: vec![],
             toolchain: None,
             caches: vec![],
+            dependency_mounts: vec![],
         }),
     );
     let (work_id, execution_id, coding_request_id) = admit_with_verification(
         &rig.store,
         "verify-chunked",
         vec![vec!["/usr/bin/true".into()]],
+        vec![],
     );
     rig.store
         .transact(|tx| {

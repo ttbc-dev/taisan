@@ -952,6 +952,7 @@ impl Runner {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: vec![self.state.root().to_path_buf()],
                     masked_files: vec![],
                 };
@@ -1048,6 +1049,7 @@ impl Runner {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: vec![self.state.root().to_path_buf()],
                     masked_files: vec![],
                 };
@@ -1588,8 +1590,79 @@ impl Runner {
             ]);
         }
 
+        // #672: the task's declared writable output areas and the
+        // endpoint's dependency mounts resolve against the produced
+        // commit's tracked tree — `git ls-tree`/`git show` on the
+        // workspace's own object store is the authority, never
+        // filesystem existence. A declaration the tree cannot honor
+        // refuses the launch as invalid input; a provisioning gap or
+        // setup failure is an environment `unavailable`, never a
+        // verdict.
+        let git_dir = workspace.join(".git");
+        let writable_rels = match workloop_exec::verify_mounts::check_writable_paths(
+            &git_dir,
+            &task.produced_commit,
+            &task.environment.writable_paths,
+        ) {
+            Ok(rels) => rels,
+            Err(reason) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                return LaunchOutcome::KnownNotStarted {
+                    code: "input_invalid",
+                    detail: format!("verification.writable_paths: {reason}"),
+                };
+            }
+        };
+        let dep_decls: Vec<workloop_exec::verify_mounts::DependencyMountDecl> = verification
+            .dependency_mounts
+            .iter()
+            .map(|mount| workloop_exec::verify_mounts::DependencyMountDecl {
+                tree_path: mount.tree_path.clone(),
+                key_file: mount.key_file.clone(),
+                source_root: mount.source_root.clone(),
+            })
+            .collect();
+        let dep_mounts = match workloop_exec::verify_mounts::resolve_dependency_mounts(
+            &git_dir,
+            &task.produced_commit,
+            &dep_decls,
+            &writable_rels,
+        ) {
+            Ok(mounts) => mounts,
+            Err(reason) => {
+                if let Some(proxy) = proxy {
+                    proxy.shutdown();
+                }
+                return LaunchOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("verification.dependency_mounts: {reason}"),
+                };
+            }
+        };
+
         let (argv, launch_env, cwd): (Vec<String>, _, PathBuf) = match &gate {
-            containment::Gate::Uncontained => (inner, env, workspace.clone()),
+            containment::Gate::Uncontained => {
+                // A hygiene launch cannot keep tracked inputs
+                // read-only or mount anything: a task declaring
+                // writable areas — or an artifact that resolves a
+                // configured dependency mount — refuses rather than
+                // silently run a weaker environment than the one
+                // negotiated.
+                if !writable_rels.is_empty() || !dep_mounts.is_empty() {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::KnownNotStarted {
+                        code: "capability_missing",
+                        detail: "verify task declares writable paths or resolves a dependency \
+                                 mount but the launch is uncontained"
+                            .into(),
+                    };
+                }
+                (inner, env, workspace.clone())
+            }
             containment::Gate::Ready { primitive, worker } => {
                 // The verifier stays host-side and wraps each declared
                 // command in the profile's sandbox itself — the same
@@ -1663,7 +1736,36 @@ impl Runner {
                 } else {
                     None
                 };
-                let plan = Self::verify_command_plan(
+                // #672: mount points materialize host-side in the
+                // workspace — empty directories the per-command binds
+                // shadow — and each command's writable areas land on a
+                // fresh scratch directory that command alone reaches:
+                // argv slot i can never read slot j's outputs. The
+                // scratch tree lives OUTSIDE the mounted `out` dir —
+                // a scratch beneath it would be visible to every
+                // command through the shared out mount.
+                let mut bind_rels = writable_rels.clone();
+                bind_rels.extend(
+                    dep_mounts
+                        .iter()
+                        .map(|mount| PathBuf::from(&mount.tree_path)),
+                );
+                if let Err(reason) =
+                    workloop_exec::verify_mounts::materialize_mountpoints(&workspace, &bind_rels)
+                {
+                    if let Some(proxy) = proxy {
+                        proxy.shutdown();
+                    }
+                    return LaunchOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verification.mount_setup_failed: {reason}"),
+                    };
+                }
+                // The shared legacy prefix renders the tree-bind-free
+                // plan over the whole `out` dir — a reader that
+                // predates `argv_prefixes` gets exactly the old
+                // read-only behavior, never a shared scratch bind.
+                let base_plan = Self::verify_command_plan(
                     &workspace,
                     &scratch_out,
                     &scratch.join("gitconfig"),
@@ -1671,10 +1773,11 @@ impl Runner {
                     verification.toolchain.clone(),
                     verification.caches.clone(),
                     containment::ca_trust_binds(&self.profile),
-                    extra_binds,
+                    extra_binds.clone(),
+                    vec![],
                     self.state.root().to_path_buf(),
                 );
-                if let Some(reason) = containment::plan_denial(&plan) {
+                if let Some(reason) = containment::plan_denial(&base_plan) {
                     if let Some(proxy) = proxy {
                         proxy.shutdown();
                     }
@@ -1683,15 +1786,144 @@ impl Runner {
                         detail: format!("mount plan denied: {reason}"),
                     };
                 }
-                let spec = crate::verify_run::SandboxSpec {
-                    format: crate::verify_run::SANDBOX_SPEC_FORMAT.to_string(),
-                    argv_prefix: containment::bwrap_args(
+                let base_prefix = containment::bwrap_args(
+                    primitive,
+                    &base_plan,
+                    &[],
+                    containment::SANDBOX_WORKSPACE,
+                );
+                // One plan per command — each carries that command's
+                // own `out` dir and writable-scratch tree binds, so a
+                // produced-tree command can never read a sibling's
+                // outputs.
+                let mut argv_prefixes = Vec::with_capacity(task.argv.len());
+                for (i, _) in task.argv.iter().enumerate() {
+                    let command_out = scratch_out.join(format!("cmd-{i}"));
+                    let scratch_i = out_dir.join(format!("verify-scratch-{i}"));
+                    // A re-driven attempt must still hand every command
+                    // a FRESH writable area and out dir: a torn earlier
+                    // attempt's leftovers under the same invocation out
+                    // dir are removed before the binds are assembled —
+                    // never shared across attempts. Removal is ordered
+                    // after the prior attempt's custody is proven
+                    // (this plan assembly only runs on a new launch).
+                    for stale in [&scratch_i, &command_out] {
+                        if stale.exists()
+                            && let Err(e) = std::fs::remove_dir_all(stale)
+                        {
+                            if let Some(proxy) = proxy {
+                                proxy.shutdown();
+                            }
+                            return LaunchOutcome::Unknown {
+                                code: "unavailable",
+                                detail: format!("verify scratch reset: {e}"),
+                            };
+                        }
+                    }
+                    let mut binds: Vec<containment::TreeBind> = Vec::with_capacity(bind_rels.len());
+                    let mut bind_setup = || -> Result<(), String> {
+                        for rel in &writable_rels {
+                            let host = scratch_i.join("tree").join(rel);
+                            std::fs::create_dir_all(&host)
+                                .map_err(|e| format!("writable scratch {}: {e}", host.display()))?;
+                            let host = host.canonicalize().unwrap_or(host);
+                            // A writable area must never cover a
+                            // dependency mount's source — the scratch
+                            // root is supervisor-owned, but an insane
+                            // installation could point a provision root
+                            // inside it.
+                            for mount in &dep_mounts {
+                                if mount
+                                    .source
+                                    .canonicalize()
+                                    .unwrap_or_else(|_| mount.source.clone())
+                                    .starts_with(&host)
+                                {
+                                    return Err(format!(
+                                        "dependency mount source {} lies inside a writable \
+                                         scratch area — the verified code could mutate the cache",
+                                        mount.source.display()
+                                    ));
+                                }
+                            }
+                            binds.push(containment::TreeBind {
+                                host,
+                                dest: Path::new(containment::SANDBOX_WORKSPACE).join(rel),
+                                writable: true,
+                            });
+                        }
+                        for mount in &dep_mounts {
+                            binds.push(containment::TreeBind {
+                                host: mount.source.clone(),
+                                dest: Path::new(containment::SANDBOX_WORKSPACE)
+                                    .join(&mount.tree_path),
+                                writable: false,
+                            });
+                        }
+                        Ok(())
+                    };
+                    if let Err(reason) = bind_setup() {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::Unknown {
+                            code: "unavailable",
+                            detail: format!("verification.mount_setup_failed: {reason}"),
+                        };
+                    }
+                    if let Err(e) = std::fs::create_dir_all(&command_out) {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::Unknown {
+                            code: "unavailable",
+                            detail: format!("verify command out dir: {e}"),
+                        };
+                    }
+                    let plan = Self::verify_command_plan(
+                        &workspace,
+                        &command_out,
+                        &scratch.join("gitconfig"),
+                        proxy.as_ref().map(|p| p.sock_path().to_path_buf()),
+                        verification.toolchain.clone(),
+                        verification.caches.clone(),
+                        containment::ca_trust_binds(&self.profile),
+                        extra_binds.clone(),
+                        binds,
+                        self.state.root().to_path_buf(),
+                    );
+                    if let Some(reason) = containment::plan_denial(&plan) {
+                        if let Some(proxy) = proxy {
+                            proxy.shutdown();
+                        }
+                        return LaunchOutcome::KnownNotStarted {
+                            code: "capability_missing",
+                            detail: format!("mount plan denied: {reason}"),
+                        };
+                    }
+                    argv_prefixes.push(containment::bwrap_args(
                         primitive,
                         &plan,
                         &[],
                         containment::SANDBOX_WORKSPACE,
-                    ),
+                    ));
+                }
+                let spec = crate::verify_run::SandboxSpec {
+                    format: crate::verify_run::SANDBOX_SPEC_FORMAT.to_string(),
+                    argv_prefix: base_prefix,
+                    argv_prefixes,
                     relay_exe,
+                    dependency_mounts: dep_mounts
+                        .iter()
+                        .map(
+                            |mount| workloop_core::executor::VerifyDependencyMountReport {
+                                tree_path: mount.tree_path.clone(),
+                                key_file: mount.key_file.clone(),
+                                key_sha256: mount.key_sha256.clone(),
+                                content_digest: mount.content_digest.clone(),
+                            },
+                        )
+                        .collect(),
                 };
                 let spec_path = scratch.join("verify-sandbox.json");
                 if let Err(e) = spec.write(&spec_path) {
@@ -1785,7 +2017,7 @@ impl Runner {
     /// neither read the digest recipe nor author or block the
     /// `verification.json` the host-side verifier writes.
     #[allow(clippy::too_many_arguments)]
-    fn verify_command_plan(
+    pub fn verify_command_plan(
         workspace: &Path,
         scratch_out: &Path,
         gitconfig: &Path,
@@ -1794,6 +2026,7 @@ impl Runner {
         caches: Vec<PathBuf>,
         ca_bundles: Vec<PathBuf>,
         extra_binds: Vec<PathBuf>,
+        tree_binds: Vec<containment::TreeBind>,
         mask_root: PathBuf,
     ) -> containment::MountPlan {
         containment::MountPlan {
@@ -1815,6 +2048,7 @@ impl Runner {
             // extra binds — the verifier executable never leads their
             // argv.
             worker: None,
+            tree_binds,
             mask_roots: vec![mask_root],
             masked_files: vec![],
         }
@@ -3733,6 +3967,7 @@ mod tests {
             vec![],
             vec![],
             vec![PathBuf::from("/opt/taisan/bin/taisan-verifier")],
+            vec![],
             PathBuf::from("/state"),
         );
         assert!(plan.request.is_none());

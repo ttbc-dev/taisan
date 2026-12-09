@@ -208,7 +208,7 @@ fn admit(
     key: &str,
     sources: Vec<SourceSnapshot>,
 ) -> (WorkId, ExecutionId, String) {
-    admit_ex(store, key, sources, vec![])
+    admit_ex(store, key, sources, vec![], vec![])
 }
 
 /// `admit` with caller-declared `verification_argv` — the spec payload
@@ -218,8 +218,16 @@ fn admit_ex(
     key: &str,
     sources: Vec<SourceSnapshot>,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId, String) {
-    admit_ex_cfg(store, key, sources, verification_argv, &config())
+    admit_ex_cfg(
+        store,
+        key,
+        sources,
+        verification_argv,
+        verification_writable_paths,
+        &config(),
+    )
 }
 
 /// `admit_ex` under a caller-shaped config — lane policy and host
@@ -229,6 +237,7 @@ fn admit_ex_cfg(
     key: &str,
     sources: Vec<SourceSnapshot>,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
     cfg: &WorkloopConfig,
 ) -> (WorkId, ExecutionId, String) {
     let cfg = cfg.clone();
@@ -244,6 +253,7 @@ fn admit_ex_cfg(
                 sources,
                 constraints: vec![],
                 verification_argv,
+                verification_writable_paths,
             },
         },
         NOW,
@@ -926,6 +936,70 @@ fn mode(n: u64) -> String {
     format!("issue-{n}")
 }
 
+/// #672: the approved spec's declared writable paths ride the
+/// durable request — `required_capabilities.verification_writable_paths`
+/// carries the declaration so the worker/verify negotiation can never
+/// silently degrade it, and a spec recorded before the member existed
+/// serializes the same body bytes it always did.
+#[test]
+fn a_declared_writable_path_set_rides_the_minted_request() {
+    let root = tmp_root("coding-wp");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (_w, _e, rid) = admit_ex(
+        &store,
+        "v2-coding-wp",
+        vec![],
+        vec![vec!["npm".into(), "test".into()]],
+        vec!["dist".into()],
+    );
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let body = request_body(&store, &rid);
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.required_capabilities.verification_writable_paths,
+        ["dist"],
+        "the spec's declaration rides required_capabilities verbatim"
+    );
+    // The durable body carries the member only when declared — a spec
+    // without it serializes the member-free body it always did.
+    let raw: serde_json::Value = serde_json::from_slice(&body.canonical_body).unwrap();
+    assert_eq!(
+        raw["required_capabilities"]["verification_writable_paths"],
+        serde_json::json!(["dist"])
+    );
+    // The undeclared shape emits no member — a `RequiredCapabilities`
+    // with an empty set serializes to the pre-#672 member set so a
+    // retained request's digest is over the same bytes it was minted
+    // under.
+    let plain = RequiredCapabilities {
+        role: InvocationRole::Coding,
+        protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+        capabilities: vec![],
+        resume: "unsupported".into(),
+        verification_egress_hosts: vec![],
+        verification_writable_paths: vec![],
+    };
+    let raw = serde_json::to_value(&plain).unwrap();
+    assert!(
+        raw.get("verification_writable_paths").is_none(),
+        "an empty declaration emits no member: {raw}"
+    );
+    // And a pre-#672 body — one minted without the member — parses
+    // into the empty declaration.
+    let mut legacy = raw.clone();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_writable_paths");
+    let parsed: RequiredCapabilities = serde_json::from_value(legacy).unwrap();
+    assert!(parsed.verification_writable_paths.is_empty());
+}
+
 #[test]
 fn coding_dispatch_materializes_the_request_and_per_invocation_io() {
     let root = tmp_root("coding");
@@ -1238,7 +1312,7 @@ fn a_request_failing_envelope_validation_is_a_typed_refusal_never_a_wedge() {
     // The profile bounds verification commands at 4 — five argv
     // entries make the built body fail `WorkerRequestV2` validation.
     let argv: Vec<Vec<String>> = (0..5).map(|i| vec!["true".into(), i.to_string()]).collect();
-    let (w, _e, rid) = admit_ex(&store, "v2-invalid", vec![], argv);
+    let (w, _e, rid) = admit_ex(&store, "v2-invalid", vec![], argv, vec![]);
     let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
 
     sup.consume_requests(&store, NOW).unwrap();
@@ -2663,6 +2737,7 @@ fn record_terminal_only_v2_invocation(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -5095,7 +5170,7 @@ fn v2_verification_runs_on_the_produced_commit_with_bounded_output() {
         ],
     ]
     .to_vec();
-    let (_w, _e, rid) = admit_ex(&store, "v2-verify", vec![], argv.clone());
+    let (_w, _e, rid) = admit_ex(&store, "v2-verify", vec![], argv.clone(), vec![]);
     let sup = supervisor_v2_argv(
         &root,
         &state_root,
@@ -5165,6 +5240,7 @@ fn v2_verification_runs_on_the_produced_commit_with_bounded_output() {
         &scratch,
         Duration::from_millis(300),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -5259,7 +5335,14 @@ fn assess_rig_driven(
         vec!["cargo".to_string(), "clippy".to_string()],
         vec!["cargo".to_string(), "doc".to_string()],
     ];
-    let (w, e, rid0) = admit_ex_cfg(&store, &format!("v2-assess-{tag}"), vec![], spec_argv, cfg);
+    let (w, e, rid0) = admit_ex_cfg(
+        &store,
+        &format!("v2-assess-{tag}"),
+        vec![],
+        spec_argv,
+        vec![],
+        cfg,
+    );
     let mut handoff = layout(&root);
     handoff.remote_verify = remote_verify;
     std::fs::create_dir_all(&handoff.workspace_root).unwrap();
@@ -6173,7 +6256,7 @@ fn admission_stamps_the_approved_invariant_set_into_the_spec() {
     let store = SqliteStore::in_memory(1).unwrap();
     let items = mechanical_set();
     let cfg = stamped_cfg(&items);
-    let (w, _e, _rid) = admit_ex_cfg(&store, "v2-stamp", vec![], vec![], &cfg);
+    let (w, _e, _rid) = admit_ex_cfg(&store, "v2-stamp", vec![], vec![], vec![], &cfg);
     let stamped = store
         .transact(|tx| Ok(tx.spec(&w, Some(1))?.map(|s| s.payload.invariant_set)))
         .unwrap()
@@ -7597,6 +7680,7 @@ fn adopt_with_a_proof_bound_set_is_refused() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                verification_writable_paths: vec![],
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -7654,6 +7738,7 @@ fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                verification_writable_paths: vec![],
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -7836,6 +7921,7 @@ fn an_adopted_semantic_set_is_accepted() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -8186,6 +8272,7 @@ fn the_stamped_spec_round_trips_and_legacy_specs_parse() {
         sources: vec![],
         constraints: vec![],
         verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+        verification_writable_paths: None,
         required_checks: vec![],
         lanes: LanePolicy {
             invariant_check: true,
@@ -9376,6 +9463,7 @@ fn a_failed_invariant_check_pauses_the_adopted_lane() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
                 binding: Box::new(AdoptBinding {
                     change: change.clone(),
                     source_branch: "feat/adopted".into(),
@@ -11130,7 +11218,14 @@ fn a_superseded_writers_collision_never_fails_the_current_writer() {
         invariant_check: false,
         code_review: false,
     };
-    let (_w, e, rid) = admit_ex_cfg(&store, "v2-unfulfillable-stale", vec![], vec![], &cfg);
+    let (_w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-unfulfillable-stale",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
     // The superseded writer whose finish recorded the tracked-artifact
     // collision, and the current writer admitted after the path was
     // untracked — both resolved `Done`.
@@ -11204,7 +11299,14 @@ fn a_writers_later_present_supersedes_its_earlier_collision() {
         invariant_check: false,
         code_review: false,
     };
-    let (_w, e, rid) = admit_ex_cfg(&store, "v2-unfulfillable-supersede", vec![], vec![], &cfg);
+    let (_w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-unfulfillable-supersede",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
     // The writer is still unresolved while its finish path reports
     // the collision — the settle pass defers to a live writer's later
     // evidence, never settling on a mid-flight fact.
@@ -11277,7 +11379,14 @@ fn an_unfulfillable_settle_defers_until_the_outstanding_write_reconciles() {
         invariant_check: false,
         code_review: false,
     };
-    let (w, e, rid) = admit_ex_cfg(&store, "v2-unfulfillable-defer", vec![], vec![], &cfg);
+    let (w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-unfulfillable-defer",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     park_waiting(&store, &e);
     authorize_push(&store);
@@ -11436,7 +11545,7 @@ fn a_collected_failure_report_settles_failed_instead_of_parking() {
         invariant_check: false,
         code_review: false,
     };
-    let (w, e, rid) = admit_ex_cfg(&store, "v2-terminal-failure", vec![], vec![], &cfg);
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-terminal-failure", vec![], vec![], vec![], &cfg);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
 
@@ -11498,7 +11607,14 @@ fn a_collected_unavailable_report_pauses_for_environment_repair() {
         invariant_check: false,
         code_review: false,
     };
-    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-unavailable", vec![], vec![], &cfg);
+    let (_w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-terminal-unavailable",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
 
@@ -11567,7 +11683,7 @@ fn a_non_terminal_report_keeps_the_reconciliation_park() {
         // One store per scenario: a parked Execution still holds its
         // capacity slot, so the next admit needs a fresh coordinator.
         let store = SqliteStore::in_memory(1).unwrap();
-        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], vec![], &cfg);
         insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
         park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
         record_worker_report(
@@ -11669,7 +11785,7 @@ fn a_non_terminal_report_over_nothing_produced_requeues_the_producing_role() {
         // its capacity slot, so the next admit needs a fresh
         // coordinator.
         let store = SqliteStore::in_memory(1).unwrap();
-        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], vec![], &cfg);
         insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
         seed_nothing_produced_collection(&store, &rid, "inv-current");
         park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
@@ -11734,7 +11850,7 @@ fn a_terminal_report_over_nothing_produced_keeps_the_reports_disposition() {
         // One store per scenario: a settled Execution still holds its
         // capacity slot, so the next admit needs a fresh coordinator.
         let store = SqliteStore::in_memory(1).unwrap();
-        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], vec![], &cfg);
         insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
         seed_nothing_produced_collection(&store, &rid, "inv-current");
         park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
@@ -11820,7 +11936,7 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
         // One store per scenario: a settled Execution still holds its
         // capacity slot, so the next admit needs a fresh coordinator.
         let store = SqliteStore::in_memory(1).unwrap();
-        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], &cfg);
+        let (_w, e, rid) = admit_ex_cfg(&store, key, vec![], vec![], vec![], &cfg);
         insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
         seed_nothing_produced_collection(&store, &rid, "inv-current");
         park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
@@ -11908,7 +12024,7 @@ fn an_empty_produce_requeue_defers_behind_the_outstanding_outbox() {
         invariant_check: false,
         code_review: false,
     };
-    let (w, e, rid) = admit_ex_cfg(&store, "v2-empty-defer", vec![], vec![], &cfg);
+    let (w, e, rid) = admit_ex_cfg(&store, "v2-empty-defer", vec![], vec![], vec![], &cfg);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     seed_nothing_produced_collection(&store, &rid, "inv-current");
     park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
@@ -12027,7 +12143,7 @@ fn a_terminal_report_never_fails_a_writer_whose_produce_landed() {
         invariant_check: false,
         code_review: false,
     };
-    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-produced", vec![], vec![], &cfg);
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-terminal-produced", vec![], vec![], vec![], &cfg);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     park_waiting(&store, &e);
     authorize_push(&store);
@@ -12103,6 +12219,7 @@ fn a_deferred_unfulfillable_refusal_leaves_the_recovery_lane() {
     let (_w, e, rid) = admit_ex_cfg(
         &store,
         "v2-unfulfillable-defer-recovery",
+        vec![],
         vec![],
         vec![],
         &cfg,
@@ -12320,6 +12437,7 @@ fn save_v2_request_body(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -12370,6 +12488,7 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     let (w, e, rid) = admit_ex_cfg(
         &store,
         "v2-unfulfillable-recovery-defer",
+        vec![],
         vec![],
         vec![],
         &cfg,
@@ -12683,6 +12802,7 @@ fn a_cancel_with_pending_verification_accounts_for_the_owned_child_before_releas
         "v2-cancel-verify",
         vec![],
         vec![vec!["git".into(), "rev-parse".into(), "HEAD".into()]],
+        vec![],
     );
     let sup = supervisor_v2_argv(
         &root,
@@ -12769,7 +12889,7 @@ fn v2_verification_timeout_is_bounded_by_the_execution_deadline() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (src, _base, _newer) = git_source(&root);
     let argv: Vec<Vec<String>> = vec![vec!["sh".into(), "-c".into(), "true".into()]];
-    let (_w, _e, rid) = admit_ex(&store, "v2-verify-deadline", vec![], argv);
+    let (_w, _e, rid) = admit_ex(&store, "v2-verify-deadline", vec![], argv, vec![]);
     let sup = supervisor_v2_argv(
         &root,
         &state_root,

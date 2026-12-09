@@ -1,0 +1,530 @@
+//! Shared verification mount machinery (#672): the path validation,
+//! tracked-tree collision checks, dependency-mount resolution, and
+//! mount-point materialization both verification runners — the
+//! coordinator-side per-command runner (`handoff`) and the remote
+//! endpoint's verify launch (`workloop-executor`) — apply identically,
+//! so a declaration can never resolve to different permissions on the
+//! two paths.
+//!
+//! The produced commit's `git ls-tree` output is the authority for
+//! tracked content — never filesystem existence alone: an untracked
+//! tree entry can be materialized as a mount point, but a tracked one
+//! refuses before launch rather than being shadowed by a bind.
+
+use std::path::{Path, PathBuf};
+
+use workloop_core::domain::validate_verification_writable_paths;
+
+/// One installation-owned dependency mount declaration (#672): the
+/// provisioned subtree under `source_root` keyed by the workspace's
+/// `key_file` content digest binds read-only at `tree_path` inside the
+/// workspace — `node_modules` as a read-only dependency input, never a
+/// writable output. The grammar is toolchain-agnostic; nothing here
+/// knows npm. The type itself lives in `workloop_core::domain` so
+/// every configuration face — coordinator installation record,
+/// remote endpoint config — resolves the same declaration shape.
+pub use workloop_core::domain::DependencyMountDecl;
+
+/// One resolved dependency mount: the validated destination, the
+/// provisioned source, and the key material the mount was selected by
+/// — everything the environment report binds.
+#[derive(Debug, Clone)]
+pub struct ResolvedDependencyMount {
+    /// Normalized relative in-tree destination.
+    pub tree_path: String,
+    pub key_file: String,
+    /// `sha256` over the workspace's `key_file` bytes (hex).
+    pub key_sha256: String,
+    /// The provisioned subtree bound at the destination.
+    pub source: PathBuf,
+    /// `verification_path_digest` over the provisioned subtree — the
+    /// measured identity the environment evidence binds.
+    pub content_digest: String,
+}
+
+/// The tracked content of one commit: file/symlink entries, tracked
+/// directory entries, and the tracked-symlink set — the collision
+/// authority `check_*` rules evaluate declared paths against.
+struct TrackedTree {
+    /// Every tracked blob/submodule path.
+    files: std::collections::BTreeSet<String>,
+    /// Every tracked directory path (`-t` tree entries).
+    dirs: std::collections::BTreeSet<String>,
+    /// Every tracked symlink path (mode 120000) — a path component
+    /// resolving through one is refused outright.
+    symlinks: std::collections::BTreeSet<String>,
+}
+
+fn tracked_tree(git_dir: &Path, commit: &str) -> Result<TrackedTree, String> {
+    // `-r` recurses, `-t` keeps tree entries, `-z` makes the output
+    // byte-exact — a path containing a newline or a quote cannot
+    // smuggle a second record past the parser.
+    let output = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-tree", "-r", "-t", "-z", commit])
+        .output()
+        .map_err(|e| format!("git ls-tree: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-tree {commit}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut tree = TrackedTree {
+        files: std::collections::BTreeSet::new(),
+        dirs: std::collections::BTreeSet::new(),
+        symlinks: std::collections::BTreeSet::new(),
+    };
+    for record in output.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        // `<mode> <type> <object>\t<path>` — the path is raw bytes; a
+        // non-UTF-8 path can never equal a declared (UTF-8) string, so
+        // lossy decoding only widens a refusal, never opens a hole.
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            return Err("git ls-tree: unparseable record".into());
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]).into_owned();
+        let path = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+        let mode = meta.split(' ').next().unwrap_or_default();
+        let kind = meta.split(' ').nth(1).unwrap_or_default();
+        match kind {
+            "tree" => {
+                tree.dirs.insert(path);
+            }
+            _ if mode == "120000" => {
+                tree.symlinks.insert(path.clone());
+                tree.files.insert(path);
+            }
+            _ => {
+                tree.files.insert(path);
+            }
+        }
+    }
+    Ok(tree)
+}
+
+/// Every proper ancestor of `path` as path strings (`a/b/c` →
+/// `["a", "a/b"]`).
+fn ancestors(path: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = path[offset..].find('/') {
+        let end = offset + pos;
+        out.push(&path[..end]);
+        offset = end + 1;
+    }
+    out
+}
+
+/// Validate a normalized path set against the tracked tree (#672):
+/// nothing declared may shadow a tracked input — an exact match, an
+/// ancestor of a tracked path (the mount would cover it), a path
+/// beneath a tracked file, or any component resolving through a
+/// tracked symlink.
+fn check_against_tree(tree: &TrackedTree, paths: &[String], what: &str) -> Result<(), String> {
+    for path in paths {
+        if tree.files.contains(path) || tree.dirs.contains(path) || tree.symlinks.contains(path) {
+            return Err(format!(
+                "{what} {path:?} collides with a tracked input — \
+                 a mount there would shadow source under verification"
+            ));
+        }
+        for ancestor in ancestors(path) {
+            if tree.files.contains(ancestor) || tree.symlinks.contains(ancestor) {
+                return Err(format!(
+                    "{what} {path:?} descends from tracked entry {ancestor:?} — \
+                     it cannot become a mount point"
+                ));
+            }
+        }
+        for tracked in tree.files.iter().chain(tree.dirs.iter()) {
+            if tracked.starts_with(&format!("{path}/")) {
+                return Err(format!(
+                    "{what} {path:?} is an ancestor of tracked path {tracked:?} — \
+                     a mount there would shadow source under verification"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate the declared writable paths for `commit` in `git_dir` and
+/// return the normalized relative destinations (#672). Grammar
+/// refusals come first (the same rules admission applied — defense in
+/// depth for locally-staged tasks), then the tracked-tree collision
+/// rules; either class is a typed refusal, never a rewrite.
+pub fn check_writable_paths(
+    git_dir: &Path,
+    commit: &str,
+    declared: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let normalized = validate_verification_writable_paths(declared)?;
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tree = tracked_tree(git_dir, commit)?;
+    check_against_tree(&tree, &normalized, "writable path")?;
+    Ok(normalized.into_iter().map(PathBuf::from).collect())
+}
+
+/// Resolve the installation's dependency-mount declarations against
+/// the produced commit (#672): the key material is read from the
+/// commit itself — `git show <commit>:<key_file>` — so the selector is
+/// authoritative tracked content, never whatever a symlink or checkout
+/// state would hand a filesystem read. A declaration whose `key_file`
+/// is absent from the commit simply does not provision — nothing
+/// mounts. A `key_file` present but unprovisioned is a provisioning
+/// failure — the typed refusal distinguishes environment from verdict.
+/// Each resolved destination then takes the same tracked-tree and
+/// cross-declaration collision rules writable paths get, plus the
+/// writable set it must not nest with.
+pub fn resolve_dependency_mounts(
+    git_dir: &Path,
+    commit: &str,
+    decls: &[DependencyMountDecl],
+    writable_paths: &[PathBuf],
+) -> Result<Vec<ResolvedDependencyMount>, String> {
+    if decls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolved = Vec::with_capacity(decls.len());
+    for decl in decls {
+        // Grammar checks re-run host-side — a config member that
+        // slipped past validation refuses here, never mounts.
+        let dest = workloop_core::domain::validate_verification_writable_path(&decl.tree_path)
+            .map_err(|e| format!("dependency mount tree_path: {e}"))?;
+        let key = workloop_core::domain::validate_verification_writable_path(&decl.key_file)
+            .map_err(|e| format!("dependency mount key_file: {e}"))?;
+        if !decl.source_root.is_absolute() {
+            return Err("dependency mount source_root is not absolute".into());
+        }
+        if decl.source_root.is_symlink() {
+            return Err(format!(
+                "dependency mount source_root {} is a symlink",
+                decl.source_root.display()
+            ));
+        }
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(git_dir)
+            .arg("show")
+            .arg(format!("{commit}:{key}"))
+            .output()
+            .map_err(|e| format!("dependency mount key_file {key:?}: git show: {e}"))?;
+        if !output.status.success() {
+            // No tracked key file — this artifact declares no
+            // dependency selection, so nothing provisions.
+            continue;
+        }
+        let key_sha256 = workloop_core::domain::sha256_hex("verify-dep-key", &output.stdout);
+        let source = decl.source_root.join(&key_sha256).join(&dest);
+        let meta = std::fs::symlink_metadata(&source).map_err(|_| {
+            format!(
+                "dependency mount for {dest:?} keyed by {key:?}: provisioned subtree \
+                 {key_sha256} is absent under {}",
+                decl.source_root.display()
+            )
+        })?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "dependency mount source {} is not a directory",
+                source.display()
+            ));
+        }
+        let content_digest = crate::verify_cmd::verification_path_digest(&source)
+            .map_err(|e| format!("dependency mount {} unreadable: {e}", source.display()))?;
+        resolved.push(ResolvedDependencyMount {
+            tree_path: dest,
+            key_file: key,
+            key_sha256,
+            source,
+            content_digest,
+        });
+    }
+    if resolved.is_empty() {
+        return Ok(resolved);
+    }
+    let tree = tracked_tree(git_dir, commit)?;
+    let dests: Vec<String> = resolved.iter().map(|m| m.tree_path.clone()).collect();
+    check_against_tree(&tree, &dests, "dependency mount")?;
+    // A dependency mount may never nest with another dependency mount
+    // or a writable output area — the shadow order would let one
+    // mount's content decide another's visibility.
+    let writable: Vec<String> = writable_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    for (i, dest) in dests.iter().enumerate() {
+        for other in dests.iter().skip(i + 1).chain(writable.iter()) {
+            if other == dest
+                || other.starts_with(&format!("{dest}/"))
+                || dest.starts_with(&format!("{other}/"))
+            {
+                return Err(format!(
+                    "dependency mount {dest:?} nests with mount destination {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Materialize the in-workspace mount points a plan's tree binds land
+/// on (#672): empty directories — `mkdir -p` — created host-side in
+/// the supervisor-owned workspace so the ro-bound tree carries a real
+/// directory the bind can shadow. Every component is `symlink_metadata`
+/// checked: a symlink where a directory belongs refuses instead of
+/// escaping the workspace.
+pub fn materialize_mountpoints(workspace: &Path, rels: &[PathBuf]) -> Result<(), String> {
+    for rel in rels {
+        let target = workspace.join(rel);
+        // Walk each component so a planted symlink surfaces before
+        // `create_dir_all` could follow it.
+        let mut cursor = workspace.to_path_buf();
+        for component in rel.components() {
+            cursor = cursor.join(component);
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "mount point component {} is a symlink",
+                        cursor.display()
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(format!(
+                        "mount point component {} is not a directory",
+                        cursor.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("mount point {}: {e}", cursor.display())),
+            }
+        }
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("mount point {}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Unique scratch root — no tempfile dependency in this crate.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "verify-mounts-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// One commit whose tree carries a tracked file, a tracked
+    /// directory with content, a tracked symlink, and a key file —
+    /// every collision class `check_*` rules evaluate.
+    fn repo() -> (Scratch, String) {
+        let root = Scratch::new("repo");
+        git(root.path(), &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/main.ts"), "export {}").unwrap();
+        std::fs::create_dir_all(root.path().join("dist")).unwrap();
+        std::fs::write(root.path().join("dist/bundle.js"), "// built").unwrap();
+        std::fs::create_dir_all(root.path().join("vendor")).unwrap();
+        std::fs::write(root.path().join("vendor/lib.js"), "// vendored").unwrap();
+        std::fs::write(root.path().join("package-lock.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("src", root.path().join("link")).unwrap();
+        git(root.path(), &["add", "-A"]);
+        git(root.path(), &["commit", "-m", "tree"]);
+        let out = Command::new("git")
+            .args(["-C", &root.path().to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let commit = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        (root, commit)
+    }
+
+    /// The produced commit's tracked tree is the collision authority:
+    /// a declaration covering a tracked file, a tracked directory, an
+    /// ancestor of tracked content, or a path resolving through a
+    /// tracked symlink refuses — an untracked destination, including
+    /// one nested inside a tracked directory, resolves.
+    #[test]
+    fn writable_paths_check_against_the_tracked_tree() {
+        let (root, commit) = repo();
+        let git_dir = root.path().join(".git");
+        let ok = check_writable_paths(&git_dir, &commit, &["out".into(), "src/generated".into()])
+            .expect("untracked destinations resolve");
+        assert_eq!(
+            ok,
+            vec![PathBuf::from("out"), PathBuf::from("src/generated")]
+        );
+        for (decl, why) in [
+            ("src/main.ts", "tracked file"),
+            ("dist", "tracked directory"),
+            ("vendor", "ancestor of a tracked path"),
+            ("link/inside", "descends through a tracked symlink"),
+            ("link", "the tracked symlink itself"),
+            (".git/hooks", "git metadata"),
+        ] {
+            let err = check_writable_paths(&git_dir, &commit, &[decl.into()])
+                .expect_err(&format!("{decl:?} ({why}) must refuse"));
+            assert!(!err.is_empty());
+        }
+    }
+
+    /// A dependency mount resolves against the commit's key-file
+    /// bytes: absent key material provisions nothing, a provisioned
+    /// subtree binds by sha256, a tracked destination refuses, and a
+    /// destination nested with a writable area refuses.
+    #[test]
+    fn dependency_mounts_resolve_by_key_digest() {
+        let (root, commit) = repo();
+        let git_dir = root.path().join(".git");
+        let provision = Scratch::new("provision");
+        let decl = |tree_path: &str, key_file: &str| DependencyMountDecl {
+            tree_path: tree_path.into(),
+            key_file: key_file.into(),
+            source_root: provision.path().to_path_buf(),
+        };
+        // A key file absent from the commit provisions nothing — the
+        // artifact simply declares no dependency selection.
+        let none = resolve_dependency_mounts(
+            &git_dir,
+            &commit,
+            &[decl("node_modules", "no-such-lock")],
+            &[],
+        )
+        .expect("absent key file provisions nothing");
+        assert!(none.is_empty());
+        // A present key file without a provisioned subtree is a
+        // provisioning failure — an environment refusal, not a verdict.
+        let err = resolve_dependency_mounts(
+            &git_dir,
+            &commit,
+            &[decl("node_modules", "package-lock.json")],
+            &[],
+        )
+        .expect_err("unprovisioned key must refuse");
+        assert!(err.contains("absent"), "{err}");
+        // Provision the keyed subtree: <root>/<sha256(lock bytes)>/node_modules.
+        let lock = std::fs::read(root.path().join("package-lock.json")).unwrap();
+        let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", &lock);
+        let staged = provision.path().join(&key_sha).join("node_modules");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("mod.js"), "// dep").unwrap();
+        let mounts = resolve_dependency_mounts(
+            &git_dir,
+            &commit,
+            &[decl("node_modules", "package-lock.json")],
+            &[],
+        )
+        .expect("provisioned subtree resolves");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].tree_path, "node_modules");
+        assert_eq!(mounts[0].key_sha256, key_sha);
+        assert!(mounts[0].source.ends_with("node_modules"));
+        assert!(!mounts[0].content_digest.is_empty());
+        // A tracked destination refuses — the mount would shadow
+        // source under verification.
+        assert!(
+            resolve_dependency_mounts(
+                &git_dir,
+                &commit,
+                &[decl("dist", "package-lock.json")],
+                &[],
+            )
+            .is_err()
+        );
+        // A destination nested with a declared writable area refuses.
+        assert!(
+            resolve_dependency_mounts(
+                &git_dir,
+                &commit,
+                &[decl("out/inner", "package-lock.json")],
+                &[PathBuf::from("out")],
+            )
+            .is_err()
+        );
+    }
+
+    /// `source_root` is installation-owned and absolute — a relative
+    /// or symlinked root refuses before any mount.
+    #[test]
+    fn dependency_mount_source_root_is_checked() {
+        let (root, commit) = repo();
+        let git_dir = root.path().join(".git");
+        let relative = DependencyMountDecl {
+            tree_path: "node_modules".into(),
+            key_file: "package-lock.json".into(),
+            source_root: PathBuf::from("relative/root"),
+        };
+        assert!(resolve_dependency_mounts(&git_dir, &commit, &[relative], &[]).is_err());
+        let target = Scratch::new("target");
+        let link = target.path().join("link");
+        std::os::unix::fs::symlink(target.path().join("real"), &link).unwrap();
+        let symlinked = DependencyMountDecl {
+            tree_path: "node_modules".into(),
+            key_file: "package-lock.json".into(),
+            source_root: link,
+        };
+        assert!(resolve_dependency_mounts(&git_dir, &commit, &[symlinked], &[]).is_err());
+    }
+
+    /// Mount points materialize as empty directories — and a symlink
+    /// where a component belongs refuses instead of being followed.
+    #[test]
+    fn mountpoints_materialize_and_refuse_symlinks() {
+        let ws = Scratch::new("ws");
+        materialize_mountpoints(ws.path(), &[PathBuf::from("build/out")]).unwrap();
+        assert!(ws.path().join("build/out").is_dir());
+        // A symlinked component never becomes the mount point.
+        let ws2 = Scratch::new("ws2");
+        let real = Scratch::new("real");
+        std::os::unix::fs::symlink(real.path(), ws2.path().join("esc")).unwrap();
+        assert!(materialize_mountpoints(ws2.path(), &[PathBuf::from("esc/inner")]).is_err());
+        // A regular file where a directory belongs refuses too.
+        let ws3 = Scratch::new("ws3");
+        std::fs::write(ws3.path().join("file"), "x").unwrap();
+        assert!(materialize_mountpoints(ws3.path(), &[PathBuf::from("file/inner")]).is_err());
+    }
+}

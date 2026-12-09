@@ -1638,6 +1638,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: self.sandbox_mask_roots.clone(),
                     masked_files: vec![],
                 };
@@ -2155,6 +2156,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             let (
                 verification_argv,
                 verification_egress_hosts,
+                verification_writable_paths,
                 pinned_base,
                 branch_start,
                 request_digest,
@@ -2182,6 +2184,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     (
                         req.verification_argv().to_vec(),
                         req.required_capabilities.verification_egress_hosts,
+                        req.required_capabilities
+                            .verification_writable_paths
+                            .clone(),
                         req.base.object,
                         start,
                         req.request_digest,
@@ -2190,6 +2195,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 None => (
                     spec.payload.verification_argv.clone(),
                     Vec::new(),
+                    spec.payload
+                        .verification_writable_paths
+                        .clone()
+                        .unwrap_or_default(),
                     String::new(),
                     String::new(),
                     String::new(),
@@ -2200,6 +2209,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 work.id.clone(),
                 verification_argv,
                 verification_egress_hosts,
+                verification_writable_paths,
                 pinned_base,
                 branch_start,
                 request_digest,
@@ -2211,6 +2221,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             work_id,
             verification_argv,
             verification_egress_hosts,
+            verification_writable_paths,
             pinned_base,
             branch_start,
             request_digest,
@@ -2241,6 +2252,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 request_digest,
                 verification_argv,
                 verification_egress_hosts,
+                verification_writable_paths,
             },
             bound,
         )))
@@ -2862,6 +2874,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: self.sandbox_mask_roots.clone(),
                     masked_files: vec![],
                 };
@@ -3624,6 +3637,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: self.sandbox_mask_roots.clone(),
                     masked_files: vec![],
                 };
@@ -4546,6 +4560,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     extra_rw_binds: vec![],
                     supervised_binds: vec![],
                     worker: worker.clone(),
+                    tree_binds: vec![],
                     mask_roots: self.sandbox_mask_roots.clone(),
                     masked_files: vec![],
                 };
@@ -7602,6 +7617,7 @@ mod tests {
             extra_rw_binds: vec![],
             supervised_binds: vec![],
             worker: None,
+            tree_binds: vec![],
             mask_roots: vec![],
             masked_files: vec![],
         }

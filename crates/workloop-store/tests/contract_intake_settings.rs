@@ -98,6 +98,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -126,6 +127,7 @@ fn submit_with_sources(key: &str, sources: Vec<SourceSnapshot>) -> CommandReques
             sources,
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -420,6 +422,7 @@ fn selector_origin_submits_share_the_same_capacity_check() {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     assert_eq!(

@@ -174,6 +174,7 @@ fn replay_key(tag: &str) -> String {
             intent: format!("intent-{tag}"),
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
         &[],
     );
@@ -200,6 +201,7 @@ fn seed_decision(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

@@ -545,6 +545,7 @@ fn packaged_runtime_files_stay_under_the_narrow_read_only_binds() {
         extra_rw_binds: vec![],
         supervised_binds: vec![],
         worker: Some(worker),
+        tree_binds: vec![],
         mask_roots: vec![],
         masked_files: vec![],
     };

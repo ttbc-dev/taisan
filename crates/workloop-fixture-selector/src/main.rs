@@ -177,7 +177,7 @@ fn proposal_key(
     task: &TaskInput,
     required_permissions: &[String],
 ) -> String {
-    let payload = json!({
+    let mut payload = json!({
         "schema": PROPOSAL_TAG,
         "selector": selector,
         "selector_version": selector_version,
@@ -196,6 +196,11 @@ fn proposal_key(
         },
         "required_permissions": required_permissions,
     });
+    // #672: joins the digest only when declared — pre-#672 keys stay
+    // byte-identical.
+    if !task.verification_writable_paths.is_empty() {
+        payload["task"]["verification_writable_paths"] = json!(task.verification_writable_paths);
+    }
     let mut h = Sha256::new();
     h.update(PROPOSAL_TAG.as_bytes());
     h.update(b":");
@@ -298,6 +303,8 @@ struct TaskInput {
     intent: String,
     constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #672: echoed verbatim from the request.
+    verification_writable_paths: Vec<String>,
 }
 
 /// A validated request — the normalized fields selection and
@@ -314,6 +321,7 @@ struct ParsedRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -391,6 +399,9 @@ struct WireRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #672: optional — pre-#672 requesters never emit it.
+    #[serde(default)]
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -547,6 +558,7 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, RequestViolation> {
         deadline_unix_ms: wire.deadline_unix_ms,
         task_constraints: wire.task_constraints,
         verification_argv: wire.verification_argv,
+        verification_writable_paths: wire.verification_writable_paths,
         required_permissions: wire.required_permissions,
     })
 }
@@ -1043,6 +1055,7 @@ fn select(
                 intent,
                 constraints: request.task_constraints.clone(),
                 verification_argv: request.verification_argv.clone(),
+                verification_writable_paths: request.verification_writable_paths.clone(),
             },
             rank,
             member_count: members.len(),
@@ -1062,6 +1075,7 @@ fn select(
                 intent: fact.title.clone(),
                 constraints: request.task_constraints.clone(),
                 verification_argv: request.verification_argv.clone(),
+                verification_writable_paths: request.verification_writable_paths.clone(),
             },
             rank,
             member_count: 1,
@@ -1164,6 +1178,7 @@ fn success_response(
                     "intent": candidate.task.intent,
                     "constraints": candidate.task.constraints,
                     "verification_argv": candidate.task.verification_argv,
+                    "verification_writable_paths": candidate.task.verification_writable_paths,
                 },
                 "required_permissions": request.required_permissions,
                 "provenance": {

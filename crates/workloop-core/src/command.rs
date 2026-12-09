@@ -31,6 +31,12 @@ pub enum CommandBody {
         sources: Vec<SourceSnapshot>,
         constraints: Vec<String>,
         verification_argv: Vec<Vec<String>>,
+        /// Declared writable output areas for verification (#672) —
+        /// lands on the approved spec. Omitted by bodies recorded
+        /// before the member existed; default keeps their replay bytes
+        /// identical.
+        #[serde(default)]
+        verification_writable_paths: Vec<String>,
     },
     /// Admit an already-open change request into bounded review/fix
     /// convergence (#382). The boundary resolver supplies the same spec
@@ -44,6 +50,9 @@ pub enum CommandBody {
         sources: Vec<SourceSnapshot>,
         constraints: Vec<String>,
         verification_argv: Vec<Vec<String>>,
+        /// Same #672 declaration `submit` carries.
+        #[serde(default)]
+        verification_writable_paths: Vec<String>,
         /// The exact binding the admission freezes; boxed to keep the
         /// enum compact.
         binding: Box<AdoptBinding>,

@@ -164,6 +164,7 @@ fn submit(store: &SqliteStore, env: &LiveEnv, key: &str) -> (WorkId, ExecutionId
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

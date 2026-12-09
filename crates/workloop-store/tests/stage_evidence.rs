@@ -102,6 +102,7 @@ fn submit_work(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (Work
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

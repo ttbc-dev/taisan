@@ -1095,6 +1095,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

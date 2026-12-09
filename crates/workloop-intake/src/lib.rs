@@ -73,6 +73,9 @@ pub struct IntakeParams<'a> {
     pub repositories: &'a [RepositoryRef],
     pub task_constraints: &'a [String],
     pub verification_argv: &'a [String],
+    /// The writable-path declaration every admitted spec carries
+    /// (#672) — policy content the adapter echoes verbatim.
+    pub verification_writable_paths: &'a [String],
     pub required_permissions: &'a [String],
     /// Opaque intake-settings revision for audit provenance.
     pub settings_revision: Option<&'a str>,
@@ -298,6 +301,7 @@ pub fn run_intake_with_owner(
         deadline_unix_ms,
         task_constraints: params.task_constraints,
         verification_argv: params.verification_argv,
+        verification_writable_paths: params.verification_writable_paths,
         required_permissions: params.required_permissions,
     };
     let request =
@@ -589,6 +593,7 @@ fn request_context_json(
         "max_candidates": max_candidates,
         "task_constraints": params.task_constraints,
         "verification_argv": params.verification_argv,
+        "verification_writable_paths": params.verification_writable_paths,
         "required_permissions": params.required_permissions,
         "deadline_unix_ms": deadline_unix_ms,
     }))

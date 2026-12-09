@@ -132,6 +132,7 @@ fn admit(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId) {
     let req = CommandRequest {
         actor: Actor {
@@ -145,6 +146,7 @@ fn admit(
             sources: vec![],
             constraints: vec![],
             verification_argv,
+            verification_writable_paths,
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();
@@ -205,6 +207,11 @@ fn fixture(tag: &str, argv_set: Vec<Vec<String>>, egress: Vec<String>) -> Fixtur
     fixture_filled(tag, argv_set, egress, 0)
 }
 
+/// Unshadowable name for tests that rebind a local named `fixture`.
+fn mk_fixture(tag: &str, argv_set: Vec<Vec<String>>, egress: Vec<String>) -> Fixture {
+    fixture(tag, argv_set, egress)
+}
+
 /// The same fixture with `fill_bytes` of incompressible staged
 /// content in the produced tree — the bundle the verify run exports
 /// grows past `MAX_COMMAND_BYTES`, which is what engages the chunked
@@ -217,7 +224,7 @@ fn fixture_filled(
 ) -> Fixture {
     let root = tmp_root(tag);
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, eid) = admit(&store, &format!("k-{tag}"), argv_set.clone());
+    let (work_id, eid) = admit(&store, &format!("k-{tag}"), argv_set.clone(), vec![]);
     let ws_root = root.join("ws");
     let ws_dir = ws_root.join(format!("ws-{}", work_id.0));
     std::fs::create_dir_all(&ws_dir).unwrap();
@@ -318,6 +325,7 @@ fn fixture_filled(
         work_id,
         request_digest: String::new(),
         verification_argv: argv_set,
+        verification_writable_paths: vec![],
         verification_egress_hosts: egress,
     };
     Fixture {
@@ -748,6 +756,8 @@ fn verify_result(
             egress_hosts: vec![],
             toolchain_digest: None,
             cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
         },
     )
 }
@@ -872,6 +882,7 @@ fn save_v2_body(fixture: &Fixture, deadline_unix_seconds: i64) {
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -1449,6 +1460,8 @@ fn evidence_reporting_foreign_egress_invalidates_the_record() {
             egress_hosts: vec!["unlisted.example".into()],
             toolchain_digest: None,
             cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
         },
     );
     let (driver, _factory) = ScriptedFactory::up(vec![
@@ -1469,6 +1482,148 @@ fn evidence_reporting_foreign_egress_invalidates_the_record() {
         handoff::placement_bound_marker(EXECUTOR)
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #672: the reported writable set must equal the declaration the
+/// sealed task carried — evidence whose environment report drifts
+/// (or forges) it binds nothing and the run refuses after the
+/// collection receipt lands, the same rule foreign egress gets.
+#[test]
+fn evidence_reporting_a_drifted_writable_set_invalidates_the_record() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let mut fixture = fixture("drifted-wp", argv_set.clone(), vec![]);
+    fixture.seed.verification_writable_paths = vec!["dist".into()];
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    // The evidence reports a different writable set than the sealed
+    // task declared — whatever the endpoint actually ran, it is not
+    // the environment this run's digest binds.
+    for reported in [vec![], vec!["dist".to_string(), "target".to_string()]] {
+        let evidence = verify_result_with_env(
+            &verification_id,
+            aid,
+            &fixture.produced,
+            &argv_set,
+            "pass",
+            VerifyEnvironmentReport {
+                profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+                enforcement: "contained".into(),
+                egress_hosts: vec![],
+                toolchain_digest: None,
+                cache_digests: vec![],
+                writable_paths: reported,
+                dependency_mounts: vec![],
+            },
+        );
+        let (driver, _factory) = ScriptedFactory::capable(
+            vec![
+                prepared(),
+                started(),
+                stopped(INCARNATION),
+                collected("col-1", &evidence),
+                acknowledged(),
+            ],
+            vec!["artifact_verification", "verify_writable_paths"],
+        );
+        drive(&fixture, &drive_with(&fixture, driver));
+
+        let run = runs(&fixture).pop().unwrap();
+        assert_eq!(run.phase, "refused");
+        let result = result_for(&fixture, "verification_argv[0]").unwrap();
+        assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+        assert_eq!(
+            result.environment_digest,
+            handoff::placement_bound_marker(EXECUTOR)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #672 negotiation: a seed declaring writable paths reaches an
+/// endpoint that declares the capability — the minted task carries
+/// the declaration in `environment.writable_paths` and the launch
+/// config negotiates `verify_writable_paths` — while an endpoint
+/// that does not declare it never receives the launch: the
+/// deterministic refusal mints unproven markers instead of a
+/// degraded read-only run silently ignoring the grant.
+#[test]
+fn writable_paths_negotiate_before_the_launch() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    // Capable endpoint — the task mints, carries the declaration,
+    // and the launch negotiates the capability.
+    let mut fixture = mk_fixture("wp-negotiate", argv_set.clone(), vec![]);
+    fixture.seed.verification_writable_paths = vec!["dist".into()];
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result_with_env(
+        &verification_id,
+        aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "contained".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec!["dist".into()],
+            dependency_mounts: vec![],
+        },
+    );
+    let (driver, factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collected("col-1", &evidence),
+            acknowledged(),
+        ],
+        vec!["artifact_verification", "verify_writable_paths"],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+    let sent = factory.sent();
+    let items = sent[0].payload["items"].as_array().unwrap();
+    let task_item = items.iter().find(|i| i["item_id"] == "request").unwrap();
+    let task_bytes = decode_b64(task_item["data_b64"].as_str().unwrap());
+    let task = VerifyTaskV1::parse(&task_bytes).unwrap();
+    assert_eq!(task.environment.writable_paths, ["dist"]);
+    let required = sent[0].payload["launch_config"]["required_capabilities"]
+        .as_array()
+        .unwrap();
+    assert!(
+        required
+            .iter()
+            .any(|c| c.as_str() == Some("verify_writable_paths")),
+        "the launch negotiates the grant: {required:?}"
+    );
+    // The honest run completes — declared environment, collected
+    // evidence, acknowledged receipt.
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "acknowledged");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+
+    // Incapable endpoint — the launch never leaves; the run refuses
+    // with a deterministic marker, never a degraded read-only pass.
+    let mut fx2 = mk_fixture("wp-no-cap", argv_set.clone(), vec![]);
+    fx2.seed.verification_writable_paths = vec!["dist".into()];
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    drive(&fx2, &drive_with(&fx2, driver));
+    assert!(
+        factory.sent().is_empty(),
+        "no command reaches an endpoint that cannot honor the grant"
+    );
+    let run = runs(&fx2).pop().unwrap();
+    assert_eq!(run.phase, "refused");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("verify_writable_paths"),
+        "the refusal names the unmet capability: {:?}",
+        run.detail
+    );
+    let _ = std::fs::remove_dir_all(&fx2.root);
 }
 
 // ---------------------------------------------------------------------

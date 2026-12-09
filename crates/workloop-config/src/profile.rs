@@ -487,6 +487,12 @@ pub struct IntakeSelectorSection {
     /// a grant. Treated as a set like `task_constraints`.
     #[serde(default)]
     pub required_permissions: Vec<String>,
+    /// The writable output areas every returned candidate's spec
+    /// declares (#672) — the request's `verification_writable_paths`,
+    /// relative in-tree paths under the verified tree's grammar.
+    /// Empty keeps the recorded read-only behavior.
+    #[serde(default)]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The resolved selector binding inside an [`IntakeSettings`] snapshot.
@@ -502,6 +508,9 @@ pub struct IntakeSelectorBinding {
     pub verification_argv: Vec<String>,
     /// The request's `required_permissions`, sorted and deduplicated.
     pub required_permissions: Vec<String>,
+    /// The request's `verification_writable_paths`, verbatim order
+    /// (#672).
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The validated intake-settings snapshot: concrete values resolved
@@ -1209,6 +1218,13 @@ fn resolve_intake_selector(
         MAX_PERMISSION_ITEMS,
         MAX_PERMISSION_BYTES,
     )?;
+    // #672: the writable-path declaration takes the shared grammar —
+    // a malformed entry is a profile refusal, never a silently
+    // normalized request member.
+    let verification_writable_paths = workloop_core::domain::validate_verification_writable_paths(
+        &section.verification_writable_paths,
+    )
+    .map_err(|e| format!("intake.selector.verification_writable_paths: {e}"))?;
     Ok(IntakeSelectorBinding {
         adapter: adapter.to_string(),
         selector_version: section.selector_version,
@@ -1217,6 +1233,7 @@ fn resolve_intake_selector(
         task_constraints,
         verification_argv,
         required_permissions,
+        verification_writable_paths,
     })
 }
 

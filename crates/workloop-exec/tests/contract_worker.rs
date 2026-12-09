@@ -365,6 +365,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();

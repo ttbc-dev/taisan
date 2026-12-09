@@ -203,6 +203,7 @@ fn seed_remote_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -274,6 +275,7 @@ fn seed_remote_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -548,6 +550,7 @@ fn seed_review_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -628,6 +631,7 @@ fn seed_review_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::CodeReview {
@@ -3196,6 +3200,7 @@ fn seed_fix_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -3264,6 +3269,7 @@ fn seed_fix_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Fix {

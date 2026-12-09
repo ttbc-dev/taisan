@@ -125,6 +125,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -875,6 +876,77 @@ fn external_claim_names_only_branch_pairs() {
     )
     .unwrap();
     assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+}
+
+/// #672 admission: a malformed writable-path declaration rejects
+/// `invalid_request` — the spec never stamps an unusable grant — and
+/// a valid declaration stamps into the recorded spec payload.
+#[test]
+fn a_malformed_writable_path_declaration_rejects_at_admission() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    for bad in ["../etc", "/abs", ".git/hooks", "a//b", "."] {
+        let d = handle_command(
+            &store,
+            &config(),
+            &req(
+                &format!("wp-{bad}"),
+                CommandBody::Submit {
+                    intent: "declare an output area".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![bad.into()],
+                },
+            ),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            reject_reason(&d),
+            RejectionCode::InvalidRequest,
+            "{bad:?} rejects"
+        );
+    }
+    // A valid declaration stamps into the recorded spec.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "wp-ok",
+            CommandBody::Submit {
+                intent: "declare an output area".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec!["dist".into(), "target".into()],
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (work_id, _) = accepted_with_execution(&d);
+    let spec = store
+        .transact(|tx| tx.spec(&work_id, None))
+        .unwrap()
+        .expect("spec recorded");
+    assert_eq!(
+        spec.payload.verification_writable_paths,
+        Some(vec!["dist".to_string(), "target".to_string()])
+    );
+    // An undeclared spec carries `None` — the recorded payload
+    // re-serializes to pre-#672 bytes (no member).
+    let d = handle_command(&store, &config(), &submit("wp-none"), NOW).unwrap();
+    let (work_id, _) = accepted_with_execution(&d);
+    let spec = store
+        .transact(|tx| tx.spec(&work_id, None))
+        .unwrap()
+        .expect("spec recorded");
+    assert_eq!(spec.payload.verification_writable_paths, None);
+    let json = serde_json::to_value(&spec.payload).unwrap();
+    assert!(
+        json.get("verification_writable_paths").is_none(),
+        "absent member keeps pre-#672 payload bytes: {json}"
+    );
 }
 
 #[test]
@@ -2690,6 +2762,7 @@ fn adopt(key: &str, head: char, change_id: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
             binding: Box::new(AdoptBinding {
                 change: ChangeRequestRef {
                     repository: repo(),
@@ -7864,6 +7937,7 @@ fn check_request_v2(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::InvariantCheck {
@@ -10287,6 +10361,7 @@ fn submit_with_sources(key: &str, sources: Vec<SourceSnapshot>) -> CommandReques
             sources,
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }

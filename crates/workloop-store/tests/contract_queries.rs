@@ -111,6 +111,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -870,6 +871,7 @@ fn command_result_recovers_a_lost_response_by_id_and_replay_key() {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let decision = handle_command(&store, &config(), &request, NOW).unwrap();

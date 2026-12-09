@@ -310,6 +310,14 @@ pub struct RequiredCapabilities {
     pub capabilities: Vec<String>,
     pub resume: String,
     pub verification_egress_hosts: Vec<String>,
+    /// The approved spec's declared writable output areas for
+    /// verification (#672) — the Work-declared half of the §14.5
+    /// verify environment, bound by the request digest like
+    /// `verification_egress_hosts`. Absent/empty keeps the recorded
+    /// read-only behavior; the member is omitted so a pre-#672 body
+    /// re-serializes to the bytes its digest was taken over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// A retained body the new attempt continues from — never a runtime

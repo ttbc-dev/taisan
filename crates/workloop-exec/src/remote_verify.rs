@@ -70,8 +70,8 @@ use crate::handoff::{
 };
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use crate::remote_reconcile::{
-    CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport, deadline_payload,
-    mint_command, receipt_reason,
+    CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport,
+    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, receipt_reason,
 };
 use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_path};
 
@@ -626,6 +626,26 @@ fn mint_run(
             reason,
         } => (task, launch_config, Some(reason)),
     };
+    // The #672 grant is negotiated before mint: an endpoint that does
+    // not declare the writable-path capability never receives the
+    // launch — the deterministic refusal lands unproven markers
+    // instead of a degraded read-only environment silently ignoring
+    // the declaration.
+    let refusal = refusal.or_else(|| {
+        if !seed.verification_writable_paths.is_empty()
+            && !transport
+                .capabilities()
+                .iter()
+                .any(|c| c == VERIFY_WRITABLE_PATHS_CAPABILITY)
+        {
+            Some(format!(
+                "verify task declares writable_paths but the endpoint does not declare \
+                 {VERIFY_WRITABLE_PATHS_CAPABILITY}"
+            ))
+        } else {
+            None
+        }
+    });
     let canonical_config = executor_canonical_json(&launch_config)
         .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
     let capabilities_digest =
@@ -722,6 +742,7 @@ fn build_material(
         environment: VerifyTaskEnvironment {
             profile_id: remote.profile_id.to_string(),
             egress_hosts,
+            writable_paths: seed.verification_writable_paths.clone(),
         },
         bounds: VerifyBounds {
             per_command_timeout_ms: bounds.0.as_millis() as u64,
@@ -746,7 +767,15 @@ fn build_material(
             "max_item_count": limits.max_item_count,
             "operation_timeout_ms": limits.operation_timeout_ms,
         },
-        "required_capabilities": ["artifact_verification"],
+        "required_capabilities": if seed.verification_writable_paths.is_empty() {
+            serde_json::json!(["artifact_verification"])
+        } else {
+            // A declared writable-path grant is negotiated, never
+            // silently ignored: an endpoint that cannot bind fresh
+            // per-command output areas refuses this launch at prepare
+            // (#672).
+            serde_json::json!(["artifact_verification", VERIFY_WRITABLE_PATHS_CAPABILITY])
+        },
         "runtime_auth_mount": false,
     });
 
@@ -2320,6 +2349,10 @@ fn record_evidence(
         || parsed.command_set_digest != command_set
         || parsed.environment.profile_id != remote.profile_id
         || parsed.environment.egress_hosts != egress_hosts
+        // #672: the reported writable set must equal the declaration
+        // the sealed task carried — a drifted or forged environment
+        // binds nothing.
+        || parsed.environment.writable_paths != seed.verification_writable_paths
         || !matches!(
             parsed.environment.enforcement.as_str(),
             "contained" | "hygiene"

@@ -129,6 +129,7 @@ fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

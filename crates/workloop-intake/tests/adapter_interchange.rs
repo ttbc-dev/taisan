@@ -160,6 +160,7 @@ impl Fixture {
             repositories: &self.repositories,
             task_constraints: &self.constraints,
             verification_argv: &self.argv,
+            verification_writable_paths: &[],
             required_permissions: &self.permissions,
             settings_revision: None,
             cwd: &self.cwd,
@@ -397,6 +398,7 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         now(),
@@ -416,6 +418,7 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
         intent: "group old + group new".into(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        verification_writable_paths: vec![],
     };
     let permissions = vec!["perm-a".to_string()];
     let proposal = Proposal {

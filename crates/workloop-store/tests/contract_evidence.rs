@@ -70,6 +70,7 @@ fn spec(work_id: &str, revision: u64) -> SpecSnapshot {
             sources: vec![],
             constraints: vec!["no network".into()],
             verification_argv: vec![vec!["cargo".into(), "test".into()]],
+            verification_writable_paths: None,
             required_checks: vec![],
             lanes: LanePolicy::default(),
             invariant_set: None,

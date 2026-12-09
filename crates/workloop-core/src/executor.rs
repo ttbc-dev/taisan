@@ -1411,6 +1411,14 @@ pub struct VerifyTaskEnvironment {
     /// the request's declared hosts, normalized and sorted. The
     /// endpoint refuses a host outside its own configured allowlist.
     pub egress_hosts: Vec<String>,
+    /// The spec's declared writable output areas (#672): normalized
+    /// relative in-tree paths each command's sandbox binds a fresh
+    /// supervisor-created directory over. Empty — and omitted on the
+    /// wire — for every task minted before the declaration existed;
+    /// an endpoint that predates the member refuses the closed member
+    /// set instead of silently running the recorded read-only plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
 }
 
 /// Per-command bounds the verify task carries: the dispatch-profile
@@ -1546,6 +1554,11 @@ impl VerifyTaskV1 {
                 ));
             }
         }
+        // The #672 writable-path declaration travels the closed member
+        // set — a malformed element is a malformed task, refused on the
+        // same grammar the admission bound applied.
+        crate::domain::validate_verification_writable_paths(&self.environment.writable_paths)
+            .map_err(|e| invalid(format!("environment.writable_paths: {e}")))?;
         if self.bounds.per_command_timeout_ms == 0 || self.bounds.output_cap_bytes == 0 {
             return Err(invalid("bounds must be finite and nonzero".into()));
         }
@@ -1578,6 +1591,33 @@ pub struct VerifyEnvironmentReport {
     pub toolchain_digest: Option<String>,
     /// The provisioned cache digests, in configured order.
     pub cache_digests: Vec<String>,
+    /// The writable output areas actually bound for the run (#672) —
+    /// must equal the task's declared set exactly; the collector's
+    /// declared-vs-reported comparison turns a drifted environment
+    /// into refused evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
+    /// The installation-owned dependency mounts the run resolved
+    /// (#672): which in-tree path each mounted, the key file it was
+    /// selected by, and the provisioned subtree's measured digest —
+    /// the applied dependency identity the evidence binds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_mounts: Vec<VerifyDependencyMountReport>,
+}
+
+/// One applied dependency mount in the environment report (#672).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyDependencyMountReport {
+    /// The in-tree relative path the provisioned subtree was bound at.
+    pub tree_path: String,
+    /// The in-tree file whose content digest selected the provision.
+    pub key_file: String,
+    /// SHA-256 over the workspace's `key_file` bytes.
+    pub key_sha256: String,
+    /// `verification_path_digest` over the mounted subtree — the
+    /// measured identity of what the command read.
+    pub content_digest: String,
 }
 
 /// One command's bounded evidence: the argv binding, the honest

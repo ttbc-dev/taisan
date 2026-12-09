@@ -250,6 +250,14 @@ pub struct Installation {
     /// `verification_egress_hosts` and never contains a model-API host.
     #[serde(default)]
     pub verification_egress_allowlist: Vec<String>,
+    /// Installation-owned dependency mounts (#672): each entry binds
+    /// the provisioned subtree `<source_root>/<sha256(key bytes)>/
+    /// <tree_path>` read-only at `tree_path` inside the verify
+    /// workspace — a lockfile-keyed `node_modules` as a read-only
+    /// dependency input, never a writable output and never a path the
+    /// task or spec chooses.
+    #[serde(default)]
+    pub verification_dependency_mounts: Vec<workloop_core::domain::DependencyMountDecl>,
     #[serde(default = "default_workspace_root")]
     pub workspace_root: String,
     #[serde(default)]
@@ -336,6 +344,8 @@ pub struct VerificationBoundary {
     pub cache_paths: Vec<PathBuf>,
     /// Installation-default verification egress hosts.
     pub egress_allowlist: Vec<String>,
+    /// Installation-owned dependency mount declarations (#672).
+    pub dependency_mounts: Vec<workloop_core::domain::DependencyMountDecl>,
 }
 
 /// The v2 Worker dispatch profile section of the installation record
@@ -439,6 +449,11 @@ pub struct SelectorSection {
     /// The verification argv every proposal's task input carries.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// The writable output areas every proposal's spec declares
+    /// (#672) — relative in-tree paths under the verified tree's
+    /// grammar. Absent keeps the recorded read-only behavior.
+    #[serde(default)]
+    pub verification_writable_paths: Vec<String>,
     /// Permissions proposed Work will need — declared on the proposal
     /// (identity/policy provenance), never expanded, and not enforced
     /// or recorded by admission; capability coverage is Core's check.
@@ -858,6 +873,7 @@ fn load_or_create_with(
         verification_toolchain: None,
         verification_cache_paths: vec![],
         verification_egress_allowlist: vec![],
+        verification_dependency_mounts: vec![],
         workspace_root: default_workspace_root(),
         allowed_effects: None,
         budget: None,
@@ -1107,10 +1123,59 @@ impl Installation {
                 allowlist.push(host);
             }
         }
+        // #672: dependency-mount declarations take the writable-path
+        // grammar for both in-tree members — plus an absolute,
+        // non-symlinked provisioning root — and two declarations may
+        // never nest.
+        let mut dependency_mounts = Vec::new();
+        if self.verification_dependency_mounts.len()
+            > workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+        {
+            return Err(format!(
+                "installation verification_dependency_mounts: exceeds the {}-entry bound",
+                workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+            ));
+        }
+        for (i, mount) in self.verification_dependency_mounts.iter().enumerate() {
+            workloop_core::domain::validate_verification_writable_path(&mount.tree_path).map_err(
+                |e| format!("installation verification_dependency_mounts[{i}].tree_path: {e}"),
+            )?;
+            workloop_core::domain::validate_verification_writable_path(&mount.key_file).map_err(
+                |e| format!("installation verification_dependency_mounts[{i}].key_file: {e}"),
+            )?;
+            if !mount.source_root.is_absolute() {
+                return Err(format!(
+                    "installation verification_dependency_mounts[{i}].source_root: \
+                     must be an absolute path"
+                ));
+            }
+            if mount.source_root.is_symlink() {
+                return Err(format!(
+                    "installation verification_dependency_mounts[{i}].source_root: \
+                     must not be a symlink"
+                ));
+            }
+            for other in self.verification_dependency_mounts.iter().skip(i + 1) {
+                if other.tree_path == mount.tree_path
+                    || other
+                        .tree_path
+                        .starts_with(&format!("{}/", mount.tree_path))
+                    || mount
+                        .tree_path
+                        .starts_with(&format!("{}/", other.tree_path))
+                {
+                    return Err(format!(
+                        "installation verification_dependency_mounts[{i}]: nests with another entry"
+                    ));
+                }
+            }
+            dependency_mounts.push(mount.clone());
+        }
         Ok(VerificationBoundary {
             toolchain,
             cache_paths,
             egress_allowlist: allowlist,
+            dependency_mounts,
         })
     }
 
@@ -1666,6 +1731,13 @@ impl Installation {
                 max_proposals: section.max_proposals,
                 task_constraints: section.task_constraints.iter().cloned().collect(),
                 verification_argv: section.verification_argv.clone(),
+                verification_writable_paths:
+                    workloop_core::domain::validate_verification_writable_paths(
+                        &section.verification_writable_paths,
+                    )
+                    .map_err(|e| {
+                        format!("installation selector.verification_writable_paths: {e}")
+                    })?,
                 required_permissions: section.required_permissions.iter().cloned().collect(),
             },
         )))

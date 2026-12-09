@@ -46,6 +46,8 @@ pub struct SelectorConfig {
     pub binding: SelectorBinding,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// The request's `verification_writable_paths` (#672).
+    pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
 }
 
@@ -113,6 +115,7 @@ fn selector_config(binding: &IntakeSelectorBinding) -> Result<SelectorConfig, St
         },
         task_constraints: binding.task_constraints.clone(),
         verification_argv: binding.verification_argv.clone(),
+        verification_writable_paths: binding.verification_writable_paths.clone(),
         required_permissions: binding.required_permissions.clone(),
     })
 }
@@ -127,6 +130,7 @@ struct OwnedInvocation {
     binding: SelectorBinding,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
     actor: Actor,
     work_config: WorkloopConfig,
@@ -483,6 +487,7 @@ impl IntakeDriver {
             binding: selector.binding,
             task_constraints: selector.task_constraints,
             verification_argv: selector.verification_argv,
+            verification_writable_paths: selector.verification_writable_paths,
             required_permissions: selector.required_permissions,
             actor: self.actor.clone(),
             work_config: self.workloop_config_clone(),
@@ -537,6 +542,7 @@ fn run_owned(owned: OwnedInvocation) -> InvocationOutcome {
         repositories: &owned.repositories,
         task_constraints: &owned.task_constraints,
         verification_argv: &owned.verification_argv,
+        verification_writable_paths: &owned.verification_writable_paths,
         required_permissions: &owned.required_permissions,
         settings_revision: Some(&owned.settings_revision),
         cwd: &owned.cwd,
@@ -1009,6 +1015,7 @@ pending_queue_limit = {limit}
                         sources: vec![],
                         constraints: vec![],
                         verification_argv: vec![],
+                        verification_writable_paths: vec![],
                     },
                 },
                 TICK_NOW,

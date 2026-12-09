@@ -127,6 +127,7 @@ fn submit_and_admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let decision = handle_command(store, &config(), &request, NOW).unwrap();

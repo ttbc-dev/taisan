@@ -102,7 +102,7 @@ fn actor() -> Actor {
 
 /// Submit+admit so `works`/`executions` rows exist for FK integrity.
 fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
-    admit_with_verification(store, key, vec![])
+    admit_with_verification(store, key, vec![], vec![])
 }
 
 /// `admit` with a caller-declared spec argv — the verification commands
@@ -111,6 +111,7 @@ fn admit_with_verification(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId) {
     let req = CommandRequest {
         actor: actor(),
@@ -121,6 +122,7 @@ fn admit_with_verification(
             sources: vec![],
             constraints: vec![],
             verification_argv,
+            verification_writable_paths,
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();
@@ -247,6 +249,7 @@ fn seed(invocation: &Invocation, work_id: &WorkId, base: &str) -> HandoffSeed {
         work_id: work_id.clone(),
         request_digest: String::new(),
         verification_argv: vec![],
+        verification_writable_paths: vec![],
         verification_egress_hosts: vec![],
     }
 }
@@ -761,6 +764,7 @@ fn verification_runs_on_the_handed_off_commit() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -776,6 +780,7 @@ fn verification_runs_on_the_handed_off_commit() {
         "verification_argv[1]",
         &["sh".into(), "-c".into(), "exit 3".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -793,10 +798,53 @@ fn verification_runs_on_the_handed_off_commit() {
             &["true".into()],
             &scratch,
             &[],
+            &[],
             &Ok(None),
             &mut || 0,
         )
         .is_err()
+    );
+}
+
+/// #672: a spec declaring writable output areas under a hygiene-only
+/// runner refuses as environment evidence — the read-only tracked
+/// guarantee cannot be honored, so the command never runs and the
+/// recorded outcome is typed `Inconclusive`, never a verdict.
+#[test]
+fn writable_paths_refuse_under_the_hygiene_runner() {
+    let root = tmp_root("verify-wp-hygiene");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-wp-hygiene");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-wp1");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        // The command would pass trivially — proof the refusal is the
+        // environment, never a verdict on it.
+        &["/usr/bin/true".into()],
+        &scratch,
+        &[],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.contains("writable_paths_uncontained"),
+        "typed refusal names the unmet guarantee: {}",
+        res.output
     );
 }
 
@@ -830,6 +878,7 @@ fn multibyte_verification_output_truncates_without_a_panic() {
             "yes 'ああ' | head -c 70000".into(),
         ],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -1167,6 +1216,7 @@ fn a_stale_worktree_registration_does_not_wedge_verification() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -1231,6 +1281,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         Duration::from_millis(200),
         64 * 1024,
         &[],
+        &[],
         &Ok(None),
     )
     .unwrap();
@@ -1246,6 +1297,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(10),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1263,6 +1315,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(10),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1284,6 +1337,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(30),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1316,6 +1370,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_millis(200),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1360,6 +1415,7 @@ fn a_spent_deadline_runs_no_command_at_all() {
         &scratch,
         Duration::ZERO,
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1427,6 +1483,7 @@ fn a_spent_deadline_short_circuits_before_enforcement_and_worktree_maintenance()
         &scratch,
         Duration::ZERO,
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1546,6 +1603,7 @@ fn a_source_bound_work_derives_base_from_the_workspace() {
             sources: vec![source.clone()],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let d = handle_command(&store, &cfg, &req, NOW).unwrap();
@@ -1832,6 +1890,7 @@ fn install_sandbox(
         model_api_hosts,
         egress_dir: root.join("egress"),
         relay_exe: relay.clone(),
+        dependency_mounts: vec![],
     });
     (bwrap, relay, bwrap_log, relay_log)
 }
@@ -1863,6 +1922,7 @@ fn a_refused_enforcement_boundary_registers_no_worktree() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &["model.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -1903,6 +1963,7 @@ fn contained_verification_binds_the_declared_sandbox_shape() {
         &argv,
         &scratch,
         &["extra.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2011,6 +2072,7 @@ fn contained_verification_shadows_the_credential_source() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Ok(Some(credential.clone())),
         &mut || 0,
     )
@@ -2068,6 +2130,7 @@ fn a_refused_credential_mask_source_records_inconclusive() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Err("boundary cannot produce a credential mask".to_string()),
         &mut || 0,
     )
@@ -2104,6 +2167,7 @@ fn contained_verification_without_egress_grants_no_proxy() {
         "verification_argv[0]",
         &argv,
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2154,6 +2218,7 @@ fn contained_verification_never_binds_a_path_the_submission_argv_names() {
         &argv,
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2200,6 +2265,7 @@ fn contained_verification_admits_the_supervisor_produced_tree() {
         &argv,
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2237,6 +2303,7 @@ fn contained_verification_still_refuses_a_declared_cache_holding_a_special_file(
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2278,6 +2345,7 @@ fn contained_verification_refuses_a_model_api_egress_host() {
         // A declared host that names a Worker model-API destination is
         // an admission gap — refused, never granted.
         &["model.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2312,6 +2380,7 @@ fn declared_egress_hosts_without_a_sandbox_are_refused() {
         &["/bin/sh".into(), "-c".into(), "echo never".into()],
         &scratch,
         &["deps.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2347,6 +2416,7 @@ fn contained_verification_refuses_a_missing_toolchain() {
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2390,6 +2460,7 @@ fn contained_verification_refuses_a_symlinked_cache() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2425,6 +2496,7 @@ fn contained_verification_refuses_when_the_containment_gate_fails() {
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2481,6 +2553,7 @@ fn a_local_relay_operational_failure_is_not_a_terminal_fail() {
         Duration::from_secs(30),
         64 * 1024,
         &[],
+        &[],
         &Ok(None),
     )
     .unwrap();
@@ -2513,6 +2586,7 @@ fn a_local_relay_operational_failure_is_not_a_terminal_fail() {
         Duration::from_secs(30),
         64 * 1024,
         &[],
+        &[],
         &Ok(None),
     )
     .unwrap();
@@ -2530,6 +2604,7 @@ fn a_local_relay_operational_failure_is_not_a_terminal_fail() {
         &scratch,
         Duration::from_secs(30),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -3190,7 +3265,7 @@ fn binding_a_pre_pin_row_preserves_its_recorded_seq() {
 fn a_placement_conflict_does_not_starve_later_handoffs() {
     let root = tmp_root("placement-conflict-isolation");
     let store = SqliteStore::in_memory(1).unwrap();
-    let (w, e) = admit_with_verification(&store, "h-conflict-isolation", vec![vec![]]);
+    let (w, e) = admit_with_verification(&store, "h-conflict-isolation", vec![vec![]], vec![]);
     let ws_root = root.join("ws");
     std::fs::create_dir_all(&ws_root).unwrap();
     let ws_dir = ws_root.join(format!("ws-{}", w.0));

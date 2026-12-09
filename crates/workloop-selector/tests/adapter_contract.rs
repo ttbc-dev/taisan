@@ -975,6 +975,7 @@ fn contract_oversized_response_is_rejected_identically() {
             deadline_unix_ms: deadline_ms(),
             task_constraints: Box::leak(constraints.into_boxed_slice()),
             verification_argv: Box::leak(vec!["true".to_string()].into_boxed_slice()),
+            verification_writable_paths: Box::leak(vec![].into_boxed_slice()),
             required_permissions: Box::leak(vec!["source:read".to_string()].into_boxed_slice()),
         };
         let now = deadline_ms() - 30_000;
