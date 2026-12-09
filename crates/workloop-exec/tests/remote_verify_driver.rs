@@ -1626,6 +1626,81 @@ fn writable_paths_negotiate_before_the_launch() {
     let _ = std::fs::remove_dir_all(&fx2.root);
 }
 
+/// #672 recovery: a capability-miss refusal is durable knowledge the
+/// probe re-derives — while the endpoint lacks the grant no attempt
+/// identity is spent, and a gained capability mints a fresh attempt
+/// under its own verification identity.
+#[test]
+fn a_capability_miss_refusal_stands_down_then_redrives() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let mut fixture = mk_fixture("cap-miss", argv_set.clone(), vec![]);
+    fixture.seed.verification_writable_paths = vec!["dist".into()];
+    let aid = &fixture.handoff.artifact_id;
+
+    // Pass 1: the endpoint lacks `verify_writable_paths` — the run
+    // mints a deterministic refusal, nothing reaches the wire.
+    let (driver, factory) = ScriptedFactory::capable(Vec::new(), vec!["artifact_verification"]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert_eq!(runs(&fixture).len(), 1);
+    assert_eq!(runs(&fixture)[0].phase, "refused");
+    assert!(factory.sent().is_empty());
+
+    // Pass 2: still incapable — the stand-down probe re-derives the
+    // refusal against the live capability set: no attempt identity is
+    // spent while the endpoint cannot honor the grant.
+    let (driver, factory) = ScriptedFactory::capable(Vec::new(), vec!["artifact_verification"]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "the probe stands down — a still-missing capability burns no attempt"
+    );
+    assert!(
+        factory.sent().is_empty(),
+        "the stand-down spends no wire traffic beyond the session handshake"
+    );
+
+    // The endpoint gains the capability — the probe sees the refusal
+    // lift and the fresh attempt mints and completes under the
+    // next attempt identity (`verify/<aid>/1`).
+    let verification_id = format!("verify/{aid}/1");
+    let evidence = verify_result_with_env(
+        &verification_id,
+        aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "contained".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec!["dist".into()],
+            dependency_mounts: vec![],
+        },
+    );
+    let (driver, _factory) = ScriptedFactory::capable(
+        vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collected("col-1", &evidence),
+            acknowledged(),
+        ],
+        vec!["artifact_verification", "verify_writable_paths"],
+    );
+    drive(&fixture, &drive_with(&fixture, driver));
+    let all = runs(&fixture);
+    assert_eq!(
+        all.len(),
+        2,
+        "a gained capability re-drives under a fresh verification identity"
+    );
+    assert_eq!(all[1].phase, "acknowledged");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
 // ---------------------------------------------------------------------
 // The pre-start deadline guard (review FIND-006): a run the endpoint
 // never starts — a persistently faulting prepare — refuses once its

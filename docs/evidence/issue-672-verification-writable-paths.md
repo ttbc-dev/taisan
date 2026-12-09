@@ -171,3 +171,33 @@ follow-up commit; this table records finding → resolution.
 The stale `/tmp` test-dir buildup that produced spurious "no space"
 failures mid-round was environmental — 29 Gi reclaimed; the suite is
 green again.
+
+## Review round 3 — independent local review findings and dispositions
+
+A third review against pinned head `34c28c73` (thorough, 3 independent
+runs, 39 raw → 19 integrated, each re-verified) confirmed 16 real + 2
+partial + 1 not_real findings: 0 critical, 1 major (M01), 9 minor, 8
+nit. Dispositions under the bounded fix batch; execution evidence for
+the behavioral rows lands in the Stage B record below.
+
+| ID | Severity | Finding | Disposition |
+| --- | --- | --- | --- |
+| M01 | major | proof.sh refusal battery demanded `src/x` refuse while `check_against_tree` accepts an untracked path under a tracked dir — the bundled script contradicted the documented design | Fixed: `src/x` removed from the battery; `src/gen` added as a positive case that must resolve *and* accept writes into per-command scratch. The implementation contract is unchanged |
+| M02 | minor | 4 normative docs lacked the new members | Fixed: `selector-protocol.md` (+schema json), `installation-config.md`, `executor-transport-contract.md`, `remote-executor-endpoint.md` updated — new fields, `verify_writable_paths` capability, env-report members, config examples |
+| M03 | minor | `git ls-tree`/`git show` output read unbounded | Fixed: both reads run through `bounded::exchange` in sealed env — ls-tree 16 MiB, key_file 8 MiB; overflow is a typed refusal, the child is killable |
+| M04 | minor | `check_against_staged` misclassified staged directories as files → over-refusal | Fixed: `StagedInputs{files,dirs}` — dirs feed the tree's dir set so a mount may descend beneath a staged container, never over a staged file |
+| M05 | nit | Security-review record + `MountPlan::tree_binds` doc described a pre-fix scan shape | Fixed: field doc records the declared-class treatment (bounded special-file scan + masked-dest mapping); review addendum updated (65,536 figure) |
+| M06 | minor | Remote `.git` read-only vs local gitdir read-write asymmetry | Accepted: the local gitdir rw bind is pre-existing design for index refresh inside the throwaway verify worktree; it cannot reach other artifacts' refs/objects. No behavioral or safety delta vs base |
+| M07 | minor | Endpoint `source_root` load-time validation was `is_absolute()` only | Fixed: endpoint config refuses a symlinked `source_root` at load, matching the installation-side twin; per-launch `symlink_metadata` walk stays as defense in depth |
+| M08 | minor | `contained` + no sandbox spec refused only when a declaration existed | Fixed: a contained run with no spec refuses (exit 2) regardless of writable paths — evidence never echoes `contained` for containment that was never applied |
+| M09 | nit | Dep-mount staged-collision reported under `verification.writable_paths:` | Fixed: each declaration class checks under its own member name (`verification.writable_paths:` / `verification.dependency_mounts:`) |
+| M10 | partial | No contained `launch_verify` execution coverage (contract tests all hygiene) | Addressed by Stage B: real Linux/bwrap probes exercise the contained endpoint launch path |
+| M11 | minor | `environment.dependency_mounts` enters evidence unnegotiated — pre-#672 coordinator + mount-configured endpoint refuses every collection (fail-closed availability cliff) | Documented: upgrade order (coordinator → endpoint binary → mounts config + provisioning) recorded in `remote-executor-endpoint.md`; pairing is safe-but-degraded by design, no new negotiation machinery added |
+| M12 | partial | A capability-miss refusal stood down as a terminal `deterministic_refusal`, burning `MAX_VERIFY_ATTEMPTS` | Fixed: the capability gate moved into `attempt_material` — a capability-miss stands down without consuming an attempt and re-drives when the endpoint gains it (driver test added) |
+| M13 | nit | `mint_verify_spec` stale-wipe lacked the symlink branch | Fixed: parity with both runners (`symlink_metadata` → `remove_file`/`remove_dir_all`) |
+| M14 | nit | CI pending at review time | Confirmed at push; see Stage D record |
+| M15 | nit | Informational — residual-risk record consistent with the review doc | No action; the dep-tree symlink caveat stays an accepted risk |
+| M16 | nit | Bare-file branch hashed only the first 1 MiB — no size/mtime binding | Fixed: file digest binds `len + mtime` over the capped content (`verification-path-file-v2`) |
+| M17 | — | Not real (hygiene + dep-mount unreachable) | Closed as not_real, judgement kept |
+| M18 | nit | `--dep` parser's double `split_once('=')` broke grammar-legal `=` in fields | Fixed: `--dep` takes three positional values |
+| M19 | nit | Refusal battery wrote stderr to `/tmp/mint-err` outside `$P` | Fixed: under `$P` with the rest of the proof workspace |

@@ -102,7 +102,8 @@
   scratch dirs inside the invocation's own out dir; scratch lifetime
   follows the existing invoke/acknowledge reclaim; no new unbounded
   host reads (dep-subtree digest is the existing bounded
-  `verification_path_digest` walk: 4 Ki entries / 1 MiB per file).
+  `verification_path_digest` walk: 65,536 entries / 1 MiB per
+  file — entry overflow is a refusal, never a truncated measurement).
 
 ## Findings and dispositions
 
@@ -117,11 +118,15 @@
   tracked directory but covering no tracked entry is admitted — it
   shadows nothing and the parent tree stays read-only. Verified by
   probe and recorded so the rule isn't mistaken for a gap.
-- **`plan_denial` classifies `tree_bind` hosts as non-declared
-  (supervised-class)**: correct — dep sources are
-  installation-config-derived (trusted input), scratch dirs are
-  supervisor-created; the argv-derived deep checks don't apply, the
-  structural ones (root/home/special-file/shadow) do.
+- **`plan_denial` and `tree_bind` sources** *(corrected at the
+  second review round)*: the tree binds' hosts now take the
+  declared-class deep checks — the bounded special-file scan covers
+  them (a provisioned subtree carrying sockets/FIFOs refuses), and
+  their destinations join the masked-file shadow mapping (a dep
+  source containing a masked path cannot expose it at the mount
+  point). The initial review recorded tree binds as supervised-class;
+  that classification predates the round-2 fix and no longer
+  describes the shipped plan.
 - **Residual risk**: `plan_denial`'s bounded walk tolerates symlinks
   inside dep-mount trees (they resolve inside the sandbox — a symlink
   pointing at an unbound path fails harmlessly; a symlink pointing at
@@ -169,5 +174,6 @@ confirmed findings; the security-relevant resolutions:
 
 Residual risks recorded above are unchanged: dep-mount trees still
 tolerate internal symlinks (sandbox-bound resolution, installation
-trust boundary), and `plan_denial`'s trusted-source classification
-for tree binds stands.
+trust boundary); the earlier note's supervised-class claim for tree
+binds is superseded by the declared-class treatment recorded in the
+correction above.

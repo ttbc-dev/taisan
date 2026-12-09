@@ -215,18 +215,14 @@ pub fn run(params: &VerifyRun) -> i32 {
     }
     // A contained run always carries the launch-staged spec — absent
     // means the launch state is broken and commands would run
-    // unwrapped while the evidence echoes a declaration no plan
-    // applied. The hygiene variant of the same declaration is the
-    // refused-evidence path below (`writable_paths_uncontained`),
-    // which produces durable evidence rather than a bare exit.
-    if sandbox_spec.is_none()
-        && params.enforcement == "contained"
-        && !task.environment.writable_paths.is_empty()
-    {
-        eprintln!(
-            "taisan-verifier: task declares writable paths but the contained \
-             run carries no sandbox spec"
-        );
+    // unwrapped while the evidence echoes `contained` for a
+    // containment that was never applied. The refusal holds with or
+    // without a writable-path declaration; the hygiene variant of a
+    // declaration is the refused-evidence path below
+    // (`writable_paths_uncontained`), which produces durable evidence
+    // rather than a bare exit.
+    if sandbox_spec.is_none() && params.enforcement == "contained" {
+        eprintln!("taisan-verifier: a contained run carries no sandbox spec");
         return 2;
     }
 

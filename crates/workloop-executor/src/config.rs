@@ -273,6 +273,14 @@ impl EndpointConfig {
                         "verification dependency_mounts[{i}].source_root is not absolute"
                     )));
                 }
+                // The same load-time refusal the installation-side
+                // twin applies — a symlinked provision root would
+                // resolve mounts outside the configured directory.
+                if mount.source_root.is_symlink() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root must not be a symlink"
+                    )));
+                }
                 for other in verification.dependency_mounts.iter().skip(i + 1) {
                     if other.tree_path == mount.tree_path
                         || other

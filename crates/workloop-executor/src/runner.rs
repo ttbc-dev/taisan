@@ -1649,22 +1649,37 @@ impl Runner {
         // staged input either — the tracked-tree check cannot see the
         // untracked overlay (#672): the same shadow rules apply to
         // whatever workspace-items landed on top of the checkout.
-        let mount_dests: Vec<String> = writable_rels
+        // Each declaration class is checked under its own member name
+        // so a refusal attributes the violated grant correctly.
+        let writable_dests: Vec<String> = writable_rels
             .iter()
             .map(|rel| rel.to_string_lossy().into_owned())
-            .chain(dep_mounts.iter().map(|mount| mount.tree_path.clone()))
             .collect();
-        if let Err(reason) = workloop_exec::verify_mounts::check_against_staged(
+        let dep_dests: Vec<String> = dep_mounts
+            .iter()
+            .map(|mount| mount.tree_path.clone())
+            .collect();
+        let staged_refusal = workloop_exec::verify_mounts::check_against_staged(
             &staged_inputs,
-            &mount_dests,
-            "mount destination",
-        ) {
+            &writable_dests,
+            "writable path",
+        )
+        .map_err(|reason| format!("verification.writable_paths: {reason}"))
+        .and_then(|_| {
+            workloop_exec::verify_mounts::check_against_staged(
+                &staged_inputs,
+                &dep_dests,
+                "dependency mount destination",
+            )
+            .map_err(|reason| format!("verification.dependency_mounts: {reason}"))
+        });
+        if let Err(detail) = staged_refusal {
             if let Some(proxy) = proxy {
                 proxy.shutdown();
             }
             return LaunchOutcome::KnownNotStarted {
                 code: "input_invalid",
-                detail: format!("verification.writable_paths: {reason}"),
+                detail,
             };
         }
 
@@ -2106,15 +2121,16 @@ impl Runner {
     /// produced tree but never claims a branch. The bundle must
     /// verify and pin the exact commit the task names; anything else
     /// is refused, never imported.
-    /// Returns the relative paths the workspace-items overlay staged —
-    /// the untracked input set a declared mount destination must not
-    /// shadow (#672), empty when no items were applied.
+    /// Returns the workspace-items overlay the checkout received,
+    /// split by kind — the untracked input set a declared mount
+    /// destination must not shadow (#672). Staged directories are
+    /// containers, not coverable content; empty when no items applied.
     fn build_verify_workspace(
         &self,
         prepared: &Path,
         workspace: &Path,
         task: &workloop_core::executor::VerifyTaskV1,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<workloop_exec::verify_mounts::StagedInputs, String> {
         let items = prepared.join("workspace-items");
         let bundle = items.join("source.bundle");
         if !bundle.is_file() {
@@ -2189,7 +2205,7 @@ impl Runner {
         // Staged workspace overlays apply on top of the checkout —
         // the same rule the Invocation workspace keeps: safe paths,
         // no symlinks, source.bundle excluded.
-        let mut staged: Vec<String> = Vec::new();
+        let mut staged = workloop_exec::verify_mounts::StagedInputs::default();
         if items.is_dir() {
             for entry in walk(&items) {
                 let rel = entry
@@ -2208,10 +2224,11 @@ impl Runner {
                 }
                 if meta.is_dir() {
                     std::fs::create_dir_all(workspace.join(rel)).map_err(|e| e.to_string())?;
+                    staged.dirs.push(rel_str.into_owned());
                 } else {
                     std::fs::copy(&entry, workspace.join(rel)).map_err(|e| e.to_string())?;
+                    staged.files.push(rel_str.into_owned());
                 }
-                staged.push(rel_str.into_owned());
             }
         }
         Ok(staged)

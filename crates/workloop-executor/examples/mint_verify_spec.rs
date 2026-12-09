@@ -79,18 +79,22 @@ fn parse() -> Result<Args, String> {
             "--spec-out" => args.spec_out = PathBuf::from(value),
             "--writable" => args.writable.push(value.clone()),
             "--dep" => {
-                let (tree_path, rest) = value
-                    .split_once('=')
-                    .ok_or_else(|| "--dep expects tree_path=key_file=source_root".to_string())?;
-                let (key_file, source_root) = rest
-                    .split_once('=')
-                    .ok_or_else(|| "--dep expects tree_path=key_file=source_root".to_string())?;
+                // Three separate values so `=` inside a grammar-legal
+                // tree_path/key_file/source_root is inexpressible no
+                // longer — positional args carry it verbatim.
+                let key_file = argv.get(i + 2).ok_or_else(|| {
+                    "--dep expects three values: <tree_path> <key_file> <source_root>".to_string()
+                })?;
+                let source_root = argv.get(i + 3).ok_or_else(|| {
+                    "--dep expects three values: <tree_path> <key_file> <source_root>".to_string()
+                })?;
                 args.deps
                     .push(workloop_exec::verify_mounts::DependencyMountDecl {
-                        tree_path: tree_path.to_string(),
-                        key_file: key_file.to_string(),
+                        tree_path: value.clone(),
+                        key_file: key_file.clone(),
                         source_root: PathBuf::from(source_root),
                     });
+                i += 2;
             }
             "--toolchain" => args.toolchain = Some(PathBuf::from(value)),
             "--cache" => args.caches.push(PathBuf::from(value)),
@@ -192,10 +196,21 @@ fn run(args: &Args) -> Result<(), String> {
     for i in 0..args.commands {
         let command_out = scratch_out.join(format!("cmd-{i}"));
         let scratch_i = args.out.join(format!("verify-scratch-{i}"));
-        // Fresh per attempt — mirrors the launch path's wipe.
+        // Fresh per attempt — mirrors the launch path's wipe,
+        // including its symlink branch: a dangling link reports
+        // `exists() == false` yet still blocks `create_dir_all`.
         for stale in [&scratch_i, &command_out] {
-            if stale.exists() {
-                std::fs::remove_dir_all(stale).map_err(|e| format!("verify scratch reset: {e}"))?;
+            match std::fs::symlink_metadata(stale) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    std::fs::remove_file(stale)
+                        .map_err(|e| format!("verify scratch reset: {e}"))?;
+                }
+                Ok(_) => {
+                    std::fs::remove_dir_all(stale)
+                        .map_err(|e| format!("verify scratch reset: {e}"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("verify scratch reset: {e}")),
             }
         }
         let mut binds: Vec<workloop_exec::containment::TreeBind> =

@@ -120,6 +120,17 @@ advertised — such as `chunked_collect`, the §6 collect-direction transfer —
 is never extended silently to an endpoint that did not declare it; the
 undeclared endpoint sees only the operation's closed inline form.
 
+`verify_writable_paths` (#672) is the verification-direction instance of
+that rule: an endpoint declares it in `hello` only when `[verification]` is
+configured *and* the bound profile carries a sandbox primitive — fresh
+per-command writable scratch bound over declared in-workspace paths is a
+containment mechanism, so a hygiene-only endpoint never claims it. A
+`verify-task/1` whose `environment.writable_paths` is non-empty travels as
+a required capability: an endpoint that did not declare it refuses at
+prepare with `capability_missing`, never running the recorded read-only
+plan silently. A task that declares no writable paths places no such
+requirement.
+
 ## 4. Wire envelope and replay rules
 
 Each command uses canonical UTF-8 JSON. Canonicalization sorts object keys by
@@ -439,7 +450,8 @@ the same six operations — never an Invocation. Its `request_id` and
   "argv": [["cargo", "test"]],
   "environment": {
     "profile_id": "<approved isolation profile id>",
-    "egress_hosts": ["<sorted lowercase hostnames>"]
+    "egress_hosts": ["<sorted lowercase hostnames>"],
+    "writable_paths": ["dist"]
   },
   "bounds": {
     "per_command_timeout_ms": 300000,
@@ -447,6 +459,18 @@ the same six operations — never an Invocation. Its `request_id` and
   }
 }
 ```
+
+`environment.writable_paths` (#672) is optional — absent means no
+declaration, and a task minted before the member existed carries none.
+When present it names the spec's declared writable output areas:
+normalized relative in-tree paths (≤8 entries, ≤512 bytes each, no
+duplicates or ancestor/descendant nesting, no `.git`) over which each
+command's contained sandbox binds a fresh supervisor-created directory.
+The tracked tree stays read-only; an uncontained launch that receives a
+non-empty declaration refuses `writable_paths_uncontained`. Dependency
+mounts are never submission-derived: the endpoint resolves them from its
+own `[verification].dependency_mounts` installation configuration, so the
+task carries no mount member at all.
 
 The task's `verification_id` must equal the wire `request_id`; the
 `source.bundle` workspace item carries the produced commit's object closure
@@ -472,7 +496,16 @@ the `verification.json` collection item, a
     "enforcement": "contained|hygiene",
     "egress_hosts": ["<enforced host set>"],
     "toolchain_digest": "<64 lowercase hex or null>",
-    "cache_digests": ["<64 lowercase hex>"]
+    "cache_digests": ["<64 lowercase hex>"],
+    "writable_paths": ["<writable path actually bound>"],
+    "dependency_mounts": [
+      {
+        "tree_path": "<in-tree mount destination>",
+        "key_file": "<in-tree file whose digest selected the provision>",
+        "key_sha256": "<64 lowercase hex>",
+        "content_digest": "<64 lowercase hex>"
+      }
+    ]
   },
   "environment_digest": "<64 lowercase hex>",
   "status": "complete|interrupted|refused",
@@ -502,6 +535,18 @@ endpoint provisioning policy. Evidence that names a foreign verification
 identity, artifact, produced commit, command set, or declared environment
 is invalid at both collection and coordinator record — it never downgrades
 to a weaker claim.
+
+The report's `writable_paths` (#672) must equal the task's declared
+`environment.writable_paths` exactly — the collector compares declared
+against reported set, and a drifted, dropped, or fabricated member makes
+the evidence invalid rather than a weaker verdict. `dependency_mounts`
+(#672) reports the mount set the endpoint's own
+`[verification].dependency_mounts` configuration resolved for the run —
+each entry recording the applied `tree_path`, the `key_file` that
+selected it, the key's SHA-256, and the mounted subtree's measured
+`content_digest` — and is bound into the evidence under
+`environment_digest` like every other reported member. Both members are
+absent-on-empty, mirroring the task's declaration rule.
 
 Per-command `outcome` is a closed set of four values. `pass` and `fail`
 are verdicts the command's own exit code earned. `inconclusive` is a run

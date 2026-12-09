@@ -5742,8 +5742,28 @@ fn a_writable_declaration_under_a_planless_run_refuses() {
     std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
     let params = workloop_executor::verify_run::VerifyRun {
         task_path,
-        workspace,
+        workspace: workspace.clone(),
         out_dir,
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+
+    // The refusal does not hinge on the declaration: a contained run
+    // with no spec at all would run commands unwrapped while the
+    // report echoes `contained` — refused even when the task declares
+    // no writable paths.
+    let mut task = task;
+    task.environment.writable_paths.clear();
+    let task_path = dir.join("task-nodecl.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace,
+        out_dir: dir.join("out2"),
         enforcement: "contained".into(),
         toolchain: None,
         caches: vec![],

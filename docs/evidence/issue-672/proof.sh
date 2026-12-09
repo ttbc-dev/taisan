@@ -114,7 +114,7 @@ note "2. mint specs through the real launch-path code"
 "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
   --scratch-root "$P/scratch" --out "$P/out-new" --gitconfig "$P/gitconfig" \
   --mask-root "$P/state" --commands 2 --spec-out "$P/spec-new.json" \
-  --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" \
+  --writable dist --dep node_modules package-lock.json "$DEP_ROOT" \
   || fail "mint new spec"
 # Legacy spec = exactly what the pre-#672 launch emitted: argv_prefix only.
 python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); json.dump({"format":s["format"],"argv_prefix":s["argv_prefix"]}, open(sys.argv[2],"w"))' \
@@ -175,7 +175,7 @@ PY
 "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
   --scratch-root "$P/scratch" --out "$P/out-indep" --gitconfig "$P/gitconfig" \
   --mask-root "$P/state" --commands 2 --spec-out "$P/spec-indep.json" \
-  --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint indep spec"
+  --writable dist --dep node_modules package-lock.json "$DEP_ROOT" || fail "mint indep spec"
 "$VERIFIER_NEW" run --task "$P/task-indep.json" --workspace "$P/ws" \
   --out "$P/out-indep" --enforcement contained --sandbox "$P/spec-indep.json"
 show out-indep
@@ -194,7 +194,7 @@ task={"format_version":"taisan.executor.verify-task/1",
  "base_commit":"","produced_commit":sys.argv[1],
  "argv":[["sh","-c","echo evil >> src/index.ts"],
         ["sh","-c","echo evil > node_modules/evil.js"],
-        ["sh","-c","git status --porcelain=v2 | head -5; echo GIT_META; ls .git/refs/heads 2>/dev/null | head"]],
+        ["sh","-c","git rev-parse HEAD; git status --porcelain=v2 | head -5; echo GIT_META; ls .git/refs/heads 2>/dev/null | head"]],
  "environment":{"profile_id":"fixture-verify-contained","egress_hosts":[],"writable_paths":["dist"]},
  "bounds":{"per_command_timeout_ms":120000,"output_cap_bytes":65536}}
 json.dump(task, open("task-probe.json","w"))
@@ -202,7 +202,7 @@ PY
 "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
   --scratch-root "$P/scratch" --out "$P/out-probe" --gitconfig "$P/gitconfig" \
   --mask-root "$P/state" --commands 3 --spec-out "$P/spec-probe.json" \
-  --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint probe spec"
+  --writable dist --dep node_modules package-lock.json "$DEP_ROOT" || fail "mint probe spec"
 "$VERIFIER_NEW" run --task "$P/task-probe.json" --workspace "$P/ws" \
   --out "$P/out-probe" --enforcement contained --sandbox "$P/spec-probe.json"
 show out-probe
@@ -212,16 +212,18 @@ expect out-probe complete fail fail pass || fail "probe outcomes drifted"
 grep -q "evil" ws/src/index.ts && fail "host workspace src/index.ts mutated"
 [ -e "prov/$KEY/node_modules/evil.js" ] && fail "dep cache mutated"
 echo "host src/index.ts clean; dep cache clean"
+grep -q "^$HEAD" out-probe/verify-cmd-2.log \
+  || fail "sandboxed git rev-parse HEAD did not resolve the pinned produced commit"
 
 note "5d. declaration-refusal battery (mint-time, before any command)"
-for decl in "src" "src/x" "dist/.." "/abs" ".git" "dist/." "dist//x"; do
+for decl in "src" "dist/.." "/abs" ".git" "dist/." "dist//x"; do
   if "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
       --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
       --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
-      --writable "$decl" 2>/tmp/mint-err; then
+      --writable "$decl" 2>$P/mint-err; then
     fail "writable '$decl' was accepted"
   else
-    echo "writable '$decl': refused: $(tail -1 /tmp/mint-err)"
+    echo "writable '$decl': refused: $(tail -1 $P/mint-err)"
   fi
 done
 # A dep mount onto a tracked path refuses on the tracked-tree
@@ -231,22 +233,50 @@ mkdir -p "prov/$KEY/src"
 if "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
     --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
     --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
-    --dep "src=package-lock.json=$DEP_ROOT" 2>/tmp/mint-err; then
+    --dep src package-lock.json "$DEP_ROOT" 2>$P/mint-err; then
   fail "dep onto tracked 'src' was accepted"
 fi
-grep -qi "collides\|tracked" /tmp/mint-err \
-  || fail "dep-onto-tracked refusal came from the wrong check: $(tail -1 /tmp/mint-err)"
-echo "dep onto tracked 'src': refused: $(tail -1 /tmp/mint-err)"
+grep -qi "collides\|tracked" $P/mint-err \
+  || fail "dep-onto-tracked refusal came from the wrong check: $(tail -1 $P/mint-err)"
+echo "dep onto tracked 'src': refused: $(tail -1 $P/mint-err)"
 # unprovisioned dep key → typed refusal
 if "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
     --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
     --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
-    --dep "node_modules=package-lock.json=$P/prov-empty" 2>/tmp/mint-err; then
+    --dep node_modules package-lock.json "$P/prov-empty" 2>$P/mint-err; then
   fail "unprovisioned dep was accepted"
 fi
-grep -qi "absent" /tmp/mint-err \
-  || fail "unprovisioned dep refusal came from the wrong check: $(tail -1 /tmp/mint-err)"
-echo "unprovisioned dep: refused: $(tail -1 /tmp/mint-err)"
+grep -qi "absent" $P/mint-err \
+  || fail "unprovisioned dep refusal came from the wrong check: $(tail -1 $P/mint-err)"
+echo "unprovisioned dep: refused: $(tail -1 $P/mint-err)"
+
+# Positive case: an untracked path UNDER a tracked directory is
+# admitted by design — it shadows nothing (the parent tree stays
+# read-only). Prove the declaration resolves AND a command can write
+# through the bind into its own scratch.
+python3 - "$HEAD" <<'PY'
+import json,sys
+task={"format_version":"taisan.executor.verify-task/1",
+ "verification_id":"verify/fixture-672-srcgen","artifact_id":"fixture-672",
+ "repository":{"host":"local","repository":"verify-fixture-672"},
+ "base_commit":"","produced_commit":sys.argv[1],
+ "argv":[["sh","-c","mkdir -p src/gen && echo nested-ok > src/gen/out.txt"]],
+ "environment":{"profile_id":"fixture-verify-contained","egress_hosts":[],"writable_paths":["src/gen"]},
+ "bounds":{"per_command_timeout_ms":120000,"output_cap_bytes":65536}}
+json.dump(task, open("task-srcgen.json","w"))
+PY
+"$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
+  --scratch-root "$P/scratch" --out "$P/out-srcgen" --gitconfig "$P/gitconfig" \
+  --mask-root "$P/state" --commands 1 --spec-out "$P/spec-srcgen.json" \
+  --writable src/gen || fail "writable 'src/gen' under tracked 'src' was refused"
+"$VERIFIER_NEW" run --task "$P/task-srcgen.json" --workspace "$P/ws" \
+  --out "$P/out-srcgen" --enforcement contained --sandbox "$P/spec-srcgen.json"
+show out-srcgen
+expect out-srcgen complete pass || fail "src/gen run did not pass"
+[ -f out-srcgen/verify-scratch-0/tree/src/gen/out.txt ] \
+  || fail "src/gen write did not land in the per-command scratch"
+[ ! -e ws/src/gen/out.txt ] || fail "host workspace src/ carried output"
+echo "writable 'src/gen' (untracked under tracked dir): accepted and isolated"
 
 note "6. genuine negative: real TS error still records fail under correct env"
 git -C fixture checkout -q -b bad "$HEAD"
@@ -272,7 +302,7 @@ PY
 "$MINT" --workspace "$P/ws-bad" --commit "$BADHEAD" --bwrap "$BWRAP" \
   --scratch-root "$P/scratch" --out "$P/out-neg" --gitconfig "$P/gitconfig" \
   --mask-root "$P/state" --commands 1 --spec-out "$P/spec-neg.json" \
-  --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint neg spec"
+  --writable dist --dep node_modules package-lock.json "$DEP_ROOT" || fail "mint neg spec"
 "$VERIFIER_NEW" run --task "$P/task-neg.json" --workspace "$P/ws-bad" \
   --out "$P/out-neg" --enforcement contained --sandbox "$P/spec-neg.json"
 show out-neg

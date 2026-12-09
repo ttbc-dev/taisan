@@ -364,7 +364,25 @@ pub fn drive(
         && attempts
             .last()
             .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal())
-        && matches!(
+    {
+        // The #672 capability gate lives in the material now, so its
+        // re-derivation needs the live capability set — a session only
+        // in this narrow branch. A session that cannot be established
+        // yields an empty set: a task declaring writable paths
+        // re-derives the same refusal (deferring the mint one pass),
+        // a declaration-free task is unaffected.
+        let capabilities = if seed.verification_writable_paths.is_empty() {
+            Vec::new()
+        } else {
+            match remote
+                .port
+                .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
+            {
+                Ok(t) => t.capabilities().to_vec(),
+                Err(_) => Vec::new(),
+            }
+        };
+        if matches!(
             attempt_material(
                 store,
                 remote,
@@ -374,13 +392,14 @@ pub fn drive(
                 argv_set,
                 &produced,
                 attempts.len(),
+                &capabilities,
                 now_unix_seconds,
             )?
             .material,
             Material::Refused { .. }
-        )
-    {
-        return Ok(());
+        ) {
+            return Ok(());
+        }
     }
 
     // A missing produced ref or unstageable bundle is a custody
@@ -552,6 +571,7 @@ fn attempt_material(
     argv_set: &[Vec<String>],
     produced: &str,
     attempt: usize,
+    capabilities: &[String],
     now_unix_seconds: i64,
 ) -> Result<AttemptMaterial, HandoffError> {
     let verification_id = if attempt == 0 {
@@ -584,6 +604,29 @@ fn attempt_material(
         deadline,
         &remote.limits,
     )?;
+    // The #672 grant rides the material so the deterministic-refusal
+    // probe re-derives it: an endpoint that does not declare the
+    // writable-path capability never receives the launch — the
+    // refusal is durable knowledge, not a retryable fault, and a
+    // gained capability re-drives under a fresh identity.
+    let material = match material {
+        Material::Ready(m)
+            if !seed.verification_writable_paths.is_empty()
+                && !capabilities
+                    .iter()
+                    .any(|c| c == VERIFY_WRITABLE_PATHS_CAPABILITY) =>
+        {
+            Material::Refused {
+                task: m.task,
+                launch_config: m.launch_config,
+                reason: format!(
+                    "verify task declares writable_paths but the endpoint does not declare \
+                     {VERIFY_WRITABLE_PATHS_CAPABILITY}"
+                ),
+            }
+        }
+        m => m,
+    };
     Ok(AttemptMaterial {
         verification_id,
         deadline,
@@ -613,11 +656,17 @@ fn mint_run(
         argv_set,
         produced,
         attempt,
+        transport.capabilities(),
         now_unix_seconds,
     )?;
     let verification_id = attempt_inputs.verification_id;
     let deadline = attempt_inputs.deadline;
     let material = attempt_inputs.material;
+    // The #672 grant is negotiated inside the material: an endpoint
+    // that does not declare the writable-path capability refuses
+    // deterministically — the refusal lands unproven markers instead
+    // of a degraded read-only environment silently ignoring the
+    // declaration, and the refusal probe re-derives the same verdict.
     let (task, launch_config, refusal) = match material {
         Material::Ready(m) => (m.task, m.launch_config, None),
         Material::Refused {
@@ -626,26 +675,6 @@ fn mint_run(
             reason,
         } => (task, launch_config, Some(reason)),
     };
-    // The #672 grant is negotiated before mint: an endpoint that does
-    // not declare the writable-path capability never receives the
-    // launch — the deterministic refusal lands unproven markers
-    // instead of a degraded read-only environment silently ignoring
-    // the declaration.
-    let refusal = refusal.or_else(|| {
-        if !seed.verification_writable_paths.is_empty()
-            && !transport
-                .capabilities()
-                .iter()
-                .any(|c| c == VERIFY_WRITABLE_PATHS_CAPABILITY)
-        {
-            Some(format!(
-                "verify task declares writable_paths but the endpoint does not declare \
-                 {VERIFY_WRITABLE_PATHS_CAPABILITY}"
-            ))
-        } else {
-            None
-        }
-    });
     let canonical_config = executor_canonical_json(&launch_config)
         .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
     let capabilities_digest =

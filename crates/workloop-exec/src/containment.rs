@@ -214,10 +214,12 @@ pub struct MountPlan {
     /// carries its sandbox destination — under the workspace mount
     /// (`/workspace/…`) for a `workspace` plan member, or under a
     /// `supervised_binds` spelling for a worktree mounted at its own
-    /// path. Sources are supervisor-produced trees like
-    /// `supervised_binds`, so the deep tree certification does not
-    /// apply; the destination-under-mount check replaces the own-path
-    /// identity the other fields get from their spelling.
+    /// path. Sources are operator-provisioned or supervisor-created
+    /// trees, never supervisor-staged worker input — `plan_denial`
+    /// treats them as declared sources: each host gets the bounded
+    /// special-file scan, each dest joins the masked-file shadow
+    /// mapping, and the destination-under-mount check replaces the
+    /// own-path identity the other fields get from their spelling.
     pub tree_binds: Vec<TreeBind>,
     /// Installation-owned roots that must never be visible inside the
     /// sandbox: the state root holding the store, the handoff

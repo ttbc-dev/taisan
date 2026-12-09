@@ -42,6 +42,67 @@ pub struct ResolvedDependencyMount {
     pub content_digest: String,
 }
 
+/// The supervisor's own git invocations run under the same sealed
+/// rules the supervisor's workspace path applies (#672): an
+/// allowlisted environment, no prompting, `file`-only transport —
+/// worker-controlled repository content never reaches the runner's
+/// ambient configuration.
+fn git_env() -> workloop_core::ports::WorkerEnv {
+    let mut env = crate::bounded::selector_env();
+    env.vars.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    env.vars.push(("GIT_ALLOW_PROTOCOL".into(), "file".into()));
+    env.vars.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+    env
+}
+
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `git ls-tree -r -t -z` emits ~100 bytes per tracked entry — 16 MiB
+/// covers trees far past any real produced commit (~150k entries)
+/// while a hostile object set cannot grow the runner's memory
+/// unboundedly.
+const LS_TREE_BOUNDS: crate::bounded::ExchangeBounds = crate::bounded::ExchangeBounds {
+    max_stdin: 0,
+    max_stdout: 16 * 1024 * 1024,
+    max_stderr: 8 * 1024,
+};
+
+/// A key file is lockfile-class content — 8 MiB is generous for the
+/// largest real lockfiles while a giant blob refuses rather than
+/// buffering into memory.
+const KEY_FILE_BOUNDS: crate::bounded::ExchangeBounds = crate::bounded::ExchangeBounds {
+    max_stdin: 0,
+    max_stdout: 8 * 1024 * 1024,
+    max_stderr: 8 * 1024,
+};
+
+/// One bounded git invocation: capped drains, owned process group,
+/// deadline — a worker-controlled repository gets a typed refusal,
+/// never an unbounded buffer or a child the bound cannot stop.
+fn git_out(
+    args: &[&str],
+    git_dir: &Path,
+    bounds: crate::bounded::ExchangeBounds,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let argv: Vec<String> = std::iter::once("git".to_string())
+        .chain([
+            "--git-dir".to_string(),
+            git_dir.to_string_lossy().into_owned(),
+        ])
+        .chain(args.iter().map(|s| s.to_string()))
+        .collect();
+    match crate::bounded::exchange(&argv, git_dir, &git_env(), &[], &bounds, GIT_TIMEOUT) {
+        Ok(out) if out.exit_code == Some(0) => Ok(out.stdout),
+        Ok(out) => Err(format!("{what}: git exited {:?}", out.exit_code)),
+        Err(crate::bounded::ExchangeError::OutputOverflow) => Err(format!(
+            "{what}: git output exceeds the {} byte bound",
+            bounds.max_stdout
+        )),
+        Err(e) => Err(format!("{what}: git: {e:?}")),
+    }
+}
+
 /// The tracked content of one commit: file/symlink entries, tracked
 /// directory entries, and the tracked-symlink set — the collision
 /// authority `check_*` rules evaluate declared paths against.
@@ -60,24 +121,18 @@ fn tracked_tree(git_dir: &Path, commit: &str) -> Result<TrackedTree, String> {
     // `-r` recurses, `-t` keeps tree entries, `-z` makes the output
     // byte-exact — a path containing a newline or a quote cannot
     // smuggle a second record past the parser.
-    let output = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["ls-tree", "-r", "-t", "-z", commit])
-        .output()
-        .map_err(|e| format!("git ls-tree: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git ls-tree {commit}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+    let output = git_out(
+        &["ls-tree", "-r", "-t", "-z", commit],
+        git_dir,
+        LS_TREE_BOUNDS,
+        "git ls-tree",
+    )?;
     let mut tree = TrackedTree {
         files: std::collections::BTreeSet::new(),
         dirs: std::collections::BTreeSet::new(),
         symlinks: std::collections::BTreeSet::new(),
     };
-    for record in output.stdout.split(|b| *b == 0) {
+    for record in output.split(|b| *b == 0) {
         if record.is_empty() {
             continue;
         }
@@ -172,18 +227,42 @@ pub fn check_writable_paths(
     Ok(normalized.into_iter().map(PathBuf::from).collect())
 }
 
+/// The coordinator-staged overlay inputs a declared mount destination
+/// must not shadow (#672): workspace-items entries split by kind —
+/// directories are containers a mount may descend beneath, files are
+/// the content it must never cover. Mirrors the tracked tree's
+/// files/dirs split so a staged directory is not misread as a file.
+#[derive(Debug, Default)]
+pub struct StagedInputs {
+    /// Staged regular files (relative workspace paths).
+    pub files: Vec<String>,
+    /// Staged directories (relative workspace paths).
+    pub dirs: Vec<String>,
+}
+
 /// The same shadow rules against coordinator-staged overlay inputs
 /// (#672): workspace-items entries are untracked content a mount
 /// would still cover. A declared destination equal to, ancestor of,
-/// or descending from a staged file refuses — the same contract
-/// `check_against_tree` applies to the tracked tree.
-pub fn check_against_staged(staged: &[String], dests: &[String], what: &str) -> Result<(), String> {
-    if staged.is_empty() || dests.is_empty() {
+/// or descending from a staged file refuses; a destination beneath a
+/// staged directory resolves — the same contract `check_against_tree`
+/// applies to the tracked tree.
+pub fn check_against_staged(
+    staged: &StagedInputs,
+    dests: &[String],
+    what: &str,
+) -> Result<(), String> {
+    if (staged.files.is_empty() && staged.dirs.is_empty()) || dests.is_empty() {
         return Ok(());
     }
     let mut tree = TrackedTree::default();
-    for rel in staged {
+    for rel in &staged.files {
         tree.files.insert(rel.clone());
+        for ancestor in ancestors(rel) {
+            tree.dirs.insert(ancestor.to_string());
+        }
+    }
+    for rel in &staged.dirs {
+        tree.dirs.insert(rel.clone());
         for ancestor in ancestors(rel) {
             tree.dirs.insert(ancestor.to_string());
         }
@@ -248,23 +327,17 @@ pub fn resolve_dependency_mounts(
         if !tree.files.contains(&key) {
             continue;
         }
-        let output = std::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(git_dir)
-            .arg("show")
-            .arg(format!("{commit}:{key}"))
-            .output()
-            .map_err(|e| format!("dependency mount key_file {key:?}: git show: {e}"))?;
-        if !output.status.success() {
-            // A tracked blob whose read fails is a repository or
-            // runtime fault — never silently an unprovisioned
-            // environment.
-            return Err(format!(
-                "dependency mount key_file {key:?}: git show failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let key_sha256 = workloop_core::domain::sha256_hex("verify-dep-key", &output.stdout);
+        // A tracked blob whose read fails is a repository or runtime
+        // fault — never silently an unprovisioned environment. The
+        // read is bounded before allocation: an oversized blob is a
+        // typed refusal, not a memory drain.
+        let key_bytes = git_out(
+            &["show", &format!("{commit}:{key}")],
+            git_dir,
+            KEY_FILE_BOUNDS,
+            &format!("dependency mount key_file {key:?}"),
+        )?;
+        let key_sha256 = workloop_core::domain::sha256_hex("verify-dep-key", &key_bytes);
         let source = decl.source_root.join(&key_sha256).join(&dest);
         // Every component of the resolved source is symlink-checked —
         // a link anywhere below source_root must not resolve a bound
@@ -629,7 +702,10 @@ mod tests {
     /// tree gets — a mount destination may not cover them.
     #[test]
     fn staged_inputs_take_the_same_shadow_rules() {
-        let staged = vec!["dist/preseed.txt".to_string(), "conf/app.toml".to_string()];
+        let staged = StagedInputs {
+            files: vec!["dist/preseed.txt".to_string(), "conf/app.toml".to_string()],
+            dirs: vec!["vendor".to_string()],
+        };
         // Unrelated destinations resolve.
         check_against_staged(&staged, &["out".into()], "mount destination")
             .expect("an unrelated destination resolves");
@@ -648,8 +724,19 @@ mod tests {
         // staged entry resolves — the mount shadows nothing staged.
         check_against_staged(&staged, &["conf/inner".into()], "mount destination")
             .expect("a destination shadowing no staged entry resolves");
+        // A staged DIRECTORY is a container, not coverable content:
+        // a destination beneath it resolves, the directory itself
+        // refuses only when covering it would shadow the entry.
+        check_against_staged(&staged, &["vendor/inner".into()], "mount destination")
+            .expect("a destination beneath a staged directory resolves");
+        assert!(check_against_staged(&staged, &["vendor".into()], "mount destination").is_err());
         // An empty staged set or empty destination set is a no-op.
-        check_against_staged(&[], &["dist".into()], "mount destination").unwrap();
+        check_against_staged(
+            &StagedInputs::default(),
+            &["dist".into()],
+            "mount destination",
+        )
+        .unwrap();
         check_against_staged(&staged, &[], "mount destination").unwrap();
     }
 

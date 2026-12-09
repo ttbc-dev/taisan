@@ -158,7 +158,18 @@ pub fn verification_path_digest(path: &Path) -> Result<String, std::io::Error> {
         let file = std::fs::File::open(path)?;
         let mut buf = Vec::new();
         file.take(MAX_FILE).read_to_end(&mut buf)?;
-        return Ok(sha256_hex("verification-path-file-v1", &buf));
+        // Size and mtime ride the digest input so a tail edit past the
+        // content cap still re-identifies the path — the same
+        // resolution directory entries carry per member.
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut keyed = format!("{}:{}\n", metadata.len(), mtime).into_bytes();
+        keyed.extend_from_slice(&buf);
+        return Ok(sha256_hex("verification-path-file-v2", &keyed));
     }
     if !metadata.is_dir() {
         return Err(std::io::Error::new(
