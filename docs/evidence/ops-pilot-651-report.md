@@ -395,6 +395,30 @@ repair` — a contract-defined recovery point, not the earlier
 behind capacity-1; whether the model's inconclusive verdicts recur on
 retry is itself cw#517-relevant data.
 
+**inv-88 outcome (e-49:inv:0) — longest clean run yet.** w-40 (cw#405)
+completed `success`/`completed` on CommandCode: 6,420 s (107 min), 171
+turns — well past every prior envelope — produced head
+`8882d162e39932c0e9b6fec07bcd47b0eb68b109`. Collection: 22,306,873 B
+across 4 entries (objects.bundle 15,310,349 B + runtime.log
+6,995,354 B) via **62 chunked collect ops** — the largest
+real-scale chunked transfer of the pilot, still well under the 64 MiB
+sealed bound.
+
+**inv-89 outcome (e-49:inv:1) — third consecutive systematic
+`inconclusive`.** 216 s / 20 turns, `status: inconclusive` /
+`reason: completed`, both items (`no-todo`, `tests-pass`) unproven
+with empty refs. With inv-78/80 (w-36/w-37), inv-87 (w-39), and
+inv-89 (w-40), the invariant-check lane is 4/4 inconclusive across
+three different works and two worker revisions. e-49 settled
+`failed/invariant_unproven` → `confirmed_failure` attention (typed,
+retryable — the #518 shape). Because all intake-admitted specs share
+the identical invariant_set (`no-todo`, `tests-pass`), every queued
+work — including w-53 — transits this same gate; a paid coding run
+followed by a deterministic unproven verdict is the expected outcome
+per work until the proof-environment question (cw#517 track) is
+resolved. Grinding the queue as-is would repeat the same paid failure
+~13 more times; held for owner decision (see Blockers).
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
@@ -423,8 +447,9 @@ phase, upstream of whichever stage feeds rui.
 | w-36 | e-37→e-39 | inv-67, inv-71, inv-77, inv-78 | worker-repo real task (cw#216) | paused — owner hold | egress-fix verified (inv-71 + inv-77); invariant_check accepted verif_ev but inconclusive coverage → paused; resume held pending cw#517/taisan#658 |
 | w-37 | e-38→e-40 | inv-68, inv-76, inv-79, inv-80 | cw#437 | paused | inv-79 clean 998 s run (`negative/checks_failed`, head `260f5f9b` on pilot base `71a5b7f1`); inv-80 same inconclusive → paused |
 | w-38 | e-47 | inv-85 | cw#358 | failed/worker_report_failure | clean 659 s CommandCode run; managed commit refused on cw#441-class secret-screen false positive; not retried |
-| w-39 | e-48 | inv-86 | cw#402 | implementing | inv-86 `success`/`completed`, head `c363b79b…` custodied; e-48:inv:1 invariant_check pending |
-| w-40…w-52 | — | — | intake-47 works | queued | capacity-1 serialized |
+| w-39 | e-48→e-63 | inv-86, inv-87 | cw#402 | queued (retry) | inv-86 `success`/`completed`, head `c363b79b…` custodied; inv-87 invariant_check inconclusive → typed `invariant_unproven`; retry minted e-63 |
+| w-40 | e-49 | inv-88, inv-89 | cw#405 | failed/invariant_unproven | inv-88 `success` 6,420 s/171 t, head `8882d162…`, 22.3 MB collection; inv-89 inconclusive (4th consecutive) |
+| w-41…w-52 | — | — | intake-47 works | queued | capacity-1 serialized; all share the same invariant_set → each will transit the inconclusive gate |
 | w-53 | e-62 | — | cw#521 | queued | first `--verification` submit (npm lint + test) — mechanical-proof arc |
 | w-24, w-28 | e-24, e-28 | — | — | paused_judgment | pre-pilot stale pauses (deadline-elapsed dispatch refusals) |
 
@@ -438,3 +463,15 @@ phase, upstream of whichever stage feeds rui.
    transport-side action indicated.
 3. Parked works hold branch/workspace reservations but not the capacity
    slot; a lane-disable or reservation cleanup needs owner approval.
+4. **Systematic `inconclusive` on the invariant-check lane (cw#517
+   track).** 4/4 checks across three works return both items unproven
+   on the shared `no-todo`/`tests-pass` invariant_set. The post-#518
+   shape is a typed, retryable `invariant_unproven` (no more
+   `paused_judgment` dead-end) — but a retry re-runs paid coding before
+   re-hitting the same gate, so the whole queued fleet (w-39 e-63,
+   w-41…w-53) would burn ~13 paid runs against a likely-deterministic
+   outcome. Options: (a) let the queue grind — maximal evidence,
+   maximal paid spend; (b) `cancel` queued works and hold until cw#517
+   lands an environment/config fix; (c) let e-63 run once more for the
+   retry-recurrence data point, then hold the rest. Owner decision
+   required.
