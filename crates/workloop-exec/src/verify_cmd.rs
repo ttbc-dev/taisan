@@ -143,12 +143,16 @@ pub fn settle_outcome(
 
 /// Bounded content digest of one toolchain/cache path for the
 /// environment identity: a file hashes its bytes (capped); a
-/// directory hashes a sorted manifest of member names, kinds, sizes,
-/// and mtimes — enough that an edit re-identifies the environment
+/// directory hashes a sorted manifest that pins member names, kinds,
+/// sizes, mtimes, per-file content digests (capped), and symlink
+/// targets — enough that an edit re-identifies the environment
 /// without hashing unbounded trees.
 pub fn verification_path_digest(path: &Path) -> Result<String, std::io::Error> {
     const MAX_FILE: u64 = 1024 * 1024;
-    const MAX_ENTRIES: usize = 4096;
+    // Same entry bound the bind-source special-file walk keeps: a
+    // tree the manifest cannot fully cover is an error, never a
+    // silently truncated measurement.
+    const MAX_ENTRIES: usize = 65_536;
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.is_file() {
         let file = std::fs::File::open(path)?;
@@ -166,7 +170,7 @@ pub fn verification_path_digest(path: &Path) -> Result<String, std::io::Error> {
     collect_path_manifest(path, path, &mut manifest, MAX_ENTRIES)?;
     manifest.sort();
     Ok(sha256_hex(
-        "verification-path-dir-v1",
+        "verification-path-dir-v2",
         &canonical_json(&serde_json::json!(manifest)),
     ))
 }
@@ -177,12 +181,21 @@ fn collect_path_manifest(
     out: &mut Vec<String>,
     budget: usize,
 ) -> Result<(), std::io::Error> {
+    const MAX_FILE: u64 = 1024 * 1024;
     if out.len() >= budget {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "path manifest exceeds the entry bound — the tree is \
+             larger than the measured identity can cover",
+        ));
     }
     for entry in std::fs::read_dir(dir)? {
         if out.len() >= budget {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "path manifest exceeds the entry bound — the tree is \
+                 larger than the measured identity can cover",
+            ));
         }
         let entry = entry?;
         let path = entry.path();
@@ -191,6 +204,9 @@ fn collect_path_manifest(
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
+        // `DirEntry::metadata` never traverses a link — a symlinked
+        // member is recorded as a link, not descended into the
+        // target's tree.
         let metadata = entry.metadata()?;
         let mtime = metadata
             .modified()
@@ -198,11 +214,31 @@ fn collect_path_manifest(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        if metadata.is_dir() {
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&path)?;
+            out.push(format!(
+                "link:{rel}:{mtime}:{}",
+                sha256_hex(
+                    "verification-path-link-v1",
+                    target.as_os_str().as_encoded_bytes()
+                )
+            ));
+        } else if kind.is_dir() {
             out.push(format!("dir:{rel}:{mtime}"));
             collect_path_manifest(root, &path, out, budget)?;
-        } else if metadata.is_file() {
-            out.push(format!("file:{rel}:{}:{mtime}", metadata.len()));
+        } else if kind.is_file() {
+            let file = std::fs::File::open(&path)?;
+            let mut buf = Vec::new();
+            file.take(MAX_FILE).read_to_end(&mut buf)?;
+            out.push(format!(
+                "file:{rel}:{}:{mtime}:{}",
+                metadata.len(),
+                sha256_hex("verification-path-entry-v1", &buf)
+            ));
+        } else {
+            // A special file is a manifest fact, not a follow.
+            out.push(format!("special:{rel}"));
         }
     }
     Ok(())

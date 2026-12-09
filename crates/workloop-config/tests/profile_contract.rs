@@ -1538,3 +1538,43 @@ fn the_shipped_reference_adapters_profile_loads() {
         .workloop_config()
         .expect("example workloop.config.json must validate into a WorkloopConfig");
 }
+
+/// #672: the `verification_writable_paths` snapshot member serializes
+/// only when declared — a config written before the key existed must
+/// keep the identical settings revision instead of silently gaining
+/// an empty `[]` member.
+#[test]
+fn intake_selector_snapshot_omits_undeclared_writable_paths() {
+    let text = format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n",
+        base_profile()
+    );
+    let selector = parse_profile(&text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    let value = serde_json::to_value(&selector).unwrap();
+    assert!(
+        value.get("verification_writable_paths").is_none(),
+        "undeclared member must stay absent from the snapshot: {value}"
+    );
+
+    let declared = format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_writable_paths = [\"dist\"]\n",
+        base_profile()
+    );
+    let selector = parse_profile(&declared)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    let value = serde_json::to_value(&selector).unwrap();
+    assert_eq!(
+        value["verification_writable_paths"],
+        serde_json::json!(["dist"])
+    );
+}

@@ -2030,8 +2030,39 @@ pub fn verify_with_timeout(
                         // the binds are assembled, the same freshness
                         // rule the worktree itself gets above.
                         let scratch_out = scratch.join(format!("verify-scratch-{tag}"));
-                        let _ = std::fs::remove_dir_all(&scratch_out);
                         let mount_setup = (|| -> Result<Vec<containment::TreeBind>, String> {
+                            // The scratch tag is fixed per requirement,
+                            // not per attempt — a torn earlier attempt
+                            // leaves outputs behind that this command
+                            // must not read. A wipe that fails is a
+                            // refusal, not a retry with stale content:
+                            // the same freshness rule the remote runner
+                            // applies.
+                            match std::fs::symlink_metadata(&scratch_out) {
+                                Ok(meta) if meta.file_type().is_symlink() => {
+                                    std::fs::remove_file(&scratch_out).map_err(|e| {
+                                        format!(
+                                            "verification scratch {}: {e}",
+                                            scratch_out.display()
+                                        )
+                                    })?;
+                                }
+                                Ok(_) => {
+                                    std::fs::remove_dir_all(&scratch_out).map_err(|e| {
+                                        format!(
+                                            "verification scratch {}: {e}",
+                                            scratch_out.display()
+                                        )
+                                    })?;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    return Err(format!(
+                                        "verification scratch {}: {e}",
+                                        scratch_out.display()
+                                    ));
+                                }
+                            }
                             let mut bind_rels = writable_rels.clone();
                             bind_rels
                                 .extend(dep_mounts.iter().map(|m| PathBuf::from(&m.tree_path)));
@@ -2115,7 +2146,8 @@ pub fn verify_with_timeout(
                 ) || (matches!(
                     &run,
                     VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
-                ) && crate::egress::relay_status(&captured).is_some());
+                ) && (crate::egress::relay_status(&captured).is_some()
+                    || crate::containment::bwrap_setup_failure(&captured)));
                 let (outcome, output) = settle_outcome(run, &captured, timeout);
                 // An operational failure is never a verdict: the
                 // machinery could not run the command, so the outcome

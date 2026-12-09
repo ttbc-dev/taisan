@@ -45,6 +45,7 @@ pub struct ResolvedDependencyMount {
 /// The tracked content of one commit: file/symlink entries, tracked
 /// directory entries, and the tracked-symlink set — the collision
 /// authority `check_*` rules evaluate declared paths against.
+#[derive(Default)]
 struct TrackedTree {
     /// Every tracked blob/submodule path.
     files: std::collections::BTreeSet<String>,
@@ -171,6 +172,25 @@ pub fn check_writable_paths(
     Ok(normalized.into_iter().map(PathBuf::from).collect())
 }
 
+/// The same shadow rules against coordinator-staged overlay inputs
+/// (#672): workspace-items entries are untracked content a mount
+/// would still cover. A declared destination equal to, ancestor of,
+/// or descending from a staged file refuses — the same contract
+/// `check_against_tree` applies to the tracked tree.
+pub fn check_against_staged(staged: &[String], dests: &[String], what: &str) -> Result<(), String> {
+    if staged.is_empty() || dests.is_empty() {
+        return Ok(());
+    }
+    let mut tree = TrackedTree::default();
+    for rel in staged {
+        tree.files.insert(rel.clone());
+        for ancestor in ancestors(rel) {
+            tree.dirs.insert(ancestor.to_string());
+        }
+    }
+    check_against_tree(&tree, dests, what)
+}
+
 /// Resolve the installation's dependency-mount declarations against
 /// the produced commit (#672): the key material is read from the
 /// commit itself — `git show <commit>:<key_file>` — so the selector is
@@ -191,6 +211,7 @@ pub fn resolve_dependency_mounts(
     if decls.is_empty() {
         return Ok(Vec::new());
     }
+    let tree = tracked_tree(git_dir, commit)?;
     let mut resolved = Vec::with_capacity(decls.len());
     for decl in decls {
         // Grammar checks re-run host-side — a config member that
@@ -208,6 +229,25 @@ pub fn resolve_dependency_mounts(
                 decl.source_root.display()
             ));
         }
+        // The tracked tree classifies the key file before any read:
+        // a regular blob is selectable, a symlink or directory key is
+        // a configuration defect, and a path the commit does not
+        // carry declares no dependency selection — nothing provisions.
+        if tree.symlinks.contains(&key) {
+            return Err(format!(
+                "dependency mount key_file {key:?} is a symlink — \
+                 the selection key must be a regular tracked file"
+            ));
+        }
+        if tree.dirs.contains(&key) {
+            return Err(format!(
+                "dependency mount key_file {key:?} is a directory — \
+                 the selection key must be a regular tracked file"
+            ));
+        }
+        if !tree.files.contains(&key) {
+            continue;
+        }
         let output = std::process::Command::new("git")
             .arg("--git-dir")
             .arg(git_dir)
@@ -216,23 +256,53 @@ pub fn resolve_dependency_mounts(
             .output()
             .map_err(|e| format!("dependency mount key_file {key:?}: git show: {e}"))?;
         if !output.status.success() {
-            // No tracked key file — this artifact declares no
-            // dependency selection, so nothing provisions.
-            continue;
+            // A tracked blob whose read fails is a repository or
+            // runtime fault — never silently an unprovisioned
+            // environment.
+            return Err(format!(
+                "dependency mount key_file {key:?}: git show failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         let key_sha256 = workloop_core::domain::sha256_hex("verify-dep-key", &output.stdout);
         let source = decl.source_root.join(&key_sha256).join(&dest);
-        let meta = std::fs::symlink_metadata(&source).map_err(|_| {
-            format!(
+        // Every component of the resolved source is symlink-checked —
+        // a link anywhere below source_root must not resolve a bound
+        // host directory outside the configured root.
+        let mut cursor = decl.source_root.clone();
+        let mut absent = false;
+        for component in source
+            .strip_prefix(&decl.source_root)
+            .unwrap_or(&source)
+            .components()
+        {
+            cursor = cursor.join(component);
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "dependency mount source component {} is a symlink",
+                        cursor.display()
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(format!(
+                        "dependency mount source component {} is not a directory",
+                        cursor.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    absent = true;
+                    break;
+                }
+                Err(e) => return Err(format!("dependency mount source {}: {e}", cursor.display())),
+            }
+        }
+        if absent {
+            return Err(format!(
                 "dependency mount for {dest:?} keyed by {key:?}: provisioned subtree \
                  {key_sha256} is absent under {}",
                 decl.source_root.display()
-            )
-        })?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(format!(
-                "dependency mount source {} is not a directory",
-                source.display()
             ));
         }
         let content_digest = crate::verify_cmd::verification_path_digest(&source)
@@ -248,7 +318,6 @@ pub fn resolve_dependency_mounts(
     if resolved.is_empty() {
         return Ok(resolved);
     }
-    let tree = tracked_tree(git_dir, commit)?;
     let dests: Vec<String> = resolved.iter().map(|m| m.tree_path.clone()).collect();
     check_against_tree(&tree, &dests, "dependency mount")?;
     // A dependency mount may never nest with another dependency mount
@@ -465,26 +534,25 @@ mod tests {
         assert!(mounts[0].source.ends_with("node_modules"));
         assert!(!mounts[0].content_digest.is_empty());
         // A tracked destination refuses — the mount would shadow
-        // source under verification.
-        assert!(
-            resolve_dependency_mounts(
-                &git_dir,
-                &commit,
-                &[decl("dist", "package-lock.json")],
-                &[],
-            )
-            .is_err()
-        );
-        // A destination nested with a declared writable area refuses.
-        assert!(
-            resolve_dependency_mounts(
-                &git_dir,
-                &commit,
-                &[decl("out/inner", "package-lock.json")],
-                &[PathBuf::from("out")],
-            )
-            .is_err()
-        );
+        // source under verification. The subtree is provisioned so
+        // the refusal lands on the collision rule, not the
+        // provisioning check that precedes it.
+        std::fs::create_dir_all(provision.path().join(&key_sha).join("dist")).unwrap();
+        let err =
+            resolve_dependency_mounts(&git_dir, &commit, &[decl("dist", "package-lock.json")], &[])
+                .expect_err("a tracked destination must refuse");
+        assert!(err.contains("collides"), "{err}");
+        // A destination nested with a declared writable area refuses —
+        // provisioned so the nesting rule is the exercised refusal.
+        std::fs::create_dir_all(provision.path().join(&key_sha).join("out/inner")).unwrap();
+        let err = resolve_dependency_mounts(
+            &git_dir,
+            &commit,
+            &[decl("out/inner", "package-lock.json")],
+            &[PathBuf::from("out")],
+        )
+        .expect_err("a nested destination must refuse");
+        assert!(err.contains("nests"), "{err}");
     }
 
     /// `source_root` is installation-owned and absolute — a relative
@@ -508,6 +576,81 @@ mod tests {
             source_root: link,
         };
         assert!(resolve_dependency_mounts(&git_dir, &commit, &[symlinked], &[]).is_err());
+    }
+
+    /// The selection key must be a regular tracked blob: a symlink or
+    /// directory key file is a configuration defect — refused, never
+    /// hashed into a mount identity the artifact did not declare.
+    #[test]
+    fn a_non_blob_key_file_refuses() {
+        let (root, commit) = repo();
+        let git_dir = root.path().join(".git");
+        let provision = Scratch::new("provision-nonblob");
+        let decl = |key_file: &str| DependencyMountDecl {
+            tree_path: "node_modules".into(),
+            key_file: key_file.into(),
+            source_root: provision.path().to_path_buf(),
+        };
+        // `link` is a tracked symlink; `src` is a tracked directory.
+        let err = resolve_dependency_mounts(&git_dir, &commit, &[decl("link")], &[])
+            .expect_err("a symlink key must refuse");
+        assert!(err.contains("symlink"), "{err}");
+        let err = resolve_dependency_mounts(&git_dir, &commit, &[decl("src")], &[])
+            .expect_err("a directory key must refuse");
+        assert!(err.contains("directory"), "{err}");
+    }
+
+    /// A symlinked component inside the resolved provision path
+    /// refuses — the bound host directory must stay inside the
+    /// configured source root.
+    #[test]
+    fn a_symlinked_provision_component_refuses() {
+        let (root, commit) = repo();
+        let git_dir = root.path().join(".git");
+        let provision = Scratch::new("provision-symlinked");
+        let lock = std::fs::read(root.path().join("package-lock.json")).unwrap();
+        let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", &lock);
+        // The keyed subtree exists — but behind a symlink that
+        // resolves outside the configured root.
+        let real = Scratch::new("provision-real");
+        std::fs::create_dir_all(real.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(real.path(), provision.path().join(&key_sha)).unwrap();
+        let decl = DependencyMountDecl {
+            tree_path: "node_modules".into(),
+            key_file: "package-lock.json".into(),
+            source_root: provision.path().to_path_buf(),
+        };
+        let err = resolve_dependency_mounts(&git_dir, &commit, &[decl], &[])
+            .expect_err("a symlinked provision component must refuse");
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    /// Staged overlay inputs take the same shadow rules the tracked
+    /// tree gets — a mount destination may not cover them.
+    #[test]
+    fn staged_inputs_take_the_same_shadow_rules() {
+        let staged = vec!["dist/preseed.txt".to_string(), "conf/app.toml".to_string()];
+        // Unrelated destinations resolve.
+        check_against_staged(&staged, &["out".into()], "mount destination")
+            .expect("an unrelated destination resolves");
+        // A destination covering a staged file refuses.
+        assert!(check_against_staged(&staged, &["dist".into()], "mount destination").is_err());
+        // A destination equal to a staged path refuses.
+        assert!(
+            check_against_staged(&staged, &["conf/app.toml".into()], "mount destination").is_err()
+        );
+        // A destination descending through a staged file refuses.
+        assert!(
+            check_against_staged(&staged, &["conf/app.toml/x".into()], "mount destination")
+                .is_err()
+        );
+        // A destination inside a staged directory that covers no
+        // staged entry resolves — the mount shadows nothing staged.
+        check_against_staged(&staged, &["conf/inner".into()], "mount destination")
+            .expect("a destination shadowing no staged entry resolves");
+        // An empty staged set or empty destination set is a no-op.
+        check_against_staged(&[], &["dist".into()], "mount destination").unwrap();
+        check_against_staged(&staged, &[], "mount destination").unwrap();
     }
 
     /// Mount points materialize as empty directories — and a symlink

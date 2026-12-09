@@ -509,7 +509,8 @@ pub struct IntakeSelectorBinding {
     /// The request's `required_permissions`, sorted and deduplicated.
     pub required_permissions: Vec<String>,
     /// The request's `verification_writable_paths`, verbatim order
-    /// (#672).
+    /// (#672). Absent pre-#672 snapshots stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verification_writable_paths: Vec<String>,
 }
 

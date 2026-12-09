@@ -137,3 +137,37 @@ provisioned at `prov/<sha256("verify-dep-key:"+lockfile)>/node_modules`.
 
 Log: `taisan-vps:~/i672/proof-run.log`; refutation driver:
 `docs/evidence/issue-672/proof.sh` (mirrored verbatim from the run).
+
+## Review round 2 — shadow-review findings and dispositions
+
+A second thorough review against pinned head `a6aa43ed` (3 independent
+runs, 41 candidates clustered to 21, each re-verified against the code)
+confirmed 20 major + 1 minor findings. All were resolved in the
+follow-up commit; this table records finding → resolution.
+
+| ID | Finding | Resolution |
+| --- | --- | --- |
+| M01 | `CommandBody::Submit/Adopt` emitted `verification_writable_paths:[]` unconditionally — a pre-#672 replayed body no longer re-serialized byte-identical | `skip_serializing_if = "Vec::is_empty"`; byte-stability test added |
+| M02 | Provisioning doc hashed working-tree bytes; the code hashes `git show` blob bytes — `core.autocrlf`/attributes would diverge | proof + docs key on `git show <commit>:<key_file>` output |
+| M03 | `key_file` `git show` failure was treated as "absent key ⇒ no mounts", and a symlink `key_file` hashed the link target string | `key_file` is classified against the tracked tree: blob → `git show` (failure is a typed provisioning refusal), symlink/dir → typed refusal, absent → mount skipped |
+| M04 | The bind-source special-file scan skipped `tree_binds` — a dep source containing sockets/FIFOs would bind unchecked | `tree_bind` hosts joined the deep scan as `declared` sources |
+| M05 | `masked_file_dests` ignored `tree_binds` — a dep source containing a masked file would expose it at the mount destination | `tree_bind` destinations join the masked-dest mapping (`dest/<rel>`) |
+| M06 | A contained spec with empty `argv_prefixes` fell back to the shared read-only prefix while the report claimed the declared environment | verifier refuses a declared writable/dep-mount environment without per-command prefixes; hygiene + declaration refuses |
+| M08 | Pre-spawn failures in `launch_verify` (dep resolution, scratch reset, plan assembly) returned `Unknown` and held the slot to the deadline | all six pre-spawn sites return `KnownNotStarted` (typed codes: `unavailable`/`input_invalid`/`limit_exceeded`) |
+| M09 | The tracked tree was the only collision authority — staged workspace-item overlay inputs under a declared dest were silently shadowed | `build_verify_workspace` returns staged relpaths; `check_against_staged` applies the same rules → `input_invalid` refusal |
+| M10 | The local runner ignored a scratch-wipe failure and re-bound a possibly stale directory | wipe failure is now a refusal (symlink → `remove_file`, dir → `remove_dir_all`); remote wipe gained matching symlink handling |
+| M11 | `verification_path_digest` was a name/kind/size/mtime manifest — no content hash, symlinks unrecorded | per-file content digests (capped), hashed symlink targets, special-file records; entry bound raised to 65,536 with overflow = error |
+| M12 | proof.sh read `r.get("commands")` (real member is `results`) and printed without asserting — the FAIL/PASS table was not re-verifiable | proof.sh asserts each expected outcome against `results` |
+| M13 | The dep-mount-onto-tracked test never provisioned the `dist` subtree, so "absent" preempted the collision check | test provisions the keyed subtree so the collision rule is the exercised refusal |
+| M14 | fixture-selector emitted `verification_writable_paths:[]` unconditionally — `deny_unknown_fields` old coordinators could not read the response | member emitted only when non-empty |
+| M15 | A `bwrap:` initialization failure (command never ran) recorded `fail` | `bwrap_setup_failure` helper: verify_run records `unavailable`, local handoff records operational/Inconclusive — never a verdict |
+| M16 | The dep-onto-tracked probe lacked the provisioned `src` subtree; launch/collect evidence thin | probe provisions `src` so the tracked-dest collision path is exercised; per-command `rev-parse HEAD` added |
+| M17 | Dep-source resolution never checked intermediate components — a symlinked `<sha>` dir could bind outside `source_root` | resolved source walked component-by-component via `symlink_metadata` from `source_root` |
+| M18 | Collector never reconciled the reported environment against the sealed task + launch-resolved mounts | `gather_collection` compares `writable_paths` vs the sealed task and `dependency_mounts` vs the durable `verify-sandbox.json`; drift ⇒ `collection_invalid` (contract test added) |
+| M19 | Deadline was checked once at `launch_verify` entry — a slow prepare could spawn past the bound | re-checked immediately before spawn → `KnownNotStarted limit_exceeded` |
+| M20 | `IntakeSelectorBinding`/`request_context_json` emitted the member unconditionally — digest churn vs old intake bodies | conditional emit matching the proposal_key convention |
+| M21 | Fixture referenced `process` without `@types/node` — `npm run lint` could not reproduce the recorded PASS | fixture rewritten to avoid ambient types |
+
+The stale `/tmp` test-dir buildup that produced spurious "no space"
+failures mid-round was environmental — 29 Gi reclaimed; the suite is
+green again.

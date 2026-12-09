@@ -482,6 +482,33 @@ fn masked_file_dests_among(plan: &MountPlan, file: &Path, binds: &[&str]) -> Vec
             }
         }
     }
+    // Tree binds mount a host subtree at a sandbox destination whose
+    // spelling differs from the source (#672 writable outputs and
+    // dependency mounts): a masked file beneath a tree-bind source is
+    // visible at `dest/<rel>` unless it takes the same `/dev/null`
+    // shadow there.
+    for bind in &plan.tree_binds {
+        let host_resolved = bind
+            .host
+            .canonicalize()
+            .unwrap_or_else(|_| bind.host.clone());
+        for spelling in &spellings {
+            let rel = if let Ok(rel) = spelling.strip_prefix(&bind.host) {
+                rel
+            } else if let Ok(rel) = spelling.strip_prefix(&host_resolved) {
+                rel
+            } else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let dest = bind.dest.join(rel);
+            if !dests.contains(&dest) {
+                dests.push(dest);
+            }
+        }
+    }
     // A mask root's tmpfs renders at every bound spelling the root is
     // reachable under — one per system-bind member that mounts the
     // root's shared target. A dest beneath any of those spellings is
@@ -671,7 +698,7 @@ fn plan_denial_with_homes(plan: &MountPlan, owner_homes: &[PathBuf]) -> Option<S
     for (bind, declared) in declared_binds()
         .map(|bind| (bind, true))
         .chain(plan.supervised_binds.iter().map(|bind| (bind, false)))
-        .chain(plan.tree_binds.iter().map(|bind| (&bind.host, false)))
+        .chain(plan.tree_binds.iter().map(|bind| (&bind.host, true)))
     {
         let resolved = bind.canonicalize().unwrap_or_else(|_| bind.clone());
         if shadows_sandbox_mount(bind) || shadows_sandbox_mount(&resolved) {
@@ -698,9 +725,13 @@ fn plan_denial_with_homes(plan: &MountPlan, owner_homes: &[PathBuf]) -> Option<S
         // type cannot be determined, or a tree past the entry bound
         // is refused rather than admitted uncertified — and a
         // symlinked entry is left to resolve inside the sandbox where
-        // its target is the sandbox's own tree. Only declared sources
-        // are walked: a supervisor-produced tree is trusted content
-        // the scan cannot refuse on size alone.
+        // its target is the sandbox's own tree. Declared sources and
+        // tree binds are walked: a dependency-mount source is
+        // operator-provisioned rather than supervisor-produced, and
+        // the supervisor's own scratch trees are fresh empty
+        // directories the bounded walk certifies trivially. Only
+        // supervised binds stay unwalked — a supervisor-produced tree
+        // is trusted content the scan cannot refuse on size alone.
         if declared && metadata.is_dir() {
             match scan_dir_bind_tree(&resolved) {
                 DirBindScan::Clean => {}
@@ -927,6 +958,18 @@ pub fn relay_wrapped(inner_argv: &[String], relay_exe: &Path) -> Vec<String> {
     argv.push("--".to_string());
     argv.extend(inner_argv.iter().cloned());
     argv
+}
+
+/// Whether a captured command-output tail carries bwrap's own
+/// diagnostic signature. Every diagnostic bwrap emits is `bwrap: `
+/// prefixed and precedes the inner exec — a mount-setup failure, an
+/// `execvp` miss, a namespace refusal all land there, and the inner
+/// command never ran. A non-zero exit wearing this signature is
+/// machinery unavailability, not a verdict the command earned. A
+/// command that happened to write the same leading bytes can only be
+/// downgraded fail → unavailable, never fail → pass.
+pub fn bwrap_setup_failure(output_tail: &str) -> bool {
+    output_tail.starts_with("bwrap:")
 }
 
 /// Build the full outer argv: `<bwrap> <namespace flags> <fixed
@@ -2925,6 +2968,59 @@ mod tests {
         }];
         assert!(plan_denial(&plan).is_some(), "an absent source refuses");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tree bind whose source tree holds a special file refuses —
+    /// dependency-mount sources are operator-provisioned content,
+    /// not supervisor-produced, so they take the same deep scan
+    /// declared binds get.
+    #[test]
+    fn plan_denial_deep_scans_a_tree_bind_source() {
+        let dir = tmp("treebind-sock");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/file"), "x").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(dir.join("nested/s.sock")).unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/workspace/node_modules"),
+            writable: false,
+        }];
+        let reason = plan_denial(&plan).expect("a special-file tree-bind source refuses");
+        assert!(reason.contains("directory holding"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A masked file beneath a tree-bind source is shadowed at the
+    /// bind's sandbox destination too — the mount carries it in
+    /// under a spelling no host-path mask reaches.
+    #[test]
+    fn a_masked_file_inside_a_tree_bind_source_is_shadowed_at_the_dest() {
+        let dir = tmp("treebind-mask");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let file = dir.join("pkg/secret");
+        std::fs::write(&file, b"sentinel").unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/workspace/node_modules"),
+            writable: false,
+        }];
+        let dests = masked_file_dests_among(&plan, &file, &[]);
+        assert!(
+            dests.contains(&PathBuf::from("/workspace/node_modules/pkg/secret")),
+            "the tree-bound spelling is masked: {dests:?}"
+        );
+        // And a file outside every bound source needs no tree-bind
+        // destination at all.
+        let lone = tmp("treebind-mask-lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        let outside = lone.join("secret");
+        std::fs::write(&outside, b"sentinel").unwrap();
+        let dests = masked_file_dests_among(&plan, &outside, &[]);
+        assert!(dests.is_empty(), "no bound spelling exposes it: {dests:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&lone);
     }
 
     /// The declared CA trust paths are bound read-only at their own

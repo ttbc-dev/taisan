@@ -580,7 +580,7 @@ fn request_context_json(
     max_candidates: u32,
     deadline_unix_ms: i64,
 ) -> Vec<u8> {
-    canonical_json(&serde_json::json!({
+    let mut value = serde_json::json!({
         "trigger": params.trigger,
         "selector": {
             "adapter": params.binding.adapter,
@@ -593,10 +593,16 @@ fn request_context_json(
         "max_candidates": max_candidates,
         "task_constraints": params.task_constraints,
         "verification_argv": params.verification_argv,
-        "verification_writable_paths": params.verification_writable_paths,
         "required_permissions": params.required_permissions,
         "deadline_unix_ms": deadline_unix_ms,
-    }))
+    });
+    // #672: emitted only when declared — an audit context recorded
+    // before the member existed must not change bytes or digest.
+    if !params.verification_writable_paths.is_empty() {
+        value["verification_writable_paths"] =
+            serde_json::json!(params.verification_writable_paths);
+    }
+    canonical_json(&value)
 }
 
 /// Record a no-launch attempt: a `skipped` run is terminal at insert

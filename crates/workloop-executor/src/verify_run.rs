@@ -198,6 +198,38 @@ pub fn run(params: &VerifyRun) -> i32 {
         }
     }
 
+    // #672: a contained spec with a declared writable set or resolved
+    // dependency mounts must carry the per-command plan those grants
+    // ride on. Falling back to the shared prefix would run the whole
+    // command set under the legacy read-only plan while the evidence
+    // echoes the declaration as applied.
+    if let Some(spec) = &sandbox_spec
+        && spec.argv_prefixes.is_empty()
+        && (!task.environment.writable_paths.is_empty() || !spec.dependency_mounts.is_empty())
+    {
+        eprintln!(
+            "taisan-verifier: sandbox spec carries no per-command plan \
+             but the environment declares writable paths or dependency mounts"
+        );
+        return 2;
+    }
+    // A contained run always carries the launch-staged spec — absent
+    // means the launch state is broken and commands would run
+    // unwrapped while the evidence echoes a declaration no plan
+    // applied. The hygiene variant of the same declaration is the
+    // refused-evidence path below (`writable_paths_uncontained`),
+    // which produces durable evidence rather than a bare exit.
+    if sandbox_spec.is_none()
+        && params.enforcement == "contained"
+        && !task.environment.writable_paths.is_empty()
+    {
+        eprintln!(
+            "taisan-verifier: task declares writable paths but the contained \
+             run carries no sandbox spec"
+        );
+        return 2;
+    }
+
     // #672: a spec whose per-command prefixes do not cover the whole
     // command set refuses before any command — running a command under
     // a sibling's binds would share its scratch.
@@ -388,14 +420,20 @@ pub fn run(params: &VerifyRun) -> i32 {
                 // fail → unavailable, never fabricates pass.
                 VerificationRun::Finished(status)
                     if status.code().is_some_and(|c| c != 0)
-                        && workloop_exec::egress::relay_status(&output_tail).is_some() =>
+                        && (workloop_exec::egress::relay_status(&output_tail).is_some()
+                            || workloop_exec::containment::bwrap_setup_failure(&output_tail)) =>
                 {
+                    // The machinery could not run the command — a
+                    // relay failure or bwrap's own pre-exec diagnostic
+                    // (#672). Machinery unavailability, never a
+                    // verdict the command earned.
                     (
                         "unavailable",
-                        format!(
-                            "relay: {}",
-                            workloop_exec::egress::relay_status(&output_tail).unwrap_or_default()
-                        ),
+                        workloop_exec::egress::relay_status(&output_tail)
+                            .map(|s| format!("relay: {s}"))
+                            .unwrap_or_else(|| {
+                                output_tail.lines().next().unwrap_or_default().to_string()
+                            }),
                         status.code().map(|c| c as i64),
                         status.signal().map(|s| s as i64),
                     )

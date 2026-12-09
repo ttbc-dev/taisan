@@ -134,3 +134,40 @@
 - **Residual risk**: `content_digest` of a large provisioned tree is
   bounded by the digest walk's entry/file caps; a tree past the caps
   errors (provisioning refusal), never mounts uncertified.
+
+## Addendum — review round 2 (shadow-review follow-up commit)
+
+A second thorough review of pinned head `a6aa43ed` produced 21
+confirmed findings; the security-relevant resolutions:
+
+- **Collision authority widened** (M04/M05/M09/M17): `tree_bind`
+  sources join the special-file scan and masked-dest mapping; staged
+  workspace-item inputs join the tracked tree as a collision
+  authority (`check_against_staged`); dep-source paths are walked
+  component-wise against `source_root` so an intermediate symlink
+  cannot bind an outside-the-root host directory.
+- **Environment evidence reconciled at collect** (M18): the collector
+  now compares `environment.writable_paths` against the sealed task
+  and `environment.dependency_mounts` against the launch-durable
+  `verify-sandbox.json`; drift is `collection_invalid`, so a report
+  claiming mounts that were never bound can no longer be collected.
+- **Measured identity strengthened** (M11): `verification_path_digest`
+  hashes file contents (bounded) and records symlink targets; the
+  entry bound rose to 65,536 and overflow errors rather than
+  truncating the measurement.
+- **Verdict integrity** (M06/M15/M19): a declared environment with no
+  per-command plan refuses instead of silently running read-only;
+  `bwrap:` setup failures record `unavailable`/Inconclusive, never a
+  `fail` verdict; the deadline is re-checked immediately before spawn
+  so a slow prepare cannot push a launch past the bound.
+- **Failure-semantics symmetry** (M08/M10): every pre-spawn failure in
+  `launch_verify` is `KnownNotStarted`; the local runner's scratch-wipe
+  failure is a refusal, matching the remote path.
+- **Wire compatibility** (M01/M14/M20): every new member serializes
+  only when non-empty — pre-#672 bodies re-serialize byte-identical
+  and `deny_unknown_fields` peers never see the member.
+
+Residual risks recorded above are unchanged: dep-mount trees still
+tolerate internal symlinks (sandbox-bound resolution, installation
+trust boundary), and `plan_denial`'s trusted-source classification
+for tree binds stands.

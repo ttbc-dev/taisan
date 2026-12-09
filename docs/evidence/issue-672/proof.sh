@@ -4,6 +4,9 @@
 # Layout:  new/   = issue-672 working tree (patched build)
 #          old/   = base commit 8b59bd05 (pre-#672 build)
 #          proof/ = fixture, workspace, provisioned dep cache, runs
+#
+# Every expectation is asserted — an unexpected status, outcome, or
+# refusal class aborts the proof instead of printing through.
 set -u
 ROOT="${I672_ROOT:-$HOME/i672}"
 NEW="$ROOT/new"
@@ -18,6 +21,37 @@ cd "$P"
 
 note() { printf '\n=== %s ===\n' "$*"; }
 fail() { echo "PROOF-ABORT: $*" >&2; exit 1; }
+
+# Show one run's verification.json summary (status, env, results).
+show() {  # $1 = run dir
+python3 - "$1" <<'PY'
+import json,sys
+r=json.load(open(sys.argv[1]+"/verification.json"))
+print("status:",r.get("status"),"| refusal:",(r.get("refusal_reason") or "")[:160])
+print("env.writable_paths:", r.get("environment",{}).get("writable_paths"))
+print("env.dependency_mounts:", json.dumps(r.get("environment",{}).get("dependency_mounts"))[:300])
+for i,c in enumerate(r.get("results",[])):
+    tail=(c.get("output_tail") or "")[:200].replace(chr(10)," | ")
+    print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code"),"tail:",tail)
+PY
+}
+
+# Assert a run's verification.json state: $1=run dir $2=expected status
+# $3..= expected per-command outcomes (in order; pass/fail/inconclusive/unavailable).
+expect() {  # $1=dir $2=status $3..=outcomes
+python3 - "$1" "$2" "${@:3}" <<'PY'
+import json,sys
+run, want_status, want_outcomes = sys.argv[1], sys.argv[2], sys.argv[3:]
+r=json.load(open(run+"/verification.json"))
+bad=[]
+if r.get("status")!=want_status: bad.append("status %r != %r"%(r.get("status"),want_status))
+got=[c.get("outcome") for c in r.get("results",[])]
+if list(want_outcomes)!=got: bad.append("outcomes %r != %r"%(got,list(want_outcomes)))
+if bad:
+    print("EXPECT-FAIL[%s]:"%run, "; ".join(bad)); sys.exit(1)
+print("expect ok[%s]: status=%s outcomes=%s"%(run,want_status,got))
+PY
+}
 
 note "0. fixture: TypeScript project (tracked: package.json, lock, tsconfig, src/)"
 rm -rf fixture ws ws-bad prov out-* scratch spec-*.json task-*.json gitconfig verify-*.log
@@ -45,7 +79,7 @@ export const answer: number = 42;
 EOF
 cat > fixture/src/run.ts <<'EOF'
 import { answer } from "./index";
-if (answer !== 42) { process.exit(3); }
+if (answer !== 42) { throw new Error("bad answer"); }
 console.log("verify-ok");
 EOF
 cat > fixture/.gitignore <<'EOF'
@@ -65,7 +99,9 @@ echo "produced_commit=$HEAD"
 git clone -q fixture ws && git -C ws checkout -q --detach "$HEAD"
 
 note "1. provision dependency cache keyed by lockfile digest"
-KEY=$( (printf 'verify-dep-key:'; cat ws/package-lock.json) | sha256sum | cut -d' ' -f1)
+# The key is the commit's blob bytes — `git show <commit>:<key>` —
+# never the working-tree file: checkout conversion could rewrite it.
+KEY=$( (printf 'verify-dep-key:'; git -C ws show "$HEAD":package-lock.json) | sha256sum | cut -d' ' -f1)
 echo "key_sha256=$KEY"
 mkdir -p "prov/$KEY"
 cp -a fixture/node_modules "prov/$KEY/node_modules"
@@ -106,22 +142,22 @@ mk_task task-new.json '["dist"]'
 note "4. FAIL-before: pre-#672 verifier + legacy spec + produced commit"
 "$VERIFIER_OLD" run --task "$P/task-old.json" --workspace "$P/ws" \
   --out "$P/out-old" --enforcement contained --sandbox "$P/spec-old.json"
-echo "exit=$?"
-python3 -c 'import json; r=json.load(open("out-old/verification.json"));
-print("status:",r.get("status"));
-[print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code"),"tail:",(c.get("output_tail") or "")[:200].replace(chr(10)," | ")) for i,c in enumerate(r.get("commands",[]))]' \
-  || sed -n '1,40p' out-old/verification.json
+show out-old
+# The w-54/inv-93 defect reproduces: tsc is absent under the
+# read-only plan — every command is a genuine non-zero exit.
+expect out-old complete fail fail \
+  || fail "FAIL-before did not reproduce the read-only defect"
+grep -q "tsc" out-old/verify-cmd-0.log || fail "FAIL-before log lacks the toolchain miss"
 
 note "5. PASS-after: patched verifier + declared writable path + dep mount"
 "$VERIFIER_NEW" run --task "$P/task-new.json" --workspace "$P/ws" \
   --out "$P/out-new" --enforcement contained --sandbox "$P/spec-new.json"
-echo "exit=$?"
-python3 -c 'import json; r=json.load(open("out-new/verification.json"));
-print("status:",r.get("status"));
-print("env.writable_paths:", r.get("environment",{}).get("writable_paths"));
-print("env.dependency_mounts:", json.dumps(r.get("environment",{}).get("dependency_mounts"))[:300]);
-[print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code"),"tail:",(c.get("output_tail") or "")[:200].replace(chr(10)," | ")) for i,c in enumerate(r.get("commands",[]))]' \
-  || sed -n '1,60p' out-new/verification.json
+show out-new
+expect out-new complete pass pass || fail "PASS-after did not produce pass/pass"
+# dist outputs landed in the supervisor scratch, not the host tree.
+[ -e out-new/verify-scratch-1/tree/dist/run.js ] \
+  || fail "tsc output missing under the per-command scratch bind"
+[ ! -e ws/dist/run.js ] || fail "host workspace carried dist output"
 
 note "5b. per-command independence: cmd0 writes dist/leak, cmd1 must not see it"
 python3 - "$HEAD" <<'PY'
@@ -142,10 +178,12 @@ PY
   --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint indep spec"
 "$VERIFIER_NEW" run --task "$P/task-indep.json" --workspace "$P/ws" \
   --out "$P/out-indep" --enforcement contained --sandbox "$P/spec-indep.json"
-python3 -c 'import json; r=json.load(open("out-indep/verification.json"));
-[print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code")) for i,c in enumerate(r.get("commands",[]))]'
-grep -l leak out-indep/verify-scratch-0/tree/dist/leak 2>/dev/null && echo "cmd0 scratch has dist/leak (host-side)"
-[ -e out-indep/verify-scratch-1/tree/dist/leak ] && echo "LEAK: cmd1 saw sibling output" || echo "cmd1 scratch has no leak (isolated)"
+show out-indep
+expect out-indep complete pass pass || fail "independence run did not pass/pass"
+[ -f out-indep/verify-scratch-0/tree/dist/leak ] \
+  || fail "cmd0 scratch lacks dist/leak — the writable bind never engaged"
+[ ! -e out-indep/verify-scratch-1/tree/dist/leak ] \
+  || fail "cmd1 scratch saw a sibling command's output — independence broken"
 
 note "5c. negative probes under the real sandbox"
 python3 - "$HEAD" <<'PY'
@@ -167,10 +205,13 @@ PY
   --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint probe spec"
 "$VERIFIER_NEW" run --task "$P/task-probe.json" --workspace "$P/ws" \
   --out "$P/out-probe" --enforcement contained --sandbox "$P/spec-probe.json"
-python3 -c 'import json; r=json.load(open("out-probe/verification.json"));
-[print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code"),"tail:",(c.get("output_tail") or "")[:300].replace(chr(10)," | ")) for i,c in enumerate(r.get("commands",[]))]'
-grep -q "evil" ws/src/index.ts && echo "HOST WORKSPACE MUTATED" || echo "host src/index.ts clean"
-[ -e "prov/$KEY/node_modules/evil.js" ] && echo "DEP CACHE MUTATED" || echo "dep cache clean"
+show out-probe
+# The mutation attempts ran and were refused by the read-only mounts —
+# genuine non-zero exits, never spawn failures.
+expect out-probe complete fail fail pass || fail "probe outcomes drifted"
+grep -q "evil" ws/src/index.ts && fail "host workspace src/index.ts mutated"
+[ -e "prov/$KEY/node_modules/evil.js" ] && fail "dep cache mutated"
+echo "host src/index.ts clean; dep cache clean"
 
 note "5d. declaration-refusal battery (mint-time, before any command)"
 for decl in "src" "src/x" "dist/.." "/abs" ".git" "dist/." "dist//x"; do
@@ -178,29 +219,34 @@ for decl in "src" "src/x" "dist/.." "/abs" ".git" "dist/." "dist//x"; do
       --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
       --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
       --writable "$decl" 2>/tmp/mint-err; then
-    echo "writable '$decl': ACCEPTED (BAD)"
+    fail "writable '$decl' was accepted"
   else
     echo "writable '$decl': refused: $(tail -1 /tmp/mint-err)"
   fi
 done
-# tracked-ancestor shadow: 'src' is a tracked dir; also 'node_modules' dep onto tracked?
+# A dep mount onto a tracked path refuses on the tracked-tree
+# collision rule — the provisioned subtree exists so the collision
+# check, not the provisioning check, is the refusal under test.
+mkdir -p "prov/$KEY/src"
 if "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
     --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
     --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
     --dep "src=package-lock.json=$DEP_ROOT" 2>/tmp/mint-err; then
-  echo "dep onto tracked 'src': ACCEPTED (BAD)"
-else
-  echo "dep onto tracked 'src': refused: $(tail -1 /tmp/mint-err)"
+  fail "dep onto tracked 'src' was accepted"
 fi
+grep -qi "collides\|tracked" /tmp/mint-err \
+  || fail "dep-onto-tracked refusal came from the wrong check: $(tail -1 /tmp/mint-err)"
+echo "dep onto tracked 'src': refused: $(tail -1 /tmp/mint-err)"
 # unprovisioned dep key → typed refusal
 if "$MINT" --workspace "$P/ws" --commit "$HEAD" --bwrap "$BWRAP" \
     --scratch-root "$P/scratch" --out "$P/out-ref" --gitconfig "$P/gitconfig" \
     --mask-root "$P/state" --commands 1 --spec-out "$P/spec-ref.json" \
     --dep "node_modules=package-lock.json=$P/prov-empty" 2>/tmp/mint-err; then
-  echo "unprovisioned dep: ACCEPTED (BAD)"
-else
-  echo "unprovisioned dep: refused: $(tail -1 /tmp/mint-err)"
+  fail "unprovisioned dep was accepted"
 fi
+grep -qi "absent" /tmp/mint-err \
+  || fail "unprovisioned dep refusal came from the wrong check: $(tail -1 /tmp/mint-err)"
+echo "unprovisioned dep: refused: $(tail -1 /tmp/mint-err)"
 
 note "6. genuine negative: real TS error still records fail under correct env"
 git -C fixture checkout -q -b bad "$HEAD"
@@ -229,14 +275,15 @@ PY
   --writable dist --dep "node_modules=package-lock.json=$DEP_ROOT" || fail "mint neg spec"
 "$VERIFIER_NEW" run --task "$P/task-neg.json" --workspace "$P/ws-bad" \
   --out "$P/out-neg" --enforcement contained --sandbox "$P/spec-neg.json"
-python3 -c 'import json; r=json.load(open("out-neg/verification.json"));
-print("status:",r.get("status"));
-[print(" cmd",i,":",c.get("outcome"),"exit",c.get("exit_code"),"tail:",(c.get("output_tail") or "")[:400].replace(chr(10)," | ")) for i,c in enumerate(r.get("commands",[]))]'
+show out-neg
+expect out-neg complete fail || fail "genuine TS error did not record a fail outcome"
+grep -q "error TS" out-neg/verify-cmd-0.log \
+  || fail "negative run lacks a real TypeScript diagnostic"
 
 note "7. hygiene-runner honesty: writable declaration refused uncontained"
 "$VERIFIER_NEW" run --task "$P/task-new.json" --workspace "$P/ws" \
   --out "$P/out-hyg" --enforcement hygiene
-python3 -c 'import json; r=json.load(open("out-hyg/verification.json"));
-print("status:",r.get("status"),"| reason:",(r.get("refusal_reason") or "")[:160])'
+show out-hyg
+expect out-hyg refused || fail "hygiene run with a declaration was not refused"
 
-note "done"
+note "PROOF PASS: all expectations held"

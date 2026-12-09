@@ -35,7 +35,7 @@ pub enum CommandBody {
         /// lands on the approved spec. Omitted by bodies recorded
         /// before the member existed; default keeps their replay bytes
         /// identical.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         verification_writable_paths: Vec<String>,
     },
     /// Admit an already-open change request into bounded review/fix
@@ -51,7 +51,7 @@ pub enum CommandBody {
         constraints: Vec<String>,
         verification_argv: Vec<Vec<String>>,
         /// Same #672 declaration `submit` carries.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         verification_writable_paths: Vec<String>,
         /// The exact binding the admission freezes; boxed to keep the
         /// enum compact.
@@ -283,4 +283,50 @@ pub fn canonical_payload(origin: &Origin, actor: &Actor, key: &str, body: &Comma
 /// bytes. A key replay with a changed body is `idempotency_conflict`.
 pub fn payload_digest(origin: &Origin, actor: &Actor, key: &str, body: &CommandBody) -> String {
     sha256_hex("command-v1", &canonical_payload(origin, actor, key, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #672: a Submit body recorded before `verification_writable_paths`
+    /// existed parses and re-serializes to identical canonical bytes —
+    /// its stored digest must still verify on replay instead of
+    /// conflicting over a materialized `[]` member.
+    #[test]
+    fn a_pre_writable_paths_submit_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "submit",
+            "intent": "ship it",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [["npm", "test"]],
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(
+            &body,
+            CommandBody::Submit { verification_writable_paths, .. } if verification_writable_paths.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent writable-paths member must not materialize on re-serialization"
+        );
+    }
+
+    /// A declared writable set round-trips verbatim.
+    #[test]
+    fn a_submit_body_with_writable_paths_round_trips() {
+        let declared = serde_json::json!({
+            "kind": "submit",
+            "intent": "ship it",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [["npm", "test"]],
+            "verification_writable_paths": ["dist"],
+        });
+        let body: CommandBody =
+            serde_json::from_value(declared.clone()).expect("declared body parses");
+        assert_eq!(serde_json::to_value(&body).unwrap(), declared);
+    }
 }

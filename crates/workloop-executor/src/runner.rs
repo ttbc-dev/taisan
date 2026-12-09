@@ -1450,12 +1450,15 @@ impl Runner {
         };
 
         // --- the pinned workspace: detached produced commit ----------
-        if let Err(detail) = self.build_verify_workspace(&prepared, &workspace, &task) {
-            return LaunchOutcome::KnownNotStarted {
-                code: "input_invalid",
-                detail,
-            };
-        }
+        let staged_inputs = match self.build_verify_workspace(&prepared, &workspace, &task) {
+            Ok(staged) => staged,
+            Err(detail) => {
+                return LaunchOutcome::KnownNotStarted {
+                    code: "input_invalid",
+                    detail,
+                };
+            }
+        };
         if let Err(e) = std::fs::create_dir_all(&out_dir) {
             return LaunchOutcome::KnownNotStarted {
                 code: "unavailable",
@@ -1635,12 +1638,35 @@ impl Runner {
                 if let Some(proxy) = proxy {
                     proxy.shutdown();
                 }
-                return LaunchOutcome::Unknown {
+                return LaunchOutcome::KnownNotStarted {
                     code: "unavailable",
                     detail: format!("verification.dependency_mounts: {reason}"),
                 };
             }
         };
+
+        // A declared mount destination must not cover a coordinator-
+        // staged input either — the tracked-tree check cannot see the
+        // untracked overlay (#672): the same shadow rules apply to
+        // whatever workspace-items landed on top of the checkout.
+        let mount_dests: Vec<String> = writable_rels
+            .iter()
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .chain(dep_mounts.iter().map(|mount| mount.tree_path.clone()))
+            .collect();
+        if let Err(reason) = workloop_exec::verify_mounts::check_against_staged(
+            &staged_inputs,
+            &mount_dests,
+            "mount destination",
+        ) {
+            if let Some(proxy) = proxy {
+                proxy.shutdown();
+            }
+            return LaunchOutcome::KnownNotStarted {
+                code: "input_invalid",
+                detail: format!("verification.writable_paths: {reason}"),
+            };
+        }
 
         let (argv, launch_env, cwd): (Vec<String>, _, PathBuf) = match &gate {
             containment::Gate::Uncontained => {
@@ -1680,7 +1706,7 @@ impl Runner {
                     if let Some(proxy) = proxy {
                         proxy.shutdown();
                     }
-                    return LaunchOutcome::Unknown {
+                    return LaunchOutcome::KnownNotStarted {
                         code: "unavailable",
                         detail: format!("verify scratch dir: {e}"),
                     };
@@ -1756,7 +1782,7 @@ impl Runner {
                     if let Some(proxy) = proxy {
                         proxy.shutdown();
                     }
-                    return LaunchOutcome::Unknown {
+                    return LaunchOutcome::KnownNotStarted {
                         code: "unavailable",
                         detail: format!("verification.mount_setup_failed: {reason}"),
                     };
@@ -1808,13 +1834,19 @@ impl Runner {
                     // after the prior attempt's custody is proven
                     // (this plan assembly only runs on a new launch).
                     for stale in [&scratch_i, &command_out] {
-                        if stale.exists()
-                            && let Err(e) = std::fs::remove_dir_all(stale)
-                        {
+                        let wipe = match std::fs::symlink_metadata(stale) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                std::fs::remove_file(stale)
+                            }
+                            Ok(_) => std::fs::remove_dir_all(stale),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = wipe {
                             if let Some(proxy) = proxy {
                                 proxy.shutdown();
                             }
-                            return LaunchOutcome::Unknown {
+                            return LaunchOutcome::KnownNotStarted {
                                 code: "unavailable",
                                 detail: format!("verify scratch reset: {e}"),
                             };
@@ -1866,7 +1898,7 @@ impl Runner {
                         if let Some(proxy) = proxy {
                             proxy.shutdown();
                         }
-                        return LaunchOutcome::Unknown {
+                        return LaunchOutcome::KnownNotStarted {
                             code: "unavailable",
                             detail: format!("verification.mount_setup_failed: {reason}"),
                         };
@@ -1875,7 +1907,7 @@ impl Runner {
                         if let Some(proxy) = proxy {
                             proxy.shutdown();
                         }
-                        return LaunchOutcome::Unknown {
+                        return LaunchOutcome::KnownNotStarted {
                             code: "unavailable",
                             detail: format!("verify command out dir: {e}"),
                         };
@@ -1930,7 +1962,7 @@ impl Runner {
                     if let Some(proxy) = proxy {
                         proxy.shutdown();
                     }
-                    return LaunchOutcome::Unknown {
+                    return LaunchOutcome::KnownNotStarted {
                         code: "unavailable",
                         detail: format!("verify sandbox spec: {e}"),
                     };
@@ -1940,6 +1972,20 @@ impl Runner {
                 (spawn_argv, env, workspace.clone())
             }
         };
+
+        // Workspace import, tree walks, provisioning, and plan
+        // assembly all consume the authorized interval — re-evaluate
+        // the bound deadline immediately before spawn: skew may
+        // consume runtime, never extend it.
+        if self.local_deadline_ms(record).is_none() {
+            if let Some(proxy) = proxy {
+                proxy.shutdown();
+            }
+            return LaunchOutcome::KnownNotStarted {
+                code: "limit_exceeded",
+                detail: "no positive runtime interval remains under the bound deadline".into(),
+            };
+        }
 
         match self.port.spawn(&argv, &cwd, &launch_env) {
             Ok(identity) => {
@@ -2060,12 +2106,15 @@ impl Runner {
     /// produced tree but never claims a branch. The bundle must
     /// verify and pin the exact commit the task names; anything else
     /// is refused, never imported.
+    /// Returns the relative paths the workspace-items overlay staged —
+    /// the untracked input set a declared mount destination must not
+    /// shadow (#672), empty when no items were applied.
     fn build_verify_workspace(
         &self,
         prepared: &Path,
         workspace: &Path,
         task: &workloop_core::executor::VerifyTaskV1,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let items = prepared.join("workspace-items");
         let bundle = items.join("source.bundle");
         if !bundle.is_file() {
@@ -2140,6 +2189,7 @@ impl Runner {
         // Staged workspace overlays apply on top of the checkout —
         // the same rule the Invocation workspace keeps: safe paths,
         // no symlinks, source.bundle excluded.
+        let mut staged: Vec<String> = Vec::new();
         if items.is_dir() {
             for entry in walk(&items) {
                 let rel = entry
@@ -2161,9 +2211,10 @@ impl Runner {
                 } else {
                     std::fs::copy(&entry, workspace.join(rel)).map_err(|e| e.to_string())?;
                 }
+                staged.push(rel_str.into_owned());
             }
         }
-        Ok(())
+        Ok(staged)
     }
 
     /// Tagged digest over the recorded process identity set — the
@@ -3180,6 +3231,37 @@ impl Runner {
         }
         if evidence.environment.egress_hosts != task.environment.egress_hosts {
             mismatches.push("environment.egress_hosts");
+        }
+        // #672: the reported writable declaration must equal the
+        // task's sealed set — an environment report that echoes a
+        // different (or empty) set cannot stand for the environment
+        // the launch applied.
+        if evidence.environment.writable_paths != task.environment.writable_paths {
+            mismatches.push("environment.writable_paths");
+        }
+        // The resolved dependency mounts the launch bound are durable
+        // in the sandbox spec the verifier consumed; the reported set
+        // must equal it exactly — a verifier that cannot see the
+        // member (a pre-#672 binary) reports an empty set, which
+        // mismatches a launch that bound mounts.
+        let spec_path = self
+            .request_dir(record)
+            .join("scratch")
+            .join("verify-sandbox.json");
+        let expected_deps = match std::fs::symlink_metadata(&spec_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            _ => match crate::verify_run::SandboxSpec::read(&spec_path) {
+                Ok(spec) => spec.dependency_mounts,
+                Err(reason) => {
+                    return Err(CollectOutcome::Unknown {
+                        code: "unavailable",
+                        detail: format!("verify sandbox spec unreadable: {reason}"),
+                    });
+                }
+            },
+        };
+        if evidence.environment.dependency_mounts != expected_deps {
+            mismatches.push("environment.dependency_mounts");
         }
         if !mismatches.is_empty() {
             return Err(CollectOutcome::Invalid {
