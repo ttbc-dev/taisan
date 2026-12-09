@@ -125,6 +125,7 @@ fn submit_with_sources(
                 sources,
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

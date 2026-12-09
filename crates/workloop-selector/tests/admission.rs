@@ -108,6 +108,7 @@ fn policy(repos: &[&str]) -> SelectionPolicy {
         max_proposals: 10,
         task_constraints: BTreeSet::from(["keep the diff minimal".to_string()]),
         verification_argv: vec!["cargo".into(), "test".into()],
+        verification_writable_paths: vec![],
         required_permissions: BTreeSet::from(["workspace_write".to_string()]),
     }
 }
@@ -150,6 +151,7 @@ fn manual_submit(key: &str, source: &IssueRef, revision: &str, digest: &str) -> 
             }],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     }
 }
@@ -193,6 +195,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         sources,
         constraints,
         verification_argv,
+        verification_writable_paths,
     } = &req.body
     else {
         panic!("expected submit: {req:?}")
@@ -212,6 +215,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         [vec!["cargo".to_string(), "test".to_string()]],
         "one task argv lands as exactly one verification command"
     );
+    assert!(verification_writable_paths.is_empty());
 }
 
 /// Re-running the same proposal replays the saved admission decision —

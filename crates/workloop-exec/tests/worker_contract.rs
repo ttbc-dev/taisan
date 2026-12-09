@@ -190,6 +190,7 @@ fn submit_and_admit(store: &SqliteStore, cfg: &WorkloopConfig, key: &str) -> (Wo
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         ),
         NOW,

@@ -120,6 +120,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }

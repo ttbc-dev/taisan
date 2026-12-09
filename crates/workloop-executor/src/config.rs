@@ -94,6 +94,32 @@ pub struct VerificationConfig {
     /// digested in configured order.
     #[serde(default)]
     pub caches: Vec<PathBuf>,
+    /// Installation-owned dependency mounts (#672): a provisioned
+    /// subtree keyed by the produced tree's `key_file` content binds
+    /// read-only at `tree_path` inside the verify workspace —
+    /// `node_modules` as a read-only dependency input, never a
+    /// writable output and never a host path the task picks. Empty
+    /// provisions nothing.
+    #[serde(default)]
+    pub dependency_mounts: Vec<DependencyMountConfig>,
+}
+
+/// One endpoint-side dependency mount declaration (#672) — the
+/// grammar is toolchain-agnostic; nothing here knows a package
+/// manager.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyMountConfig {
+    /// Normalized relative in-tree destination the provisioned
+    /// subtree binds at — the same grammar a spec's declared
+    /// writable path answers to.
+    pub tree_path: String,
+    /// Normalized relative in-tree file whose sha256 selects the
+    /// provisioned subtree under `source_root`.
+    pub key_file: String,
+    /// Installation-owned provisioning root — absolute, and the
+    /// resolved source is `<source_root>/<sha256(key)>/<tree_path>`.
+    pub source_root: PathBuf,
 }
 
 fn default_protocols() -> Vec<String> {
@@ -217,6 +243,58 @@ impl EndpointConfig {
                     ));
                 }
                 prev = Some(host);
+            }
+            // #672: dependency-mount declarations take the writable-path
+            // grammar for both in-tree members — a malformed member or a
+            // non-absolute provisioning root is a load-time refusal, and
+            // two declarations may never nest (the mount order would let
+            // one decide the other's visibility).
+            if verification.dependency_mounts.len()
+                > workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+            {
+                return Err(malformed(format!(
+                    "verification dependency_mounts carries more than {} entries",
+                    workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+                )));
+            }
+            for (i, mount) in verification.dependency_mounts.iter().enumerate() {
+                workloop_core::domain::validate_verification_writable_path(&mount.tree_path)
+                    .map_err(|e| {
+                        malformed(format!(
+                            "verification dependency_mounts[{i}].tree_path: {e}"
+                        ))
+                    })?;
+                workloop_core::domain::validate_verification_writable_path(&mount.key_file)
+                    .map_err(|e| {
+                        malformed(format!("verification dependency_mounts[{i}].key_file: {e}"))
+                    })?;
+                if !mount.source_root.is_absolute() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root is not absolute"
+                    )));
+                }
+                // The same load-time refusal the installation-side
+                // twin applies — a symlinked provision root would
+                // resolve mounts outside the configured directory.
+                if mount.source_root.is_symlink() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root must not be a symlink"
+                    )));
+                }
+                for other in verification.dependency_mounts.iter().skip(i + 1) {
+                    if other.tree_path == mount.tree_path
+                        || other
+                            .tree_path
+                            .starts_with(&format!("{}/", mount.tree_path))
+                        || mount
+                            .tree_path
+                            .starts_with(&format!("{}/", other.tree_path))
+                    {
+                        return Err(malformed(format!(
+                            "verification dependency_mounts entries {i} nests with another"
+                        )));
+                    }
+                }
             }
         }
         Ok(())

@@ -81,6 +81,18 @@ max_turns = 200
 [verification.egress]
 allowlist = ["crates.io", "static.crates.io"]
 
+# Optional (#672): installation-owned dependency mounts. Each entry
+# binds the provisioned subtree
+# `<source_root>/<sha256("verify-dep-key:"+key_file bytes)>/<tree_path>`
+# read-only at `tree_path` inside the verify workspace — a lockfile-keyed
+# read-only dependency input, never a writable output. At most 8 entries;
+# tree_path/key_file follow the writable-path grammar; source_root must be
+# an absolute path that is not itself a symlink; entries must not nest.
+# [[verification_dependency_mounts]]
+# tree_path   = "node_modules"
+# key_file    = "package-lock.json"
+# source_root = "/var/cache/taisan-verify-deps"
+
 [capabilities.required]
 # Work requirements compose with this floor at admission; callers cannot weaken it
 publication = ["repository_read", "branch_read", "push_ref",
@@ -107,6 +119,7 @@ excluded = ["0123456789:137"]          # repo:number issues never selected (matc
 max_proposals = 10                     # bound on proposals per selector run
 task_constraints = []                  # carried into every proposal's task input
 verification_argv = []                 # carried into every proposal's task input
+verification_writable_paths = []       # #672: writable-path declaration every proposal's spec carries; absent keeps read-only verification
 required_permissions = []              # declared on proposals, never expanded
 
 [intake]                               # optional: v0.2 scheduled and one-shot intake
@@ -120,6 +133,7 @@ adapter = "public-issue-selector"      # selector adapter identity bound into ev
 selector_version = 1                   # selection-semantics version, part of request identity
 policy_revision = 1                    # policy document revision, part of proposal identity
 argv = ["public-issue-selector", "select", "--github-endpoint", "https://api.github.com"]  # direct exec vector; never through a shell
+# verification_writable_paths = []     # #672: request member; absent declares no writable output area
 ```
 
 Validation rules:
@@ -136,6 +150,8 @@ Validation rules:
 - The `[intake]` section (v0.2, #211) configures scheduled and one-shot selector intake through the argv adapter protocol of [selector protocol](selector-protocol.md). Its absence means automatic intake disabled with the documented defaults — interval 30 minutes, timeout 120 seconds, pending-queue limit 10 Work — and a pre-v0.2 profile loads unchanged. `enabled = true` requires a complete `[intake.selector]` binding; the reverse is not required, because `pending_queue_limit` is an installation-wide admission bound that applies to manual `submit` whether or not any selector is configured. Exactly one selector binding exists per installation: duplicate keys, unknown fields, and multiple selector declarations are refused structurally. `argv` follows the protocol bounds — 1–64 nonempty strings, at most 4,096 bytes each and 16,384 bytes total, no NUL or control characters — and launches directly without shell expansion. `interval_minutes` is a positive whole number of minutes; `timeout_seconds` is a positive integer at most 300 so the request deadline stays inside the protocol's 300,000 ms bound; `pending_queue_limit` is a positive integer. Zero, negative, fractional, and unit-suffixed values are load errors — never silently "unlimited". The section carries no credential references: the selector inherits source-read authority from `use = "source"`/`publication` repositories and resolves credentials only at the adapter boundary. Changed intake content yields a new settings revision — a digest of the complete validated section — while identical content keeps the revision; reload and due-time semantics are owned by the [execution loop](execution-loop.md#intake-scheduling). Intake settings govern new admission only: an accepted Work keeps its recorded binding, budgets, and unresolved effects across every reload.
 - The `[reconcile]` section bounds the `review_coverage` phase of `run_pass` ([review-arming contract](review-arming.md) §6, D5/D7). Its absence keeps the documented defaults over the installation's managed repository set — the bound repository plus the selector allowlist; an explicit `repositories` list narrows enumeration to the named ids, and an empty list scans nothing. Unknown keys in the section are refused at load, and every bound must be positive — zero is never silently "unlimited". A repository id that does not resolve on the installation host is reported, not fatal. Semantic validation runs once when `run` builds its pass settings, and the result is held so a malformed `[reconcile]` — or a malformed `[selector]` the managed-set default resolves through — surfaces every pass as a bounded `config_error` the coverage phase reports as `skipped` with the recorded reason, the same isolation the `propose` boundary applies to a bad selector section. It never aborts the pass or blocks `run` startup, and a scoped `--work` pass never consults the value. The load-time refusal stands apart: an unknown key fails the whole config load at `run` startup, so a misspelled bound can never silently degrade to a default.
 - The `placement.endpoint.limits` table on the installation record (remote executor, #670) carries the per-request transfer bounds this endpoint admits: `max_input_bytes`, `max_output_bytes`, `max_item_count`, `operation_timeout_ms` — each optional, each defaulting to the documented `ExecutorLimits` values (64 MiB input, 16 MiB output, 4096 items, 120 s operation timeout), and refused at the dispatch boundary when present-but-zero; an absent table binds the defaults unchanged, and an absurdly large value is the operator's explicit choice, admitted deliberately — the endpoint's own storage bound still refuses impossible capacity at `prepare`. The configured bounds are also the memory envelope a single request may force: the endpoint measures each member's size before allocating for it, and the chunked pull streams bounded slices rather than whole bodies, so a generous `max_output_bytes` raises the per-request memory the operator permits — never beyond the sealed value, and never multiplied across requests. The resolved limits seal into the durable `PlacementBinding` every request mints under, so a later bound change applies only to requests admitted — or formally `retry`ed — after it; retained requests and bindings replay under their sealed values and are never mutated in place. `limits` follows the section's `deny_unknown_fields` rule: a misspelled key refuses rather than binding silently-absent.
+- `[[verification_dependency_mounts]]` entries (#672) declare installation-owned read-only dependency inputs for contained verification. At most 8 entries; `tree_path` and `key_file` are relative in-tree paths under the writable-path grammar (no absolute paths, no `.`/`..`/empty components, no `.git`, no NUL, ≤512 bytes each), `source_root` is an absolute path that is not itself a symlink, and no two `tree_path` values may equal or nest. The resolved mount is `<source_root>/<sha256("verify-dep-key:" + key_file bytes)>/<tree_path>` — the provisioned subtree a missing key leaves unmounted, never a partial or guessed source.
+- The `verification_writable_paths` key on `[selector]` and `[intake.selector]` (#672) carries the spec's writable-path declaration into every proposal/request through the same shared grammar — at most 8 normalized relative in-tree paths, 1–512 bytes each, no duplicates or ancestor/descendant nesting. Absent or empty declares no writable output area, and a malformed entry is a bounded config error, never silently normalized.
 - Configuration edits apply to new Work. Accepted Work retains its saved binding and effective policy (unchanged from #50/#51 semantics); a config reload cannot retarget live Work or unresolved effects. Switching the `[selector]` section in or out changes only which admission path new submissions take — it never rebinds existing Work.
 
 ## v0.3 operational profile (target schema revision 2)

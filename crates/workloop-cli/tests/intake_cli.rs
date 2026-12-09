@@ -149,6 +149,7 @@ fn proposal() -> Proposal {
         intent: "cli intake work".to_string(),
         constraints: vec![],
         verification_argv: vec![],
+        verification_writable_paths: vec![],
     };
     let permissions = vec![];
     let sources = vec![source];

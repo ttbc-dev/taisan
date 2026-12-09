@@ -70,8 +70,8 @@ use crate::handoff::{
 };
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use crate::remote_reconcile::{
-    CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport, deadline_payload,
-    mint_command, receipt_reason,
+    CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport,
+    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, receipt_reason,
 };
 use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_path};
 
@@ -364,7 +364,25 @@ pub fn drive(
         && attempts
             .last()
             .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal())
-        && matches!(
+    {
+        // The #672 capability gate lives in the material now, so its
+        // re-derivation needs the live capability set — a session only
+        // in this narrow branch. A session that cannot be established
+        // yields an empty set: a task declaring writable paths
+        // re-derives the same refusal (deferring the mint one pass),
+        // a declaration-free task is unaffected.
+        let capabilities = if seed.verification_writable_paths.is_empty() {
+            Vec::new()
+        } else {
+            match remote
+                .port
+                .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
+            {
+                Ok(t) => t.capabilities().to_vec(),
+                Err(_) => Vec::new(),
+            }
+        };
+        if matches!(
             attempt_material(
                 store,
                 remote,
@@ -374,13 +392,14 @@ pub fn drive(
                 argv_set,
                 &produced,
                 attempts.len(),
+                &capabilities,
                 now_unix_seconds,
             )?
             .material,
             Material::Refused { .. }
-        )
-    {
-        return Ok(());
+        ) {
+            return Ok(());
+        }
     }
 
     // A missing produced ref or unstageable bundle is a custody
@@ -552,6 +571,7 @@ fn attempt_material(
     argv_set: &[Vec<String>],
     produced: &str,
     attempt: usize,
+    capabilities: &[String],
     now_unix_seconds: i64,
 ) -> Result<AttemptMaterial, HandoffError> {
     let verification_id = if attempt == 0 {
@@ -584,6 +604,29 @@ fn attempt_material(
         deadline,
         &remote.limits,
     )?;
+    // The #672 grant rides the material so the deterministic-refusal
+    // probe re-derives it: an endpoint that does not declare the
+    // writable-path capability never receives the launch — the
+    // refusal is durable knowledge, not a retryable fault, and a
+    // gained capability re-drives under a fresh identity.
+    let material = match material {
+        Material::Ready(m)
+            if !seed.verification_writable_paths.is_empty()
+                && !capabilities
+                    .iter()
+                    .any(|c| c == VERIFY_WRITABLE_PATHS_CAPABILITY) =>
+        {
+            Material::Refused {
+                task: m.task,
+                launch_config: m.launch_config,
+                reason: format!(
+                    "verify task declares writable_paths but the endpoint does not declare \
+                     {VERIFY_WRITABLE_PATHS_CAPABILITY}"
+                ),
+            }
+        }
+        m => m,
+    };
     Ok(AttemptMaterial {
         verification_id,
         deadline,
@@ -613,11 +656,17 @@ fn mint_run(
         argv_set,
         produced,
         attempt,
+        transport.capabilities(),
         now_unix_seconds,
     )?;
     let verification_id = attempt_inputs.verification_id;
     let deadline = attempt_inputs.deadline;
     let material = attempt_inputs.material;
+    // The #672 grant is negotiated inside the material: an endpoint
+    // that does not declare the writable-path capability refuses
+    // deterministically — the refusal lands unproven markers instead
+    // of a degraded read-only environment silently ignoring the
+    // declaration, and the refusal probe re-derives the same verdict.
     let (task, launch_config, refusal) = match material {
         Material::Ready(m) => (m.task, m.launch_config, None),
         Material::Refused {
@@ -722,6 +771,7 @@ fn build_material(
         environment: VerifyTaskEnvironment {
             profile_id: remote.profile_id.to_string(),
             egress_hosts,
+            writable_paths: seed.verification_writable_paths.clone(),
         },
         bounds: VerifyBounds {
             per_command_timeout_ms: bounds.0.as_millis() as u64,
@@ -746,7 +796,15 @@ fn build_material(
             "max_item_count": limits.max_item_count,
             "operation_timeout_ms": limits.operation_timeout_ms,
         },
-        "required_capabilities": ["artifact_verification"],
+        "required_capabilities": if seed.verification_writable_paths.is_empty() {
+            serde_json::json!(["artifact_verification"])
+        } else {
+            // A declared writable-path grant is negotiated, never
+            // silently ignored: an endpoint that cannot bind fresh
+            // per-command output areas refuses this launch at prepare
+            // (#672).
+            serde_json::json!(["artifact_verification", VERIFY_WRITABLE_PATHS_CAPABILITY])
+        },
         "runtime_auth_mount": false,
     });
 
@@ -2320,6 +2378,10 @@ fn record_evidence(
         || parsed.command_set_digest != command_set
         || parsed.environment.profile_id != remote.profile_id
         || parsed.environment.egress_hosts != egress_hosts
+        // #672: the reported writable set must equal the declaration
+        // the sealed task carried — a drifted or forged environment
+        // binds nothing.
+        || parsed.environment.writable_paths != seed.verification_writable_paths
         || !matches!(
             parsed.environment.enforcement.as_str(),
             "contained" | "hygiene"

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use workloop_core::executor::{
     MAX_DIAGNOSTIC_CHARS, MAX_VERIFY_RESULT_BYTES, VERIFY_RESULT_V1_FORMAT, VerifyCommandEvidence,
-    VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1, executor_canonical_json,
-    item_content_digest, verify_argv_digest, verify_command_set_digest, verify_environment_digest,
-    verify_result_set_digest,
+    VerifyDependencyMountReport, VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1,
+    executor_canonical_json, item_content_digest, verify_argv_digest, verify_command_set_digest,
+    verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::ports::WorkerEnv;
 use workloop_exec::verify_cmd::{
@@ -66,12 +66,23 @@ pub const SANDBOX_SPEC_FORMAT: &str = "taisan.verify-sandbox/1";
 /// verifier binary the egress relay re-execs — the launch writes the
 /// gate-resolved verifier path and binds it read-only, so a
 /// declared-egress spec without it refuses before any command.
+/// `argv_prefixes` (#672) is the per-command form — index i is the
+/// prefix for task argv i, carrying that command's own writable
+/// scratch binds and out dir; when present it must cover the whole
+/// command set, and it takes precedence over the shared
+/// `argv_prefix`. `dependency_mounts` is the resolved dependency
+/// identity the launch bound — echoed into the environment report so
+/// the evidence binds what the commands actually read.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SandboxSpec {
     pub format: String,
     pub argv_prefix: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv_prefixes: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_mounts: Vec<VerifyDependencyMountReport>,
 }
 
 impl SandboxSpec {
@@ -94,6 +105,9 @@ impl SandboxSpec {
         }
         if spec.argv_prefix.is_empty() {
             return Err("sandbox spec: argv_prefix missing".into());
+        }
+        if spec.argv_prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return Err("sandbox spec: argv_prefixes carries an empty prefix".into());
         }
         Ok(spec)
     }
@@ -184,21 +198,76 @@ pub fn run(params: &VerifyRun) -> i32 {
         }
     }
 
+    // #672: a contained spec with a declared writable set or resolved
+    // dependency mounts must carry the per-command plan those grants
+    // ride on. Falling back to the shared prefix would run the whole
+    // command set under the legacy read-only plan while the evidence
+    // echoes the declaration as applied.
+    if let Some(spec) = &sandbox_spec
+        && spec.argv_prefixes.is_empty()
+        && (!task.environment.writable_paths.is_empty() || !spec.dependency_mounts.is_empty())
+    {
+        eprintln!(
+            "taisan-verifier: sandbox spec carries no per-command plan \
+             but the environment declares writable paths or dependency mounts"
+        );
+        return 2;
+    }
+    // A contained run always carries the launch-staged spec — absent
+    // means the launch state is broken and commands would run
+    // unwrapped while the evidence echoes `contained` for a
+    // containment that was never applied. The refusal holds with or
+    // without a writable-path declaration; the hygiene variant of a
+    // declaration is the refused-evidence path below
+    // (`writable_paths_uncontained`), which produces durable evidence
+    // rather than a bare exit.
+    if sandbox_spec.is_none() && params.enforcement == "contained" {
+        eprintln!("taisan-verifier: a contained run carries no sandbox spec");
+        return 2;
+    }
+
+    // #672: a spec whose per-command prefixes do not cover the whole
+    // command set refuses before any command — running a command under
+    // a sibling's binds would share its scratch.
+    if let Some(spec) = &sandbox_spec
+        && !spec.argv_prefixes.is_empty()
+        && spec.argv_prefixes.len() != task.argv.len()
+    {
+        eprintln!(
+            "taisan-verifier: sandbox spec: argv_prefixes covers {} commands, task declares {}",
+            spec.argv_prefixes.len(),
+            task.argv.len()
+        );
+        return 2;
+    }
+
+    // #672: the applied writable/dependency environment the evidence
+    // binds — the task's declared writable set echoed verbatim (the
+    // coordinator's declared-vs-reported check turns drift into
+    // refused evidence), and the resolved dependency mounts the
+    // launch carried in the spec.
     let environment = VerifyEnvironmentReport {
         profile_id: task.environment.profile_id.clone(),
         enforcement: params.enforcement.clone(),
         egress_hosts: task.environment.egress_hosts.clone(),
         toolchain_digest,
         cache_digests,
+        writable_paths: task.environment.writable_paths.clone(),
+        dependency_mounts: sandbox_spec
+            .as_ref()
+            .map(|spec| spec.dependency_mounts.clone())
+            .unwrap_or_default(),
     };
 
     // The command environment: allowlisted, never inherited — PATH
-    // (plus the provisioned toolchain's bin), fresh HOME/TMPDIR under
-    // the request's own out dir, git config scrubbed, and the
-    // declared egress proxy when one was granted.
+    // (plus the provisioned toolchain's bin), git config scrubbed,
+    // and the declared egress proxy when one was granted. HOME/TMPDIR
+    // are per-command (#672): a hygiene run gives each argv its own
+    // host directories under the request's out dir so one command's
+    // state can never leak into a sibling's; a contained run maps
+    // both onto the sandbox's fresh tmpfs, which is already
+    // per-command independent.
     let env_root = params.out_dir.join("verify-env");
-    let _ = std::fs::create_dir_all(env_root.join("home"));
-    let _ = std::fs::create_dir_all(env_root.join("tmp"));
     let mut path_value = std::env::var("PATH").unwrap_or_default();
     if let Some(toolchain) = &params.toolchain {
         let bin = toolchain.join("bin");
@@ -209,14 +278,6 @@ pub fn run(params: &VerifyRun) -> i32 {
     let mut env = WorkerEnv {
         vars: vec![
             ("PATH".to_string(), path_value),
-            (
-                "HOME".to_string(),
-                env_root.join("home").to_string_lossy().into_owned(),
-            ),
-            (
-                "TMPDIR".to_string(),
-                env_root.join("tmp").to_string_lossy().into_owned(),
-            ),
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
         ],
@@ -230,6 +291,21 @@ pub fn run(params: &VerifyRun) -> i32 {
     let mut results: Vec<VerifyCommandEvidence> = Vec::new();
     let mut status = "complete";
     let mut refusal_reason = refusal;
+    if refusal_reason.is_none() {
+        // #672: a task's writable-path declaration can only be honored
+        // by a contained launch — the hygiene runner mounts nothing
+        // and cannot keep tracked inputs read-only. The launch
+        // refuses such tasks upstream; this is the same honesty
+        // backstop on the verifier side, recorded as refused evidence
+        // rather than a silent downgrade.
+        if params.enforcement != "contained" && !task.environment.writable_paths.is_empty() {
+            refusal_reason = Some(
+                "verification.writable_paths_uncontained: the task declares writable \
+                 output areas but this run applies no containment"
+                    .to_string(),
+            );
+        }
+    }
     if refusal_reason.is_some() {
         status = "refused";
     }
@@ -268,7 +344,11 @@ pub fn run(params: &VerifyRun) -> i32 {
                         }
                         None => argv.clone(),
                     };
-                    let mut full = spec.argv_prefix.clone();
+                    // #672: the per-command prefix — this command's own
+                    // scratch binds and out dir — when the spec carries
+                    // it; the shared prefix is the legacy fallback.
+                    let prefix = spec.argv_prefixes.get(i).unwrap_or(&spec.argv_prefix);
+                    let mut full = prefix.clone();
                     full.extend(inner);
                     (
                         full,
@@ -278,7 +358,24 @@ pub fn run(params: &VerifyRun) -> i32 {
                         ),
                     )
                 }
-                None => (argv.clone(), env.clone()),
+                None => {
+                    // #672: per-command HOME/TMPDIR — a hygiene run's
+                    // directories are the only isolation boundary it
+                    // has; sharing them across the command set would
+                    // leak one command's state into the next.
+                    let home = env_root.join(format!("home-{i}"));
+                    let tmp = env_root.join(format!("tmp-{i}"));
+                    let _ = std::fs::create_dir_all(&home);
+                    let _ = std::fs::create_dir_all(&tmp);
+                    let mut command_env = env.clone();
+                    command_env
+                        .vars
+                        .push(("HOME".to_string(), home.to_string_lossy().into_owned()));
+                    command_env
+                        .vars
+                        .push(("TMPDIR".to_string(), tmp.to_string_lossy().into_owned()));
+                    (argv.clone(), command_env)
+                }
             };
             let started = Instant::now();
             let run = run_verification_command(
@@ -319,14 +416,20 @@ pub fn run(params: &VerifyRun) -> i32 {
                 // fail → unavailable, never fabricates pass.
                 VerificationRun::Finished(status)
                     if status.code().is_some_and(|c| c != 0)
-                        && workloop_exec::egress::relay_status(&output_tail).is_some() =>
+                        && (workloop_exec::egress::relay_status(&output_tail).is_some()
+                            || workloop_exec::containment::bwrap_setup_failure(&output_tail)) =>
                 {
+                    // The machinery could not run the command — a
+                    // relay failure or bwrap's own pre-exec diagnostic
+                    // (#672). Machinery unavailability, never a
+                    // verdict the command earned.
                     (
                         "unavailable",
-                        format!(
-                            "relay: {}",
-                            workloop_exec::egress::relay_status(&output_tail).unwrap_or_default()
-                        ),
+                        workloop_exec::egress::relay_status(&output_tail)
+                            .map(|s| format!("relay: {s}"))
+                            .unwrap_or_else(|| {
+                                output_tail.lines().next().unwrap_or_default().to_string()
+                            }),
                         status.code().map(|c| c as i64),
                         status.signal().map(|s| s as i64),
                     )
@@ -602,6 +705,7 @@ mod tests {
             environment: VerifyTaskEnvironment {
                 profile_id: "fixture-worker-v0.1".into(),
                 egress_hosts: vec![],
+                writable_paths: vec![],
             },
             bounds: VerifyBounds {
                 per_command_timeout_ms: 30_000,
@@ -677,7 +781,9 @@ mod tests {
                 "-i".into(),
                 "PATH=/usr/bin:/bin".into(),
             ],
+            argv_prefixes: vec![],
             relay_exe: None,
+            dependency_mounts: vec![],
         };
         spec.write(&spec_path).unwrap();
         let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
@@ -702,7 +808,9 @@ mod tests {
         let spec = SandboxSpec {
             format: SANDBOX_SPEC_FORMAT.to_string(),
             argv_prefix: vec!["/usr/bin/env".into()],
+            argv_prefixes: vec![],
             relay_exe: None,
+            dependency_mounts: vec![],
         };
         spec.write(&spec_path).unwrap();
         let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
@@ -783,6 +891,8 @@ mod tests {
             egress_hosts: vec![],
             toolchain_digest: None,
             cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
         };
         let results: Vec<VerifyCommandEvidence> = (0..64)
             .map(|_| VerifyCommandEvidence {

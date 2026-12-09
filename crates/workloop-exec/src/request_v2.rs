@@ -1447,6 +1447,15 @@ pub fn build_request_body(
         capabilities,
         resume: "unsupported".into(),
         verification_egress_hosts: dispatch.verification_egress_hosts.clone(),
+        // The spec's #672 declaration rides the durable request so a
+        // live-config change can never re-grant a retained request's
+        // verify environment.
+        verification_writable_paths: durable
+            .spec
+            .payload
+            .verification_writable_paths
+            .clone()
+            .unwrap_or_default(),
     };
 
     let read_only = matches!(

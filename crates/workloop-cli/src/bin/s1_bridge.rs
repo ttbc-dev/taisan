@@ -2119,6 +2119,7 @@ mod tests {
                     sources: vec![],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             now(),

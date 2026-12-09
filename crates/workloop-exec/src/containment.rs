@@ -207,6 +207,20 @@ pub struct MountPlan {
     /// inner argv is not a single resolved executable (verification
     /// commands resolve through PATH or `extra_binds`).
     pub worker: Option<PathBuf>,
+    /// Verification-only destination-mapped binds (#672): a
+    /// supervisor-created fresh directory (writable output area) or a
+    /// provisioned dependency subtree (read-only) bound over a declared
+    /// in-workspace mount point. Unlike the own-path fields each entry
+    /// carries its sandbox destination — under the workspace mount
+    /// (`/workspace/…`) for a `workspace` plan member, or under a
+    /// `supervised_binds` spelling for a worktree mounted at its own
+    /// path. Sources are operator-provisioned or supervisor-created
+    /// trees, never supervisor-staged worker input — `plan_denial`
+    /// treats them as declared sources: each host gets the bounded
+    /// special-file scan, each dest joins the masked-file shadow
+    /// mapping, and the destination-under-mount check replaces the
+    /// own-path identity the other fields get from their spelling.
+    pub tree_binds: Vec<TreeBind>,
     /// Installation-owned roots that must never be visible inside the
     /// sandbox: the state root holding the store, the handoff
     /// repository, credential staging, and sibling workspaces. A root
@@ -228,6 +242,18 @@ pub struct MountPlan {
     /// visible but cannot be shadowed — one a fixed-destination bind
     /// carries, or a covered path that is not a regular file.
     pub masked_files: Vec<PathBuf>,
+}
+
+/// One destination-mapped tree bind (#672): `host` binds over `dest`
+/// inside the sandbox — writable when `writable`, read-only otherwise.
+/// Construction validates the declared grammar and the produced
+/// commit's tracked tree before a plan ever carries one
+/// (`crate::verify_mounts`).
+#[derive(Debug, Clone)]
+pub struct TreeBind {
+    pub host: PathBuf,
+    pub dest: PathBuf,
+    pub writable: bool,
 }
 
 /// The gate's answer for one launch argv.
@@ -458,6 +484,33 @@ fn masked_file_dests_among(plan: &MountPlan, file: &Path, binds: &[&str]) -> Vec
             }
         }
     }
+    // Tree binds mount a host subtree at a sandbox destination whose
+    // spelling differs from the source (#672 writable outputs and
+    // dependency mounts): a masked file beneath a tree-bind source is
+    // visible at `dest/<rel>` unless it takes the same `/dev/null`
+    // shadow there.
+    for bind in &plan.tree_binds {
+        let host_resolved = bind
+            .host
+            .canonicalize()
+            .unwrap_or_else(|_| bind.host.clone());
+        for spelling in &spellings {
+            let rel = if let Ok(rel) = spelling.strip_prefix(&bind.host) {
+                rel
+            } else if let Ok(rel) = spelling.strip_prefix(&host_resolved) {
+                rel
+            } else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let dest = bind.dest.join(rel);
+            if !dests.contains(&dest) {
+                dests.push(dest);
+            }
+        }
+    }
     // A mask root's tmpfs renders at every bound spelling the root is
     // reachable under — one per system-bind member that mounts the
     // root's shared target. A dest beneath any of those spellings is
@@ -589,7 +642,8 @@ fn plan_denial_with_homes(plan: &MountPlan, owner_homes: &[PathBuf]) -> Option<S
     ]
     .into_iter()
     .flatten()
-    .chain(own_path_binds());
+    .chain(own_path_binds())
+    .chain(plan.tree_binds.iter().map(|bind| &bind.host));
     for bind in all_sources {
         let resolved = bind.canonicalize().unwrap_or_else(|_| bind.clone());
         if resolved.parent().is_none() {
@@ -607,9 +661,46 @@ fn plan_denial_with_homes(plan: &MountPlan, owner_homes: &[PathBuf]) -> Option<S
             ));
         }
     }
+    // A destination-mapped tree bind may only shadow inside a mount
+    // the plan already grants: the workspace destination for a
+    // `workspace` member, or a supervised bind's own-path spelling —
+    // never a system surface, `/taisan`, or an arbitrary host path
+    // that happens to be bound.
+    for bind in &plan.tree_binds {
+        // Component-wise strip_prefix: the destination must sit
+        // strictly beneath the granted root — a bind AT the root
+        // would replace the whole mounted tree, which no declaration
+        // may do.
+        let strictly_beneath = |root: &Path| {
+            bind.dest
+                .strip_prefix(root)
+                .map(|rel| !rel.as_os_str().is_empty())
+                .unwrap_or(false)
+        };
+        let under_workspace =
+            plan.workspace.is_some() && strictly_beneath(Path::new(SANDBOX_WORKSPACE));
+        let under_supervised = plan
+            .supervised_binds
+            .iter()
+            .any(|root| strictly_beneath(root));
+        if !under_workspace && !under_supervised {
+            return Some(format!(
+                "tree bind destination '{}' is not beneath the workspace or a supervised bind — \
+                 mounts only shadow inside a granted tree",
+                bind.dest.display()
+            ));
+        }
+        if !bind.host.is_dir() {
+            return Some(format!(
+                "tree bind source '{}' is not a directory",
+                bind.host.display()
+            ));
+        }
+    }
     for (bind, declared) in declared_binds()
         .map(|bind| (bind, true))
         .chain(plan.supervised_binds.iter().map(|bind| (bind, false)))
+        .chain(plan.tree_binds.iter().map(|bind| (&bind.host, true)))
     {
         let resolved = bind.canonicalize().unwrap_or_else(|_| bind.clone());
         if shadows_sandbox_mount(bind) || shadows_sandbox_mount(&resolved) {
@@ -636,9 +727,13 @@ fn plan_denial_with_homes(plan: &MountPlan, owner_homes: &[PathBuf]) -> Option<S
         // type cannot be determined, or a tree past the entry bound
         // is refused rather than admitted uncertified — and a
         // symlinked entry is left to resolve inside the sandbox where
-        // its target is the sandbox's own tree. Only declared sources
-        // are walked: a supervisor-produced tree is trusted content
-        // the scan cannot refuse on size alone.
+        // its target is the sandbox's own tree. Declared sources and
+        // tree binds are walked: a dependency-mount source is
+        // operator-provisioned rather than supervisor-produced, and
+        // the supervisor's own scratch trees are fresh empty
+        // directories the bounded walk certifies trivially. Only
+        // supervised binds stay unwalked — a supervisor-produced tree
+        // is trusted content the scan cannot refuse on size alone.
         if declared && metadata.is_dir() {
             match scan_dir_bind_tree(&resolved) {
                 DirBindScan::Clean => {}
@@ -867,6 +962,18 @@ pub fn relay_wrapped(inner_argv: &[String], relay_exe: &Path) -> Vec<String> {
     argv
 }
 
+/// Whether a captured command-output tail carries bwrap's own
+/// diagnostic signature. Every diagnostic bwrap emits is `bwrap: `
+/// prefixed and precedes the inner exec — a mount-setup failure, an
+/// `execvp` miss, a namespace refusal all land there, and the inner
+/// command never ran. A non-zero exit wearing this signature is
+/// machinery unavailability, not a verdict the command earned. A
+/// command that happened to write the same leading bytes can only be
+/// downgraded fail → unavailable, never fail → pass.
+pub fn bwrap_setup_failure(output_tail: &str) -> bool {
+    output_tail.starts_with("bwrap:")
+}
+
 /// Build the full outer argv: `<bwrap> <namespace flags> <fixed
 /// binds> --chdir <inner cwd> -- <inner argv>`. Pure — every decision
 /// is data, so the suite asserts the exact boundary without a host.
@@ -1005,6 +1112,20 @@ pub fn bwrap_args(
     }
     for extra in &plan.supervised_binds {
         args.extend(["--ro-bind".to_string(), s(extra), s(extra)]);
+    }
+    // Destination-mapped tree binds render after the mounts they
+    // shadow: a writable output area or dependency subtree lands over
+    // its declared in-workspace mount point, never beside it.
+    for bind in &plan.tree_binds {
+        args.extend([
+            if bind.writable {
+                "--bind".to_string()
+            } else {
+                "--ro-bind".to_string()
+            },
+            s(&bind.host),
+            s(&bind.dest),
+        ]);
     }
     for extra in &plan.extra_rw_binds {
         args.extend(["--bind".to_string(), s(extra), s(extra)]);
@@ -1368,6 +1489,7 @@ fn run_battery(
         extra_rw_binds: vec![],
         supervised_binds: vec![],
         worker: worker.map(Path::to_path_buf),
+        tree_binds: vec![],
         mask_roots: vec![workspace_root.to_path_buf()],
         masked_files: vec![],
     };
@@ -1800,6 +1922,7 @@ mod tests {
             extra_rw_binds: vec![],
             supervised_binds: vec![],
             worker: Some(PathBuf::from("/opt/worker")),
+            tree_binds: vec![],
             mask_roots: vec![],
             masked_files: vec![],
         }
@@ -2757,6 +2880,149 @@ mod tests {
             plan_denial(&plan).is_none(),
             "a directory below the root admits"
         );
+    }
+
+    /// #672: a writable tree bind renders `--bind host dest` after
+    /// the mounts it shadows — the declared output area lands over
+    /// its in-workspace mount point — while a read-only one renders
+    /// `--ro-bind`; a bind whose destination escapes the granted
+    /// workspace (or a supervised bind root) refuses at plan_denial.
+    #[test]
+    fn tree_binds_render_at_their_declared_destination() {
+        let dir = std::env::temp_dir().join(format!("treebind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![
+            TreeBind {
+                host: dir.clone(),
+                dest: PathBuf::from("/workspace/dist"),
+                writable: true,
+            },
+            TreeBind {
+                host: dir.clone(),
+                dest: PathBuf::from("/workspace/node_modules"),
+                writable: false,
+            },
+        ];
+        assert!(
+            plan_denial(&plan).is_none(),
+            "workspace-scoped tree binds admit: {:?}",
+            plan_denial(&plan)
+        );
+        let args = bwrap_args(
+            Path::new("/usr/bin/bwrap"),
+            &plan,
+            &["verify".into()],
+            "/workspace",
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(&format!("--bind {} /workspace/dist", dir.display())),
+            "writable tree bind: {joined}"
+        );
+        assert!(
+            joined.contains(&format!(
+                "--ro-bind {} /workspace/node_modules",
+                dir.display()
+            )),
+            "read-only tree bind: {joined}"
+        );
+        // The tree binds render after the workspace mount they shadow.
+        let ws_pos = joined
+            .find("--bind /host/ws /workspace")
+            .expect("workspace mounts");
+        let tb_pos = joined
+            .find(&format!("--bind {} /workspace/dist", dir.display()))
+            .expect("tree bind renders");
+        assert!(tb_pos > ws_pos, "tree binds render after the workspace");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #672: a tree bind outside the workspace (and outside any
+    /// supervised bind root) refuses — mounts only shadow inside a
+    /// granted tree, never a system surface or arbitrary host path.
+    #[test]
+    fn plan_denial_refuses_a_tree_bind_outside_the_granted_tree() {
+        let dir = std::env::temp_dir().join(format!("treebind-deny-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/etc/shadowed"),
+            writable: true,
+        }];
+        let reason = plan_denial(&plan).expect("a non-workspace destination refuses");
+        assert!(reason.contains("granted tree"), "{reason}");
+        // The workspace root itself is not a shadowable member — only
+        // paths strictly beneath it.
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/workspace"),
+            writable: true,
+        }];
+        assert!(plan_denial(&plan).is_some(), "the workspace root refuses");
+        // A missing source directory refuses — a mount cannot bind
+        // what does not exist.
+        plan.tree_binds = vec![TreeBind {
+            host: dir.join("absent"),
+            dest: PathBuf::from("/workspace/dist"),
+            writable: true,
+        }];
+        assert!(plan_denial(&plan).is_some(), "an absent source refuses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tree bind whose source tree holds a special file refuses —
+    /// dependency-mount sources are operator-provisioned content,
+    /// not supervisor-produced, so they take the same deep scan
+    /// declared binds get.
+    #[test]
+    fn plan_denial_deep_scans_a_tree_bind_source() {
+        let dir = tmp("treebind-sock");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/file"), "x").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(dir.join("nested/s.sock")).unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/workspace/node_modules"),
+            writable: false,
+        }];
+        let reason = plan_denial(&plan).expect("a special-file tree-bind source refuses");
+        assert!(reason.contains("directory holding"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A masked file beneath a tree-bind source is shadowed at the
+    /// bind's sandbox destination too — the mount carries it in
+    /// under a spelling no host-path mask reaches.
+    #[test]
+    fn a_masked_file_inside_a_tree_bind_source_is_shadowed_at_the_dest() {
+        let dir = tmp("treebind-mask");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let file = dir.join("pkg/secret");
+        std::fs::write(&file, b"sentinel").unwrap();
+        let mut plan = plan_fixture();
+        plan.tree_binds = vec![TreeBind {
+            host: dir.clone(),
+            dest: PathBuf::from("/workspace/node_modules"),
+            writable: false,
+        }];
+        let dests = masked_file_dests_among(&plan, &file, &[]);
+        assert!(
+            dests.contains(&PathBuf::from("/workspace/node_modules/pkg/secret")),
+            "the tree-bound spelling is masked: {dests:?}"
+        );
+        // And a file outside every bound source needs no tree-bind
+        // destination at all.
+        let lone = tmp("treebind-mask-lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        let outside = lone.join("secret");
+        std::fs::write(&outside, b"sentinel").unwrap();
+        let dests = masked_file_dests_among(&plan, &outside, &[]);
+        assert!(dests.is_empty(), "no bound spelling exposes it: {dests:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&lone);
     }
 
     /// The declared CA trust paths are bound read-only at their own

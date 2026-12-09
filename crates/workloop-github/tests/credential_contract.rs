@@ -113,6 +113,7 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> WorkId {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

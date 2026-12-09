@@ -70,6 +70,13 @@ pub(crate) const CHUNKED_PREPARE_CAPABILITY: &str = "chunked_prepare";
 /// closed inline vocabulary.
 pub(crate) const CHUNKED_COLLECT_CAPABILITY: &str = "chunked_collect";
 
+/// The capability a verify task declaring writable output areas
+/// requires (#672): only an endpoint advertising the per-command
+/// scratch/mount machinery may be sent a launch naming
+/// `environment.writable_paths` — the grant is negotiated, never
+/// silently dropped on an older endpoint.
+pub const VERIFY_WRITABLE_PATHS_CAPABILITY: &str = "verify_writable_paths";
+
 /// The session capability a recorded op's `transfer` member was
 /// minted under — a `collect` leg requires `chunked_collect`, every
 /// other transfer-bearing op `chunked_prepare`. Ops on the closed

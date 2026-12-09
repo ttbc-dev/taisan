@@ -147,6 +147,7 @@ fn submit_work(store: &SqliteStore) -> WorkId {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let decision = work::handle_command(store, &config(), &req, NOW).unwrap();
@@ -559,6 +560,7 @@ fn capacity_refusal_frame_names_no_recorded_command_id() {
         sources: vec![],
         constraints: vec![],
         verification_argv: vec![],
+        verification_writable_paths: vec![],
     });
     let decision = work::handle_command(&store, &config(), &req, NOW).unwrap();
     let CommandDecision::Rejected {

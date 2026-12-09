@@ -787,6 +787,16 @@ pub struct SpecPayload {
     pub constraints: Vec<String>,
     /// Human-configured verification commands for the work's change.
     pub verification_argv: Vec<Vec<String>>,
+    /// The approved spec's declared writable output areas for
+    /// verification (#672): normalized relative in-tree paths each
+    /// command's sandbox binds a fresh supervisor-created directory
+    /// over, so a build/test argv can write `dist`-style outputs while
+    /// tracked inputs stay read-only. `None` for every spec recorded
+    /// before the declaration existed — the recorded read-only
+    /// behavior applies and the payload re-serializes to the bytes its
+    /// digest was taken over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_writable_paths: Option<Vec<String>>,
     /// Named host checks that must conclude `success` on the current
     /// target before completion.
     pub required_checks: Vec<String>,
@@ -820,6 +830,121 @@ pub fn verification_requirement_index(value: &str) -> Option<usize> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The declared `verification_writable_paths` bound (#672): a finite
+/// declaration — eight output areas per spec and 512 bytes per path
+/// keep the sealed task inside the command envelope bound.
+pub const MAX_VERIFICATION_WRITABLE_PATHS: usize = 8;
+/// Per-path byte bound for a `verification_writable_paths` element.
+pub const MAX_VERIFICATION_WRITABLE_PATH_BYTES: usize = 512;
+
+/// Validate one `verification_writable_paths` element and return its
+/// normalized form (#672): a relative in-tree path with no `.`/`..`
+/// components, no duplicate or leading/trailing separators, no NUL,
+/// and no `.git` component — Git metadata is never a writable output
+/// area. Validation is grammar-only; collision against the produced
+/// commit's tracked tree runs at verify-plan time where the tree is
+/// the authority. Fail-closed: anything outside the normalized shape
+/// is a refusal, never a rewrite.
+pub fn validate_verification_writable_path(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err("verification writable path is empty".into());
+    }
+    if value.len() > MAX_VERIFICATION_WRITABLE_PATH_BYTES {
+        return Err(format!(
+            "verification writable path exceeds {MAX_VERIFICATION_WRITABLE_PATH_BYTES} bytes"
+        ));
+    }
+    if value.contains('\0') {
+        return Err("verification writable path contains NUL".into());
+    }
+    if value.starts_with('/') {
+        return Err(format!(
+            "verification writable path {value:?} is absolute — only relative in-tree paths are allowed"
+        ));
+    }
+    if value.ends_with('/') {
+        return Err(format!(
+            "verification writable path {value:?} is not normalized (trailing separator)"
+        ));
+    }
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        match component {
+            "" => {
+                return Err(format!(
+                    "verification writable path {value:?} is not normalized (empty component)"
+                ));
+            }
+            "." | ".." => {
+                return Err(format!(
+                    "verification writable path {value:?} is not normalized ({component:?} component)"
+                ));
+            }
+            ".git" => {
+                return Err(format!(
+                    "verification writable path {value:?} names Git metadata"
+                ));
+            }
+            c => components.push(c),
+        }
+    }
+    Ok(components.join("/"))
+}
+
+/// Validate a whole declared `verification_writable_paths` set
+/// (#672): the count bound plus per-element grammar, duplicates, and
+/// ancestor/descendant nesting — two output areas where one contains
+/// the other would let a command's writes reach another mount's
+/// backing directory shape.
+pub fn validate_verification_writable_paths(declared: &[String]) -> Result<Vec<String>, String> {
+    if declared.len() > MAX_VERIFICATION_WRITABLE_PATHS {
+        return Err(format!(
+            "verification writable paths exceed the {MAX_VERIFICATION_WRITABLE_PATHS}-entry bound"
+        ));
+    }
+    let mut normalized: Vec<String> = Vec::with_capacity(declared.len());
+    for value in declared {
+        let path = validate_verification_writable_path(value)?;
+        for existing in &normalized {
+            if *existing == path {
+                return Err(format!(
+                    "verification writable path {value:?} duplicates a declared entry"
+                ));
+            }
+            if path.starts_with(&format!("{existing}/"))
+                || existing.starts_with(&format!("{path}/"))
+            {
+                return Err(format!(
+                    "verification writable path {value:?} nests with declared entry {existing:?}"
+                ));
+            }
+        }
+        normalized.push(path);
+    }
+    Ok(normalized)
+}
+
+/// One installation-owned dependency mount declaration (#672): the
+/// provisioned subtree under `source_root` keyed by the workspace's
+/// `key_file` content digest binds read-only at `tree_path` inside
+/// the workspace — `node_modules` as a read-only dependency input,
+/// never a writable output. The grammar is toolchain-agnostic;
+/// nothing here knows a package manager. Both configuration faces —
+/// the coordinator's installation record and a remote endpoint's
+/// `verification.dependency_mounts` — resolve to this one type so a
+/// declaration can never mean different permissions by placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyMountDecl {
+    /// Normalized relative in-tree destination.
+    pub tree_path: String,
+    /// Normalized relative in-tree file whose sha256 selects the
+    /// provisioned subtree.
+    pub key_file: String,
+    /// Installation-owned provisioning root: the resolved source is
+    /// `<source_root>/<sha256(key bytes)>/<tree_path>`.
+    pub source_root: std::path::PathBuf,
 }
 
 /// A stored spec snapshot.
@@ -1556,5 +1681,82 @@ mod tests {
         let forward = serde_json::json!({"a": 1, "b": {"x": 2, "y": 3}, "c": [4, 5]});
         let backward = serde_json::json!({"c": [4, 5], "b": {"y": 3, "x": 2}, "a": 1});
         assert_eq!(canonical_json(&forward), canonical_json(&backward));
+    }
+
+    /// #672 grammar: ordinary in-tree output directories pass and
+    /// every escape-shaped spelling refuses — absolute, empty, dot,
+    /// dot-dot, non-normalized, NUL, and `.git` components.
+    #[test]
+    fn verification_writable_path_grammar() {
+        for good in ["dist", "target", "build/out", ".next", "a/b/c-d_e"] {
+            assert_eq!(
+                validate_verification_writable_path(good).as_deref(),
+                Ok(good),
+                "{good}"
+            );
+        }
+        for bad in [
+            "",
+            "/etc",
+            "/",
+            ".",
+            "..",
+            "a/../b",
+            "a//b",
+            "./a",
+            "a/./b",
+            "a/",
+            "dist\0x",
+            ".git",
+            ".git/objects",
+            "x/.git",
+            "x/.git/y",
+        ] {
+            assert!(
+                validate_verification_writable_path(bad).is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+        let oversized = "a".repeat(MAX_VERIFICATION_WRITABLE_PATH_BYTES + 1);
+        assert!(validate_verification_writable_path(&oversized).is_err());
+        let at_bound = "a".repeat(MAX_VERIFICATION_WRITABLE_PATH_BYTES);
+        assert!(validate_verification_writable_path(&at_bound).is_ok());
+    }
+
+    /// #672 set grammar: the count bound, duplicates, and
+    /// ancestor/descendant nesting refuse — one output area inside
+    /// another would let a command's writes reach a sibling mount's
+    /// backing shape.
+    #[test]
+    fn verification_writable_paths_set_grammar() {
+        let ok: Vec<String> = ["dist", "target", "coverage"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            validate_verification_writable_paths(&ok).unwrap(),
+            vec!["dist", "target", "coverage"]
+        );
+        assert!(
+            validate_verification_writable_paths(&[])
+                .unwrap()
+                .is_empty()
+        );
+        for set in [
+            vec!["dist", "dist"],
+            vec!["dist", "dist/sub"],
+            vec!["dist/sub", "dist"],
+            vec!["a/b", "a/b/c"],
+        ] {
+            let owned: Vec<String> = set.iter().map(|s| s.to_string()).collect();
+            assert!(
+                validate_verification_writable_paths(&owned).is_err(),
+                "{set:?} must refuse"
+            );
+        }
+        let over: Vec<String> = (0..=MAX_VERIFICATION_WRITABLE_PATHS)
+            .map(|i| format!("out-{i}"))
+            .collect();
+        assert!(validate_verification_writable_paths(&over).is_err());
     }
 }

@@ -132,6 +132,7 @@ fn setup(state: InvocationState) -> (SqliteStore, WorkId, ExecutionId, Invocatio
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

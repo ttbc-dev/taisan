@@ -98,6 +98,7 @@ fn seeded_request(store: &SqliteStore, key: &str) -> String {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

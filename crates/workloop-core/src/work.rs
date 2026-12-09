@@ -856,6 +856,7 @@ fn decide(
             sources,
             constraints,
             verification_argv,
+            verification_writable_paths,
         } => decide_submit(
             tx,
             config,
@@ -864,12 +865,14 @@ fn decide(
             sources,
             constraints,
             verification_argv,
+            verification_writable_paths,
         ),
         CommandBody::Adopt {
             intent,
             sources,
             constraints,
             verification_argv,
+            verification_writable_paths,
             binding,
         } => decide_adopt(
             tx,
@@ -879,6 +882,7 @@ fn decide(
             sources,
             constraints,
             verification_argv,
+            verification_writable_paths,
             binding,
         ),
         CommandBody::ClaimResources {
@@ -953,6 +957,7 @@ fn decide(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_submit(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -961,6 +966,7 @@ fn decide_submit(
     sources: &[SourceSnapshot],
     constraints: &[String],
     verification_argv: &[Vec<String>],
+    verification_writable_paths: &[String],
 ) -> Verdict {
     // Host-instance identity is canonicalized once, at admission, before
     // any claim check or spec binding: the selector path derives source
@@ -1078,6 +1084,7 @@ fn decide_submit(
         sources,
         constraints,
         verification_argv,
+        verification_writable_paths,
         binding,
         None,
         None,
@@ -1132,6 +1139,7 @@ fn decide_adopt(
     sources: &[SourceSnapshot],
     constraints: &[String],
     verification_argv: &[Vec<String>],
+    verification_writable_paths: &[String],
     adopt: &AdoptBinding,
 ) -> Verdict {
     let AdoptBinding {
@@ -1449,6 +1457,7 @@ fn decide_adopt(
         sources,
         constraints,
         verification_argv,
+        verification_writable_paths,
         host_binding,
         Some(Box::new(change_binding)),
         Some(InvocationRole::Review),
@@ -1469,10 +1478,25 @@ fn admit_work(
     sources: &[SourceSnapshot],
     constraints: &[String],
     verification_argv: &[Vec<String>],
+    verification_writable_paths: &[String],
     binding: HostBinding,
     change_binding: Option<Box<ChangeBinding>>,
     first_role: Option<InvocationRole>,
 ) -> Verdict {
+    // The #672 declaration stamps normalized grammar at admission: an
+    // unusable writable-path declaration is `invalid_request` here,
+    // never a spec that can only fail at verify time.
+    let verification_writable_paths =
+        match crate::domain::validate_verification_writable_paths(verification_writable_paths) {
+            Ok(paths) if paths.is_empty() => None,
+            Ok(paths) => Some(paths),
+            Err(message) => {
+                return Ok((
+                    rejected(tx, RejectionCode::InvalidRequest, None, vec![message])?,
+                    vec![],
+                ));
+            }
+        };
     let seq = tx.alloc_seq()?;
     let mut change_binding = change_binding;
     if let Some(binding) = &mut change_binding {
@@ -1483,6 +1507,7 @@ fn admit_work(
         sources: sources.to_vec(),
         constraints: constraints.to_vec(),
         verification_argv: verification_argv.to_vec(),
+        verification_writable_paths,
         required_checks: config.required_checks.clone(),
         lanes: config.lanes.clone(),
         invariant_set: config.invariant_set.clone(),

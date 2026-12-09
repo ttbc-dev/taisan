@@ -112,6 +112,7 @@ fn recovery_does_not_publish_from_an_earlier_invocations_artifacts() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

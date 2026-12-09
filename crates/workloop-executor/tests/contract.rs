@@ -859,6 +859,53 @@ fn worker_model_egress_capability_is_honest() {
     );
 }
 
+/// The `verify_writable_paths` capability (#672) is honest on the
+/// same rule the rest of the contained set follows: it declares only
+/// when the endpoint configures a verification section AND the
+/// profile carries a sandbox primitive — an uncontained endpoint can
+/// never produce the per-command writable binds the capability names,
+/// so a task carrying the declaration refuses at negotiation instead
+/// of silently running read-only.
+#[test]
+fn verify_writable_paths_capability_is_honest() {
+    // No [verification] section — the capability stays undeclared even
+    // though the profile is the fixture one.
+    let fx = fixture("verify-wp-cap-off");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "no verification section, no writable-path capability"
+    );
+    // [verification] configured but the fixture profile carries no
+    // sandbox primitive — the grant is unenforceable, undeclared.
+    let dir = test_dir("verify-wp-cap-uncontained");
+    write_credentials(&dir);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    assert!(
+        !service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "an uncontained endpoint never claims writable verification"
+    );
+    // [verification] + the default bwrap profile — the capability
+    // declares.
+    let dir = test_dir("verify-wp-cap-on");
+    write_credentials(&dir);
+    let mut config = verify_endpoint_config(&dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    let (service, _port, _state) = verify_fixture(&dir, config);
+    assert!(
+        service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "a contained verifying endpoint declares the capability"
+    );
+}
+
 /// A malformed worker model-API allowlist fails config validation at
 /// boot — the endpoint never runs a gate whose own rule set it could
 /// not parse (bare lowercase hosts, sorted and deduplicated).
@@ -2887,6 +2934,98 @@ fn a_fifo_out_member_is_refused_before_it_can_block() {
     assert_eq!(receipt.result["reason"], "collection_invalid");
 }
 
+/// #672: the environment report is evidence, not authority — a
+/// `verification.json` whose writable set or applied dependency
+/// mounts drift from the sealed task and the launch-resolved plan
+/// invalidates the collection, never produces a stored result.
+#[test]
+fn verify_evidence_with_a_drifted_environment_report_invalidates_the_collection() {
+    let dir = test_dir("verify-drifted-env-evidence");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["true".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The sealed task declares no writable paths and the launch bound
+    // no dependency mounts — an environment report claiming either is
+    // a forgery describing an environment that never existed.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    let forged_env = workloop_core::executor::VerifyEnvironmentReport {
+        profile_id: parsed_task.environment.profile_id.clone(),
+        enforcement: "contained".into(),
+        egress_hosts: parsed_task.environment.egress_hosts.clone(),
+        toolchain_digest: None,
+        cache_digests: vec![],
+        writable_paths: vec!["dist".into()],
+        dependency_mounts: vec![workloop_core::executor::VerifyDependencyMountReport {
+            tree_path: "node_modules".into(),
+            key_file: "package-lock.json".into(),
+            key_sha256: "0".repeat(64),
+            content_digest: "1".repeat(64),
+        }],
+    };
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body_with_env(&parsed_task, "pass", forged_env),
+    )
+    .unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let diagnostic = receipt.result["diagnostic"].as_str().unwrap_or("");
+    assert!(
+        diagnostic.contains("environment.writable_paths")
+            && diagnostic.contains("environment.dependency_mounts"),
+        "the refusal names the drifted environment members: {diagnostic}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // #381: git-managed workspaces and the exit-code wire field
 // ---------------------------------------------------------------------
@@ -2956,6 +3095,7 @@ fn v2_request_body(base: &str) -> Vec<u8> {
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -3475,6 +3615,7 @@ fn checkpoint_request_body() -> Vec<u8> {
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -3711,6 +3852,7 @@ fn verify_endpoint_config(dir: &Path) -> EndpointConfig {
         egress_allowlist: vec!["allowed.example".into()],
         toolchain: None,
         caches: vec![],
+        dependency_mounts: vec![],
     });
     config
 }
@@ -3766,6 +3908,7 @@ fn verify_task_body_with_profile(
         environment: workloop_core::executor::VerifyTaskEnvironment {
             profile_id: profile_id.into(),
             egress_hosts,
+            writable_paths: vec![],
         },
         bounds: workloop_core::executor::VerifyBounds {
             per_command_timeout_ms: 60_000,
@@ -3851,14 +3994,30 @@ fn verify_prepare_payload(
 /// the verifier's own recipe.
 fn verify_result_body(task: &workloop_core::executor::VerifyTaskV1, outcome: &str) -> Vec<u8> {
     use workloop_core::executor::*;
+    verify_result_body_with_env(
+        task,
+        outcome,
+        VerifyEnvironmentReport {
+            profile_id: task.environment.profile_id.clone(),
+            enforcement: "hygiene".into(),
+            egress_hosts: task.environment.egress_hosts.clone(),
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        },
+    )
+}
+
+/// The same body under a caller-chosen environment report — the
+/// drift-forgery tests' evidence recipe (#672).
+fn verify_result_body_with_env(
+    task: &workloop_core::executor::VerifyTaskV1,
+    outcome: &str,
+    environment: workloop_core::executor::VerifyEnvironmentReport,
+) -> Vec<u8> {
+    use workloop_core::executor::*;
     let command_set_digest = verify_command_set_digest(&task.argv).unwrap();
-    let environment = VerifyEnvironmentReport {
-        profile_id: task.environment.profile_id.clone(),
-        enforcement: "hygiene".into(),
-        egress_hosts: task.environment.egress_hosts.clone(),
-        toolchain_digest: None,
-        cache_digests: vec![],
-    };
     let environment_digest = verify_environment_digest(
         &environment,
         &task.artifact_id,
@@ -5245,6 +5404,7 @@ fn a_real_relay_listen_failure_records_unavailable_not_fail() {
         environment: VerifyTaskEnvironment {
             profile_id: PROFILE.into(),
             egress_hosts: vec![],
+            writable_paths: vec![],
         },
         bounds: VerifyBounds {
             per_command_timeout_ms: 30_000,
@@ -5273,5 +5433,343 @@ fn a_real_relay_listen_failure_records_unavailable_not_fail() {
     assert_eq!(entry.detail, "relay: listen-failed");
     assert_eq!(entry.exit_code, Some(2));
     drop(blocker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672 wire compat: a verify task serialized before the member
+/// existed — no `writable_paths` in `environment` — parses to the
+/// empty declaration and reproduces its original behavior verbatim;
+/// a malformed declaration refuses the closed member set on the same
+/// grammar admission applied.
+#[test]
+fn a_verify_task_carries_writable_paths_or_their_absence() {
+    use workloop_core::executor::VerifyTaskV1;
+
+    let body = verify_task_body(
+        VERIFY_ARTIFACT,
+        &"a".repeat(40),
+        &"b".repeat(40),
+        vec![vec!["true".into()]],
+        vec![],
+    );
+    // The canonical body a pre-#672 endpoint staged has no member:
+    // strip it explicitly and confirm the legacy spelling parses.
+    let mut value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    value["environment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("writable_paths");
+    let legacy = serde_json::to_vec(&value).unwrap();
+    let task = VerifyTaskV1::parse(&legacy).expect("the legacy body parses");
+    assert!(task.environment.writable_paths.is_empty());
+    // The emitted body carries no member — a post-#672 task with an
+    // empty declaration serializes byte-identical to the legacy one.
+    assert_eq!(task.to_canonical_bytes().unwrap(), legacy);
+    // A declared set round-trips — and a grammar violation refuses.
+    let mut declared = value.clone();
+    declared["environment"]["writable_paths"] = serde_json::json!(["dist"]);
+    let task = VerifyTaskV1::parse(&serde_json::to_vec(&declared).unwrap()).unwrap();
+    assert_eq!(task.environment.writable_paths, ["dist"]);
+    for bad in ["../etc", "/abs", "a//b", ".git", "src/../x"] {
+        let mut v = value.clone();
+        v["environment"]["writable_paths"] = serde_json::json!([bad]);
+        assert!(
+            VerifyTaskV1::parse(&serde_json::to_vec(&v).unwrap()).is_err(),
+            "{bad:?} refuses"
+        );
+    }
+}
+
+/// #672: the verifier's own honesty backstop — a task declaring
+/// writable output areas under `hygiene` enforcement records refused
+/// evidence, never a command verdict; the verifier never silently
+/// downgrades the declaration.
+#[test]
+fn writable_paths_under_hygiene_record_refused_evidence() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("wp-hygiene-refused");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        // `/bin/true` would pass trivially — proof the refusal is the
+        // environment, not the command.
+        argv: vec![vec!["/bin/true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "refused");
+    assert!(
+        result
+            .refusal_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("writable_paths_uncontained"),
+        "typed refusal names the unmet guarantee: {:?}",
+        result.refusal_reason
+    );
+    assert!(result.results.is_empty(), "no command ran");
+    assert_eq!(
+        result.environment.writable_paths,
+        ["dist"],
+        "the declared set echoes into the environment report"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672: a sandbox spec whose per-command prefixes do not cover the
+/// whole command set refuses before any command — running command j
+/// under slot i's binds would share the wrong scratch.
+#[test]
+fn an_incomplete_per_command_prefix_set_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{SANDBOX_SPEC_FORMAT, SandboxSpec};
+
+    let dir = test_dir("prefix-coverage");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec!["true".into()], vec!["true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    // One prefix for two commands — the spec cannot honor per-command
+    // isolation, so the run refuses before launch rather than fall
+    // back to the shared prefix.
+    let spec = SandboxSpec {
+        format: SANDBOX_SPEC_FORMAT.into(),
+        argv_prefix: vec!["/usr/bin/bwrap".into()],
+        argv_prefixes: vec![vec!["/usr/bin/bwrap".into()]],
+        relay_exe: None,
+        dependency_mounts: vec![],
+    };
+    let spec_path = dir.join("sandbox.json");
+    spec.write(&spec_path).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace,
+        out_dir,
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: Some(spec_path),
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672: a contained spec whose environment declares writable paths —
+/// or carries resolved dependency mounts — but no per-command plan
+/// refuses before any command: falling back to the shared read-only
+/// prefix would run the command set under an environment that cannot
+/// honor the declaration the evidence echoes.
+#[test]
+fn a_declared_environment_without_a_per_command_plan_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{SANDBOX_SPEC_FORMAT, SandboxSpec};
+
+    for (writable, dep_mounts, label) in [
+        (vec!["dist".to_string()], vec![], "declared writable paths"),
+        (
+            vec![],
+            vec![workloop_core::executor::VerifyDependencyMountReport {
+                tree_path: "node_modules".into(),
+                key_file: "package-lock.json".into(),
+                key_sha256: "a".repeat(64),
+                content_digest: "b".repeat(64),
+            }],
+            "resolved dependency mounts",
+        ),
+    ] {
+        let dir = test_dir(&format!("declared-env-{label}"));
+        let workspace = dir.join("workspace");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let task = VerifyTaskV1 {
+            format_version: VERIFY_TASK_V1_FORMAT.into(),
+            verification_id: "verify/inv-t/patch".into(),
+            artifact_id: "inv-t/patch".into(),
+            repository: HandoffRepository {
+                host: "local".into(),
+                repository: "inv-t/patch".into(),
+            },
+            base_commit: "a".repeat(40),
+            produced_commit: "b".repeat(40),
+            argv: vec![vec!["true".into()]],
+            environment: VerifyTaskEnvironment {
+                profile_id: PROFILE.into(),
+                egress_hosts: vec![],
+                writable_paths: writable,
+            },
+            bounds: VerifyBounds {
+                per_command_timeout_ms: 30_000,
+                output_cap_bytes: 64 * 1024,
+            },
+        };
+        let task_path = dir.join("task.json");
+        std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+        // The legacy shape: shared prefix only, no per-command plan —
+        // exactly what a pre-#672 launch would have minted.
+        let spec = SandboxSpec {
+            format: SANDBOX_SPEC_FORMAT.into(),
+            argv_prefix: vec!["/usr/bin/bwrap".into()],
+            argv_prefixes: vec![],
+            relay_exe: None,
+            dependency_mounts: dep_mounts,
+        };
+        let spec_path = dir.join("sandbox.json");
+        spec.write(&spec_path).unwrap();
+        let params = workloop_executor::verify_run::VerifyRun {
+            task_path,
+            workspace,
+            out_dir,
+            enforcement: "contained".into(),
+            toolchain: None,
+            caches: vec![],
+            egress_proxy: None,
+            sandbox: Some(spec_path),
+        };
+        assert_eq!(
+            workloop_executor::verify_run::run(&params),
+            2,
+            "{label} without a per-command plan must refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #672: a non-contained run with a declared writable set refuses —
+/// the environment cannot apply the declaration, so the evidence
+/// must not echo it as applied.
+#[test]
+fn a_writable_declaration_under_a_planless_run_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+
+    let dir = test_dir("declared-env-hygiene");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec!["true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace: workspace.clone(),
+        out_dir,
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+
+    // The refusal does not hinge on the declaration: a contained run
+    // with no spec at all would run commands unwrapped while the
+    // report echoes `contained` — refused even when the task declares
+    // no writable paths.
+    let mut task = task;
+    task.environment.writable_paths.clear();
+    let task_path = dir.join("task-nodecl.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace,
+        out_dir: dir.join("out2"),
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

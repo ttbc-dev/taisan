@@ -251,7 +251,29 @@ submission's command argv is never a mount declaration: an
 absolute-path element that exists on the host refuses a contained
 launch `input_invalid` — a submitted spelling cannot name a host file
 into the command sandbox — and the plan's extra binds stay
-coordinator-derived (the egress relay executable) only. `collect`
+coordinator-derived (the egress relay executable) only.
+
+A task's `environment.writable_paths` (#672) declares the writable
+output areas each command's contained sandbox binds a fresh
+supervisor-created directory over — the tracked tree itself stays
+read-only. The declaration is negotiated through the
+`verify_writable_paths` capability, declared in `hello` only when
+`[verification]` is configured *and* the profile carries a sandbox
+primitive: a task carrying a non-empty declaration that arrives at an
+endpoint which never claimed the capability refuses at prepare with
+`capability_missing`, and a non-empty declaration under a
+hygiene-enforcement launch refuses `writable_paths_uncontained` —
+never a silent read-only run. Dependency mounts are
+installation-owned, not submission-derived: each
+`[[verification.dependency_mounts]]` entry names an in-tree
+`tree_path`, a `key_file` whose workspace content digest selects the
+provisioned subtree, and the installation's `source_root`; the
+endpoint resolves `<source_root>/<sha256("verify-dep-key:"+key
+bytes)>/<tree_path>` and binds it read-only, leaving a missing
+provision simply unmounted. The verifier's environment report echoes
+the bound writable set and the resolved mount identities, and the
+collector's declared-vs-reported comparison turns a drifted
+environment into invalid evidence. `collect`
 requires `verification.json`, parses it under its own digests and the
 `MAX_VERIFY_RESULT_BYTES` bound the verifier itself produces to, and
 re-binds it to the sealed task — identity, artifact,
@@ -293,7 +315,38 @@ verifier_argv      = ["/usr/local/bin/taisan-verifier"]
 egress_allowlist   = ["api.example.com"]     # sorted, lowercase; [] = no egress
 # toolchain        = "/opt/toolchains/verify-1"  # pre-provisioned, bound read-only
 # caches           = ["/var/cache/verify"]        # pre-provisioned, bound read-only
+
+# Optional (#672): endpoint-owned read-only dependency mounts. Each
+# entry binds `<source_root>/<sha256("verify-dep-key:"+key_file bytes)>/
+# <tree_path>` at `tree_path` inside the verify workspace when the task's
+# workspace carries a matching key_file; a missing provision is left
+# unmounted. At most 8 entries; tree_path/key_file follow the
+# writable-path grammar, source_root must be absolute and not a symlink,
+# and tree_paths must not nest.
+# [[verification.dependency_mounts]]
+# tree_path   = "node_modules"
+# key_file    = "package-lock.json"
+# source_root = "/var/cache/taisan-verify-deps"
+# With `[verification]` configured and a contained profile, hello also
+# declares `verify_writable_paths`, admitting task-level
+# `environment.writable_paths` declarations.
 ```
+
+**Mixed-version order for #672 members.** The environment report echoes
+`writable_paths` only when the task declared them — a negotiated member.
+`dependency_mounts` is not negotiated: an endpoint with mounts configured
+reports them whenever they resolve, and a pre-#672 coordinator parses the
+report under `deny_unknown_fields` and refuses the whole collected body —
+fail-closed, but every verification to that coordinator degrades until it
+upgrades. Apply in this order: (1) upgrade the coordinator to a build that
+understands `writable_paths`/`dependency_mounts`; (2) deploy the new
+endpoint binary; (3) only then add `[[verification.dependency_mounts]]`
+and provision `source_root`. A coordinator that predates #672 paired with
+a mount-configured endpoint is a safe but degraded pairing — evidence
+refuses instead of recording a weaker claim. Task-level
+`environment.writable_paths` has no such cliff: the declaration itself
+carries the `verify_writable_paths` requirement, so an undeclared
+endpoint refuses at prepare before any run exists.
 
 The credential files hold the directional bootstrap secrets (≤4096
 bytes each). Bootstrap is trusted setup; the Worker never sees the

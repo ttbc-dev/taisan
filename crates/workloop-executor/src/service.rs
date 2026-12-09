@@ -64,6 +64,17 @@ const CONTAINED_CAPABILITIES: &[&str] = &[
 /// contained set follows.
 const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
 
+/// `verify_writable_paths` (#672): the endpoint honors a verify
+/// task's `environment.writable_paths` — fresh per-command writable
+/// scratch bound over declared in-workspace destinations while the
+/// tracked tree stays read-only — plus the installation's declared
+/// dependency mounts. A containment mechanism by construction: an
+/// uncontained launch cannot keep tracked inputs read-only, so the
+/// capability is declared only when the verifier exists AND the
+/// profile carries a sandbox primitive — never claimed on hygiene.
+const VERIFY_WRITABLE_PATHS_CAPABILITY: &str =
+    workloop_exec::remote_reconcile::VERIFY_WRITABLE_PATHS_CAPABILITY;
+
 /// Worker model-API egress (contract §7), declared only when the
 /// endpoint is configured with a worker egress allowlist AND the
 /// profile carries a sandbox primitive — the proxy socket mount and
@@ -230,6 +241,9 @@ impl ExecutorService {
         }
         if self.config.verification.is_some() {
             caps.extend(VERIFICATION_CAPABILITIES.iter().map(|s| s.to_string()));
+            if contained {
+                caps.push(VERIFY_WRITABLE_PATHS_CAPABILITY.to_string());
+            }
         }
         if contained && !self.config.worker_model_api_hosts.is_empty() {
             caps.extend(WORKER_EGRESS_CAPABILITIES.iter().map(|s| s.to_string()));

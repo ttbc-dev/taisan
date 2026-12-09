@@ -31,4 +31,5 @@ pub mod self_effect;
 pub(crate) mod spawn_retry;
 pub mod supervisor;
 pub mod verify_cmd;
+pub mod verify_mounts;
 pub mod workspace;

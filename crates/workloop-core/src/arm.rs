@@ -1409,6 +1409,7 @@ fn adopt_change(
         sources: vec![],
         constraints: vec![],
         verification_argv: vec![],
+        verification_writable_paths: None,
         required_checks: vec![],
         lanes: LanePolicy {
             invariant_check: false,

@@ -139,6 +139,13 @@ enum Commands {
         /// Verification command line; repeatable, space-separated.
         #[arg(long)]
         verification: Vec<String>,
+        /// Declared writable output area inside the verify workspace
+        /// (#672); repeatable, relative in-tree path. Each
+        /// verification command gets a fresh writable scratch bound
+        /// at each declared path while the tracked tree stays
+        /// read-only.
+        #[arg(long)]
+        verification_writable_path: Vec<String>,
     },
     /// Admit an already-open change request into bounded review/fix
     /// convergence (#382): the spec fields mirror `submit`, and the
@@ -162,6 +169,11 @@ enum Commands {
         /// Verification command line; repeatable, space-separated.
         #[arg(long)]
         verification: Vec<String>,
+        /// Declared writable output area inside the verify workspace
+        /// (#672); repeatable, relative in-tree path — same grammar
+        /// as `submit`.
+        #[arg(long)]
+        verification_writable_path: Vec<String>,
         /// The change request's durable id in the bound repository —
         /// the host's native id (for GitHub, the pull request's node
         /// id `PR_…`), never its display number.
@@ -735,6 +747,7 @@ fn run(cli: Cli) -> i32 {
             issue_digest,
             constraint,
             verification,
+            verification_writable_path,
         } => {
             if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
                 return usage(
@@ -770,6 +783,7 @@ fn run(cli: Cli) -> i32 {
                 sources,
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+                verification_writable_paths: verification_writable_path,
             }))
         }
         Commands::Adopt {
@@ -779,6 +793,7 @@ fn run(cli: Cli) -> i32 {
             issue_digest,
             constraint,
             verification,
+            verification_writable_path,
             change,
             change_number,
             source_branch,
@@ -833,6 +848,7 @@ fn run(cli: Cli) -> i32 {
                 sources,
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+                verification_writable_paths: verification_writable_path,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch,
@@ -1466,6 +1482,7 @@ fn run(cli: Cli) -> i32 {
                 repositories: &resolved.repositories,
                 task_constraints: &selector.task_constraints,
                 verification_argv: &selector.verification_argv,
+                verification_writable_paths: &selector.verification_writable_paths,
                 required_permissions: &selector.required_permissions,
                 settings_revision: Some(revision.as_str()),
                 cwd: &state_root,
@@ -2346,6 +2363,7 @@ fn build_supervisor(
     let verification = if verification_boundary.toolchain.is_some()
         || !verification_boundary.cache_paths.is_empty()
         || !verification_boundary.egress_allowlist.is_empty()
+        || !verification_boundary.dependency_mounts.is_empty()
     {
         Some(workloop_exec::handoff::VerificationSandbox {
             port: std::sync::Arc::new(PosixProcessControl),
@@ -2356,6 +2374,7 @@ fn build_supervisor(
             model_api_hosts: egress.model_api_hosts,
             egress_dir,
             relay_exe,
+            dependency_mounts: verification_boundary.dependency_mounts.clone(),
         })
     } else {
         None
@@ -2590,6 +2609,7 @@ mod tests {
                     sources: vec![],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             now(),

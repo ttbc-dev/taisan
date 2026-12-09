@@ -213,6 +213,7 @@ fn preview_fails_fast_under_held_write_lock() {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let started = std::time::Instant::now();

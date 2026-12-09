@@ -73,6 +73,9 @@ pub struct IntakeParams<'a> {
     pub repositories: &'a [RepositoryRef],
     pub task_constraints: &'a [String],
     pub verification_argv: &'a [String],
+    /// The writable-path declaration every admitted spec carries
+    /// (#672) — policy content the adapter echoes verbatim.
+    pub verification_writable_paths: &'a [String],
     pub required_permissions: &'a [String],
     /// Opaque intake-settings revision for audit provenance.
     pub settings_revision: Option<&'a str>,
@@ -298,6 +301,7 @@ pub fn run_intake_with_owner(
         deadline_unix_ms,
         task_constraints: params.task_constraints,
         verification_argv: params.verification_argv,
+        verification_writable_paths: params.verification_writable_paths,
         required_permissions: params.required_permissions,
     };
     let request =
@@ -576,7 +580,7 @@ fn request_context_json(
     max_candidates: u32,
     deadline_unix_ms: i64,
 ) -> Vec<u8> {
-    canonical_json(&serde_json::json!({
+    let mut value = serde_json::json!({
         "trigger": params.trigger,
         "selector": {
             "adapter": params.binding.adapter,
@@ -591,7 +595,14 @@ fn request_context_json(
         "verification_argv": params.verification_argv,
         "required_permissions": params.required_permissions,
         "deadline_unix_ms": deadline_unix_ms,
-    }))
+    });
+    // #672: emitted only when declared — an audit context recorded
+    // before the member existed must not change bytes or digest.
+    if !params.verification_writable_paths.is_empty() {
+        value["verification_writable_paths"] =
+            serde_json::json!(params.verification_writable_paths);
+    }
+    canonical_json(&value)
 }
 
 /// Record a no-launch attempt: a `skipped` run is terminal at insert

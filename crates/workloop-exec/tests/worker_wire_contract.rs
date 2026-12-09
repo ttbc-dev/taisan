@@ -199,6 +199,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -230,6 +231,7 @@ fn admit_ex(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId, String) {
     let cfg = config();
     let d = handle_command(
@@ -244,6 +246,7 @@ fn admit_ex(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv,
+                verification_writable_paths,
             },
         },
         NOW,
@@ -1560,6 +1563,7 @@ fn produced_commit_is_verified_and_handed_off(bin: &str, tag: &str) -> WireRun {
         &store,
         &format!("wire-{tag}-artifact"),
         vec![vec!["sh".into(), "-c".into(), "true".into()]],
+        vec![],
     );
     let argv = wire_argv(bin, "clean-exit", &["--git-commit", "--claim-head", "HEAD"]);
     let (sup, calls) = wire_sup(&root, &state_root, &src, argv);
