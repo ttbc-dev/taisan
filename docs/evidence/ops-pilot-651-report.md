@@ -354,6 +354,32 @@ at 16 MiB on e-44. Per "don't repeat the same paid failure", w-38 is
 not retried; the refusal is evidence for cw#441 (itself queued as
 w-48).
 
+**inv-86 outcome (e-48:inv:0) — first clean Ship candidate.** w-39
+(cw#402) completed `success`/`completed` on the CommandCode provider:
+509 s, 54 turns, no socket drop, produced head `c363b79b1ff6f8f0ee01e7
+e29b1f3f4b5e78125d` custodied in objects.bundle (15,133,530 B — third
+consecutive ≥15 MB collection under 64 MiB). The execution then minted
+`e-48:inv:1` role `invariant_check` (pending at observation time) —
+spec `invariant_set` drives this lane independently of
+`verification_argv`, which intake-admitted specs leave empty
+(verified on w-39's spec: `verification_argv: []`, so no supervisor
+verify run mints for intake works).
+
+**Mechanical-proof Arc setup.** To exercise the supervisor verify run
+(the path #670's sealed `ExecutorLimits` fix gates — every prior verify
+run refused deterministically on `source bundle ~15MB exceeds
+staged-item bound 458752`), a manual submit with `--verification` is
+required. The submit binding needs the issue's content digest; the
+canonical rule was recovered from
+`workloop-core::domain::issue_content_digest` — `SHA-256("s1-issue-v1:"
++ title + "\n" + body)` — and validated by recomputing w-39's stored
+spec digest for cw#402 (`6de6ed8b…`, byte-exact match). cw#521 (a
+repo-local bug: managed-run report bound pre-check over-billing head
+fields ~76 B on head-less paths) was submitted as **w-53/e-62** with
+`--verification "npm run lint"` + `--verification "npm test"`, issue
+revision `2026-12-07T15:02:49Z`, digest `7be27899ecf8ca1e…`. It is
+queued behind capacity-1 while w-39's post-success arms run.
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
@@ -381,6 +407,10 @@ phase, upstream of whichever stage feeds rui.
 | --- | --- | --- | --- | --- | --- |
 | w-36 | e-37→e-39 | inv-67, inv-71, inv-77, inv-78 | worker-repo real task (cw#216) | paused — owner hold | egress-fix verified (inv-71 + inv-77); invariant_check accepted verif_ev but inconclusive coverage → paused; resume held pending cw#517/taisan#658 |
 | w-37 | e-38→e-40 | inv-68, inv-76, inv-79, inv-80 | cw#437 | paused | inv-79 clean 998 s run (`negative/checks_failed`, head `260f5f9b` on pilot base `71a5b7f1`); inv-80 same inconclusive → paused |
+| w-38 | e-47 | inv-85 | cw#358 | failed/worker_report_failure | clean 659 s CommandCode run; managed commit refused on cw#441-class secret-screen false positive; not retried |
+| w-39 | e-48 | inv-86 | cw#402 | implementing | inv-86 `success`/`completed`, head `c363b79b…` custodied; e-48:inv:1 invariant_check pending |
+| w-40…w-52 | — | — | intake-47 works | queued | capacity-1 serialized |
+| w-53 | e-62 | — | cw#521 | queued | first `--verification` submit (npm lint + test) — mechanical-proof arc |
 | w-24, w-28 | e-24, e-28 | — | — | paused_judgment | pre-pilot stale pauses (deadline-elapsed dispatch refusals) |
 
 ## Blockers and recommendations
