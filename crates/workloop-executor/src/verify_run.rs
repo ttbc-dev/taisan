@@ -70,9 +70,16 @@ pub const SANDBOX_SPEC_FORMAT: &str = "taisan.verify-sandbox/1";
 /// prefix for task argv i, carrying that command's own writable
 /// scratch binds and out dir; when present it must cover the whole
 /// command set, and it takes precedence over the shared
-/// `argv_prefix`. `dependency_mounts` is the resolved dependency
-/// identity the launch bound — echoed into the environment report so
-/// the evidence binds what the commands actually read.
+/// `argv_prefix`. When the launch's plan carries per-command binds at
+/// all (a declared writable path or a resolved dependency mount), the
+/// shared `argv_prefix` is emitted empty (#677): a reader that
+/// predates `argv_prefixes` would otherwise silently run every
+/// command under the tree-bind-free read-only plan, minting verdicts
+/// for an environment that was never applied — the empty prefix
+/// refuses that reader at spec parse instead. `dependency_mounts` is
+/// the resolved dependency identity the launch bound — echoed into
+/// the environment report so the evidence binds what the commands
+/// actually read.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SandboxSpec {
     pub format: String,
@@ -103,7 +110,9 @@ impl SandboxSpec {
         if spec.format != SANDBOX_SPEC_FORMAT {
             return Err("sandbox spec: unknown format".into());
         }
-        if spec.argv_prefix.is_empty() {
+        // The shared prefix may be withheld when the spec carries the
+        // per-command form (#677) — a spec with neither is unusable.
+        if spec.argv_prefix.is_empty() && spec.argv_prefixes.is_empty() {
             return Err("sandbox spec: argv_prefix missing".into());
         }
         if spec.argv_prefixes.iter().any(|prefix| prefix.is_empty()) {
@@ -835,6 +844,49 @@ mod tests {
             !dir.join("out").join("verification.json").exists(),
             "no evidence is authored without a spec"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_declaration_bearing_spec_withholds_the_shared_prefix() {
+        // #677: when the launch's per-command plan carries binds, the
+        // spec emits `argv_prefix` empty — a reader that predates
+        // `argv_prefixes` refuses at parse instead of silently running
+        // the tree-bind-free read-only plan and minting verdicts for an
+        // environment that was never applied. The current reader
+        // accepts the spec and wraps every command in its own prefix.
+        let dir = fixture_dir("withheld-prefix");
+        let spec_path = dir.join("verify-sandbox.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = SandboxSpec {
+            format: SANDBOX_SPEC_FORMAT.to_string(),
+            argv_prefix: vec![],
+            argv_prefixes: vec![vec!["/usr/bin/env".into(), "-i".into()]],
+            relay_exe: None,
+            dependency_mounts: vec![],
+        };
+        spec.write(&spec_path).unwrap();
+        let read =
+            SandboxSpec::read(&spec_path).expect("per-command prefixes satisfy the spec contract");
+        assert!(read.argv_prefix.is_empty());
+        let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
+        let mut params = stage(&dir, &task);
+        params.sandbox = Some(spec_path);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.results[0].outcome, "pass");
+        // A spec carrying neither prefix form stays unusable.
+        let bare_path = dir.join("verify-sandbox-empty.json");
+        SandboxSpec {
+            format: SANDBOX_SPEC_FORMAT.to_string(),
+            argv_prefix: vec![],
+            argv_prefixes: vec![],
+            relay_exe: None,
+            dependency_mounts: vec![],
+        }
+        .write(&bare_path)
+        .unwrap();
+        assert!(SandboxSpec::read(&bare_path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
