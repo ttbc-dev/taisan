@@ -557,3 +557,50 @@ phase, upstream of whichever stage feeds rui.
    lands an environment/config fix; (c) let e-63 run once more for the
    retry-recurrence data point, then hold the rest. Owner decision
    required.
+
+## Invariant Set r2 configuration (owner directive, applied)
+
+### Applied configuration change (config only — no product code)
+
+`/home/taisan/workloop.config.json` on taisan-vps (backup `workloop.config.json.bak-pilot651-r2-20261209`):
+
+- `worker_dispatch.invariant_set` → `{"id":"invariants-1","revision":2,"items":[{"id":"checks-pass","proof":{"mechanical":["verification_argv[0]","verification_argv[1]"]}},"shadow-read-only"]}`
+- `selector.verification_argv` → `["npm run lint","npm test"]` (intake-admitted works now carry the same argv contract the mechanical item binds to)
+
+Set body digest recomputed under the deployed rule `sha256("invariant-set-v1:"+canonical_json(body))` (verified byte-exact against r1's observed digest):
+
+- **r2 digest**: `91ed44b65f925ef39197954d5830e58805dd060abb9a5191e1cbe0d0ecea82cf`
+
+`taisan work-list` (full config load path) returns `accepted` on the edited config — schema parse clean. `workloop-config` accepts Bound items and enforces `verification_argv[N]` grammar at validation (`lib.rs` ~1160-1240).
+
+### Semantic invariant: `shadow-read-only`
+
+Selected from the target repository's own normative docs (issue-independent):
+
+- **Primary statement** — `AGENTS.md`, Boundaries: *"The `shadow` subcommands are read-only by design: no GitHub writes, no checkout mutation, no merge gates. Keep it that way (see `docs/shadow-eval.md`)."*
+- **Supporting statements** — `docs/shadow-write-surface.md` (*"The `shadow` subcommands stay read-only…"*), `docs/shadow-eval.md` (*"keep `shadow` strictly read-only"*).
+
+Evaluation is read-only-evaluable in the checker sandbox: enumerate `src/shadow/**` and the shadow dispatch path for GitHub-write calls, checkout mutations, and merge-gate operations; a produced diff introducing one is a genuine violation (negative verdict), `satisfied` requires affirmative refs (file digests), `inconclusive` remains honest for ambiguous cases. Non-overlapping with `checks-pass` (mechanical lint/test). AGENTS.md ships in every produced checkout (full-repo workspace bundle).
+
+### Mechanical item binding
+
+`checks-pass` requires `verification_argv[0]` = `npm run lint` **and** `verification_argv[1]` = `npm test` to each record a `pass` evidence body on the produced commit (`machineBoundPartition` semantics: every named verification must have pass evidence for the exact produced head). Submit command must declare `--verification "npm run lint" --verification "npm test"` in that order so spec argv indices match.
+
+### Single-work admission (cw#521)
+
+- cw#521 confirmed open, `updated_at` unchanged (2026-12-07T15:02:49Z) → previously computed issue digest `7be27899ecf8ca1e…` remains valid.
+- **Blocker found**: `issue_claims` holds w-53's claim on cw#521 — a second work on the same issue conflicts with the existing claim (unique index on issue claims). **Proposed targeted cancel: w-53 only** (reason: stamped r1 set is contractually unprovable; frees the claim; it is the smallest unit touching the issue we intend to reuse).
+- Prepared (not executed) submit identical to w-53's path with same `--verification` pair; new work stamps r2 spec digest `91ed44b6…` at admission.
+
+### Queue hygiene proposal (pending owner decision)
+
+All currently queued works (w-39 e-63, w-40…w-52, w-53) carry stamped **r1** specs and will deterministically hit the unprovable gate whenever the coordinator resumes — same per-work reason. Options: (a) targeted cancel of the full r1 fleet, (b) keep queued and rely on per-work scoped runs only. No blanket cancel performed; awaiting instruction.
+
+### Single-work execution procedure (no queue advance)
+
+`taisan run --work <new-work-id>` — verified in `run_loop.rs` (~758-770): the 9-phase dispatch scan respects the work scope (`scope.is_none_or(|w| request.work_id == *w)`), and `main.rs` line ~1037 confirms the intake driver is created only when `scope.is_none()` — no intake, no dispatch of any other queued work. Coordinator unit stays stopped for the duration; the scoped run provides the full work lifecycle (coding → supervisor verify → invariant gate → publication → review).
+
+### Verification readiness (model-free, already evidenced)
+
+- verify-toolchain on produced artifacts: base `42ab315a` lint clean; inv-88 `8882d162` → 3 tsc errors; inv-86 `c363b79b` → 1 tsc error (real produced-diff defects, not toolchain failures). `package-lock.json` sha256 → verify-cache key `d2f2ce15…` hit, zero downloads, node v22.23.5/npm 10.9.9.
+- These prove toolchain/cache readiness only; supervisor-owned verification runs (minted inside the execution) remain to be demonstrated live on the new work — that is the arc's remaining unobserved path.
