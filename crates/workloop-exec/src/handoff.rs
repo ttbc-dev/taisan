@@ -2064,15 +2064,14 @@ pub fn verify_with_timeout(
                                 }
                                 binds.push(containment::TreeBind {
                                     host,
-                                    dest: Path::new(containment::SANDBOX_WORKSPACE).join(rel),
+                                    dest: worktree.join(rel),
                                     writable: true,
                                 });
                             }
                             for mount in &dep_mounts {
                                 binds.push(containment::TreeBind {
                                     host: mount.source.clone(),
-                                    dest: Path::new(containment::SANDBOX_WORKSPACE)
-                                        .join(&mount.tree_path),
+                                    dest: worktree.join(&mount.tree_path),
                                     writable: false,
                                 });
                             }

@@ -2046,6 +2046,64 @@ fn contained_verification_binds_the_declared_sandbox_shape() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #672: the local runner mounts the worktree at its own host path
+/// (no `/workspace` member in its plan), so a declared writable path's
+/// tree bind must land at `<worktree>/<rel>` — a `/workspace/<rel>`
+/// destination is beneath no granted root and would refuse the run.
+#[test]
+fn contained_verification_binds_writable_paths_at_the_worktree_path() {
+    let root = tmp_root("verify-wp");
+    let (store, mut layout, scratch, aid) = acknowledged(&root, "vc-wp");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let port = workloop_exec::scripted::ScriptedProcessControl::new();
+    let (_bwrap, _relay, bwrap_log, _relay_log) = install_sandbox(
+        &mut layout,
+        &root,
+        port,
+        vec!["deps.example".into()],
+        vec!["model.example".into()],
+    );
+    let marker = root.join("proof-marker.txt");
+    let argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("echo verified > '{}'", marker.display()),
+    ];
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &argv,
+        &scratch,
+        &["extra.example".into()],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Pass, "{}", res.output);
+
+    let log = std::fs::read_to_string(&bwrap_log).unwrap();
+    // The writable bind's host half is this command's scratch (the
+    // canonicalized `/tree/dist` under `verify-scratch-<tag>`); its
+    // destination is the worktree's own-path spelling — strictly
+    // beneath the supervised bind the plan carries.
+    let worktree = scratch.join(format!(
+        "verify-{}-verification_argv-0-",
+        aid.replace('/', "-")
+    ));
+    assert!(
+        log.contains(&format!("/tree/dist\n{}", worktree.join("dist").display())),
+        "writable bind must land at <worktree>/dist, not /workspace/dist:\n{log}"
+    );
+    assert!(
+        !log.contains("/workspace/dist"),
+        "no /workspace spelling in the local plan:\n{log}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A resolved `file:` credential source rides the verification mount
 /// plans as a `masked_files` entry: placed beneath the cache's own-path
 /// bind it is visible inside the sandbox at its own spelling, so both

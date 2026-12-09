@@ -88,10 +88,15 @@ tree checks run only at verify-plan time against the exact commit.
   machinery in `workloop-exec`; both runners render through it so a
   declaration cannot resolve to different permissions locally vs
   remotely.
-- `taisan.verify-sandbox/2` carries per-command `argv_prefix` values;
-  `/1` stays the emitted shape when no tree binds exist, so mixed
-  version pairs refuse loudly on the format tag instead of running a
-  degraded environment.
+- `taisan.verify-sandbox/1` gains an optional `argv_prefixes` member
+  (per-command prefixes, emitted only when tree binds exist); the
+  shared `argv_prefix` always renders the tree-bind-free read-only
+  plan, so a pre-#672 reader falls back to the same read-only
+  environment it always ran — permissions can never widen on a
+  mixed-version pair. A spec whose `argv_prefixes` does not cover the
+  whole command set refuses at the verifier, and a
+  `writable_paths`-declaring task under a hygiene runner records
+  `refused` rather than a degraded run.
 - Dep-mount sources live outside the workspace (`source_root` config);
   spec/argv can never name a host path.
 
