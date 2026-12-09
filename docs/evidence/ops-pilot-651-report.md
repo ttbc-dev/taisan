@@ -643,3 +643,29 @@ The fail evidence propagated exactly as designed: e-64 `paused` + attention `pau
 - `taisan run --work w-54` process stopped; coordinator remains down; executor active (stop sweep healthy).
 - w-54/e-64 `paused` pending judgment — owner disposition needed (the sealed `fail` evidence is environment-induced, not a produced-code verdict; options: repair the ro-mount defect upstream, or accept and retry after fix lands).
 - No paid invocation beyond inv-93; no other work touched.
+
+## Product defect analysis — verify workspace writability (taisan#672)
+
+Filed: https://github.com/ttbc-dev/taisan/issues/672 — `bug`, `priority:P0`, `rust`; v0.4.1 release blocker. Analysis-only (no implementation authorized).
+
+### Stage A — contract conformance
+
+- `verify_command_plan` (runner.rs ~1800) hardcodes the workspace bind **read-only**; `build_verify_workspace` doc says the run "reads **and writes**"; the sealed `launch_config_body.workspace_grant` is `"writable"` — the plan ignores the grant (worker launches honour it at ~1032).
+- §14.5 (v0.3.md) + worker-protocol Verification runner §1–§2 + WS-22 require: per-argv independent trees, tracked inputs read-only, **separate per-command writable dirs for build outputs that cannot shadow tracked inputs**, supervisor-owned evidence. The writable layer is missing on **both** runners; everything else (exact-commit pin, ro inputs, ro toolchain/cache + digested environment report, CONNECT egress, no runtime credential, host-side evidence) conforms.
+- Remote additionally deviates: one shared workspace per request vs the per-argv independence clause (moot today since all-ro; matters once writable areas exist).
+
+### Stage C — scope
+
+Local runner (`handoff.rs` `run_verification_contained`) carries the **same gap** (worktree ro, only gitdir rw). Shared fix belongs in `workloop-exec` mount-plan machinery.
+
+### Stage B — alternatives (recommended: A)
+
+- **A. Declared writable output dirs + provisioned dependency mount** — spec-level `verification_writable_paths` (relative, approved at admission), fresh per-command writable binds, hard refusal when a declared path resolves to tracked/staged content; deps via toolchain-owned host-side prepare hook or ro cache-subtree bind. Workspace stays ro → source mutation still denied (WS-22).
+- B. per-command worktree + per-tracked-file ro re-binds — strongest isolation, mount-count blowup, rejected.
+- C. overlay upper — rejected (copy-up re-opens transient source mutation → false-pass channel).
+- D. flag flip to writable — rejected (owner veto + contract violation).
+
+### Stage D/E highlights
+
+- Model-free FAIL-before/PASS-after plan on real bwrap: TS fixture lint/test pass, dist write OK, tracked mutation denied, shadow-path refusal, per-command output independence, evidence-forgery refusal, real-defect `fail` distinct from env `127`, #602 binding classes, #670 chunked-limits regression.
+- w-54/e-64 stays `paused` (`invariant_violation` + OperatorDecision). Recovery: env fix lands → `resume` → fix round → new artifact + fresh verification identity; attempt-1 evidence preserved (produced head also carries a real TS2345, so the repair path is honest anyway). No DB edits.
