@@ -380,6 +380,21 @@ fields ~76 B on head-less paths) was submitted as **w-53/e-62** with
 revision `2026-12-07T15:02:49Z`, digest `7be27899ecf8ca1e…`. It is
 queued behind capacity-1 while w-39's post-success arms run.
 
+**inv-87 outcome (e-48:inv:1, invariant_check) — cw#517-shape change
+confirmed.** The run accepted `task.verification_evidence` (2 items:
+`no-todo`, `tests-pass`) on the pinned worker and reported `status:
+inconclusive` / `reason: completed` in 72 s / 17 turns — both items
+returned `inconclusive` with empty refs. The decisive difference vs
+the inv-78/inv-80 pattern (worker `71a5b7f`): the coordinator now
+settles the execution as typed `failed/invariant_unproven` ("invariant
+check completed but unproven on the pending revision") and raises a
+`confirmed_failure` attention with next_action `decide retry or
+repair` — a contract-defined recovery point, not the earlier
+`internal_error` → `paused_judgment` dead-end. A contract `retry`
+(expected-version 2 / e-48) was accepted and minted **e-63**, queued
+behind capacity-1; whether the model's inconclusive verdicts recur on
+retry is itself cw#517-relevant data.
+
 ## Phase F — rui accumulation
 
 The rui evidence graph (`/home/taisan/rui/graph/graph.json`, last
