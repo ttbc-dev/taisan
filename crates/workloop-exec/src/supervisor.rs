@@ -3067,6 +3067,24 @@ impl<P: ProcessControlPort> Supervisor<P> {
             );
         };
 
+        // Capacity admission stays coordinator-side
+        // (`docs/remote-executor.md` §2.3): the endpoint's single
+        // execution slot is held while another request bound to the
+        // same endpoint still admits a live writer, or a remote
+        // verification run on it is mid-flight. Deferring costs one
+        // pass — the request simply stays `ready` — while racing the
+        // start would seal a durable `limit_exceeded` refusal the
+        // request can never outlive: `executor_operations` admits
+        // exactly one start record per request, so a recorded refusal
+        // is an answer a resume replays byte-for-byte forever.
+        if crate::remote_reconcile::remote_slot_busy(
+            store,
+            &_endpoint.endpoint_id,
+            &request.request_id,
+        )? {
+            return Ok(());
+        }
+
         // The remote run only ever carries the complete bound-request
         // transport: the same immutable body a local v2 launch
         // materializes, durable before any remote operation exists so

@@ -97,7 +97,15 @@ The endpoint is static and declared: one configured address plus its
 authentication binding in the installation record. There is no
 discovery, pooling, balancing, or autoscaling. The reference executor
 runs at most one execution slot; capacity admission stays entirely
-coordinator-side.
+coordinator-side. Admission serializes *starts* against the slot:
+while another bound request may still hold a live writer on the
+endpoint, or a remote verification run on it is mid-flight, the next
+start mint defers to a later pass — the pending request or run row is
+untouched, and no `limit_exceeded` refusal is recorded. A recorded
+start refusal is terminal for that request by construction: the
+durable operation ledger admits exactly one `start` command per
+request, so a resumed dispatch replays the refused receipt
+byte-for-byte and can never outlive it.
 
 ### 2.2 Two independent pluggability axes
 

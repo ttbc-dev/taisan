@@ -1,0 +1,445 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const sampleRecording = `{
+  "version": 1,
+  "repository": "example/smoke",
+  "interactions": [
+    {
+      "request": {
+        "method": "POST", "target": "/repos/example/smoke/pulls",
+        "body": {"head":"smoke","base":"main","title":"Fixture","body":"Description"}
+      },
+      "response": {"status": 201, "body": {"number":17,"head":{"sha":"0123"}}}
+    },
+    {
+      "request": {"method":"GET","target":"/repos/example/smoke/commits/0123/check-runs?page=1"},
+      "response": {"status":200,"body":{"check_runs":[{"head_sha":"0123","conclusion":"success"}]}}
+    }
+  ]
+}`
+
+func TestRealGh(t *testing.T) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		t.Skip("real gh is required for the HTTP replay test")
+	}
+	path := filepath.Join(t.TempDir(), "recording.json")
+	if err := os.WriteFile(path, []byte(sampleRecording), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	post := `gh api --hostname github.com --method POST --input - repos/example/smoke/pulls`
+	body := `{"head":"smoke","base":"main","title":"Fixture","body":"Description"}`
+	postMatching := `printf '%s' '` + body + `' | ` + post
+	checks := `gh api --hostname github.com 'repos/example/smoke/commits/0123/check-runs?page=1'`
+	cases := []struct {
+		name  string
+		shell string
+		want  string
+	}{
+		{
+			name: "recorded PR and checks",
+			shell: `set -eu; test "$(` + postMatching + `)" = '{"number":17,"head":{"sha":"0123"}}'; ` +
+				`test "$(` + checks + `)" = '{"check_runs":[{"head_sha":"0123","conclusion":"success"}]}'`,
+		},
+		{
+			name: "wrong head survives a zero scenario exit",
+			shell: `if ` + strings.Replace(postMatching, `"head":"smoke"`, `"head":"different"`, 1) +
+				`; then exit 1; fi`,
+			want: "interaction 1: POST /repos/example/smoke/pulls matches no recorded request",
+		},
+		{
+			name:  "wrong check head in target",
+			shell: postMatching + ` >/dev/null && ` + strings.Replace(checks, "0123", "0042", 1),
+			want:  "interaction 2: GET /repos/example/smoke/commits/0042/check-runs?page=1 matches no recorded request",
+		},
+		{
+			// Poll counts drift run to run — consuming a strict
+			// prefix of the recording is not required.
+			name:  "unconsumed recording",
+			shell: postMatching,
+			want:  "",
+		},
+		{
+			// Repeating a recorded poll serves its latest answer.
+			name:  "repeated poll",
+			shell: postMatching + ` && ` + checks + ` && ` + checks + ` >/dev/null`,
+			want:  "",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			err := run(path, nil, []string{"sh", "-c", test.shell}, "")
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("got %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+// A ref check reads 404 until the bound ref exists: the recorded 200
+// needs `{produced_head}`, which only resolves once the scenario's push
+// lands in the local stand-in — before that the replay falls back to
+// the earlier recorded answer, the "not yet" the live host gave.
+func TestEvolvingRefFallback(t *testing.T) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		t.Skip("real gh is required for the HTTP replay test")
+	}
+	repo := t.TempDir()
+	git("init", "-q", repo)
+	rec := `{
+  "version": 1,
+  "repository": "example/smoke",
+  "interactions": [
+    {
+      "request": {"method":"GET","target":"/repos/example/smoke/git/ref/heads/work/w-1"},
+      "response": {"status":404,"body":{"message":"Not Found"}}
+    },
+    {
+      "request": {"method":"GET","target":"/repos/example/smoke/git/ref/heads/work/w-1"},
+      "response": {"status":200,"body":{"ref":"refs/heads/work/w-1","object":{"sha":"{produced_head}"}}}
+    }
+  ]
+}`
+	path := filepath.Join(t.TempDir(), "recording.json")
+	if err := os.WriteFile(path, []byte(rec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binds := []bind{{name: "produced_head", git: repo, ref: "refs/heads/work/w-1"}}
+	check := `gh api --hostname github.com repos/example/smoke/git/ref/heads/work/w-1`
+	script := `set -eu
+if ` + check + ` 2>/dev/null; then exit 1; fi
+git -C "` + repo + `" -c user.name=s -c user.email=s@l commit -qm x --allow-empty
+git -C "` + repo + `" branch work/w-1
+test "$(` + check + `)" = '{"ref":"refs/heads/work/w-1","object":{"sha":"'"$(git -C "` + repo + `" rev-parse work/w-1)"'"}}'`
+	if err := run(path, binds, []string{"sh", "-c", script}, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sanitize rewrites produced SHAs inside the recorded Link header as
+// well as the body, so the replay must substitute it too: while the
+// bound ref is absent the tokenized entry is skipped and the earlier
+// recorded answer serves the "not yet"; once the push lands the header
+// carries the resolved commit.
+func TestLinkHeaderSubstitution(t *testing.T) {
+	repo := t.TempDir()
+	git("init", "-q", repo)
+	git("-C", repo, "-c", "user.name=s", "-c", "user.email=s@l",
+		"commit", "-qm", "x", "--allow-empty")
+	entries := []interaction{
+		{Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls"},
+			Response: recordedResponse{Status: 200,
+				Link: `</repos/example/smoke/pulls?page=1>; rel="prev"`,
+				Body: []byte(`{"page":1}`)}},
+		{Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls"},
+			Response: recordedResponse{Status: 200,
+				Link: `</repos/example/smoke/commits/{produced_head}>; rel="next"`,
+				Body: []byte(`{"page":2}`)}},
+	}
+	binds := []bind{{name: "produced_head", git: repo, ref: "refs/heads/work/w-1"}}
+	ask := func() (recordedResponse, error) {
+		player := &replay{entries: entries, binds: binds}
+		req := httptest.NewRequest("GET", "https://api.github.com/repos/example/smoke/pulls", nil)
+		res, _, err := player.match(httptest.NewRecorder(), req)
+		return res, err
+	}
+
+	res, err := ask()
+	if err != nil || string(res.Body) != `{"page":1}` {
+		t.Fatalf("pre-push = %+v, %v; want the earlier recorded page", res, err)
+	}
+	git("-C", repo, "branch", "work/w-1")
+	head, err := exec.Command("git", "-C", repo, "rev-parse", "work/w-1").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = ask()
+	want := "</repos/example/smoke/commits/" + strings.TrimSpace(string(head)) + `>; rel="next"`
+	if err != nil || res.Link != want {
+		t.Fatalf("post-push = %+v, %v; want Link %q", res, err, want)
+	}
+}
+
+// A sanitized fixture names the volatile work branch by token in both
+// raw and URL-escaped positions. The replay binds it to the branch the
+// current coordinator actually submitted, so no decoy work is needed
+// to reproduce an older work/w-N recording.
+func TestWorkBranchTokensAndServedReport(t *testing.T) {
+	player := &replay{
+		entries: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls?head=owner%3A{work_branch_url}"},
+			Response: recordedResponse{Status: 200, Body: []byte(`[{"head":{"ref":"{work_branch}"}}]`)},
+		}},
+		binds: []bind{
+			{name: "work_branch", literal: "work/w-1"},
+			{name: "work_branch_url", literal: "work%2Fw-1"},
+		},
+	}
+	req := httptest.NewRequest("GET", "https://api.github.com/repos/example/smoke/pulls?head=owner%3Awork%2Fw-1", nil)
+	w := httptest.NewRecorder()
+	player.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ref":"work/w-1"`) {
+		t.Fatalf("response = %d %q", w.Code, w.Body.String())
+	}
+	served := player.servedReport()
+	if len(served) != 1 || served[0].Interaction != 1 || served[0].URI != req.URL.RequestURI() {
+		t.Fatalf("served report = %+v", served)
+	}
+}
+
+func TestSubstituteTokens(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("-c", "user.name=smoke", "-c", "user.email=smoke@localhost", "commit", "-qm", "init", "--allow-empty")
+	head := git("rev-parse", "HEAD")
+	binds := []bind{
+		{name: "produced_head", git: repo, ref: "refs/heads/main"},
+		{name: "literal", literal: "l1t"},
+	}
+	got, err := substitute(
+		[]byte(`/repos/o/r/commits/{produced_head}/check-runs/{literal}`), binds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "/repos/o/r/commits/" + head + "/check-runs/l1t"
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSubstituteUnresolvedRef(t *testing.T) {
+	repo := t.TempDir()
+	git("init", "-q", repo)
+	binds := []bind{{name: "produced_head", git: repo, ref: "refs/heads/absent"}}
+	_, err := substitute([]byte("/x/{produced_head}"), binds)
+	if err == nil || !strings.Contains(err.Error(), "ref not yet available") {
+		t.Fatalf("got %v, want unresolved-ref diagnostic", err)
+	}
+}
+
+func git(args ...string) {
+	if err := exec.Command("git", args...).Run(); err != nil {
+		panic(err)
+	}
+}
+
+func TestParseBind(t *testing.T) {
+	if b, err := parseBind("produced_head=gitref:/repo:refs/heads/work/w-1"); err != nil ||
+		b.git != "/repo" || b.ref != "refs/heads/work/w-1" {
+		t.Fatalf("gitref bind: %+v %v", b, err)
+	}
+	if b, err := parseBind("x=literal:a=b"); err != nil || b.literal != "a=b" {
+		t.Fatalf("literal bind: %+v %v", b, err)
+	}
+	for _, bad := range []string{"", "x", "=y", "x=other:1", "{x}=literal:1"} {
+		if _, err := parseBind(bad); err == nil {
+			t.Fatalf("expected refusal for %q", bad)
+		}
+	}
+}
+
+func TestCaptureScope(t *testing.T) {
+	c := &capture{repo: "shimpeiws/coding-worker-smoke"}
+	for _, ok := range []string{
+		"/user",
+		"/repos/shimpeiws/coding-worker-smoke",
+		"/repos/shimpeiws/coding-worker-smoke/pulls",
+		"/repos/shimpeiws/coding-worker-smoke/pulls?state=open",
+		"/repos/shimpeiws/coding-worker-smoke/commits/0123/check-runs?per_page=100",
+	} {
+		if !c.allowed(ok) {
+			t.Fatalf("expected %q inside the scope", ok)
+		}
+	}
+	for _, outside := range []string{
+		"/graphql",
+		"/repos/other/repo/pulls",
+		"/repos/shimpeiws/coding-worker-smoke-fork/pulls",
+		"/rate_limit",
+		"/user/repos",
+		"/notifications",
+	} {
+		if c.allowed(outside) {
+			t.Fatalf("expected %q refused", outside)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// A redirect is a capture anomaly: it is refused in place, recorded as
+// a refusal, and never written as a 3xx interaction the loader would
+// reject later.
+func TestCaptureRefusesRedirect(t *testing.T) {
+	c := &capture{
+		repo: "example/smoke",
+		upstream: &http.Client{
+			// Same policy as runCapture: never follow a Location — the
+			// forwarded Authorization must not leave this host, and the
+			// 30x itself is refused below.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 302,
+					Header:     http.Header{"Location": []string{"https://example.invalid/elsewhere"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}),
+		},
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "https://api.github.com/repos/example/smoke/pulls", nil)
+	c.ServeHTTP(w, req)
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "redirect 302") {
+		t.Fatalf("redirect response = %d %q", w.Code, w.Body.String())
+	}
+	if len(c.entries) != 0 {
+		t.Fatalf("redirect was recorded: %+v", c.entries)
+	}
+	if err := c.result(); err == nil || !strings.Contains(err.Error(), "redirect 302") {
+		t.Fatalf("result = %v, want redirect refusal", err)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_1","number":9,"state":"open","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"work/w-1","repo":{"clone_url":"secret"}},"base":{"ref":"main","sha":"b"},"user":{"login":"s","token":"x"},"html_url":"u"}`),
+				},
+			},
+			{
+				Request: recordedRequest{
+					Method: "GET",
+					Target: "/repos/example/smoke/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100",
+				},
+				Response: recordedResponse{
+					Status: 200,
+					Body:   []byte(`{"total_count":1,"check_runs":[{"id":5,"name":"verify","status":"completed","conclusion":"success","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","app":{"slug":"ci","token":"x"},"secret":"drop"}],"extra":"drop"}`),
+				},
+			},
+		},
+	}
+	shas := detectProducedSHAs(raw)
+	if len(shas) != 1 || shas[0] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("produced sha detection: %v", shas)
+	}
+	out, err := sanitize(raw, shas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := out.Interactions[0]
+	if !strings.Contains(string(create.Response.Body), `"node_id":"PR_1"`) ||
+		!strings.Contains(string(create.Response.Body), `{produced_head}`) ||
+		!strings.Contains(string(create.Response.Body), `{work_branch}`) {
+		t.Fatalf("create response: %s", create.Response.Body)
+	}
+	if strings.Contains(string(create.Response.Body), "secret") ||
+		strings.Contains(string(create.Response.Body), "clone_url") ||
+		strings.Contains(string(create.Response.Body), "html_url") ||
+		strings.Contains(string(create.Response.Body), "aaaaaaaa") {
+		t.Fatalf("unsanitized field survived: %s", create.Response.Body)
+	}
+	check := out.Interactions[1]
+	if !strings.Contains(check.Request.Target, "{produced_head}") {
+		t.Fatalf("target not rebound: %s", check.Request.Target)
+	}
+	if strings.Contains(string(check.Response.Body), "extra") ||
+		strings.Contains(string(check.Response.Body), `"token"`) ||
+		!strings.Contains(string(check.Response.Body), `"slug":"ci"`) {
+		t.Fatalf("check-runs filtering: %s", check.Response.Body)
+	}
+}
+
+// The smoke repository reuses work/w-N head names across lanes — a
+// pull list carrying another run's closed PR on the same ref must drop
+// it: ownership keys on the create response's node_id/number, not the
+// ref.
+func TestSanitizeForeignPullsDropped(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_self","number":9,"state":"open","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"work/w-1"}}`),
+				},
+			},
+			{
+				Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls?state=all"},
+				Response: recordedResponse{
+					Status: 200,
+					Body: []byte(`[
+						{"node_id":"PR_self","number":9,"state":"open","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"work/w-1"}},
+						{"node_id":"PR_other","number":77,"state":"closed","head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"work/w-1"}},
+						{"node_id":"PR_other2","number":56,"state":"closed","head":{"ref":"work/w-1"}}
+					]`),
+				},
+			},
+		},
+	}
+	out, err := sanitize(raw, detectProducedSHAs(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := string(out.Interactions[1].Response.Body)
+	if !strings.Contains(list, "PR_self") || strings.Contains(list, "PR_other") ||
+		!strings.Contains(list, "{work_branch}") {
+		t.Fatalf("foreign pulls on the reused ref survived: %s", list)
+	}
+}
+
+func TestSanitizeUnknownTarget(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/languages"},
+			Response: recordedResponse{Status: 200, Body: []byte(`{"Go":1}`)},
+		}},
+	}
+	if _, err := sanitize(raw, nil); err == nil ||
+		!strings.Contains(err.Error(), "no allowlist class") {
+		t.Fatalf("got %v, want unclassified-target error", err)
+	}
+}

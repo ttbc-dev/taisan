@@ -1,0 +1,138 @@
+# Per-change security review — issue #686 (smoke replay harness)
+
+- **Reviewed head**: the `issue-686` branch tip at review time (change
+  `otvpqkko`); this record file itself is the only content not covered
+  by the pin. Scope was re-verified after the independent-review
+  finding fixes below.
+- **Reviewer**: implementer self-review against
+  `docs/security/audit-checklist.md`, plus one independent review round
+  (verdict CHANGES_REQUESTED: two blockers, two majors, three minors —
+  all dispositions recorded below).
+- **Scope**: `scripts/smoke-replay/` (`scenario.sh`, `capture.go`,
+  `replay.go`, `sanitize.go`, `gitserve.go`, `recording.go`, `main.go`,
+  `replay_test.go`, `README.md`), `fixtures/smoke-recording.json`,
+  `.github/workflows/smoke-replay.yml`, `.gitignore`. No production
+  crate is modified.
+- **Required tier**: `review-policy.md` "Review recommended" —
+  `scripts/` owner-side credential tooling (the capture mode handles a
+  PAT). A record is kept because findings were produced.
+
+## Invariants checked at the settling code
+
+- **The smoke PAT never enters argv, a file, or the recording.** In
+  capture mode `SMOKE_GH_TOKEN` is read from the environment by
+  `scenario.sh` and injected only into the environment of the
+  processes that need it: the wrapper's `gh` preflight calls and the
+  `taisan run` process (`GH_TOKEN`), which the coordinator's gh
+  children inherit — it is never a command-line argument and never
+  read from stdin. The real-remote clone goes through
+  `gh repo clone` (credential helper), not a token-bearing URL, so the
+  PAT reaches neither `ps` nor the clone's stored `.git/config`.
+  `capture.go` forwards `Authorization` to api.github.com but never
+  writes it into an `interaction`; `sanitize.go` additionally strips
+  any credential-shaped field and the fixture was grepped for token
+  patterns before commit — the committed `smoke-recording.json`
+  contains no credential material.
+- **Replay mode needs no credential at all.** `replay.go`'s
+  `scenarioEnv` scrubs every `GH_*`/`GITHUB_*`/proxy name from the
+  inherited environment and injects `GH_TOKEN=replay-dummy`; dead
+  proxy values (`127.0.0.1:0`) make any off-socket dial fail closed,
+  with loopback exempted for the stand-in git remote.
+- **Capture scope is closed.** `capture::allowed` admits only
+  `/user` and `/repos/<owner>/<name>` (prefix-tested against path
+  boundaries — `coding-worker-smoke-fork` is refused); the recorded
+  scenario performs no `/graphql` call, so GraphQL — and every other
+  unscoped target — is refused before it leaves the socket, and a
+  refusal fails the run (`TestCaptureScope`). The upstream client
+  never follows redirects (`http.ErrUseLastResponse`), so a `Location`
+  cannot carry the forwarded `Authorization` off-host, and an upstream
+  30x is refused in place rather than recorded — a captured redirect
+  could never load anyway (`loadRecording` rejects 3xx;
+  `TestCaptureRefusesRedirect`).
+- **Replay is fail-closed.** A request with no matching recorded
+  (method, target, body) is a sticky 422: `replay.failure` latches and
+  every later request is refused, so a drifted scenario cannot pass
+  silently. Recording load is bounded (`maxRecording`, `maxBody`) and
+  schema-validated including Link-header CRLF rejection.
+- **Cleanup cannot strand a live SSH grant.** `scenario.sh` arms
+  `trap cleanup EXIT` before the first side effect that can leak
+  (gitserve/executor-serve processes, the throwaway key appended to
+  the real `authorized_keys`); every PID var is guarded so early
+  `die` still drains.
+- **Workflow token is least-privilege.** `smoke-replay.yml` keeps the
+  top-level `permissions: {}` and grants the replay job only
+  `contents: read`, with `persist-credentials: false` on checkout.
+  Actions are digest-pinned per repo convention.
+
+## Findings and dispositions (independent review round)
+
+- **BLOCKER — job-level permission missing** (`smoke-replay.yml`):
+  with top-level `permissions: {}` and no job grant, checkout would
+  403. **Resolved in-change** — `contents: read` on the `replay` job
+  plus `persist-credentials: false`.
+- **BLOCKER — PAT in clone argv** (`scenario.sh` seed stage):
+  `git clone https://x-access-token:$SMOKE_GH_TOKEN@…` exposed the
+  PAT in the process list and transiently in `.git/config`,
+  contradicting the README claim. **Resolved in-change** —
+  `gh repo clone` with `GH_TOKEN` in the child's environment only.
+- **MAJOR — cleanup trap armed too late** (`scenario.sh`): `trap
+  cleanup EXIT` was registered after the gitserve spawn, the
+  `authorized_keys` append, and the serve spawn, so an early `die`
+  leaked background processes and a live SSH key grant.
+  **Resolved in-change** — cleanup (with all-PID guards) is armed
+  immediately after the output tree exists, before any spawn.
+- **MAJOR — `{token}` substitution skipped `Response.Link`**
+  (`replay.go`): `sanitize.go` rewrites produced SHAs inside Link
+  headers, so a future paginated capture would serve an unresolved
+  token literally. **Resolved in-change** — Link is substituted with
+  the same not-yet fallback as the body; pinned by
+  `TestLinkHeaderSubstitution`.
+- **MINOR — `end_unix` absent on scenario failure**
+  (`smoke-replay.yml`): `set -e` aborted the step before the output
+  was written. **Resolved in-change** — the step captures the exit
+  code, always emits `end_unix`, then re-exits with the code.
+- **MINOR — `sameBody` byte-compaction compare** (`replay.go`):
+  key-order differences in the client's JSON serialization would
+  falsely refuse a matching call. **Resolved in-change** — semantic
+  JSON comparison (`reflect.DeepEqual` over unmarshalled values) with
+  byte-exact fallback for non-JSON bodies.
+- **MINOR — upstream redirect following undocumented**
+  (`capture.go`). **Resolved in-change** — redirects are refused
+  (`http.ErrUseLastResponse`) rather than merely commented.
+
+## Second review round (verdict on `ca5277ce`) dispositions
+
+- **Recorded PR identity was dead code** (`scenario.sh`): the
+  assertion read `id`/`change_id` while the serialized field is
+  `change_request`. **Resolved** — the evidence stage now binds
+  `change_request`/`display_number`/`repository` to the recorded
+  create response's `node_id`/`number`.
+- **Reused `work/w-N` head names leaked other lanes' pulls into the
+  fixture** (`sanitize.go`): list filtering keyed on the head ref
+  name. **Resolved** — ownership is keyed on `node_id`/`number` from
+  this run's create responses; the fixture's pre-create `pulls?head=`
+  list is `[]`, and replay rebinds the branch via `{work_branch}` so
+  no decoy works are needed.
+- **`authorized_keys` without a trailing newline** (`scenario.sh`):
+  an appended forced-command line could fuse with a pre-existing last
+  line and `cleanup`'s marker sed would delete the user's key.
+  **Resolved** — a trailing newline is guaranteed before append.
+- **Round-2 scope tightening** (this change): capture requires an
+  explicit `--work-num` on a dedicated repository (no remote-ref
+  auto-discovery, no decoys); `/graphql` leaves the capture allowlist
+  and the sanitize class list; replay records `served.json` so the
+  evidence stage asserts the requests this run actually answered —
+  not merely entries present in the fixture.
+
+## Accepted residues
+
+- In capture mode the PAT legitimately lives in the wrapper process
+  environment (gh children need it); this is the documented way gh
+  receives it, scoped to the isolated smoke repository, and the token
+  is recommended for rotation after capture sessions (a token value
+  appeared in earlier session logs). Replay mode and CI never see it.
+- `authorized_keys` gains one `restrict,command=`-forced line per run;
+  removal is by line marker (`smoke-replay-$$`) — a host killed
+  mid-run could strand one line granting nothing beyond the forced
+  `taisan-executor connect` command. Recorded as an accepted residue,
+  matching the endpoint's own trust model.

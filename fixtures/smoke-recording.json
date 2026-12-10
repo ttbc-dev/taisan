@@ -1,0 +1,5270 @@
+{
+  "version": 1,
+  "repository": "shimpeiws/coding-worker-smoke",
+  "interactions": [
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/{work_branch}"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "message": "Not Found"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/{work_branch}"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "message": "Not Found"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/{work_branch}"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "message": "Not Found"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/{work_branch}"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "object": {
+            "sha": "{produced_head}",
+            "type": "commit"
+          },
+          "ref": "refs/heads/{work_branch}",
+          "url": "https://api.github.com/repos/shimpeiws/coding-worker-smoke/git/refs/heads/{work_branch}"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls?head=shimpeiws%3A{work_branch_url}\u0026per_page=100\u0026state=all"
+      },
+      "response": {
+        "status": 200,
+        "body": []
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls",
+        "body": {
+          "base": "main",
+          "body": "",
+          "head": "{work_branch}",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": null,
+          "mergeable_state": "unknown",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/main"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "object": {
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769",
+            "type": "commit"
+          },
+          "ref": "refs/heads/main",
+          "url": "https://api.github.com/repos/shimpeiws/coding-worker-smoke/git/refs/heads/main"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "unstable",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/commits/{produced_head}/check-runs?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "check_runs": [
+            {
+              "app": {
+                "slug": "github-actions"
+              },
+              "conclusion": null,
+              "head_sha": "{produced_head}",
+              "id": 149293007554,
+              "name": "verify",
+              "status": "queued"
+            },
+            {
+              "app": {
+                "slug": "github-actions"
+              },
+              "conclusion": null,
+              "head_sha": "{produced_head}",
+              "id": 149293007395,
+              "name": "review",
+              "status": "queued"
+            },
+            {
+              "app": {
+                "slug": "github-actions"
+              },
+              "conclusion": null,
+              "head_sha": "{produced_head}",
+              "id": 149292922933,
+              "name": "verify",
+              "status": "in_progress"
+            }
+          ],
+          "total_count": 3
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/git/ref/heads/main"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "object": {
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769",
+            "type": "commit"
+          },
+          "ref": "refs/heads/main",
+          "url": "https://api.github.com/repos/shimpeiws/coding-worker-smoke/git/refs/heads/main"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131/reviews?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": []
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131/reviews?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": [
+          {
+            "body": "S1 automated review.\nFindings:\n- [high] sample.py: greet() is not defined in sample.py\n\n```s1-findings\n[\n  {\n    \"source_key\": \"s1-review.greet-missing\",\n    \"severity\": \"high\",\n    \"position\": \"sample.py\",\n    \"summary\": \"greet() is not defined in sample.py\"\n  }\n]\n```",
+            "commit_id": "{produced_head}",
+            "id": 6283358749,
+            "node_id": "PRR_kwDOVM4cU88AAAABdoRyHQ",
+            "state": "COMMENTED",
+            "submitted_at": "2026-12-10T15:55:23Z",
+            "user": {
+              "login": "s1-reviewer[bot]"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131/comments?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": []
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "unstable",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "unstable",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "unstable",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/user"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": 328893,
+          "login": "shimpeiws",
+          "node_id": "MDQ6VXNlcjMyODg5Mw=="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "default_branch": "main",
+          "full_name": "shimpeiws/coding-worker-smoke",
+          "id": 1422793811,
+          "name": "coding-worker-smoke",
+          "node_id": "R_kgDOVM4cUw",
+          "permissions": {
+            "pull": true,
+            "push": true
+          },
+          "private": true
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/pulls/131"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "base": {
+            "ref": "main",
+            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+          },
+          "body": null,
+          "head": {
+            "ref": "{work_branch}",
+            "sha": "{produced_head}"
+          },
+          "mergeable": true,
+          "mergeable_state": "clean",
+          "merged": false,
+          "merged_at": null,
+          "node_id": "PR_kwDOVM4cU88AAAABVzQn_A",
+          "number": 131,
+          "state": "open",
+          "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    }
+  ]
+}

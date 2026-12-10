@@ -28,3 +28,6 @@ installation.json
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 graft/
+
+# Local build output of the replay tool (`go build`).
+scripts/smoke-replay/taisan-smoke-replay

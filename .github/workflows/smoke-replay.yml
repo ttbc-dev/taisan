@@ -1,0 +1,188 @@
+name: Smoke replay
+
+# Issue #686: replay the GitHub HTTP exchange recorded from a real run
+# against the isolated smoke repository, with the coordinator, the
+# executor, `gh`, and bubblewrap containment all real. Only the wire is
+# substituted — an unmatched request fails closed, and dead proxy
+# values keep any request that escaped the replay socket from reaching
+# the network.
+#
+# The run also publishes the Linux coordinator/executor binaries the
+# companion worker check consumes, with the source SHA and checksums.
+on:
+  schedule:
+    # Nightly, off the hour: GitHub queues a large number of jobs
+    # scheduled on round times, which delays them.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+  pull_request:
+    # The same replay proves itself before merge whenever a change can
+    # affect it: the tool, the scenario, the fixture, or the crates the
+    # run exercises. The first merge-gate run must not depend on a
+    # manual dispatch.
+    paths:
+      - 'scripts/smoke-replay/**'
+      - 'fixtures/smoke-recording.json'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/smoke-replay.yml'
+
+# One replay at a time: the job owns no shared remote state (the
+# stand-in git remote and the HTTP replay are both job-local), so a
+# manual run may wait behind the nightly but never cancels it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Jobs grant their own GITHUB_TOKEN permissions; the default is none.
+permissions: {}
+
+jobs:
+  replay:
+    name: replay (smoke recording)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Read-only job: the run pushes nothing to this repository. The
+    # stand-in remote and the HTTP replay are both job-local.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Host prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap openssh-server
+          # Ubuntu 24.04 restricts unprivileged user namespaces via
+          # AppArmor; bubblewrap then fails to configure loopback in a
+          # new net namespace (RTM_NEWADDR: Operation not permitted).
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo ssh-keygen -A
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd
+          bwrap --version
+          gh --version | head -1
+
+      - name: Containment must launch
+        # The scenario refuses to pass on a degraded worker sandbox:
+        # prove the primitive works before burning a build on it.
+        run: bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --tmpfs /tmp --proc /proc --dev /dev /usr/bin/true
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build candidate binaries
+        run: cargo build --release -p workloop-cli -p workloop-executor -p workloop-fixture-worker
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: scripts/smoke-replay/go.mod
+
+      - name: Build the replay tool
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go -C scripts/smoke-replay build -o "$RUNNER_TEMP/bin/taisan-smoke-replay" .
+
+      - name: Replay the recorded scenario
+        id: scenario
+        run: |
+          set -o pipefail
+          cp target/release/{taisan,taisan-executor,taisan-verifier,workloop-fixture-worker} "$RUNNER_TEMP/bin/"
+          START=$(date +%s)
+          echo "start_unix=$START" >> "$GITHUB_OUTPUT"
+          RC=0
+          scripts/smoke-replay/scenario.sh --mode replay \
+            --bin "$RUNNER_TEMP/bin" \
+            --recording fixtures/smoke-recording.json \
+            --out "$RUNNER_TEMP/out" \
+            2>&1 | tee "$RUNNER_TEMP/scenario.log" || RC=$?
+          # Elapsed time is evidence too — emit it on failure, not just
+          # on the success path.
+          echo "end_unix=$(date +%s)" >> "$GITHUB_OUTPUT"
+          exit "$RC"
+
+      - name: Summary
+        if: always()
+        env:
+          SCENARIO_RC: ${{ steps.scenario.outcome }}
+        run: |
+          {
+            echo "## Replay evidence"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| taisan SHA | \`$(git rev-parse HEAD)\` |"
+            echo "| recording | \`fixtures/smoke-recording.json\` sha256 \`$(sha256sum fixtures/smoke-recording.json | cut -d' ' -f1)\` |"
+            echo "| last stage | \`$(cat "$RUNNER_TEMP/out/last-stage" 2>/dev/null || echo unknown)\` |"
+            if [ -n "${{ steps.scenario.outputs.end_unix }}" ]; then
+              echo "| elapsed | $(( ${{ steps.scenario.outputs.end_unix }} - ${{ steps.scenario.outputs.start_unix }} ))s |"
+            fi
+            ev="$RUNNER_TEMP/out/evidence.json"
+            if [ -f "$ev" ]; then
+              python3 - "$ev" <<'PY'
+          import json, sys
+          e = json.load(open(sys.argv[1]))
+          rows = [
+              ("work", f"{e['work_id']} → `{e['work_branch']}`"),
+              ("pull", f"#{e['pull_number']} node `{e['pull_node']}`"),
+              ("pushed head", f"`{e['pushed']}`"),
+              ("outcome", e["outcome_state"]),
+              ("check-runs served", f"`{e['check_uri']}`" if e["check_uri"] else "none"),
+              ("requests served", e["served_count"]),
+              ("artifact evidence", e["artifact_evidence_count"]),
+          ]
+          for k, v in rows:
+              print(f"| {k} | {v} |")
+          PY
+            fi
+            echo "| scenario outcome | \`$SCENARIO_RC\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage publishable evidence
+        # Only the files explicitly chosen here are uploaded — the
+        # scenario's `out/` tree also holds SSH keys, credential
+        # staging, the endpoint state dir, and work trees, none of
+        # which are publishable on either the success or failure path.
+        if: always()
+        run: |
+          PUB="$RUNNER_TEMP/publish"
+          mkdir -p "$PUB/logs"
+          for f in last-stage evidence.json served.json work-detail.json submit.json; do
+            [ ! -f "$RUNNER_TEMP/out/$f" ] || cp "$RUNNER_TEMP/out/$f" "$PUB/"
+          done
+          [ ! -d "$RUNNER_TEMP/out/logs" ] || cp "$RUNNER_TEMP/out/logs"/*.log "$PUB/logs/" 2>/dev/null || true
+          [ ! -f "$RUNNER_TEMP/out/logs/submit.json" ] || cp "$RUNNER_TEMP/out/logs/submit.json" "$PUB/logs/"
+          [ ! -f "$RUNNER_TEMP/scenario.log" ] || cp "$RUNNER_TEMP/scenario.log" "$PUB/"
+          find "$PUB" -type f | sort > "$PUB/FILES"
+
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: smoke-replay-run
+          path: ${{ runner.temp }}/publish
+          if-no-files-found: warn
+
+      - name: Publish candidate binaries
+        # Companion check (coding-worker #528): Linux coordinator and
+        # executor binaries plus the checksums and source SHA needed to
+        # verify which build produced them. No repository credential
+        # is required to consume the artifact.
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp target/release/{taisan,taisan-executor,taisan-verifier,workloop-fixture-worker} "$RUNNER_TEMP/dist/"
+          (cd "$RUNNER_TEMP/dist" && sha256sum -- * > SHA256SUMS)
+          printf '{"source_sha":"%s","recording_sha256":"%s"}\n' \
+            "$(git rev-parse HEAD)" \
+            "$(sha256sum fixtures/smoke-recording.json | cut -d' ' -f1)" \
+            > "$RUNNER_TEMP/dist/build.json"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: taisan-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
