@@ -194,11 +194,62 @@ pub(crate) enum WriterState {
 
 /// Whether the state admits a possibly-live writer — the cases that
 /// keep the reservation and the fencing rules alive.
-fn possibly_live(state: &WriterState) -> bool {
+pub(crate) fn possibly_live(state: &WriterState) -> bool {
     matches!(
         state,
         WriterState::UnreceiptedStart | WriterState::UnknownStart | WriterState::Live
     )
+}
+
+/// Whether the bound endpoint's single execution slot may still be
+/// occupied — the coordinator-side capacity admission `docs/
+/// remote-executor.md` §2.3 assigns to every start mint. A peer bound
+/// request whose recorded ops still admit a possibly-live writer, or
+/// a live verification run bound to the same endpoint in a
+/// slot-holding phase, occupies it. The check is conservative over
+/// recorded state on purpose: deferring a start costs a pass, while
+/// racing the slot seals a durable `limit_exceeded` refusal —
+/// `executor_operations` admits exactly one start record per request,
+/// so a recorded refusal is an answer the request can never outlive.
+/// `excluding` names the caller's own request or verification id so a
+/// drive checking mid-lifecycle never fences itself.
+pub(crate) fn remote_slot_busy(
+    store: &impl Store,
+    endpoint_id: &str,
+    excluding: &str,
+) -> Result<bool, StoreError> {
+    for binding in store.transact(|tx| tx.executor_bindings())? {
+        if binding.request_id == excluding {
+            continue;
+        }
+        let same_endpoint = store
+            .transact(|tx| tx.request(&binding.request_id))?
+            .and_then(|r| r.placement)
+            .and_then(|p| p.endpoint)
+            .is_some_and(|e| e.endpoint_id == endpoint_id);
+        if !same_endpoint {
+            continue;
+        }
+        let ops = store.transact(|tx| tx.executor_operations_for_request(&binding.request_id))?;
+        let fields = binding.fields().map_err(|e| StoreError::Internal {
+            detail: format!(
+                "executor binding for {} does not parse: {e}",
+                binding.request_id
+            ),
+        })?;
+        if possibly_live(&writer_state(&ops, &fields.bound_incarnation_id)) {
+            return Ok(true);
+        }
+    }
+    for run in store.transact(|tx| tx.live_verification_runs())? {
+        if run.verification_id == excluding || run.endpoint_id != endpoint_id {
+            continue;
+        }
+        if crate::remote_verify::run_holds_execution_slot(&run) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What one reconcile pass did for each bound request.

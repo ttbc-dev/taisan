@@ -211,6 +211,28 @@ impl RunDetail {
     }
 }
 
+/// Whether the run's endpoint request record may still hold the
+/// endpoint's single execution slot — the coordinator-side admission
+/// probe `remote_slot_busy` runs before any start mint. `started` and
+/// `stopping` map to a live record, and a `prepared` run that already
+/// spent a start op may sit `live_unknown` endpoint-side: the answer
+/// was lost but the endpoint's durable start intent could still have
+/// spawned the task. Later phases are proven past live.
+pub(crate) fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
+    match run.phase.as_str() {
+        "started" | "stopping" => true,
+        "prepared" => {
+            RunDetail::decode(run.detail.as_deref())
+                .op_counts
+                .get(OperationKind::Start.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        }
+        _ => false,
+    }
+}
+
 /// One staged input body — the verify task or the produced object
 /// closure — carried to the endpoint either inline (`data_b64`
 /// inside one `MAX_COMMAND_BYTES` command) or as a chunked
@@ -1350,6 +1372,18 @@ fn drive_run(
                 }
             }
             "prepared" => {
+                // The endpoint's single execution slot may still hold
+                // another live request — capacity admission is
+                // coordinator-side (docs/remote-executor.md §2.3), so a
+                // possibly-live peer defers this start to a later pass
+                // rather than spending a durable refused receipt on it.
+                if crate::remote_reconcile::remote_slot_busy(
+                    store,
+                    &run.endpoint_id,
+                    &run.verification_id,
+                )? {
+                    return Ok(());
+                }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["prepared_id"] = json!(
                     detail
@@ -1374,6 +1408,18 @@ fn drive_run(
                     "started" => {
                         run.phase = "started".into();
                         persist_run(store, run, &detail)?;
+                    }
+                    // A start-leg `limit_exceeded` is the endpoint's
+                    // single execution slot holding another live
+                    // request — transient backpressure, not a verdict
+                    // on this run: the record stays `prepared` and the
+                    // next pass re-mints the start under a fresh
+                    // ordinal once the occupier completes. Spending a
+                    // bounded `refused` attempt on a busy slot would
+                    // burn the retry bound on a condition the run can
+                    // simply wait out.
+                    "refused" if receipt_reason(Some(&receipt)) == "limit_exceeded" => {
+                        return Ok(());
                     }
                     "known_not_started" | "refused" => {
                         return terminal_refused(

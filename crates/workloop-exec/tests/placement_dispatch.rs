@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use workloop_core::command::*;
 use workloop_core::domain::*;
+use workloop_core::executor::{EXECUTOR_PROTOCOL_V1, VerificationRunRecord};
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::placement::{BoundEndpoint, PlacementPolicy, PlacementTarget};
@@ -720,6 +721,155 @@ fn remote_fault_leaves_the_request_pending() {
             .transact(|tx| tx.invocation_for_request(&rid))
             .unwrap()
             .is_none()
+    );
+}
+
+/// Capacity admission stays coordinator-side (`docs/remote-executor.md`
+/// §2.3): while another request may still hold the endpoint's single
+/// execution slot — here a remote verification run in `started`, the
+/// case the GitHub-hosted smoke replay hit — the dispatch defers
+/// instead of racing a start whose durable `limit_exceeded` refusal
+/// the request could never outlive (`executor_operations` admits
+/// exactly one start record per request, so a recorded refusal is an
+/// answer a resume replays byte-for-byte). The pass does not fail,
+/// no refusal is recorded, the port is never entered, and the freed
+/// slot admits the same request on a later pass.
+#[test]
+fn a_held_remote_slot_defers_the_dispatch_without_a_refusal() {
+    let root = tmp_root("busy");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, e, rid) = admit(&store, "busy", &cfg);
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    // A remote verification run mid-flight on the same endpoint holds
+    // the slot the start would race. The run's artifact row wants a
+    // producing Invocation behind it — the verify drive's own record.
+    let artifact_id = "inv-prev/artifact.json".to_string();
+    let verification_id = format!("verify/{artifact_id}");
+    let run = |phase: &str, seq: i64| VerificationRunRecord {
+        verification_id: verification_id.clone(),
+        artifact_id: artifact_id.clone(),
+        endpoint_id: "edge-1".into(),
+        bound_incarnation_id: "inc-1".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "0".repeat(64),
+        launch_config_digest: "0".repeat(64),
+        request_digest: "0".repeat(64),
+        deadline_unix_seconds: NOW + 3600,
+        phase: phase.into(),
+        stop_intent: false,
+        collection_body: None,
+        collection_digest: None,
+        detail: None,
+        updated_seq: seq,
+    };
+    let held_seq = store
+        .transact(|tx| {
+            let prev_request = format!("{}:inv:prev", e.0);
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    placement: None,
+                    request_id: prev_request.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-prev".into()),
+                    request_id: prev_request.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let handoff_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: artifact_id.clone(),
+                    invocation_id: InvocationId("inv-prev".into()),
+                    request_id: prev_request,
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: "b".repeat(40),
+                    produced: Some("p".repeat(40)),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: handoff_seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: run("started", seq),
+                expected_seq: 0,
+            })?;
+            Ok(seq)
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        pending_ids(&store).contains(&rid),
+        "a held slot leaves the request pending for the next pass"
+    );
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a held slot never reaches the dispatch port"
+    );
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "a transient slot occupation records no terminal dispatch refusal"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&rid))
+            .unwrap()
+            .is_none()
+    );
+
+    // The run's terminal row frees the slot: the next pass dispatches
+    // the same request through the port.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: run("acknowledged", seq),
+                expected_seq: held_seq,
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&rid))
+            .unwrap()
+            .is_some(),
+        "the freed slot admits the deferred dispatch"
     );
 }
 
