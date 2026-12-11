@@ -32,12 +32,20 @@
   writes it into an `interaction`; `sanitize.go` additionally strips
   any credential-shaped field and the fixture was grepped for token
   patterns before commit — the committed `smoke-recording.json`
-  contains no credential material.
+  contains no credential material. Every recorded interaction must
+  classify: an unrecognized target — or an admitted path carrying an
+  unadmitted method, query parameter, or request-body field — fails
+  the sanitize rather than passing through.
 - **Replay mode needs no credential at all.** `replay.go`'s
-  `scenarioEnv` scrubs every `GH_*`/`GITHUB_*`/proxy name from the
-  inherited environment and injects `GH_TOKEN=replay-dummy`; dead
-  proxy values (`127.0.0.1:0`) make any off-socket dial fail closed,
-  with loopback exempted for the stand-in git remote.
+  `scenarioEnv` scrubs every `GH_*`/`GITHUB_*`/`SMOKE_GH_TOKEN`/proxy
+  name from the inherited environment and injects
+  `GH_TOKEN=replay-dummy` plus `SMOKE_GH_TOKEN=replay-dummy` — the
+  coordinator's `env:SMOKE_GH_TOKEN` provider resolves from that
+  environment, so the credential name itself is bound to the dummy;
+  `scenario.sh` likewise forces the dummy in replay mode even when the
+  caller still exports the capture token. Dead proxy values
+  (`127.0.0.1:0`) make any off-socket dial fail closed, with loopback
+  exempted for the stand-in git remote.
 - **Capture scope is closed.** `capture::allowed` admits only
   `/user` and `/repos/<owner>/<name>` (prefix-tested against path
   boundaries — `coding-worker-smoke-fork` is refused); the recorded
@@ -124,6 +132,42 @@
   evidence stage asserts the requests this run actually answered —
   not merely entries present in the fixture.
 
+## Third review round (verdict on `0d066028`) dispositions
+
+- **Sanitize's class gate was gated on a non-empty response body**
+  (`sanitize.go`): an unclassified target whose 2xx body was empty
+  bypassed the allowlist, and request methods, query parameters, and
+  request-body fields were never bound at all — contrary to the
+  "unrecognized targets fail" claim. **Resolved** — every interaction
+  now classifies unconditionally (any status, empty body included),
+  and each class additionally binds the admitted method set, query
+  parameter names, and request-body fields; unadmitted request shapes
+  are refused, never silently edited, so the recorded request stays
+  identical to what a live client must send at replay. Pinned by
+  `TestSanitizeUnclassifiedEmptyBody`,
+  `TestSanitizeUnclassifiedErrorStatus`, and
+  `TestSanitizeRequestShape`.
+- **Replay inherited the ambient `SMOKE_GH_TOKEN`** (`scenario.sh`,
+  `replay.go`): `GH_TOKEN_VALUE` fell back to the caller's export and
+  `scenarioEnv`'s scrub list did not cover `SMOKE_GH_TOKEN`, so a
+  replay launched from a capture shell could resolve the coordinator's
+  `env:SMOKE_GH_TOKEN` provider to a real PAT. **Resolved** — replay
+  forces `replay-dummy` at the `scenario.sh` boundary, and
+  `scenarioEnv` both deletes ambient `SMOKE_GH_TOKEN` and re-injects
+  the dummy so the credential name always resolves to it. Pinned by
+  `TestScenarioEnvScrubsCredentials`.
+- **`known_hosts` writes were permanent and unconditional**
+  (`scenario.sh`): the run appended a `# smoke-replay` marker plus
+  keyscan output to the operator's real `known_hosts` on every run
+  and never removed it, and `chmod` rewrote permissions on existing
+  operator files. **Resolved** — the host-key block is written only
+  when `ssh-keygen -F` shows the host is not already trusted, is
+  bracketed by `# smoke-replay-$$` / `# smoke-replay-$$ end` markers
+  and removed by the cleanup trap (a begin marker left by a kill
+  mid-append is deleted alone, never range-deleted to EOF), a
+  `known_hosts` the run itself created is removed once empty, and
+  `chmod` now applies only to files the run itself created.
+
 ## Accepted residues
 
 - In capture mode the PAT legitimately lives in the wrapper process
@@ -134,5 +178,8 @@
 - `authorized_keys` gains one `restrict,command=`-forced line per run;
   removal is by line marker (`smoke-replay-$$`) — a host killed
   mid-run could strand one line granting nothing beyond the forced
-  `taisan-executor connect` command. Recorded as an accepted residue,
-  matching the endpoint's own trust model.
+  `taisan-executor connect` command. The `known_hosts` block is the
+  same class of residue: marker-bracketed and reclaimed on exit, so
+  only a kill mid-run strands it, and it carries a public host key
+  for localhost. Recorded as accepted residues, matching the
+  endpoint's own trust model.
