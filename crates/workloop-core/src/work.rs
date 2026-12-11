@@ -9979,7 +9979,7 @@ fn is_item_conflict(e: &StoreError) -> bool {
 /// Cumulative automatic seconds charged against the Work-wide ceiling:
 /// elapsed since first dispatch minus recorded human-decision waiting.
 /// `None` when the Work never dispatched.
-fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -> Option<u64> {
+pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -> Option<u64> {
     let first = usage.first_dispatch_unix_seconds?;
     let elapsed = (now_unix_seconds - first).max(0) as u64;
     Some(elapsed - usage.human_wait_seconds_total.min(elapsed))

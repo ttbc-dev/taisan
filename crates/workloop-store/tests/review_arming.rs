@@ -748,6 +748,80 @@ fn the_per_change_arm_bound_drops_further_arms() {
     assert_eq!(arm2.closed_reason.as_deref(), Some("arm_bound"));
 }
 
+// --- The Work-wide automatic-time ceiling bounds the successor mint (#694) ---
+
+/// A terminal bound Execution past the Work-wide automatic-time
+/// ceiling settles the arm instead of minting a successor that could
+/// only fail `automatic_time_exhausted` at admission — the same rule
+/// admission, the sweep, and resume apply at every other seam.
+/// Without the gate the arm re-defers and mints one successor per
+/// pass, forever.
+#[test]
+fn a_spent_automatic_time_ceiling_drops_the_arm_without_minting() {
+    let store = store();
+    let (work, execution) = submit(&store, "ceiling");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Failed,
+    );
+    // The Work's automatic-time budget is already spent.
+    let limit = config().policy.automatic_time_limit_seconds;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work)?
+                .unwrap_or_else(|| WorkUsage::new(&work));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.dropped, 1);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+    assert_eq!(
+        arm.closed_reason.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    // No successor Execution and no request were minted.
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        1,
+        "a spent ceiling must not mint a successor: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    // The drop anchors the bound Work's recovery ledger.
+    let recovery = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        recovery
+            .iter()
+            .any(|d| d.classification == "review_arm_dropped:automatic_time_exhausted"),
+        "the dropped arm must record on the bound Work's ledger: {recovery:?}"
+    );
+    // The arm is terminal: later passes neither mint nor re-decide.
+    let report = service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(report.scanned, 0);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work))
+            .unwrap()
+            .len(),
+        1,
+        "the settled arm cannot resume minting"
+    );
+}
+
 // --- D2: a positively unowned change adopts a review-only Work ------------
 
 #[test]
