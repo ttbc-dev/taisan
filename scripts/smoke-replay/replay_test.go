@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -441,5 +442,154 @@ func TestSanitizeUnknownTarget(t *testing.T) {
 	if _, err := sanitize(raw, nil); err == nil ||
 		!strings.Contains(err.Error(), "no allowlist class") {
 		t.Fatalf("got %v, want unclassified-target error", err)
+	}
+}
+
+// The class gate is what makes "an unrecognized target fails" true —
+// it must apply even when the response carries nothing to filter. An
+// unclassified target with an empty 2xx body cannot ride through.
+func TestSanitizeUnclassifiedEmptyBody(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/languages"},
+			Response: recordedResponse{Status: 204},
+		}},
+	}
+	if _, err := sanitize(raw, nil); err == nil ||
+		!strings.Contains(err.Error(), "no allowlist class") {
+		t.Fatalf("got %v, want unclassified-target error", err)
+	}
+}
+
+// Same for a non-2xx response on an unclassified target: the
+// message/errors trim is a filter for *classified* endpoints, not a
+// pass for targets the table does not know.
+func TestSanitizeUnclassifiedErrorStatus(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/languages"},
+			Response: recordedResponse{Status: 404, Body: []byte(`{"message":"Not Found"}`)},
+		}},
+	}
+	if _, err := sanitize(raw, nil); err == nil ||
+		!strings.Contains(err.Error(), "no allowlist class") {
+		t.Fatalf("got %v, want unclassified-target error", err)
+	}
+}
+
+// The request side is bound too: method, query parameters, and
+// request-body fields must all be admitted by the target's class —
+// recorded requests are refused, never edited, so the fixture body
+// stays identical to what a live client must send at replay.
+func TestSanitizeRequestShape(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry interaction
+		want  string
+	}{
+		{
+			name: "method not admitted",
+			entry: interaction{
+				Request:  recordedRequest{Method: "DELETE", Target: "/repos/example/smoke/pulls/1"},
+				Response: recordedResponse{Status: 204},
+			},
+			want: "not an admitted method",
+		},
+		{
+			name: "query parameter not admitted",
+			entry: interaction{
+				Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls?access_token=x"},
+				Response: recordedResponse{Status: 200, Body: []byte(`[]`)},
+			},
+			want: `query parameter "access_token" is not admitted`,
+		},
+		{
+			name: "request field not admitted",
+			entry: interaction{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","token":"x"}`),
+				},
+				Response: recordedResponse{Status: 201, Body: []byte(`{"number":9}`)},
+			},
+			want: `request field "token" is not admitted`,
+		},
+		{
+			name: "body on a class that admits none",
+			entry: interaction{
+				Request: recordedRequest{
+					Method: "GET", Target: "/repos/example/smoke",
+					Body: []byte(`{"x":1}`),
+				},
+				Response: recordedResponse{Status: 200, Body: []byte(`{"id":1}`)},
+			},
+			want: `request field "x" is not admitted`,
+		},
+		{
+			name: "non-JSON request body",
+			entry: interaction{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`not json`),
+				},
+				Response: recordedResponse{Status: 201, Body: []byte(`{"number":9}`)},
+			},
+			want: "request body is not JSON",
+		},
+		{
+			name: "non-object request body",
+			entry: interaction{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`["head"]`),
+				},
+				Response: recordedResponse{Status: 201, Body: []byte(`{"number":9}`)},
+			},
+			want: "request body is not a JSON object",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			raw := recording{
+				Version:      1,
+				Repository:   "example/smoke",
+				Interactions: []interaction{test.entry},
+			}
+			_, err := sanitize(raw, nil)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("got %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+// The replayed scenario's environment must bind every credential name
+// the coordinator could resolve to the dummy — a replay launched from
+// a shell still exporting the capture PAT cannot carry it through.
+func TestScenarioEnvScrubsCredentials(t *testing.T) {
+	env := scenarioEnv([]string{
+		"SMOKE_GH_TOKEN=live-pat",
+		"GH_TOKEN=live-pat",
+		"GITHUB_TOKEN=live-pat",
+		"HTTPS_PROXY=http://proxy.invalid:3128",
+		"HOME=/home/operator",
+	}, "/cfg")
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "live-pat") || strings.Contains(joined, "proxy.invalid") {
+		t.Fatalf("ambient credential/proxy survived: %q", joined)
+	}
+	for _, want := range []string{
+		"SMOKE_GH_TOKEN=replay-dummy",
+		"GH_TOKEN=replay-dummy",
+		"HOME=/home/operator",
+		"GH_CONFIG_DIR=/cfg",
+	} {
+		if !slices.Contains(env, want) {
+			t.Fatalf("scenario env missing %q: %q", want, env)
+		}
 	}
 }

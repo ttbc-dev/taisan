@@ -219,12 +219,18 @@ func scenarioEnv(ambient []string, dir string) []string {
 		key, _, _ := strings.Cut(entry, "=")
 		key = strings.ToUpper(key)
 		return strings.HasPrefix(key, "GH_") || slices.Contains([]string{
-			"GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+			"GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "SMOKE_GH_TOKEN",
+			"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 		}, key)
 	})
 	return append(env,
 		"GH_CONFIG_DIR="+dir,
 		"GH_TOKEN=replay-dummy",
+		// The coordinator's env:SMOKE_GH_TOKEN credential provider
+		// resolves from this environment — bind it to the dummy so a
+		// replay launched from a shell that still exports the capture
+		// PAT cannot carry it into the run.
+		"SMOKE_GH_TOKEN=replay-dummy",
 		"GH_PROMPT_DISABLED=1",
 		"GH_NO_UPDATE_NOTIFIER=1",
 		"GH_NO_EXTENSION_UPDATE_NOTIFIER=1",

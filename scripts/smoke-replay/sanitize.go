@@ -13,19 +13,26 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
 
-// The per-endpoint response allowlist. Each class names the fields
-// `GhCliApi`'s parsers read (crates/workloop-github/src/gh_cli.rs) —
-// anything else in a real response is dropped, which is what makes the
+// The per-endpoint allowlist. Each class names one admitted request
+// shape — the methods, query parameters, and request-body fields the
+// scenario may record for that path — plus the response fields
+// `GhCliApi`'s parsers read (crates/workloop-github/src/gh_cli.rs).
+// Anything else in a real response is dropped, and any request shape
+// the table does not admit is an error, which is what makes the
 // fixture publishable: no auth material, no ambient metadata, only the
 // values the adapter consumed. An unclassified target is an error, not
 // a pass-through — extending the set is a reviewed change.
 type class struct {
-	name   string
-	match  func(path, repo string) bool
-	fields []string
+	name    string
+	match   func(path, repo string) bool
+	methods []string // admitted HTTP methods
+	query   []string // admitted query parameter names
+	request []string // admitted request-body fields; nil admits no body
+	fields  []string
 }
 
 func repoScoped(repo, rest string) func(path, _ string) bool {
@@ -41,13 +48,23 @@ func exact(target string) func(path, _ string) bool {
 
 var classes = []class{
 	{
-		name:   "actor",
-		match:  exact("/user"),
-		fields: []string{"login", "id", "node_id"},
+		name:    "actor",
+		match:   exact("/user"),
+		methods: []string{"GET"},
+		fields:  []string{"login", "id", "node_id"},
 	},
 	{
-		name:  "pulls",
-		match: func(path, repo string) bool { return path == "/repos/"+repo+"/pulls" },
+		name:    "pulls",
+		match:   func(path, repo string) bool { return path == "/repos/"+repo+"/pulls" },
+		methods: []string{"GET", "POST"},
+		query: []string{
+			"head", "base", "state", "sort", "direction",
+			"per_page", "page", "creator", "assignee",
+		},
+		request: []string{
+			"head", "base", "title", "body", "draft",
+			"maintainer_can_modify", "issue",
+		},
 		fields: []string{
 			"node_id", "number", "state", "title", "body",
 			"merged", "merged_at", "mergeable", "mergeable_state",
@@ -55,23 +72,34 @@ var classes = []class{
 		},
 	},
 	{
-		name:  "pull-reviews",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "/reviews") },
+		name:    "pull-reviews",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "/reviews") },
+		methods: []string{"GET", "POST"},
+		query:   []string{"per_page", "page"},
+		request: []string{"commit_id", "event", "body", "comments"},
 		fields: []string{
 			"id", "node_id", "commit_id", "user", "body", "state", "submitted_at",
 		},
 	},
 	{
-		name:  "pull-comments",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "/comments") },
+		name:    "pull-comments",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "/comments") },
+		methods: []string{"GET", "POST"},
+		query:   []string{"sort", "direction", "since", "per_page", "page"},
+		request: []string{
+			"body", "commit_id", "in_reply_to", "path", "position",
+			"side", "line", "start_line", "start_side", "subject_type",
+		},
 		fields: []string{
 			"id", "pull_request_review_id", "commit_id", "original_commit_id",
 			"body", "user",
 		},
 	},
 	{
-		name:  "pull",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "") },
+		name:    "pull",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/pulls/", "") },
+		methods: []string{"GET", "PATCH"},
+		request: []string{"title", "body", "state", "base", "maintainer_can_modify"},
 		fields: []string{
 			"node_id", "number", "state", "title", "body",
 			"merged", "merged_at", "mergeable", "mergeable_state",
@@ -79,27 +107,38 @@ var classes = []class{
 		},
 	},
 	{
-		name:   "issue-comments",
-		match:  func(path, repo string) bool { return matchSub(path, repo, "/issues/", "/comments") },
-		fields: []string{"id", "body", "user"},
+		name:    "issue-comments",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/issues/", "/comments") },
+		methods: []string{"GET", "POST"},
+		query:   []string{"since", "per_page", "page"},
+		request: []string{"body"},
+		fields:  []string{"id", "body", "user"},
 	},
 	{
-		name:  "issue",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/issues/", "") },
+		name:    "issue",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/issues/", "") },
+		methods: []string{"GET", "PATCH"},
+		request: []string{
+			"title", "body", "state", "state_reason",
+			"labels", "assignees", "milestone",
+		},
 		fields: []string{
 			"number", "state", "title", "body", "updated_at",
 		},
 	},
 	{
-		name:  "check-runs",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/commits/", "/check-runs") },
+		name:    "check-runs",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/commits/", "/check-runs") },
+		methods: []string{"GET"},
+		query:   []string{"check_name", "status", "filter", "per_page", "page"},
 		fields: []string{
 			"total_count", "check_runs",
 		},
 	},
 	{
-		name:  "compare",
-		match: func(path, repo string) bool { return matchSub(path, repo, "/compare/", "") },
+		name:    "compare",
+		match:   func(path, repo string) bool { return matchSub(path, repo, "/compare/", "") },
+		methods: []string{"GET"},
 		fields: []string{
 			"status", "ahead_by", "behind_by", "total_commits",
 		},
@@ -111,13 +150,16 @@ var classes = []class{
 			return strings.HasPrefix(path, base+"/git/ref/") ||
 				strings.HasPrefix(path, base+"/git/refs/")
 		},
+		methods: []string{"GET", "POST", "PATCH"},
+		request: []string{"ref", "sha", "force"},
 		fields: []string{
 			"ref", "object", "url",
 		},
 	},
 	{
-		name:  "repository",
-		match: func(path, repo string) bool { return path == "/repos/"+repo },
+		name:    "repository",
+		match:   func(path, repo string) bool { return path == "/repos/"+repo },
+		methods: []string{"GET"},
 		fields: []string{
 			"id", "node_id", "name", "full_name", "default_branch",
 			"private", "permissions",
@@ -273,7 +315,47 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 	branch := ownedBranch(rec)
 	out := recording{Version: 1, Repository: rec.Repository}
 	for i, entry := range rec.Interactions {
-		path := strings.SplitN(entry.Request.Target, "?", 2)[0]
+		path, rawQuery, _ := strings.Cut(entry.Request.Target, "?")
+		// The class gate binds the request, not just the response: an
+		// unclassified target — or an admitted path carrying an
+		// unadmitted method, parameter, or request field — is an
+		// error even when the response carries nothing to filter.
+		class := classify(path, rec.Repository)
+		if class == nil {
+			return out, fmt.Errorf("interaction %d: no allowlist class for %s", i+1, path)
+		}
+		if !slices.Contains(class.methods, entry.Request.Method) {
+			return out, fmt.Errorf("interaction %d: %s %s is not an admitted method",
+				i+1, entry.Request.Method, path)
+		}
+		if rawQuery != "" {
+			params, err := url.ParseQuery(rawQuery)
+			if err != nil {
+				return out, fmt.Errorf("interaction %d: malformed request target query", i+1)
+			}
+			for key := range params {
+				if !slices.Contains(class.query, key) {
+					return out, fmt.Errorf("interaction %d: query parameter %q is not admitted on %s",
+						i+1, key, path)
+				}
+			}
+		}
+		if len(entry.Request.Body) > 0 {
+			var request any
+			if err := json.Unmarshal(entry.Request.Body, &request); err != nil {
+				return out, fmt.Errorf("interaction %d: request body is not JSON", i+1)
+			}
+			object, ok := request.(map[string]any)
+			if !ok {
+				return out, fmt.Errorf("interaction %d: request body is not a JSON object", i+1)
+			}
+			for field := range object {
+				if !slices.Contains(class.request, field) {
+					return out, fmt.Errorf("interaction %d: request field %q is not admitted on %s %s",
+						i+1, field, entry.Request.Method, path)
+				}
+			}
+		}
 		var body any
 		if len(entry.Response.Body) > 0 {
 			if err := json.Unmarshal(entry.Response.Body, &body); err != nil {
@@ -282,10 +364,6 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 		}
 		var filtered any = body
 		if body != nil && entry.Response.Status >= 200 && entry.Response.Status < 300 {
-			class := classify(path, rec.Repository)
-			if class == nil {
-				return out, fmt.Errorf("interaction %d: no allowlist class for %s", i+1, path)
-			}
 			var err error
 			filtered, err = filter(body, class.fields)
 			if err != nil {

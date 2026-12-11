@@ -157,6 +157,21 @@ AGENT_SOCK="$OUT/ssh/agent.sock"
 cleanup() {
     sed -i.bak "/ $MARK\$/d" "$AK" 2>/dev/null || true
     rm -f "$AK.bak"
+    if [ -n "${KNOWN_HOSTS:-}" ] && [ -f "$KNOWN_HOSTS" ]; then
+        if grep -q "# $MARK end\$" "$KNOWN_HOSTS" 2>/dev/null; then
+            sed -i.bak "/# $MARK\$/,/# $MARK end\$/d" "$KNOWN_HOSTS" 2>/dev/null || true
+        else
+            # A kill mid-append can leave a begin marker without its
+            # end — drop the marker only, never range-delete to EOF.
+            sed -i.bak "/# $MARK\$/d" "$KNOWN_HOSTS" 2>/dev/null || true
+        fi
+        rm -f "$KNOWN_HOSTS.bak"
+        # If this run invented the file, what remains after the markers
+        # are stripped is ours too — but only take it when it is empty.
+        if [ -n "${KNOWN_HOSTS_CREATED:-}" ] && [ ! -s "$KNOWN_HOSTS" ]; then
+            rm -f "$KNOWN_HOSTS"
+        fi
+    fi
     [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null || true
     [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null || true
     [ -n "${GITSERVE_PID:-}" ] && kill "$GITSERVE_PID" 2>/dev/null || true
@@ -341,7 +356,12 @@ for _ in $(seq 1 50); do [ -S "$OUT/endpoint/state/executor.sock" ] && break; sl
 [ -S "$OUT/endpoint/state/executor.sock" ] || { cat "$OUT/logs/serve.log" >&2; die "executor serve did not open its socket"; }
 
 ssh-keygen -q -t ed25519 -N "" -f "$OUT/ssh/id"
-mkdir -p "$REAL_HOME/.ssh"; chmod 700 "$REAL_HOME/.ssh"; touch "$AK"; chmod 600 "$AK"
+# Permissions change only what this run creates — an operator's
+# existing ~/.ssh and authorized_keys keep whatever modes they had.
+if [ ! -d "$REAL_HOME/.ssh" ]; then
+    mkdir "$REAL_HOME/.ssh"; chmod 700 "$REAL_HOME/.ssh"
+fi
+[ -f "$AK" ] || { touch "$AK"; chmod 600 "$AK"; }
 FORCED="$EXEC connect --config $EP_CFG"
 # An authorized_keys lacking a trailing newline would glue this line
 # onto the operator's last key — and cleanup's `sed "/ $MARK$/d"` would
@@ -351,13 +371,26 @@ printf 'restrict,command="%s" %s %s\n' "$FORCED" "$(cut -d' ' -f1,2 "$OUT/ssh/id
 # OpenSSH resolves ~/.ssh from the passwd entry, not $HOME — a fake
 # HOME cannot carry a Host block or an identity file. The bridge
 # therefore rides a dedicated agent holding only this scenario's key,
-# and the host key is keyscan'd into the real known_hosts once.
+# and the host key is keyscan'd into the real known_hosts —
+# marker-bracketed so cleanup reclaims exactly this run's lines, and
+# skipped entirely when the operator already trusts the host.
 ssh-agent -a "$AGENT_SOCK" > "$OUT/ssh/agent.env" 2>/dev/null
 AGENT_PID=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$OUT/ssh/agent.env")
 SSH_AUTH_SOCK="$AGENT_SOCK" ssh-add -q "$OUT/ssh/id"
-touch "$REAL_HOME/.ssh/known_hosts"
-printf '# smoke-replay\n' >> "$REAL_HOME/.ssh/known_hosts"
-ssh-keyscan -T 5 -p "$SSH_PORT" 127.0.0.1 >> "$REAL_HOME/.ssh/known_hosts" 2>/dev/null
+KNOWN_HOSTS="$REAL_HOME/.ssh/known_hosts"
+HOSTPAT=127.0.0.1; [ "$SSH_PORT" = 22 ] || HOSTPAT="[127.0.0.1]:$SSH_PORT"
+# A run that invents known_hosts must not leave the empty file behind —
+# cleanup removes it once the marker lines are stripped.
+[ -f "$KNOWN_HOSTS" ] || KNOWN_HOSTS_CREATED=1
+touch "$KNOWN_HOSTS"
+if ssh-keygen -F "$HOSTPAT" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
+    note "host key for $HOSTPAT already trusted"
+else
+    # One write so a kill cannot split the marker bracket: cleanup
+    # only range-deletes a block whose end marker exists.
+    KEYS=$(ssh-keyscan -T 5 -p "$SSH_PORT" 127.0.0.1 2>/dev/null || true)
+    printf '# %s\n%s\n# %s end\n' "$MARK" "$KEYS" "$MARK" >> "$KNOWN_HOSTS"
+fi
 
 SSH_AUTH_SOCK="$AGENT_SOCK" ssh -T -o BatchMode=yes -o ConnectTimeout=5 -p "$SSH_PORT" 127.0.0.1 </dev/null >/dev/null 2>&1 \
     || die "ssh bridge to endpoint failed (is sshd listening on port $SSH_PORT? is $AK writable?)"
@@ -386,16 +419,18 @@ note "submitted work=$SUBMIT_WORK branch=$WORK_BRANCH"
 
 # --- run ---------------------------------------------------------------
 stage run
-GH_TOKEN_VALUE="${SMOKE_GH_TOKEN:-replay-dummy}"
 if [ "$MODE" = capture ]; then
-    SMOKE_GH_TOKEN="$GH_TOKEN_VALUE" GH_TOKEN="$GH_TOKEN_VALUE" \
+    SMOKE_GH_TOKEN="$SMOKE_GH_TOKEN" GH_TOKEN="$SMOKE_GH_TOKEN" \
         "$SR" capture "$RECORDING" --repo "$REPO" -- \
         env SSH_AUTH_SOCK="$AGENT_SOCK" \
         "$TAISAN" "${TAISAN_ARGS[@]}" run --ticks "$TICKS" --interval "$INTERVAL" \
         > "$OUT/logs/run.log" 2>&1 || RUN_RC=$?
 else
     WORK_BRANCH_URL=${WORK_BRANCH//\//%2F}
-    SMOKE_GH_TOKEN="$GH_TOKEN_VALUE" GH_TOKEN="$GH_TOKEN_VALUE" \
+    # Replay never sees the capture credential: the dummy is forced
+    # even when the caller's shell still exports SMOKE_GH_TOKEN, and
+    # scenarioEnv scrubs and re-binds it inside the scenario again.
+    SMOKE_GH_TOKEN=replay-dummy GH_TOKEN=replay-dummy \
         "$SR" replay "$RECORDING" \
         --bind "produced_head=gitref:$BARE:refs/heads/$WORK_BRANCH" \
         --bind "work_branch=literal:$WORK_BRANCH" \

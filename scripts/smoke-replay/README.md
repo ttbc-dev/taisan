@@ -78,10 +78,13 @@ taisan-smoke-replay sanitize \
   --produced-sha <pushed head sha printed by the capture run>
 ```
 
-`sanitize` enforces an allowlist per request target class; an
-unrecognized target fails rather than passing through. Review the diff
-of `fixtures/smoke-recording.json` before committing — it must contain
-no tokens, auth headers, or private repository data.
+`sanitize` enforces an allowlist per request target class — the
+method, query parameters, and request-body fields must all be shapes
+the class admits, and every response body is filtered to the fields
+the adapter reads. An unrecognized target fails rather than passing
+through. Review the diff of `fixtures/smoke-recording.json` before
+committing — it must contain no tokens, auth headers, or private
+repository data.
 
 ## Replay (what CI runs)
 
@@ -100,6 +103,11 @@ local stand-in remote, and `work_branch`/`work_branch_url` literals
 bind `{work_branch}` tokens to the branch the fresh coordinator
 actually submits — which is why no decoy works are needed to replay a
 `work/w-N` recording under a different number.
+
+Replay needs no credential: the scenario environment binds
+`GH_TOKEN` and `SMOKE_GH_TOKEN` (the coordinator's `env:` credential
+provider) to `replay-dummy` and drops ambient credential/proxy names,
+so a shell that still exports the capture token cannot carry it in.
 
 The replay writes `out/served.json`, the list of requests this run
 actually answered, and the evidence stage writes `out/evidence.json`:
