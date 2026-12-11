@@ -160,10 +160,11 @@ var classes = []class{
 		name:    "repository",
 		match:   func(path, repo string) bool { return path == "/repos/"+repo },
 		methods: []string{"GET"},
-		fields: []string{
-			"id", "node_id", "name", "full_name", "default_branch",
-			"private", "permissions",
-		},
+		// Only what `GhCliApi` reads — `default_branch` and the
+		// permissions object. The repository's identity fields
+		// (id/node_id/name/private) are publishable-in-name-only and
+		// are dropped entirely.
+		fields: []string{"default_branch", "permissions"},
 	},
 }
 
@@ -376,6 +377,19 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 			if arr, ok := filtered.([]any); ok && class.name == "pulls" {
 				filtered = keepOwnedPulls(arr, nodes, numbers)
 			}
+			// A single-pull response gets the same ownership gate as
+			// the list: a `/pulls/{n}` object naming a pull this run
+			// did not create is another lane's metadata — refuse the
+			// fixture rather than publish it.
+			if obj, ok := filtered.(map[string]any); ok && class.name == "pull" {
+				node, _ := obj["node_id"].(string)
+				num, _ := obj["number"].(float64)
+				if !nodes[node] && !numbers[num] {
+					return out, fmt.Errorf(
+						"interaction %d: %s names a pull this run did not create",
+						i+1, path)
+				}
+			}
 		} else if body != nil {
 			// Refusals and errors keep only the diagnostic message.
 			filtered, _ = filter(body, []string{"message", "errors"})
@@ -398,13 +412,19 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 		return recording{}, errors.New("recording has no pull-request create head branch")
 	}
 	// Rebind volatile run identity: every literal produced SHA becomes
-	// `{produced_head}`, and the captured work branch becomes
-	// `{work_branch}` — or `{work_branch_url}` where the client had
-	// already URL-escaped it in a request target. The replay resolves
-	// both against the branch the current coordinator actually owns.
+	// `{produced_head}`, the captured base head becomes `{base_head}`
+	// — the replay resolves it against the seeded stand-in's base ref
+	// rather than asserting a captured commit the replay never stood
+	// up — and the captured work branch becomes `{work_branch}` — or
+	// `{work_branch_url}` where the client had already URL-escaped it
+	// in a request target. The replay resolves both against the branch
+	// the current coordinator actually owns.
 	replacements := [][2]string{}
 	for _, sha := range producedSHAs {
 		replacements = append(replacements, [2]string{sha, "{produced_head}"})
+	}
+	for _, sha := range detectBaseSHAs(rec) {
+		replacements = append(replacements, [2]string{sha, "{base_head}"})
 	}
 	replacements = append(replacements,
 		[2]string{url.QueryEscape(branch), "{work_branch_url}"},
@@ -424,6 +444,30 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 		}
 	}
 	return out, nil
+}
+
+// detectBaseSHAs finds the base head the run's pull requests were
+// opened against: the `base.sha` of every PR-create response — the
+// remote's recorded base-branch head, rebound as `{base_head}` so the
+// replay's seeded stand-in answers for it.
+func detectBaseSHAs(rec recording) []string {
+	var shas []string
+	for _, entry := range rec.Interactions {
+		if entry.Request.Method != "POST" ||
+			!strings.HasSuffix(entry.Request.Target, "/pulls") ||
+			entry.Response.Status != 201 {
+			continue
+		}
+		var body struct {
+			Base struct {
+				SHA string `json:"sha"`
+			} `json:"base"`
+		}
+		if json.Unmarshal(entry.Response.Body, &body) == nil && len(body.Base.SHA) == 40 {
+			shas = append(shas, body.Base.SHA)
+		}
+	}
+	return shas
 }
 
 // detectProducedSHAs finds the produced commit ids a run published:
@@ -446,6 +490,22 @@ func detectProducedSHAs(rec recording) []string {
 		}
 	}
 	return shas
+}
+
+// isHex40 enforces the --produced-sha contract at flag validation —
+// a 40-char non-hex string must refuse here, not surface later as an
+// opaque replay mismatch.
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeMain(args []string) error {
@@ -484,7 +544,7 @@ func sanitizeMain(args []string) error {
 	}
 	shas := detectProducedSHAs(raw)
 	if sha != "" {
-		if len(sha) != 40 {
+		if !isHex40(sha) {
 			return errors.New("--produced-sha must be a 40-hex commit id")
 		}
 		shas = append(shas, sha)

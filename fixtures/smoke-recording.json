@@ -25,15 +25,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -60,15 +55,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -95,15 +85,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -130,15 +115,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -291,7 +271,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -332,15 +312,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -353,15 +328,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -374,7 +344,7 @@
         "status": 200,
         "body": {
           "object": {
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769",
+            "sha": "{base_head}",
             "type": "commit"
           },
           "ref": "refs/heads/main",
@@ -392,7 +362,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -463,7 +433,7 @@
         "status": 200,
         "body": {
           "object": {
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769",
+            "sha": "{base_head}",
             "type": "commit"
           },
           "ref": "refs/heads/main",
@@ -523,7 +493,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -564,15 +534,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -586,7 +551,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -627,15 +592,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -649,7 +609,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -690,15 +650,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -712,7 +667,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -753,15 +708,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -775,7 +725,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -816,15 +766,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -838,7 +783,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -879,15 +824,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -901,7 +841,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -942,15 +882,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -964,7 +899,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1005,15 +940,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1027,7 +957,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1068,15 +998,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1090,7 +1015,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1131,15 +1056,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1153,7 +1073,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1194,15 +1114,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1216,7 +1131,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1257,15 +1172,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1279,7 +1189,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1320,15 +1230,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1342,7 +1247,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1383,15 +1288,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1405,7 +1305,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1446,15 +1346,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1468,7 +1363,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1509,15 +1404,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1531,7 +1421,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1572,15 +1462,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1594,7 +1479,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1635,15 +1520,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1657,7 +1537,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1698,15 +1578,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1720,7 +1595,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1761,15 +1636,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1783,7 +1653,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1824,15 +1694,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1846,7 +1711,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1887,15 +1752,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1909,7 +1769,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -1950,15 +1810,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -1972,7 +1827,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2013,15 +1868,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2035,7 +1885,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2076,15 +1926,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2098,7 +1943,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2139,15 +1984,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2161,7 +2001,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2202,15 +2042,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2224,7 +2059,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2265,15 +2100,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2287,7 +2117,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2328,15 +2158,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2350,7 +2175,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2391,15 +2216,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2413,7 +2233,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2454,15 +2274,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2476,7 +2291,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2517,15 +2332,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2539,7 +2349,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2580,15 +2390,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2602,7 +2407,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2643,15 +2448,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2665,7 +2465,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2706,15 +2506,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2728,7 +2523,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2769,15 +2564,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2791,7 +2581,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2832,15 +2622,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2854,7 +2639,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2895,15 +2680,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2917,7 +2697,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -2958,15 +2738,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -2980,7 +2755,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3021,15 +2796,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3043,7 +2813,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3084,15 +2854,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3106,7 +2871,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3147,15 +2912,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3169,7 +2929,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3210,15 +2970,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3232,7 +2987,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3273,15 +3028,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3295,7 +3045,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3336,15 +3086,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3358,7 +3103,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3399,15 +3144,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3421,7 +3161,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3462,15 +3202,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3484,7 +3219,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3525,15 +3260,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3547,7 +3277,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3588,15 +3318,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3610,7 +3335,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3651,15 +3376,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3673,7 +3393,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3714,15 +3434,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3736,7 +3451,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3777,15 +3492,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3799,7 +3509,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3840,15 +3550,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3862,7 +3567,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3903,15 +3608,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3925,7 +3625,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -3966,15 +3666,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -3988,7 +3683,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4029,15 +3724,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4051,7 +3741,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4092,15 +3782,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4114,7 +3799,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4155,15 +3840,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4177,7 +3857,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4218,15 +3898,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4240,7 +3915,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4281,15 +3956,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4303,7 +3973,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4344,15 +4014,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4366,7 +4031,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4407,15 +4072,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4429,7 +4089,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4470,15 +4130,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4492,7 +4147,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4533,15 +4188,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4555,7 +4205,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4596,15 +4246,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4618,7 +4263,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4659,15 +4304,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4681,7 +4321,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4722,15 +4362,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4744,7 +4379,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4785,15 +4420,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4807,7 +4437,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4848,15 +4478,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4870,7 +4495,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4911,15 +4536,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4933,7 +4553,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -4974,15 +4594,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -4996,7 +4611,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -5037,15 +4652,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -5059,7 +4669,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -5100,15 +4710,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -5122,7 +4727,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -5163,15 +4768,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -5185,7 +4785,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {
@@ -5226,15 +4826,10 @@
         "status": 200,
         "body": {
           "default_branch": "main",
-          "full_name": "shimpeiws/coding-worker-smoke",
-          "id": 1422793811,
-          "name": "coding-worker-smoke",
-          "node_id": "R_kgDOVM4cUw",
           "permissions": {
             "pull": true,
             "push": true
-          },
-          "private": true
+          }
         }
       }
     },
@@ -5248,7 +4843,7 @@
         "body": {
           "base": {
             "ref": "main",
-            "sha": "42519c10e5d6f0a34fef5a33ff0f22bf3beb4769"
+            "sha": "{base_head}"
           },
           "body": null,
           "head": {

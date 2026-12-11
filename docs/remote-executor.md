@@ -101,11 +101,35 @@ coordinator-side. Admission serializes *starts* against the slot:
 while another bound request may still hold a live writer on the
 endpoint, or a remote verification run on it is mid-flight, the next
 start mint defers to a later pass — the pending request or run row is
-untouched, and no `limit_exceeded` refusal is recorded. A recorded
-start refusal is terminal for that request by construction: the
-durable operation ledger admits exactly one `start` command per
-request, so a resumed dispatch replays the refused receipt
-byte-for-byte and can never outlive it.
+untouched, and no `limit_exceeded` refusal is recorded. The deferral
+is recorded (`Deferral` on the deferred request's Execution; a
+`slot_busy` deferred marker for a waiting verification run), so the
+capacity surface can always explain the stall.
+
+A possibly-live peer holds the slot for as long as it stays
+possibly-live: indefinite deferral is the intended fail-closed
+behavior, not a leak — an `UnreceiptedStart`/`UnknownStart`/`Live`
+binding admits no automatic takeover, since an unproven writer may
+still own the endpoint. The settle paths are a stop receipt bound to
+the recorded incarnation proving the writer gone, or operator fencing
+through the named Attention/`remote_fence` flow (§4.3) — never a
+coordinator-side expiry of the recorded binding.
+
+Should endpoint-side contention still answer a start
+`refused:limit_exceeded`, that answer is transient backpressure,
+never the operation's verdict: it is sealed on neither ledger. The
+endpoint keeps the operation recorded-but-unanswered and the request
+`prepared` (its staged credential's retention is unchanged), so a
+replay of the same start identity re-runs admission instead of
+replaying a busy answer — a `prepared` record proves the start effect
+never ran, since start intent commits before spawn. The coordinator
+likewise declines to attach the answer: the start operation stays
+unreceipted, the request stays pending, and each later pass resends
+the recorded command until the slot admits it or some other verdict
+lands. A recorded start receipt is therefore final for that request
+by construction: the durable operation ledger admits exactly one
+`start` command per request, and an answered receipt replays
+byte-for-byte.
 
 ### 2.2 Two independent pluggability axes
 

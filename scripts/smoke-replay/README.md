@@ -14,8 +14,9 @@ exchange is substituted:
   other out-of-scope target is refused before it leaves the socket.
 - `sanitize` strips credentials, auth material, URLs, and
   non-allowlisted fields, and rewrites volatile values as `{token}`
-  placeholders: the produced commit SHA (`{produced_head}`) and the
-  work branch (`{work_branch}` / `{work_branch_url}`).
+  placeholders: the produced commit SHA (`{produced_head}`), the
+  recorded base head (`{base_head}`), and the work branch
+  (`{work_branch}` / `{work_branch_url}`).
 - `replay` answers `gh`'s requests from the sanitized recording and
   redirects the git push to a local HTTPS `git-http-backend` stand-in
   (`gitserve`).
@@ -96,10 +97,13 @@ repository data.
   --out out-replay
 ```
 
-Two bind families rebind the recording to this run:
+Three bind families rebind the recording to this run:
 `produced_head=gitref:<bare>:refs/heads/<work branch>` ties
 `{produced_head}` tokens to the commit the current run pushes into the
-local stand-in remote, and `work_branch`/`work_branch_url` literals
+local stand-in remote, `base_head=gitref:<bare>:refs/heads/<base>`
+ties `{base_head}` tokens to the seeded base ref the stand-in actually
+serves — so the fixture can never assert a captured base the replay
+did not stand up — and `work_branch`/`work_branch_url` literals
 bind `{work_branch}` tokens to the branch the fresh coordinator
 actually submits — which is why no decoy works are needed to replay a
 `work/w-N` recording under a different number.
@@ -128,6 +132,16 @@ the earlier recorded answer for the same target, which is the "not
 yet" answer the live host gave. An unmatched request is refused with a
 diagnostic and dead proxy values (`HTTP(S)_PROXY=127.0.0.1:0`) fail
 closed anything that escapes the replay socket.
+
+Request *headers* are deliberately neither recorded nor matched.
+`Accept` and `X-GitHub-Api-Version` are client-version decoration gh
+sets uniformly on every call — they carry no per-request semantics, so
+matching them would pin nothing and would only couple the fixture to
+the gh release that produced the capture. `Authorization` is
+forwarded upstream in capture but never stored; replay binds
+`GH_TOKEN` to `replay-dummy`, so a matched request can never be told
+apart by its token either. The replay trusts the socket the scenario
+pins `gh` onto, not request headers.
 
 ## Refreshing the recording
 

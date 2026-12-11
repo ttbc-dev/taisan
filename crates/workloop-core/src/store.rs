@@ -1010,6 +1010,46 @@ pub trait ReadView {
         &self,
         request_id: &str,
     ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError>;
+    /// The same read batched over a request set — each request's ops
+    /// contiguous and in issue order, grouped by request_id — so an
+    /// endpoint-scoped admission probe does not pay a transaction per
+    /// bound request.
+    fn executor_operations_for_requests(
+        &self,
+        request_ids: &[String],
+    ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError> {
+        let mut ops = Vec::new();
+        for request_id in request_ids {
+            ops.extend(self.executor_operations_for_request(request_id)?);
+        }
+        Ok(ops)
+    }
+    /// The executor bindings whose recorded request placement names
+    /// `endpoint_id` — the endpoint-scoped admission set (contract
+    /// §2.3) — plus every binding whose placement cannot be resolved:
+    /// a missing or unreadable request row, or a record with no
+    /// executor, is a same-endpoint candidate, never an exclusion —
+    /// the slot probe fails closed on a writer it cannot attribute.
+    fn executor_bindings_for_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<crate::executor::ExecutorBinding>, StoreError> {
+        let mut out = Vec::new();
+        for binding in self.executor_bindings()? {
+            let executor = match self.request(&binding.request_id) {
+                Ok(r) => r.and_then(|r| r.placement).map(|p| p.executor),
+                // An unreadable row proves nothing about the binding's
+                // endpoint — fail closed, count it in.
+                Err(_) => None,
+            };
+            match executor {
+                Some(e) if e == endpoint_id => out.push(binding),
+                Some(_) => {}
+                None => out.push(binding),
+            }
+        }
+        Ok(out)
+    }
     /// The durable remote-collection record for one request; `None` =
     /// absent (nothing collected or declared). A corrupt row is an
     /// error, never silently absent — a collection that cannot prove

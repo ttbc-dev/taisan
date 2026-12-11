@@ -19,21 +19,19 @@ on:
     # The same replay proves itself before merge whenever a change can
     # affect it: the tool, the scenario, the fixture, or the crates the
     # run exercises. The first merge-gate run must not depend on a
-    # manual dispatch.
-    paths:
-      - 'scripts/smoke-replay/**'
-      - 'fixtures/smoke-recording.json'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/smoke-replay.yml'
+    # manual dispatch. No paths filter at the trigger: if this job ever
+    # becomes a required check, a trigger-level filter leaves it
+    # `Expected` forever on untouched paths (issue #560, same fix as
+    # rust.yml) — the allowlist lives in the job's `gate` step below.
 
-# One replay at a time: the job owns no shared remote state (the
-# stand-in git remote and the HTTP replay are both job-local), so a
-# manual run may wait behind the nightly but never cancels it.
+# One replay at a time per ref: the job owns no shared remote state
+# (the stand-in git remote and the HTTP replay are both job-local), so
+# a manual run may wait behind the nightly but never cancels it — while
+# a superseded PR head cancels its own obsolete run, the same policy
+# rust.yml applies.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Jobs grant their own GITHUB_TOKEN permissions; the default is none.
 permissions: {}
@@ -51,8 +49,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The gate step diffs against the PR base — a depth-1
+          # checkout cannot name it.
+          fetch-depth: 0
+
+      - name: Check for replay-relevant changes
+        # Same gate rust.yml landed for issue #560: the job must
+        # report on every PR, so the changed-path allowlist is
+        # evaluated here instead of at the trigger — a PR touching
+        # none of the replay-relevant paths reports success without
+        # spending a build. A failed diff fails toward changed=true:
+        # running the replay is the safe direction.
+        id: gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [ "$IS_PR" != "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
+             ! changed_files=$(git diff --name-only "$BASE_SHA" HEAD); then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if printf '%s\n' "$changed_files" | grep -Eq '(^scripts/smoke-replay/|^fixtures/smoke-recording\.json$|^crates/|^Cargo\.toml$|^Cargo\.lock$|^\.github/workflows/smoke-replay\.yml$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Job timing
+        if: steps.gate.outputs.changed == 'true'
+        # Elapsed is reported from the job's own start, not from the
+        # scenario step's outputs — a failure before that step must not
+        # leave the summary without a time.
+        id: timing
+        run: echo "start_unix=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Host prerequisites
+        if: steps.gate.outputs.changed == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap openssh-server
@@ -67,27 +104,38 @@ jobs:
           gh --version | head -1
 
       - name: Containment must launch
+        if: steps.gate.outputs.changed == 'true'
         # The scenario refuses to pass on a degraded worker sandbox:
         # prove the primitive works before burning a build on it.
         run: bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --tmpfs /tmp --proc /proc --dev /dev /usr/bin/true
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.gate.outputs.changed == 'true'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.gate.outputs.changed == 'true'
 
       - name: Build candidate binaries
-        run: cargo build --release -p workloop-cli -p workloop-executor -p workloop-fixture-worker
+        if: steps.gate.outputs.changed == 'true'
+        run: cargo build --release --locked -p workloop-cli -p workloop-executor -p workloop-fixture-worker
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.gate.outputs.changed == 'true'
         with:
           go-version-file: scripts/smoke-replay/go.mod
 
+      - name: Test the replay tool
+        if: steps.gate.outputs.changed == 'true'
+        run: go -C scripts/smoke-replay test ./...
+
       - name: Build the replay tool
+        if: steps.gate.outputs.changed == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           go -C scripts/smoke-replay build -o "$RUNNER_TEMP/bin/taisan-smoke-replay" .
 
       - name: Replay the recorded scenario
+        if: steps.gate.outputs.changed == 'true'
         id: scenario
         run: |
           set -o pipefail
@@ -106,7 +154,7 @@ jobs:
           exit "$RC"
 
       - name: Summary
-        if: always()
+        if: always() && steps.gate.outputs.changed == 'true'
         env:
           SCENARIO_RC: ${{ steps.scenario.outcome }}
         run: |
@@ -118,8 +166,11 @@ jobs:
             echo "| taisan SHA | \`$(git rev-parse HEAD)\` |"
             echo "| recording | \`fixtures/smoke-recording.json\` sha256 \`$(sha256sum fixtures/smoke-recording.json | cut -d' ' -f1)\` |"
             echo "| last stage | \`$(cat "$RUNNER_TEMP/out/last-stage" 2>/dev/null || echo unknown)\` |"
+            if [ -n "${{ steps.timing.outputs.start_unix }}" ]; then
+              echo "| elapsed | $(( $(date +%s) - ${{ steps.timing.outputs.start_unix }} ))s |"
+            fi
             if [ -n "${{ steps.scenario.outputs.end_unix }}" ]; then
-              echo "| elapsed | $(( ${{ steps.scenario.outputs.end_unix }} - ${{ steps.scenario.outputs.start_unix }} ))s |"
+              echo "| scenario elapsed | $(( ${{ steps.scenario.outputs.end_unix }} - ${{ steps.scenario.outputs.start_unix }} ))s |"
             fi
             ev="$RUNNER_TEMP/out/evidence.json"
             if [ -f "$ev" ]; then
@@ -147,7 +198,7 @@ jobs:
         # scenario's `out/` tree also holds SSH keys, credential
         # staging, the endpoint state dir, and work trees, none of
         # which are publishable on either the success or failure path.
-        if: always()
+        if: always() && steps.gate.outputs.changed == 'true'
         run: |
           PUB="$RUNNER_TEMP/publish"
           mkdir -p "$PUB/logs"
@@ -160,7 +211,7 @@ jobs:
           find "$PUB" -type f | sort > "$PUB/FILES"
 
       - name: Upload run artifacts
-        if: always()
+        if: always() && steps.gate.outputs.changed == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: smoke-replay-run
@@ -171,17 +222,24 @@ jobs:
         # Companion check (coding-worker #528): Linux coordinator and
         # executor binaries plus the checksums and source SHA needed to
         # verify which build produced them. No repository credential
-        # is required to consume the artifact.
+        # is required to consume the artifact. Runs even when the
+        # replay or an upload failed — the already-built artifact must
+        # stay consumable. build.json lands before SHA256SUMS so the
+        # provenance record is inside the checksum set.
+        if: always() && steps.gate.outputs.changed == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/dist"
-          cp target/release/{taisan,taisan-executor,taisan-verifier,workloop-fixture-worker} "$RUNNER_TEMP/dist/"
-          (cd "$RUNNER_TEMP/dist" && sha256sum -- * > SHA256SUMS)
+          for b in taisan taisan-executor taisan-verifier workloop-fixture-worker; do
+            [ ! -f "target/release/$b" ] || cp "target/release/$b" "$RUNNER_TEMP/dist/"
+          done
           printf '{"source_sha":"%s","recording_sha256":"%s"}\n' \
             "$(git rev-parse HEAD)" \
             "$(sha256sum fixtures/smoke-recording.json | cut -d' ' -f1)" \
             > "$RUNNER_TEMP/dist/build.json"
+          (cd "$RUNNER_TEMP/dist" && sha256sum -- * > SHA256SUMS)
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && steps.gate.outputs.changed == 'true'
         with:
           name: taisan-linux-amd64-${{ github.sha }}
           path: ${{ runner.temp }}/dist

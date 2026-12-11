@@ -212,7 +212,10 @@ func TestSubstituteTokens(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	git("init", "-q")
+	// Pin the branch the binds assert on — a host whose
+	// init.defaultBranch resolves to `master` (stock ubuntu-24.04)
+	// must not leave refs/heads/main unresolvable.
+	git("init", "-q", "-b", "main")
 	git("-c", "user.name=smoke", "-c", "user.email=smoke@localhost", "commit", "-qm", "init", "--allow-empty")
 	head := git("rev-parse", "HEAD")
 	binds := []bind{
@@ -591,5 +594,217 @@ func TestScenarioEnvScrubsCredentials(t *testing.T) {
 		if !slices.Contains(env, want) {
 			t.Fatalf("scenario env missing %q: %q", want, env)
 		}
+	}
+}
+
+// JSON numbers compare at their exact digits: decoding through
+// float64 collapses adjacent integers above 2^53 into equality.
+func TestSameBodyNumericFidelity(t *testing.T) {
+	if sameBody([]byte(`{"n":9007199254740993}`), []byte(`{"n":9007199254740992}`)) {
+		t.Fatal("adjacent integers above 2^53 compared equal")
+	}
+	if !sameBody([]byte(`{"n":9007199254740993}`), []byte(`{"n":9007199254740993}`)) {
+		t.Fatal("identical large integers compared unequal")
+	}
+	if !sameBody([]byte(`{"a":1,"b":[2,3]}`), []byte(`{ "b" : [2,3], "a" : 1 }`)) {
+		t.Fatal("key order/whitespace changed the comparison")
+	}
+	if sameBody([]byte(`{"n":1}`), []byte(`{"n":1} trailing`)) {
+		t.Fatal("trailing garbage accepted")
+	}
+}
+
+// The repository response is filtered to the fields the adapter
+// reads — the repository's own identity fields are not publishable
+// metadata.
+func TestSanitizeRepositoryFields(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke"},
+				Response: recordedResponse{Status: 200, Body: []byte(
+					`{"id":1422793811,"node_id":"R_kg","name":"smoke","full_name":"example/smoke",` +
+						`"default_branch":"main","private":true,"permissions":{"push":true,"pull":true}}`)},
+			},
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_1","number":9,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`),
+				},
+			},
+		},
+	}
+	out, err := sanitize(raw, detectProducedSHAs(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(out.Interactions[0].Response.Body)
+	if !strings.Contains(body, `"default_branch":"main"`) ||
+		!strings.Contains(body, `"permissions"`) {
+		t.Fatalf("consumed fields dropped: %s", body)
+	}
+	for _, dropped := range []string{"1422793811", "R_kg", "full_name", "private"} {
+		if strings.Contains(body, dropped) {
+			t.Fatalf("repository identity field survived: %s", body)
+		}
+	}
+}
+
+// A single-object `/pulls/{n}` response gets the same ownership gate
+// as the list: a pull this run did not create fails the sanitize.
+func TestSanitizeForeignSinglePull(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_self","number":9,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`),
+				},
+			},
+			{
+				Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls/77"},
+				Response: recordedResponse{Status: 200, Body: []byte(
+					`{"node_id":"PR_other","number":77,"title":"other lane","head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`)},
+			},
+		},
+	}
+	if _, err := sanitize(raw, detectProducedSHAs(raw)); err == nil ||
+		!strings.Contains(err.Error(), "did not create") {
+		t.Fatalf("got %v, want foreign-pull refusal", err)
+	}
+	// The owned pull passes the same gate.
+	raw.Interactions[1].Request.Target = "/repos/example/smoke/pulls/9"
+	raw.Interactions[1].Response.Body = []byte(
+		`{"node_id":"PR_self","number":9,"title":"ours","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
+	out, err := sanitize(raw, detectProducedSHAs(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out.Interactions[1].Response.Body), `"title":"ours"`) {
+		t.Fatalf("owned pull was dropped: %s", out.Interactions[1].Response.Body)
+	}
+}
+
+// The captured base head is rebound as `{base_head}` like the
+// produced head: the fixture can never pin a base commit the replay
+// did not stand up.
+func TestSanitizeBaseHeadToken(t *testing.T) {
+	base := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body: []byte(`{"node_id":"PR_1","number":9,` +
+						`"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},` +
+						`"base":{"ref":"main","sha":"` + base + `"}}`),
+				},
+			},
+			{
+				Request: recordedRequest{Method: "GET", Target: "/repos/example/smoke/git/ref/heads/main"},
+				Response: recordedResponse{Status: 200, Body: []byte(
+					`{"ref":"refs/heads/main","object":{"sha":"` + base + `","type":"commit"}}`)},
+			},
+		},
+	}
+	if got := detectBaseSHAs(raw); len(got) != 1 || got[0] != base {
+		t.Fatalf("base sha detection: %v", got)
+	}
+	out, err := sanitize(raw, detectProducedSHAs(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out.Interactions[0].Response.Body), `{base_head}`) ||
+		!strings.Contains(string(out.Interactions[1].Response.Body), `{base_head}`) {
+		t.Fatalf("base head not rebound: %s / %s",
+			out.Interactions[0].Response.Body, out.Interactions[1].Response.Body)
+	}
+	if strings.Contains(string(out.Interactions[1].Response.Body), base) {
+		t.Fatalf("captured base literal survived: %s", out.Interactions[1].Response.Body)
+	}
+}
+
+// Overwriting an existing wider-mode file must still leave the raw
+// recording at 0600 — WriteFile's mode is create-only.
+func TestWriteRecordingForcesMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "recording.raw.json")
+	if err := os.WriteFile(path, []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rec := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/user"},
+			Response: recordedResponse{Status: 200, Body: []byte(`{"login":"s"}`)},
+		}},
+	}
+	if err := writeRecording(path, rec); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
+// --produced-sha is a 40-hex commit id: length alone is not the
+// contract — non-hex must refuse at flag validation.
+func TestProducedShaValidation(t *testing.T) {
+	for _, tc := range []struct {
+		sha  string
+		want bool
+	}{
+		{strings.Repeat("a", 40), true},
+		{strings.Repeat("0123456789abcdef", 2) + "01234567", true},
+		{strings.Repeat("z", 40), false},
+		{strings.Repeat("A", 40), false},
+		{strings.Repeat("a", 39), false},
+		{strings.Repeat("a", 41), false},
+		{"", false},
+	} {
+		if got := isHex40(tc.sha); got != tc.want {
+			t.Fatalf("isHex40(%q) = %v, want %v", tc.sha, got, tc.want)
+		}
+	}
+	// And the flag path enforces it before any replay output exists.
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "raw.json")
+	if err := writeRecording(raw, recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request:  recordedRequest{Method: "GET", Target: "/user"},
+			Response: recordedResponse{Status: 200, Body: []byte(`{"login":"s"}`)},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := sanitizeMain([]string{
+		"--in", raw, "--out", filepath.Join(dir, "fixture.json"),
+		"--produced-sha", strings.Repeat("z", 40)})
+	if err == nil || !strings.Contains(err.Error(), "40-hex") {
+		t.Fatalf("sanitize --produced-sha non-hex: got %v, want 40-hex refusal", err)
 	}
 }

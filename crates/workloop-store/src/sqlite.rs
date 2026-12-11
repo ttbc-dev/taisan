@@ -3051,6 +3051,77 @@ impl ReadView for Tx<'_> {
         Ok(operations)
     }
 
+    fn executor_operations_for_requests(
+        &self,
+        request_ids: &[String],
+    ) -> Result<Vec<workloop_core::executor::ExecutorOperation>, StoreError> {
+        if request_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = request_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        // Per-request slices keep mint order — `request_id` groups the
+        // batch, `rowid` is issue order inside each group.
+        let operations = self.query_all(
+            &format!(
+                "SELECT {EXECUTOR_OPERATION_COLS} FROM executor_operations \
+                 WHERE request_id IN ({marks}) ORDER BY request_id, rowid"
+            ),
+            rusqlite::params_from_iter(request_ids.iter()),
+            executor_operation_from_row,
+        )?;
+        for operation in &operations {
+            if !operation.verifies() {
+                return Err(StoreError::Internal {
+                    detail: format!(
+                        "executor operation {}/{} failed integrity verification",
+                        operation.request_id, operation.operation_id
+                    ),
+                });
+            }
+        }
+        Ok(operations)
+    }
+
+    fn executor_bindings_for_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<workloop_core::executor::ExecutorBinding>, StoreError> {
+        // One read for the endpoint's admission set (contract §2.3):
+        // the join resolves each binding's recorded placement, and a
+        // binding whose placement cannot be resolved — a missing
+        // request row or a null/malformed/executor-less placement —
+        // is a same-endpoint candidate, never an exclusion: the slot
+        // probe fails closed on a writer it cannot attribute.
+        let bindings = self.query_all(
+            "SELECT b.request_id, b.binding_body, b.binding_digest \
+             FROM executor_bindings b \
+             LEFT JOIN invocation_requests r ON r.request_id = b.request_id \
+             WHERE r.request_id IS NULL \
+                OR r.placement_binding IS NULL \
+                OR json_valid(r.placement_binding) = 0 \
+                OR json_extract(r.placement_binding, '$.executor') IS NULL \
+                OR json_extract(r.placement_binding, '$.executor') = ?1 \
+             ORDER BY b.request_id",
+            params![endpoint_id],
+            executor_binding_from_row,
+        )?;
+        for binding in &bindings {
+            if !binding.verifies() {
+                return Err(StoreError::Internal {
+                    detail: format!(
+                        "executor binding {} failed integrity verification",
+                        binding.request_id
+                    ),
+                });
+            }
+        }
+        Ok(bindings)
+    }
+
     fn executor_bindings(
         &self,
     ) -> Result<Vec<workloop_core::executor::ExecutorBinding>, StoreError> {
@@ -4556,14 +4627,38 @@ impl TxView for Tx<'_> {
                     (Some(stored), Some(_)) if stored == receipt_body => {
                         return Ok(());
                     }
-                    (Some(_), _) => {
-                        return Err(StoreError::ConstraintConflict {
-                            detail: format!(
-                                "conflicting_replay: executor receipt for \
-                                 {request_id}/{operation_id} already recorded \
-                                 with different content"
-                            ),
-                        });
+                    (Some(stored), _) => {
+                        // The one supersede: a `start` receipt whose
+                        // stored answer is the transient
+                        // `limit_exceeded` busy status was never the
+                        // operation's verdict (fresh writes record no
+                        // receipt for it at all — this arm covers rows
+                        // sealed before that rule), so re-admission's
+                        // real answer replaces it.
+                        let supersedable =
+                            workloop_core::executor::ExecutorCommandV1::parse(&command_body)
+                                .ok()
+                                .is_some_and(|command| {
+                                    command.operation_kind
+                                        == workloop_core::executor::OperationKind::Start
+                                })
+                                && workloop_core::executor::ExecutorReceiptV1::parse(stored)
+                                    .map(|receipt| {
+                                        receipt.result.get("status").and_then(|s| s.as_str())
+                                            == Some("refused")
+                                            && receipt.result.get("reason").and_then(|r| r.as_str())
+                                                == Some("limit_exceeded")
+                                    })
+                                    .unwrap_or(false);
+                        if !supersedable {
+                            return Err(StoreError::ConstraintConflict {
+                                detail: format!(
+                                    "conflicting_replay: executor receipt for \
+                                     {request_id}/{operation_id} already recorded \
+                                     with different content"
+                                ),
+                            });
+                        }
                     }
                     (None, Some(_)) => {
                         return Err(StoreError::Internal {

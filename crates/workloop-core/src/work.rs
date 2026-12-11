@@ -6923,8 +6923,9 @@ fn repair_rank(class: RequirementLifecycle) -> u8 {
 /// lifecycle. Remote-pinned artifacts are classified by their run
 /// records plus the newest deferred-marker row (live → pending; a
 /// `bound-marker-v1:deferred:<class>` row names its class —
-/// `session_unavailable` stays pending while pin/drive/artifact
-/// classes are repair-owed `unavailable`; exhausted attempts resolve
+/// `session_unavailable`/`slot_busy` (transient backpressure) stay
+/// pending while pin/drive/artifact classes are repair-owed
+/// `unavailable`; exhausted attempts resolve
 /// through the recorded row, identical to the local read). Rows: deadline marker →
 /// unproven; refused-enforcement digest → unavailable; conflict
 /// marker → contested; any other bound marker → unavailable; a
@@ -6967,7 +6968,9 @@ fn mechanical_requirement_lifecycle(
                 && let Some(class) = crate::domain::deferred_marker_class(&r.environment_digest)
             {
                 return match class {
-                    "session_unavailable" => RequirementLifecycle::Pending,
+                    // Transient backpressure classes stay pending:
+                    // the drive owes a concrete retry, not a repair.
+                    "session_unavailable" | "slot_busy" => RequirementLifecycle::Pending,
                     _ => RequirementLifecycle::Unavailable,
                 };
             }
@@ -10693,4 +10696,86 @@ fn retire_intent(
         retirement_reason: Some(reason.to_string()),
         evidence_generation: Some(evidence_generation),
     })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn remote_run(phase: &str, seq: i64) -> crate::executor::VerificationRunRecord {
+        crate::executor::VerificationRunRecord {
+            verification_id: "verify/a.json".into(),
+            artifact_id: "a.json".into(),
+            endpoint_id: "edge-1".into(),
+            bound_incarnation_id: "inc-1".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            protocol_version: "taisan.executor/1".into(),
+            capabilities_digest: "0".repeat(64),
+            launch_config_digest: "0".repeat(64),
+            request_digest: "0".repeat(64),
+            deadline_unix_seconds: 1_800_000_000,
+            phase: phase.into(),
+            stop_intent: false,
+            collection_body: None,
+            collection_digest: None,
+            detail: None,
+            updated_seq: seq,
+        }
+    }
+
+    fn deferred_row(
+        class: &str,
+        argv: &[String],
+        produced: &str,
+    ) -> crate::domain::VerificationResult {
+        crate::domain::VerificationResult {
+            id: String::new(),
+            artifact_id: "a.json".into(),
+            requirement: "verification_argv[0]".into(),
+            argv: argv.to_vec(),
+            produced: produced.into(),
+            environment_digest: crate::domain::deferred_bound_marker(class, "edge-1"),
+            result: crate::domain::VerificationOutcome::Inconclusive,
+            output: format!("deferred ({class})"),
+            recorded_seq: 1,
+        }
+    }
+
+    /// A terminal-but-retryable run refines its owed retry through the
+    /// newest deferred marker: transient backpressure classes
+    /// (`session_unavailable`, `slot_busy`) stay pending — the drive
+    /// owes a concrete retry — while repair classes are unavailable.
+    #[test]
+    fn deferred_marker_classes_split_transient_from_repair_owed() {
+        let argv = vec!["true".to_string()];
+        let artifact = LaneArtifact {
+            artifact_id: "a.json".into(),
+            produced: "p".repeat(40),
+            remote_verify: true,
+            adopted: false,
+        };
+        // One terminal attempt (not a deterministic refusal), attempts
+        // remaining — the classifier reads the deferred marker.
+        let runs = vec![remote_run("lost", 1)];
+        for (class, want) in [
+            ("session_unavailable", RequirementLifecycle::Pending),
+            ("slot_busy", RequirementLifecycle::Pending),
+            ("pin_mismatch", RequirementLifecycle::Unavailable),
+            ("artifact_unavailable", RequirementLifecycle::Unavailable),
+            ("drive_unwired", RequirementLifecycle::Unavailable),
+        ] {
+            let results = vec![deferred_row(class, &argv, &artifact.produced)];
+            assert_eq!(
+                mechanical_requirement_lifecycle(
+                    "verification_argv[0]",
+                    &argv,
+                    &artifact,
+                    &runs,
+                    &results,
+                ),
+                want,
+                "class {class}"
+            );
+        }
+    }
 }

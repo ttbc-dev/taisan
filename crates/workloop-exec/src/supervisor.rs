@@ -3073,15 +3073,29 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // same endpoint still admits a live writer, or a remote
         // verification run on it is mid-flight. Deferring costs one
         // pass — the request simply stays `ready` — while racing the
-        // start would seal a durable `limit_exceeded` refusal the
-        // request can never outlive: `executor_operations` admits
-        // exactly one start record per request, so a recorded refusal
-        // is an answer a resume replays byte-for-byte forever.
+        // start would spend the one start record a request admits
+        // (`executor_operations` uniqueness) on a busy answer the
+        // reconcile pass must then re-drive.
         if crate::remote_reconcile::remote_slot_busy(
             store,
             &_endpoint.endpoint_id,
             &request.request_id,
         )? {
+            // The stall must be explicable on the capacity surface:
+            // the same `Deferral` row local admission records for
+            // `capacity_exhausted` — cleared the pass the dispatch
+            // commits below.
+            store.transact(|tx| {
+                tx.apply(&Effect::RecordDeferral {
+                    execution_id: request.execution_id.clone(),
+                    reason: "remote_slot_busy".into(),
+                    diagnostic: format!(
+                        "endpoint {} execution slot held by a possibly-live \
+                         binding or verification run",
+                        _endpoint.endpoint_id
+                    ),
+                })
+            })?;
             return Ok(());
         }
 
@@ -3187,6 +3201,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
         };
         match port.dispatch(store, request, &invocation_id, &body, &launch) {
             Ok(outcome) => {
+                // A committed remote start resolves any slot-busy
+                // deferral an earlier pass recorded — the capacity
+                // surface must not keep explaining a stall that ended.
+                store.transact(|tx| {
+                    tx.apply(&Effect::ClearDeferral {
+                        execution_id: request.execution_id.clone(),
+                    })
+                })?;
                 // The port's commit recorded the Invocation, the
                 // consumed mark, and the durable executor rows; the
                 // proven remote start reports as process evidence the
@@ -3211,6 +3233,24 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     unavailable(detail),
                     now_unix_seconds,
                 ),
+            // The endpoint answered `limit_exceeded` for the recorded
+            // start — transient slot backpressure, never a terminal
+            // refusal (docs/remote-executor.md §2.3): the answer is
+            // not sealed on the operation, the request stays pending,
+            // and the next pass replays the same start identity.
+            Err(crate::remote_dispatch::RemoteDispatchError::Busy { detail }) => {
+                store.transact(|tx| {
+                    tx.apply(&Effect::RecordDeferral {
+                        execution_id: request.execution_id.clone(),
+                        reason: "remote_slot_busy".into(),
+                        diagnostic: format!(
+                            "endpoint {} refused the start `limit_exceeded`: {detail}",
+                            _endpoint.endpoint_id
+                        ),
+                    })
+                })?;
+                Ok(())
+            }
             Err(crate::remote_dispatch::RemoteDispatchError::Fault(detail)) => {
                 Err(ExecError::Fault(detail))
             }
