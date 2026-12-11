@@ -6517,6 +6517,117 @@ fn newest_result_for<'r>(
         .max_by_key(|r| r.recorded_seq)
 }
 
+/// A base revision as the pause reason shows it — the conventional
+/// short prefix.
+fn short_revision(revision: &str) -> String {
+    revision.chars().take(12).collect()
+}
+
+/// How a work's conclusive verification failures split against the
+/// recorded base-revision baseline (#693) — the pause-reason
+/// vocabulary the issue names: `introduced_by_change` vs
+/// `pre_existing` on the unmodified base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineFailureSplit {
+    /// Failing requirements the base never exhibited — attributable
+    /// to the produced change: the requirement's own environment
+    /// carries a `Recorded` baseline and the base passed the slot.
+    pub introduced: Vec<String>,
+    /// Failing requirements the unmodified base already exhibited —
+    /// recorded in the baseline's `known_base_failures`.
+    pub pre_existing: Vec<String>,
+    /// Failing requirements no baseline could attribute — the
+    /// requirement's environment carried no row, or its row was
+    /// `Degraded`. They are never lumped into `introduced`: an
+    /// unmeasured base says nothing about what the change did.
+    pub unclassified: Vec<String>,
+    /// Degradation details of every `Degraded` row a requirement
+    /// consulted — the pause reason surfaces them rather than
+    /// silently dropping the measurement gap.
+    pub degraded: Option<String>,
+}
+
+/// Split a work's failing requirements against the recorded
+/// base-revision baseline (#693). `failing` names requirement slots
+/// (`verification_argv[i]`) whose newest bound row is `Fail`;
+/// `environment_keys` maps each requirement to the environment its
+/// newest result ran under — the pin is per slot because a partial
+/// re-drive can leave an artifact's results split across
+/// environments. Each requirement is classified against the baseline
+/// row recorded under *its own* key, so a baseline measured under a
+/// drifted or foreign environment can never stand in. The join is
+/// environment equality, not mint order: a retroactively minted row
+/// under the same key describes the same environment on the same
+/// immutable base and classifies exactly as a row minted before the
+/// artifact's results would have. Returns `None` — everything stays
+/// `introduced_by_change`, the status-quo behavior — when the
+/// artifact has no base to key on or no requirement resolves a
+/// baseline row under its environment. A `degraded` baseline
+/// attributes nothing to the base but reports its detail; distinct
+/// details across consulted rows join with `; `.
+pub fn baseline_failure_split(
+    tx: &dyn ReadView,
+    repository: &str,
+    base: &str,
+    command_set_digest: &str,
+    environment_keys: &std::collections::HashMap<String, String>,
+    failing: &[String],
+) -> Result<Option<BaselineFailureSplit>, StoreError> {
+    if base.is_empty() || command_set_digest.is_empty() {
+        return Ok(None);
+    }
+    let baselines: Vec<crate::domain::VerificationBaseline> = tx
+        .verification_baselines(repository, base)?
+        .into_iter()
+        .filter(|b| b.command_set_digest == command_set_digest)
+        .collect();
+    let mut introduced = Vec::new();
+    let mut pre_existing = Vec::new();
+    let mut unclassified = Vec::new();
+    let mut degraded = BTreeSet::new();
+    let mut consulted = false;
+    for requirement in failing {
+        let baseline = environment_keys
+            .get(requirement)
+            .filter(|key| !key.is_empty())
+            .and_then(|key| {
+                baselines
+                    .iter()
+                    .filter(|b| &b.environment_key == key)
+                    .max_by_key(|b| b.recorded_seq)
+            });
+        match baseline {
+            None => unclassified.push(requirement.clone()),
+            Some(b) if b.state == crate::domain::VerificationBaselineState::Degraded => {
+                consulted = true;
+                unclassified.push(requirement.clone());
+                if let Some(detail) = &b.detail {
+                    degraded.insert(detail.clone());
+                }
+            }
+            Some(b) => {
+                consulted = true;
+                if b.known_base_failures.iter().any(|r| r == requirement) {
+                    pre_existing.push(requirement.clone());
+                } else {
+                    introduced.push(requirement.clone());
+                }
+            }
+        }
+    }
+    if !consulted {
+        return Ok(None);
+    }
+    let degraded =
+        (!degraded.is_empty()).then(|| degraded.into_iter().collect::<Vec<_>>().join("; "));
+    Ok(Some(BaselineFailureSplit {
+        introduced,
+        pre_existing,
+        unclassified,
+        degraded,
+    }))
+}
+
 /// What one guarded `InsertVerificationResult` write settled to
 /// (#602 Stage B, D-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6722,10 +6833,14 @@ fn mechanical_item_verdict(
 /// verification context the lifecycle classifier reads (#602 Stage B):
 /// whether verification was remote-pinned on the handoff row, and
 /// whether the artifact is an adopted-head row no verification
-/// machinery writes to.
+/// machinery writes to. `base` is the handoff's recorded fork point —
+/// the base revision a verification baseline (#693) classifies
+/// failures against; empty on an adopted-head row, which has no
+/// handoff base to key on.
 struct LaneArtifact {
     artifact_id: String,
     produced: String,
+    base: String,
     remote_verify: bool,
     adopted: bool,
 }
@@ -6847,8 +6962,9 @@ fn lane_assessed_artifact(
                 .verification_placement
                 .is_some_and(|p| p.target == PlacementTarget::Remote);
             return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
-                artifact_id: handoff.artifact_id,
-                produced: handoff.produced.expect("durable has produced"),
+                artifact_id: handoff.artifact_id.clone(),
+                produced: handoff.produced.clone().expect("durable has produced"),
+                base: handoff.base,
                 remote_verify,
                 adopted: false,
             })));
@@ -6872,6 +6988,7 @@ fn lane_assessed_artifact(
         return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
             artifact_id,
             produced: target.head.object,
+            base: String::new(),
             remote_verify: false,
             adopted: true,
         })));
@@ -7348,11 +7465,127 @@ fn mechanical_lane_settle(
             &artifact.produced,
             now_unix_seconds,
         )?;
+        // #693: split the conclusive failures against the recorded
+        // base-revision baseline — a failure the unmodified base
+        // already exhibited is `pre_existing`, not introduced by the
+        // produced change. When every failure is pre-existing the
+        // pause names `invariant_base_degradation`; a partial split
+        // keeps `invariant_violation` and names both sets. No
+        // baseline row (or an adopted artifact with no base) leaves
+        // the status-quo class and wording. The split's failure set
+        // is exactly the item-bound evidence `any_negative` derived
+        // from — a declared slot no Negative item owns never enters
+        // it, so an unbound failing command can neither flip an
+        // all-pre-existing verdict nor name a failure nobody bound.
+        let results = tx.verification_results(&artifact.artifact_id)?;
+        let negative_result_ids: BTreeSet<&str> = resolution
+            .items
+            .iter()
+            .filter(|item| item.verdict == crate::observation::AssessmentVerdict::Negative)
+            .flat_map(|item| {
+                item.refs
+                    .iter()
+                    .filter_map(|r| r.id.strip_prefix("verification:"))
+            })
+            .collect();
+        let failing: BTreeSet<String> = results
+            .iter()
+            .filter(|r| negative_result_ids.contains(r.id.as_str()))
+            .map(|r| r.requirement.clone())
+            .collect();
+        let failing: Vec<String> = failing.into_iter().collect();
+        let command_set_digest =
+            crate::executor::verify_command_set_digest(&spec.payload.verification_argv)
+                .unwrap_or_default();
+        // Each failing requirement classifies against the baseline
+        // recorded under *its own* pinned environment — the pins are
+        // per slot because a partial re-drive can split an artifact's
+        // results across environments, and a baseline measured under
+        // a drifted or foreign environment never stands in.
+        // Remote-placed artifacts verified under a remote boundary a
+        // local baseline cannot describe; they keep the status-quo
+        // read.
+        let split = if artifact.remote_verify {
+            None
+        } else {
+            let environment_keys: std::collections::HashMap<String, String> = tx
+                .artifact_verify_envs(&artifact.artifact_id)?
+                .into_iter()
+                .map(|p| (p.requirement, p.environment_key))
+                .collect();
+            baseline_failure_split(
+                tx,
+                &work.binding.repository.to_string(),
+                &artifact.base,
+                &command_set_digest,
+                &environment_keys,
+                &failing,
+            )?
+        };
+        let (classification, detail) = match split {
+            Some(split)
+                if !split.pre_existing.is_empty()
+                    && split.introduced.is_empty()
+                    && split.unclassified.is_empty() =>
+            {
+                (
+                    "invariant_base_degradation",
+                    format!(
+                        "invariant item's bound verification recorded failures \
+                         the unmodified base {} already exhibits — every \
+                         failure is pre-existing, none introduced by the \
+                         produced change: {}",
+                        short_revision(&artifact.base),
+                        split.pre_existing.join(", ")
+                    ),
+                )
+            }
+            Some(split) => {
+                // Name each bucket honestly — an unmeasured or
+                // degraded baseline leaves a requirement
+                // unclassified, never "introduced".
+                let mut sets = Vec::new();
+                if !split.introduced.is_empty() {
+                    sets.push(format!(
+                        "introduced by change: {}",
+                        split.introduced.join(", ")
+                    ));
+                }
+                if !split.pre_existing.is_empty() {
+                    sets.push(format!(
+                        "pre-existing on base {}: {}",
+                        short_revision(&artifact.base),
+                        split.pre_existing.join(", ")
+                    ));
+                }
+                if !split.unclassified.is_empty() {
+                    sets.push(format!(
+                        "unclassified — no baseline under the requirement's \
+                         environment: {}",
+                        split.unclassified.join(", ")
+                    ));
+                }
+                if let Some(degraded) = &split.degraded {
+                    sets.push(format!("baseline degraded: {degraded}"));
+                }
+                (
+                    "invariant_violation",
+                    format!(
+                        "invariant item's bound verification recorded a failure — {}",
+                        sets.join("; ")
+                    ),
+                )
+            }
+            _ => (
+                "invariant_violation",
+                "invariant item's bound verification recorded a failure".to_string(),
+            ),
+        };
         pause_for_repair(
             tx,
             execution,
-            "invariant_violation",
-            "invariant item's bound verification recorded a failure",
+            classification,
+            &detail,
             vec![RepairPrerequisite::OperatorDecision],
             now_unix_seconds,
         )?;

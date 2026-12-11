@@ -1408,6 +1408,92 @@ pub enum VerificationOutcome {
     Inconclusive,
 }
 
+/// What a base-revision verification baseline row records
+/// (docs/v0.3.md §14.5): `Recorded` carries the declared-argv failure
+/// set observed on the unmodified base tree; `Degraded` means the
+/// baseline could not run (declaration refused, base commit
+/// unresolvable, every command inconclusive) and `detail` carries the
+/// reason — a degraded baseline still pauses the work on failure but
+/// attributes nothing to the base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationBaselineState {
+    Recorded,
+    Degraded,
+}
+
+/// One base-revision verification baseline (#693): each declared
+/// `verification_argv` run once on the unmodified base commit, keyed
+/// by the repository, the base revision, the environment key, and
+/// the declared command-set digest. `known_base_failures` names the
+/// requirement slots (`verification_argv[i]`) whose command exited
+/// nonzero on base — the check names the issue calls the baseline
+/// failure set. A later work whose verification fails on a base that
+/// already has a baseline splits its failing slots into
+/// `pre_existing` (in `known_base_failures`) vs `introduced_by_change`.
+///
+/// `environment_key` isolates baselines run under different
+/// enforcement/toolchain/digest contexts: a drift in any of them
+/// re-keys the row instead of silently reusing an incompatible
+/// baseline. `command_set_digest` is `verify_command_set_digest` over
+/// the spec's argv set — a spec revision that changes a declared
+/// command re-keys rather than reusing a baseline measured under the
+/// old commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationBaseline {
+    pub id: String,
+    /// `HostInstanceId/RepositoryId` — the repository the base commit
+    /// belongs to, matching `Work.binding.repository`'s display form.
+    pub repository: String,
+    /// The resolved base revision (git commit) the argv set ran on.
+    pub base: String,
+    /// Digest of the environment the baseline ran under —
+    /// `verification-baseline-env-v1` over enforcement identity,
+    /// declared writable paths, and each resolved dependency mount's
+    /// key material plus measured subtree digest (no produced
+    /// artifact or ref exists on base). Retained so an environment
+    /// drift mints a new baseline row rather than reusing one
+    /// measured under a different toolchain or mount set.
+    pub environment_key: String,
+    /// `verify_command_set_digest` over the declared argv set.
+    pub command_set_digest: String,
+    /// Requirement slots (`verification_argv[i]`) whose command ran
+    /// to a conclusive nonzero-exit `Fail` on the base tree.
+    /// Inconclusive slots are absent: machinery failure (spawn,
+    /// worktree, timeout) on base is not a known failure the work
+    /// can inherit.
+    pub known_base_failures: Vec<String>,
+    pub state: VerificationBaselineState,
+    /// The refusal/degradation reason when `state` is `Degraded`;
+    /// `None` on a `Recorded` row.
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub recorded_seq: EventSequence,
+}
+
+/// Which environment one requirement slot's newest local verify
+/// result ran under (#693): the pin the settle-side split joins on —
+/// only a baseline recorded under the *same* `environment_key` may
+/// classify that requirement's failure, so a baseline measured under
+/// a drifted or foreign environment can never stand in. The pin is
+/// per requirement because a partial re-drive can leave an artifact's
+/// results split across environments: a slot that re-ran under a
+/// drifted environment re-pins, while a settled sibling keeps the
+/// key its own result ran under. Remote-placed artifacts never
+/// carry rows — the local baseline vocabulary cannot describe a
+/// remote boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactVerifyEnv {
+    pub artifact_id: String,
+    /// Identity of the declared requirement (e.g.
+    /// `verification_argv[i]`) the pin covers.
+    pub requirement: String,
+    /// `baseline_environment_key` digest computed at the verify
+    /// drive — the same recipe the baseline rows key on.
+    pub environment_key: String,
+    pub recorded_seq: EventSequence,
+}
+
 /// The artifact ref spelling every custody and verification digest
 /// binds: `refs/taisan/artifacts/<artifact_id>`. Durable evidence
 /// (the §14.5 environment digests) commits to this exact spelling, so
@@ -1557,6 +1643,46 @@ pub fn refused_verification_env_digest(argv: &[String], produced: &str, referenc
             "produced": produced,
             "ref": reference,
             "enforcement": {"kind": "refused"},
+        })),
+    )
+}
+
+/// The environment digest a hygiene-runner §14.5 verify run binds —
+/// the recipe the recorded `environment_digest` carries when no
+/// containment applies.
+pub fn hygiene_verification_env_digest(argv: &[String], produced: &str, reference: &str) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": {"kind": "hygiene-only"},
+        })),
+    )
+}
+
+/// The environment digest a contained §14.5 verify run binds: the
+/// `argv`/`produced`/`ref` binding plus the applied environment —
+/// enforcement identity, resolved writable areas, and each resolved
+/// dependency mount's identity and measured subtree (#672).
+pub fn contained_verification_env_digest(
+    argv: &[String],
+    produced: &str,
+    reference: &str,
+    enforcement_identity: &serde_json::Value,
+    writable_rels: &[std::path::PathBuf],
+    dependency_mounts: &[serde_json::Value],
+) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": enforcement_identity,
+            "writable_paths": writable_rels,
+            "dependency_mounts": dependency_mounts,
         })),
     )
 }

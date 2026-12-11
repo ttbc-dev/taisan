@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `25` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `24`
+//! `PRAGMA user_version` is the format gate: `26` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `25`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -87,8 +87,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// gate's arm ledger, replaces `review_arm_events` with the
 /// `review_arm_decisions` log, adds `change_bindings`, and adds
 /// `works.provenance` (`docs/review-arming.md` §3–§4, #311).
+/// `26` adds `verification_baselines`, the base-revision
+/// verification failure record, and `artifact_verify_envs`, the
+/// per-artifact environment pin the settle-side split joins on
+/// (#693).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 25;
+pub(crate) const FORMAT_VERSION: i64 = 26;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -98,6 +102,7 @@ pub(crate) const FORMAT_VERSION: i64 = 25;
 const EXPECTED_TABLES: &[&str] = &[
     "adopted_artifacts",
     "artifact_handoffs",
+    "artifact_verify_envs",
     "attention_acks",
     "body_catalog",
     "body_pins",
@@ -137,6 +142,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "specs",
     "stop_intents",
     "store_meta",
+    "verification_baselines",
     "verification_results",
     "verification_runs",
     "worker_request_bodies",
@@ -225,6 +231,12 @@ const V24_ADDED_TABLES: &[&str] = &["review_coverage", "review_repository_servic
 /// `review_arms` reshape, the `review_arm_events` drop, and
 /// `works.provenance` are guarded ALTER/DDL, not new tables).
 const V25_ADDED_TABLES: &[&str] = &["change_bindings", "review_arm_decisions"];
+
+/// The tables the v25 → v26 migration adds (the base-revision
+/// verification baseline record and the per-artifact verify
+/// environment pin, #693). Installed by the same `SCHEMA` batch on
+/// upgrade.
+const V26_ADDED_TABLES: &[&str] = &["artifact_verify_envs", "verification_baselines"];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -496,9 +508,9 @@ impl SqliteStore {
             // add a column, not a table), and a v18–v20 file
             // everything except v20's reconcile cursor, v21's arm
             // ledger, v22's verification record, v23's
-            // adopted-artifact rows, v24's coverage tables, and
-            // v25's gate tables (v19 and v23 each add a column,
-            // not a table). A
+            // adopted-artifact rows, v24's coverage tables,
+            // v25's gate tables, and v26's baseline record (v19
+            // and v23 each add a column, not a table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -526,6 +538,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -546,6 +559,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -565,6 +579,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -583,6 +598,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -600,6 +616,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -616,6 +633,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -631,6 +649,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -650,6 +669,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -669,6 +689,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -686,6 +707,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -700,6 +722,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -715,6 +738,7 @@ impl SqliteStore {
                             && !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -726,20 +750,32 @@ impl SqliteStore {
                         !V23_ADDED_TABLES.contains(t)
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
-                // A v23 file lacks v24's coverage tables and v25's
-                // gate tables.
+                // A v23 file lacks v24's coverage tables, v25's
+                // gate tables, and v26's baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V24_ADDED_TABLES.contains(t) && !V25_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V24_ADDED_TABLES.contains(t)
+                            && !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
+            } else if version < 25 {
+                // A v24 file lacks v25's gate tables and v26's
+                // baseline record.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V25_ADDED_TABLES.contains(t) && !V26_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
-                // A v24 file lacks only v25's gate tables.
+                // A v25 file lacks only v26's baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V25_ADDED_TABLES.contains(t))
+                    .filter(|t| !V26_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1887,6 +1923,34 @@ fn verification_from_row(row: &rusqlite::Row<'_>) -> Result<VerificationResult, 
         result: untag(&row.get::<_, String>(6)?)?,
         output: row.get(7)?,
         recorded_seq: row.get(8)?,
+    })
+}
+
+const VERIFICATION_BASELINE_COLS: &str = "id, repository, base, environment_key, \
+    command_set_digest, known_base_failures, state, detail, recorded_seq";
+
+fn baseline_from_row(row: &rusqlite::Row<'_>) -> Result<VerificationBaseline, rusqlite::Error> {
+    Ok(VerificationBaseline {
+        id: row.get(0)?,
+        repository: row.get(1)?,
+        base: row.get(2)?,
+        environment_key: row.get(3)?,
+        command_set_digest: row.get(4)?,
+        known_base_failures: de_row(&row.get::<_, String>(5)?)?,
+        state: untag(&row.get::<_, String>(6)?)?,
+        detail: row.get(7)?,
+        recorded_seq: row.get(8)?,
+    })
+}
+
+const VERIFY_ENV_COLS: &str = "artifact_id, requirement, environment_key, recorded_seq";
+
+fn verify_env_from_row(row: &rusqlite::Row<'_>) -> Result<ArtifactVerifyEnv, rusqlite::Error> {
+    Ok(ArtifactVerifyEnv {
+        artifact_id: row.get(0)?,
+        requirement: row.get(1)?,
+        environment_key: row.get(2)?,
+        recorded_seq: row.get(3)?,
     })
 }
 
@@ -3274,6 +3338,35 @@ impl ReadView for Tx<'_> {
             ),
             params![artifact_id],
             verification_from_row,
+        )
+    }
+
+    fn verification_baselines(
+        &self,
+        repository: &str,
+        base: &str,
+    ) -> Result<Vec<VerificationBaseline>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {VERIFICATION_BASELINE_COLS} FROM verification_baselines \
+                 WHERE repository=?1 AND base=?2 ORDER BY recorded_seq"
+            ),
+            params![repository, base],
+            baseline_from_row,
+        )
+    }
+
+    fn artifact_verify_envs(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<ArtifactVerifyEnv>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {VERIFY_ENV_COLS} FROM artifact_verify_envs \
+                 WHERE artifact_id=?1 ORDER BY requirement"
+            ),
+            params![artifact_id],
+            verify_env_from_row,
         )
     }
 
@@ -5956,6 +6049,146 @@ impl TxView for Tx<'_> {
                         result.recorded_seq,
                     ],
                 )?;
+            }
+            Effect::InsertVerificationBaseline { baseline } => {
+                // One row per (repository, base, environment key,
+                // command set): a replay naming identical content is
+                // absorbed; differing content under the same key is a
+                // ConstraintConflict — two baseline runs must never
+                // disagree about what failed on one base. A `Degraded`
+                // row is the exception: it records a measurement that
+                // never ran, so a later attempt replaces it rather
+                // than pinning the key on a transient failure.
+                let recorded: Option<VerificationBaseline> = self
+                    .tx
+                    .query_row(
+                        &format!(
+                            "SELECT {VERIFICATION_BASELINE_COLS} FROM \
+                             verification_baselines WHERE repository=?1 AND \
+                             base=?2 AND environment_key=?3 AND \
+                             command_set_digest=?4"
+                        ),
+                        params![
+                            baseline.repository,
+                            baseline.base,
+                            baseline.environment_key,
+                            baseline.command_set_digest,
+                        ],
+                        baseline_from_row,
+                    )
+                    .optional()
+                    .map_err(map_err)?;
+                let identical = recorded.as_ref().is_some_and(|r| {
+                    r.known_base_failures == baseline.known_base_failures
+                        && r.state == baseline.state
+                        && r.detail == baseline.detail
+                });
+                match recorded {
+                    // `id` and `recorded_seq` name the row's own
+                    // mint — the replay test is the recorded failure
+                    // set, state, and detail.
+                    Some(r) if r.state == VerificationBaselineState::Recorded && !identical => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "verification baseline {} disagrees with the \
+                                 recorded baseline for ({}, {}, {}, {})",
+                                baseline.id,
+                                baseline.repository,
+                                baseline.base,
+                                baseline.environment_key,
+                                baseline.command_set_digest,
+                            ),
+                        });
+                    }
+                    Some(_) if identical => {}
+                    Some(_) => {
+                        // A degraded row stands for a measurement that
+                        // never ran — the retry's row supersedes it
+                        // under the same key.
+                        self.exec(
+                            "DELETE FROM verification_baselines WHERE \
+                             repository=?1 AND base=?2 AND environment_key=?3 \
+                             AND command_set_digest=?4",
+                            params![
+                                baseline.repository,
+                                baseline.base,
+                                baseline.environment_key,
+                                baseline.command_set_digest,
+                            ],
+                        )?;
+                        self.exec(
+                            "INSERT INTO verification_baselines (id, repository, \
+                             base, environment_key, command_set_digest, \
+                             known_base_failures, state, detail, recorded_seq) \
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                            params![
+                                baseline.id,
+                                baseline.repository,
+                                baseline.base,
+                                baseline.environment_key,
+                                baseline.command_set_digest,
+                                json(&baseline.known_base_failures)?,
+                                tag(&baseline.state),
+                                baseline.detail,
+                                baseline.recorded_seq,
+                            ],
+                        )?;
+                    }
+                    None => {
+                        self.exec(
+                            "INSERT INTO verification_baselines (id, repository, \
+                             base, environment_key, command_set_digest, \
+                             known_base_failures, state, detail, recorded_seq) \
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                            params![
+                                baseline.id,
+                                baseline.repository,
+                                baseline.base,
+                                baseline.environment_key,
+                                baseline.command_set_digest,
+                                json(&baseline.known_base_failures)?,
+                                tag(&baseline.state),
+                                baseline.detail,
+                                baseline.recorded_seq,
+                            ],
+                        )?;
+                    }
+                }
+            }
+            Effect::InsertArtifactVerifyEnv { env } => {
+                // One pin per (artifact, requirement): an identical
+                // replay is absorbed; a slot that re-ran under a
+                // drifted environment re-pins to the env its newest
+                // result came from while a settled sibling keeps its
+                // own key — the settle split reads the per-slot map.
+                let recorded: Option<ArtifactVerifyEnv> = self
+                    .tx
+                    .query_row(
+                        &format!(
+                            "SELECT {VERIFY_ENV_COLS} FROM artifact_verify_envs \
+                             WHERE artifact_id=?1 AND requirement=?2"
+                        ),
+                        params![env.artifact_id, env.requirement],
+                        verify_env_from_row,
+                    )
+                    .optional()
+                    .map_err(map_err)?;
+                if recorded
+                    .as_ref()
+                    .is_none_or(|r| r.environment_key != env.environment_key)
+                {
+                    self.exec(
+                        "INSERT OR REPLACE INTO artifact_verify_envs \
+                         (artifact_id, requirement, environment_key, recorded_seq) \
+                         VALUES (?1,?2,?3,?4)",
+                        params![
+                            env.artifact_id,
+                            env.requirement,
+                            env.environment_key,
+                            env.recorded_seq
+                        ],
+                    )?;
+                }
             }
         }
         Ok(())

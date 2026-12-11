@@ -6395,6 +6395,83 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
     );
 }
 
+/// #693: a bound failure the unmodified base already exhibited
+/// settles `invariant_base_degradation` instead of
+/// `invariant_violation` — the recorded baseline plus the artifact's
+/// per-requirement environment pin let the settle split attribute
+/// the failure to the base.
+#[test]
+fn a_base_exhibited_failure_settles_as_base_degradation() {
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-base", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+
+    // The baseline the same environment already measured on base:
+    // `verification_argv[1]` fails there too. The spec's declared
+    // argv mirrors the rig's — the digest must match the settle
+    // side's recompute.
+    let spec_argv = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+        vec!["cargo".to_string(), "doc".to_string()],
+    ];
+    let command_set_digest =
+        workloop_core::executor::verify_command_set_digest(&spec_argv).unwrap();
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: VerificationBaseline {
+                    id: "vb-base".into(),
+                    repository: repo().to_string(),
+                    base: rig.base.clone(),
+                    environment_key: "env-x".into(),
+                    command_set_digest,
+                    known_base_failures: vec!["verification_argv[1]".to_string()],
+                    state: VerificationBaselineState::Recorded,
+                    detail: None,
+                    recorded_seq: seq,
+                },
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertArtifactVerifyEnv {
+                env: ArtifactVerifyEnv {
+                    artifact_id: rig.artifact_id.clone(),
+                    requirement: "verification_argv[1]".into(),
+                    environment_key: "env-x".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the bound failure settles the lane to the repair hold"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_base_degradation"),
+        "every bound failure pre-existing on base classifies as base \
+         degradation, not a fresh violation: {decisions:?}"
+    );
+}
+
 /// A fully proven produced revision that never published never
 /// completes the Work at the previous head (#602): the fix writer's
 /// new commit resolves every stamped item `Positive` on its own

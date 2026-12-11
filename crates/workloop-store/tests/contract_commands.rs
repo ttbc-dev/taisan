@@ -10033,7 +10033,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25, "the upgrade lands on the current format");
+        assert_eq!(version, 26, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -10098,7 +10098,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25, "the upgrade lands on the current format");
+        assert_eq!(version, 26, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10150,7 +10150,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25, "the upgrade lands on the current format");
+        assert_eq!(version, 26, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10250,7 +10250,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25, "the upgrade lands on the current format");
+        assert_eq!(version, 26, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -10310,7 +10310,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 25, "the upgrade lands on the current format");
+    assert_eq!(version, 26, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -13477,7 +13477,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25, "the upgrade lands on the current format");
+        assert_eq!(version, 26, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -13839,5 +13839,300 @@ fn a_closed_bound_change_retires_the_open_stage() {
         open_intents(&store).len(),
         2,
         "the stage re-satisfies on the fresh change — no further re-mint"
+    );
+}
+
+/// Pin every listed requirement to one environment key — the
+/// single-environment shape a fully-run drive leaves.
+fn env_pins(failing: &[String], env: &str) -> std::collections::HashMap<String, String> {
+    failing
+        .iter()
+        .cloned()
+        .map(|r| (r, env.to_string()))
+        .collect()
+}
+
+/// #693: the base-revision baseline records one durable row per
+/// (repository, base, environment key, command set) — a replay of
+/// identical content is absorbed, differing content under the same
+/// key is a `ConstraintConflict`, and `baseline_failure_split` names
+/// `pre_existing` vs `introduced_by_change` against the row recorded
+/// under the artifact's own pinned environment.
+#[test]
+fn a_recorded_baseline_classifies_work_failures() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let baseline = |env: &str, failures: &[&str], seq: i64| VerificationBaseline {
+        id: format!("vb-{seq}"),
+        repository: "test-host/local-repo".into(),
+        base: "base-sha".into(),
+        environment_key: env.into(),
+        command_set_digest: "set-a".into(),
+        known_base_failures: failures.iter().map(|s| s.to_string()).collect(),
+        state: VerificationBaselineState::Recorded,
+        detail: None,
+        recorded_seq: seq,
+    };
+
+    let first = baseline(
+        "env-a",
+        &["verification_argv[0]", "verification_argv[2]"],
+        1,
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: first.clone(),
+            })
+        })
+        .unwrap();
+    let rows = store
+        .transact(|tx| tx.verification_baselines("test-host/local-repo", "base-sha"))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].known_base_failures,
+        vec!["verification_argv[0]", "verification_argv[2]"]
+    );
+
+    // Identical replay under a fresh id is absorbed; a different
+    // failure set under the same key conflicts — the recorded
+    // baseline never silently changes.
+    let mut replay = baseline(
+        "env-a",
+        &["verification_argv[0]", "verification_argv[2]"],
+        2,
+    );
+    replay.id = "vb-replay".into();
+    store
+        .transact(|tx| tx.apply(&Effect::InsertVerificationBaseline { baseline: replay }))
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_baselines("test-host/local-repo", "base-sha"))
+            .unwrap()
+            .len(),
+        1
+    );
+    let differing = baseline("env-a", &["verification_argv[1]"], 3);
+    assert!(
+        matches!(
+            store.transact(|tx| {
+                tx.apply(&Effect::InsertVerificationBaseline {
+                    baseline: differing,
+                })
+            }),
+            Err(StoreError::ConstraintConflict { .. })
+        ),
+        "differing content under one key is a conflict, never an overwrite"
+    );
+
+    // A second environment key re-keys rather than overwrites; the
+    // row under the artifact's pinned environment classifies.
+    let second = baseline("env-b", &["verification_argv[0]"], 4);
+    store
+        .transact(|tx| tx.apply(&Effect::InsertVerificationBaseline { baseline: second }))
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_baselines("test-host/local-repo", "base-sha"))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let failing = vec![
+        "verification_argv[0]".to_string(),
+        "verification_argv[1]".to_string(),
+    ];
+    // An artifact pinned to env-a splits against env-a's row —
+    // `verification_argv[2]` is pre-existing there too.
+    let split = store
+        .transact(|tx| {
+            workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "base-sha",
+                "set-a",
+                &env_pins(&failing, "env-a"),
+                &failing,
+            )
+        })
+        .unwrap()
+        .expect("the artifact's own environment baseline classifies");
+    assert_eq!(split.pre_existing, vec!["verification_argv[0]"]);
+    assert_eq!(split.introduced, vec!["verification_argv[1]"]);
+    assert_eq!(split.degraded, None);
+
+    // env-b's row exists alongside; an artifact pinned to env-b
+    // classifies against it and never against env-a's.
+    let split = store
+        .transact(|tx| {
+            workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "base-sha",
+                "set-a",
+                &env_pins(&failing, "env-b"),
+                &failing,
+            )
+        })
+        .unwrap()
+        .expect("env-b's baseline classifies env-b's artifact");
+    assert_eq!(split.pre_existing, vec!["verification_argv[0]"]);
+    assert_eq!(split.introduced, vec!["verification_argv[1]"]);
+
+    // An environment no baseline row names never classifies — a
+    // foreign environment's row can never stand in, whichever order
+    // the rows were minted in.
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "base-sha",
+                "set-a",
+                &env_pins(&failing, "env-c"),
+                &failing,
+            ))
+            .unwrap()
+            .is_none(),
+        "a baseline measured under a different environment cannot classify"
+    );
+
+    // A different command set or a different base has no baseline —
+    // failures stay unclassified, the status-quo read.
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "base-sha",
+                "set-b",
+                &env_pins(&failing, "env-a"),
+                &failing,
+            ))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "other-base",
+                "set-a",
+                &env_pins(&failing, "env-a"),
+                &failing,
+            ))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// #693: a `Degraded` baseline is retryable — it records a
+/// measurement that never ran, so a later attempt under the same
+/// key replaces it rather than pinning the environment's baseline
+/// on a transient failure. A `Recorded` row keeps the strict rule:
+/// identical replay absorbed, differing content a
+/// `ConstraintConflict`.
+#[test]
+fn a_degraded_baseline_is_replaced_by_a_later_attempt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let degraded = VerificationBaseline {
+        id: "vb-deg".into(),
+        repository: "test-host/local-repo".into(),
+        base: "base-sha".into(),
+        environment_key: "env-a".into(),
+        command_set_digest: "set-a".into(),
+        known_base_failures: vec![],
+        state: VerificationBaselineState::Degraded,
+        detail: Some("verification.baseline_deadline: ...".into()),
+        recorded_seq: 1,
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: degraded.clone(),
+            })
+        })
+        .unwrap();
+
+    // The retry that runs to a verdict supersedes the degraded row
+    // under the same key.
+    let recorded = VerificationBaseline {
+        id: "vb-rec".into(),
+        state: VerificationBaselineState::Recorded,
+        detail: None,
+        known_base_failures: vec!["verification_argv[0]".to_string()],
+        recorded_seq: 2,
+        ..degraded
+    };
+    store
+        .transact(|tx| tx.apply(&Effect::InsertVerificationBaseline { baseline: recorded }))
+        .unwrap();
+    let rows = store
+        .transact(|tx| tx.verification_baselines("test-host/local-repo", "base-sha"))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, VerificationBaselineState::Recorded);
+    assert_eq!(rows[0].known_base_failures, vec!["verification_argv[0]"]);
+
+    // …and a `Recorded` row keeps the strict contract: a differing
+    // write under its key still conflicts, never overwrites.
+    let mut differing = rows[0].clone();
+    differing.id = "vb-other".into();
+    differing.known_base_failures = vec!["verification_argv[1]".to_string()];
+    assert!(matches!(
+        store.transact(|tx| {
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: differing,
+            })
+        }),
+        Err(StoreError::ConstraintConflict { .. })
+    ));
+}
+
+/// #693: a degraded baseline attributes nothing to the base — every
+/// failure stays `unclassified` (the status-quo read, never
+/// `introduced` on an unmeasured base) and the row's detail reports
+/// why the baseline could not run.
+#[test]
+fn a_degraded_baseline_attributes_nothing() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let degraded = VerificationBaseline {
+        id: "vb-deg".into(),
+        repository: "test-host/local-repo".into(),
+        base: "base-sha".into(),
+        environment_key: "env-a".into(),
+        command_set_digest: "set-a".into(),
+        known_base_failures: vec![],
+        state: VerificationBaselineState::Degraded,
+        detail: Some("verification.base_unresolvable: ...".into()),
+        recorded_seq: 1,
+    };
+    store
+        .transact(|tx| tx.apply(&Effect::InsertVerificationBaseline { baseline: degraded }))
+        .unwrap();
+
+    let failing = vec!["verification_argv[0]".to_string()];
+    let split = store
+        .transact(|tx| {
+            workloop_core::work::baseline_failure_split(
+                tx,
+                "test-host/local-repo",
+                "base-sha",
+                "set-a",
+                &env_pins(&failing, "env-a"),
+                &failing,
+            )
+        })
+        .unwrap()
+        .expect("a degraded baseline still answers");
+    assert_eq!(split.unclassified, failing);
+    assert!(split.introduced.is_empty());
+    assert!(split.pre_existing.is_empty());
+    assert_eq!(
+        split.degraded.as_deref(),
+        Some("verification.base_unresolvable: ...")
     );
 }
