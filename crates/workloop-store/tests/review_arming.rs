@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use workloop_core::arm::*;
 use workloop_core::command::*;
-use workloop_core::coverage::{ObservedPull, ScanBounds, scan_repository_coverage};
+use workloop_core::coverage::{CoverageClass, ObservedPull, ScanBounds, scan_repository_coverage};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
@@ -746,6 +746,80 @@ fn the_per_change_arm_bound_drops_further_arms() {
         arm2.hold_reason
     );
     assert_eq!(arm2.closed_reason.as_deref(), Some("arm_bound"));
+}
+
+// --- The Work-wide automatic-time ceiling bounds the successor mint (#694) ---
+
+/// A terminal bound Execution past the Work-wide automatic-time
+/// ceiling settles the arm instead of minting a successor that could
+/// only fail `automatic_time_exhausted` at admission — the same rule
+/// admission, the sweep, and resume apply at every other seam.
+/// Without the gate the arm re-defers and mints one successor per
+/// pass, forever.
+#[test]
+fn a_spent_automatic_time_ceiling_drops_the_arm_without_minting() {
+    let store = store();
+    let (work, execution) = submit(&store, "ceiling");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Failed,
+    );
+    // The Work's automatic-time budget is already spent.
+    let limit = config().policy.automatic_time_limit_seconds;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work)?
+                .unwrap_or_else(|| WorkUsage::new(&work));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.dropped, 1);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Dropped);
+    assert_eq!(
+        arm.closed_reason.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    // No successor Execution and no request were minted.
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+    assert_eq!(
+        executions.len(),
+        1,
+        "a spent ceiling must not mint a successor: {executions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    // The drop anchors the bound Work's recovery ledger.
+    let recovery = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        recovery
+            .iter()
+            .any(|d| d.classification == "review_arm_dropped:automatic_time_exhausted"),
+        "the dropped arm must record on the bound Work's ledger: {recovery:?}"
+    );
+    // The arm is terminal: later passes neither mint nor re-decide.
+    let report = service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
+    assert_eq!(report.scanned, 0);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work))
+            .unwrap()
+            .len(),
+        1,
+        "the settled arm cannot resume minting"
+    );
 }
 
 // --- D2: a positively unowned change adopts a review-only Work ------------
@@ -1702,7 +1776,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 26, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 27, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -1740,6 +1814,82 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
     };
     assert!(!events_gone, "the ingest-side event log retires at v25");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A v25 or v26 store — `review_coverage.class` checked against the
+/// five original classes — migrates forward: the widened constraint
+/// admits `declined` (#694) and the existing rows carry over.
+#[test]
+fn a_pre_v27_store_widens_the_coverage_class_check() {
+    for stamp in [25i64, 26] {
+        let dir =
+            std::env::temp_dir().join(format!("workloop-arming-v{stamp}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("workloop.db");
+        {
+            let _store = SqliteStore::open(&db, 1).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE review_coverage; \
+                 CREATE TABLE review_coverage ( \
+                     repository TEXT NOT NULL, \
+                     change_request TEXT NOT NULL, \
+                     \"change\" TEXT NOT NULL, \
+                     head TEXT NOT NULL, \
+                     class TEXT NOT NULL CHECK (class IN \
+                         ('covered', 'never_run', 'in_flight', 'failed', 'incomplete')), \
+                     decision TEXT NOT NULL, \
+                     work_id TEXT, \
+                     arm_id TEXT, \
+                     observed_unix_seconds INTEGER NOT NULL, \
+                     recorded_seq INTEGER NOT NULL, \
+                     PRIMARY KEY (repository, change_request, head)); \
+                 INSERT INTO review_coverage (repository, change_request, \
+                     \"change\", head, class, decision, work_id, arm_id, \
+                     observed_unix_seconds, recorded_seq) \
+                 VALUES ('test-host/local-repo', \
+                     'cr-1', '{{\"repository\":{{\"host\":\"test-host\",\"repository\":\"local-repo\"}},\"change_request\":\"cr-1\",\"display_number\":1}}', \
+                     'aaa', \
+                     'failed', 'rearm:arm-1', NULL, 'arm-1', 1700000000, 7); \
+                 PRAGMA user_version={stamp};",
+            ))
+            .unwrap();
+        }
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let version: i64 = {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            version, 27,
+            "the v{stamp} upgrade lands on the current format"
+        );
+        let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
+        assert_eq!(rows.len(), 1, "the v{stamp} coverage row carries over");
+        assert_eq!(rows[0].class, CoverageClass::Failed);
+        assert_eq!(rows[0].decision, "rearm:arm-1");
+        assert_eq!(rows[0].recorded_seq, 7);
+        // The widened constraint admits `declined`.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO review_coverage (repository, change_request, \
+                 \"change\", head, class, decision, work_id, arm_id, \
+                 observed_unix_seconds, recorded_seq) \
+                 VALUES ('test-host/local-repo', \
+                     'cr-1', '{\"repository\":{\"host\":\"test-host\",\"repository\":\"local-repo\"},\"change_request\":\"cr-1\",\"display_number\":1}', \
+                     'bbb', \
+                     'declined', 'declined:arm-1', NULL, 'arm-1', 1700000001, 8)",
+                [],
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // --- Supersession moves the delivery-dedup identity to the newer event ----

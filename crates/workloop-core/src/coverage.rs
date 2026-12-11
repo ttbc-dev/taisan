@@ -13,13 +13,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::arm::{
-    ArmOutcome, ArmRequest, ArmSource, ArmState, arm_review_tx, armed_review_outstanding,
+    ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx, armed_review_outstanding,
 };
-use crate::domain::{EventSequence, WorkId};
+use crate::domain::{EventSequence, WorkId, WorkUsage};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
 use crate::observation::{NormalizedEffectFact, ObservationFact};
 use crate::store::{HostAction, HostActionIntent, ReadView, StoreError, TxView};
-use crate::work::WorkloopConfig;
+use crate::work::{WorkloopConfig, automatic_seconds_used};
 
 /// The §6 coverage class for one observed `(change, head)` (#322).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,13 @@ pub enum CoverageClass {
     /// Review evidence exists for the head but is `partial`/
     /// `unavailable` — bounded re-arm.
     Incomplete,
+    /// The newest arm for the head dropped
+    /// `automatic_time_exhausted` and the bound Work's automatic-time
+    /// ceiling is still spent — the re-arm outcome is already decided
+    /// (a fresh arm could only drop the same way), so the scan records
+    /// the decline instead of emitting. The ceiling is re-evaluated
+    /// each scan, so a raised budget un-declines the head (#694).
+    Declined,
 }
 
 /// Per-head coverage evidence (§6): the scan's classification of one
@@ -70,7 +77,9 @@ pub struct ReviewCoverage {
     /// head), `dropped_bound` (the D7 bound held — the gate recorded
     /// the drop), `skipped:<reason>` / `dropped:<reason>` (the gate
     /// refused the emit outright), `rejected:<reason>` (boundary
-    /// validation refused it before any write).
+    /// validation refused it before any write), `declined:<id>` (the
+    /// newest arm for the head dropped `automatic_time_exhausted` and
+    /// the ceiling is still spent — no emit).
     pub decision: String,
     /// The Work the change attributes to, when resolvable — evidence
     /// for the arm's downstream binding, not a gate.
@@ -161,6 +170,7 @@ pub fn classify_coverage(
     change: &ChangeRequestRef,
     head: &CommitRevision,
     work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
 ) -> Result<CoverageClass, StoreError> {
     let arms = tx.arms_for_change(&change.repository, change.change_request.as_str())?;
     let open = arms.iter().find(|a| a.state.is_open());
@@ -222,6 +232,19 @@ pub fn classify_coverage(
         .iter()
         .filter(|arm| &arm.event_head == head)
         .max_by_key(|arm| arm.recorded_seq);
+    // A `dropped{automatic_time_exhausted}` arm whose bound Work's
+    // ceiling is still spent is a decided verdict for this head:
+    // re-arming mints a copy that can only drop the same way — an
+    // unbounded ledger of arm rows and recovery decisions for one
+    // spent budget (#694). The ceiling is re-evaluated each scan so
+    // a raised budget un-declines the head.
+    if let Some(arm) = latest
+        && arm.state == ArmState::Dropped
+        && arm.closed_reason.as_deref() == Some("automatic_time_exhausted")
+        && automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
+    {
+        return Ok(CoverageClass::Declined);
+    }
     if let Some(ArmState::Dropped | ArmState::Superseded) = latest.map(|arm| arm.state) {
         return Ok(CoverageClass::Failed);
     }
@@ -229,6 +252,29 @@ pub fn classify_coverage(
         return Ok(CoverageClass::Incomplete);
     }
     Ok(CoverageClass::NeverRun)
+}
+
+/// Whether the Work a dropped arm bound still sits past its
+/// automatic-time ceiling — the same rule [`dispatch`](crate::arm)
+/// applies at the mint seam. An arm that dropped before binding (no
+/// `bound_work_id`) or whose bound Work vanished is not evidence of a
+/// spent budget — it stays on the `failed` re-arm path.
+fn automatic_ceiling_still_spent(
+    tx: &mut dyn TxView,
+    arm: &ReviewArm,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let Some(work_id) = &arm.bound_work_id else {
+        return Ok(false);
+    };
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(false);
+    };
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    Ok(automatic_seconds_used(&usage, now_unix_seconds)
+        .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds))
 }
 
 /// One open pull the host's enumeration returned — the reconciler's
@@ -391,7 +437,7 @@ pub fn scan_repository_coverage(
         }
         let work_id = resolve_change_work(tx, &pull.change)?;
         report.scanned += 1;
-        let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref())?;
+        let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), now)?;
         let (decision, arm_id) = match class {
             CoverageClass::Covered => {
                 let arms = tx.arms_for_change(
@@ -418,6 +464,20 @@ pub fn scan_repository_coverage(
                         .max_by_key(|a| a.recorded_seq)
                         .map(|a| a.arm_id.clone());
                     ("sealed_round".into(), terminal)
+                }
+            }
+            CoverageClass::Declined => {
+                // No emit: the decline's evidence is the newest
+                // terminal arm row for the head.
+                let terminal = tx
+                    .arms_for_change(&pull.change.repository, pull.change.change_request.as_str())?
+                    .into_iter()
+                    .filter(|a| a.event_head == pull.head)
+                    .max_by_key(|a| a.recorded_seq)
+                    .map(|a| a.arm_id);
+                match &terminal {
+                    Some(id) => (format!("declined:{id}"), terminal),
+                    None => ("declined".into(), None),
                 }
             }
             CoverageClass::NeverRun

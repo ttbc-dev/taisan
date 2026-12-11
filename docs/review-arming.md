@@ -299,7 +299,15 @@ coverage scan ──(reconciler)───────────────┤
   the review (`next_role = Review` at creation, same pattern as the
   conflict-repair successor): it gets its own bounded
   `review_rounds_used` ledger and placement resolution, and needs no
-  resurrection of terminal state.
+  resurrection of terminal state. The mint is conditional on the
+  Work-wide automatic-time ceiling: spent, no successor is produced —
+  the minted Execution could only fail `automatic_time_exhausted` at
+  admission, and the re-deferred arm would mint another every pass —
+  so the arm settles `dropped{automatic_time_exhausted}` with its
+  recovery-ledger anchor on the bound Work, the same terminal rule
+  admission, the sweep, and resume apply (#694); the coverage
+  reconciler then classifies the head `declined` while the ceiling
+  holds, so the drop is terminal across scans too (§6).
 - **Unowned/adopted PR** — no bound Work exists. Per D2, an adopted
   review-only Work keyed by `(repository, change)` carries the arm:
   created once per PR, provenance-marked, re-used by later arms —
@@ -351,7 +359,12 @@ retry/defer policy.
   `in_flight` (open arm for a different/older head — supersession
   handles it), `failed` (arm dropped or dispatch failed — bounded
   re-arm), `incomplete` (round exists but partial/unavailable —
-  bounded re-arm). The class + decision is recorded as per-head
+  bounded re-arm), `declined` (the newest arm for the head dropped
+  `automatic_time_exhausted` and the bound Work's automatic-time
+  ceiling is still spent — the re-arm outcome is already decided, so
+  the scan records the decline instead of emitting; the ceiling is
+  re-evaluated each scan, so a raised budget un-declines the head —
+  #694). The class + decision is recorded as per-head
   coverage evidence each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
@@ -469,7 +482,10 @@ rather than duplicates.
 **D3 — Live-Execution review admission → `waiting` extension.**
 `waiting` admits Review (today InvariantCheck-only); `paused` gets a
 durable `next_role = Review` dispatched by the next accepted `resume`;
-a terminal bound Execution gets a successor Execution. Always-successor
+a terminal bound Execution gets a successor Execution — unless the
+Work-wide automatic-time ceiling is already spent, which settles the
+arm `dropped{automatic_time_exhausted}` instead of minting a vehicle
+that could only fail at admission (#694). Always-successor
 was rejected: a waiting Execution already holds its slot across
 review, and a successor would double-charge capacity while adding a
 parallel-Execution convention the Work doesn't need.

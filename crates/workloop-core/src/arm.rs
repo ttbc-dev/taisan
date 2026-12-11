@@ -26,7 +26,7 @@ use crate::observation::{
 };
 use crate::stage::Reviewer;
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
-use crate::work::{WorkloopConfig, admit_queued_role, new_execution};
+use crate::work::{WorkloopConfig, admit_queued_role, automatic_seconds_used, new_execution};
 
 /// Which producer requested the arm (§2.3). Recorded on the arm and on
 /// every decision row — never a gate input.
@@ -1182,6 +1182,24 @@ fn dispatch(
         // A terminal bound Execution gets a successor Execution whose
         // only role is Review.
         s if s.is_terminal() => {
+            // The Work-wide automatic-time ceiling gates the mint
+            // itself: past it the successor could only fail
+            // `automatic_time_exhausted` at admission while the arm
+            // re-defers and mints another every pass — an unbounded
+            // Execution chain for one spent budget (#694). A spent
+            // ceiling settles the arm instead — the same terminal rule
+            // admission, the sweep, and resume apply — and the drop
+            // anchors the bound Work's recovery ledger.
+            let usage = tx
+                .work_usage(&work.id)?
+                .unwrap_or_else(|| WorkUsage::new(&work.id));
+            if automatic_seconds_used(&usage, now_unix_seconds)
+                .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+            {
+                return Ok(Eval::Dropped {
+                    reason: "automatic_time_exhausted".into(),
+                });
+            }
             let spec = tx
                 .spec(&work.id, Some(work.spec))?
                 .ok_or_else(|| StoreError::Internal {

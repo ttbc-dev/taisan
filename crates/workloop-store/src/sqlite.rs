@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `26` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `25`
+//! `PRAGMA user_version` is the format gate: `27` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `26`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -91,8 +91,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// verification failure record, and `artifact_verify_envs`, the
 /// per-artifact environment pin the settle-side split joins on
 /// (#693).
+/// `27` widens `review_coverage.class` for the `declined` coverage
+/// class (`docs/review-arming.md` §6, #694).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 26;
+pub(crate) const FORMAT_VERSION: i64 = 27;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -231,12 +233,16 @@ const V24_ADDED_TABLES: &[&str] = &["review_coverage", "review_repository_servic
 /// `review_arms` reshape, the `review_arm_events` drop, and
 /// `works.provenance` are guarded ALTER/DDL, not new tables).
 const V25_ADDED_TABLES: &[&str] = &["change_bindings", "review_arm_decisions"];
-
 /// The tables the v25 → v26 migration adds (the base-revision
 /// verification baseline record and the per-artifact verify
 /// environment pin, #693). Installed by the same `SCHEMA` batch on
 /// upgrade.
 const V26_ADDED_TABLES: &[&str] = &["artifact_verify_envs", "verification_baselines"];
+/// The v26 → v27 migration adds no tables — it widens
+/// `review_coverage.class` for the `declined` coverage class (#694) by
+/// renaming the table aside before `SCHEMA` recreates it and copying
+/// the rows back, the same reshape `review_arms` took at v25.
+const V27_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -539,6 +545,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -560,6 +567,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -580,6 +588,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -599,6 +608,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -617,6 +627,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -634,6 +645,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -650,6 +662,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -670,6 +683,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -690,6 +704,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -708,6 +723,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -723,6 +739,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -739,6 +756,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -751,6 +769,7 @@ impl SqliteStore {
                             && !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -762,6 +781,7 @@ impl SqliteStore {
                         !V24_ADDED_TABLES.contains(t)
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -769,13 +789,24 @@ impl SqliteStore {
                 // baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V25_ADDED_TABLES.contains(t) && !V26_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V25_ADDED_TABLES.contains(t)
+                            && !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 26 {
                 // A v25 file lacks only v26's baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V26_ADDED_TABLES.contains(t))
+                    .filter(|t| !V26_ADDED_TABLES.contains(t) && !V27_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v26 file is complete — v27 reshapes
+                // `review_coverage` in place, no new table.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V27_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -818,6 +849,24 @@ impl SqliteStore {
                 .map_err(internal)?;
             if has_legacy_arms {
                 tx.execute_batch("ALTER TABLE review_arms RENAME TO review_arms_v21")
+                    .map_err(internal)?;
+            }
+            // The pre-v27 `review_coverage` CHECK names the five
+            // coverage classes; v27 adds `declined` (#694). SQLite
+            // cannot widen a CHECK in place — a table stamped with
+            // the narrow constraint moves aside before SCHEMA
+            // recreates the current shape; the rows copy back below.
+            let has_narrow_coverage: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='review_coverage' \
+                     AND sql NOT LIKE '%''declined''%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_narrow_coverage {
+                tx.execute_batch("ALTER TABLE review_coverage RENAME TO review_coverage_v26")
                     .map_err(internal)?;
             }
             tx.execute_batch("DROP TABLE IF EXISTS review_arm_events")
@@ -1128,6 +1177,31 @@ impl SqliteStore {
                 }
                 tx.execute_batch("DROP TABLE review_arms_v21")
                     .map_err(internal)?;
+            }
+            // v26 → v27 coverage carryover: port the rows the narrow
+            // CHECK table held into the widened `review_coverage`
+            // (renamed aside before SCHEMA ran). OR IGNORE keeps a
+            // crash mid-copy restartable — a partial port leaves both
+            // tables and the stamp unset, so the rerun re-copies.
+            let has_coverage_v26: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='review_coverage_v26')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_coverage_v26 {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO review_coverage \
+                     (repository, change_request, \"change\", head, class, decision, \
+                     work_id, arm_id, observed_unix_seconds, recorded_seq) \
+                     SELECT repository, change_request, \"change\", head, class, \
+                     decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
+                     FROM review_coverage_v26; \
+                     DROP TABLE review_coverage_v26",
+                )
+                .map_err(internal)?;
             }
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
                 .map_err(internal)?;

@@ -681,7 +681,7 @@ pub fn run_pass<H: HostDriver>(
     // Phase 2 — review coverage reconciler (`docs/review-arming.md`
     // §6): the configured host enumerates open change requests in each
     // managed repository; Core classifies each `(change, head)` —
-    // `covered`/`never_run`/`in_flight`/`failed`/`incomplete` — emits
+    // `covered`/`never_run`/`in_flight`/`failed`/`incomplete`/`declined` — emits
     // at most one arm per uncovered head through `arm_review`, and
     // overwrites the per-head coverage row. Bounded by the configured
     // repo/PR limits and the tick deadline; a least-recently-serviced
