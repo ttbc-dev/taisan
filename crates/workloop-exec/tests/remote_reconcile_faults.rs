@@ -114,6 +114,17 @@ struct Seeded {
 /// Work + execution (queued) + request + running invocation + binding
 /// — the re-adoption set a coordinator restart replays against.
 fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
+    seed_shaped(store, tag, incarnation, true)
+}
+
+/// Work + execution (queued) + request + binding — the
+/// admission-deferral set: a bound request dispatch has not yet
+/// launched, so no Invocation row exists.
+fn seed_pending(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
+    seed_shaped(store, tag, incarnation, false)
+}
+
+fn seed_shaped(store: &SqliteStore, tag: &str, incarnation: &str, launch: bool) -> Seeded {
     let (work_id, execution_id) = match handle_command(
         store,
         &config(),
@@ -162,19 +173,21 @@ fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
                     placement: None,
                 },
             })?;
-            tx.apply(&Effect::InsertInvocation {
-                invocation: Invocation {
-                    id: InvocationId(invocation_id.clone()),
-                    request_id: request_id.clone(),
-                    execution_id: execution_id.clone(),
-                    role: InvocationRole::Coding,
-                    state: InvocationState::Running,
-                    process_identity: None,
-                    required_artifacts: vec![],
-                    evidence_refs: vec![],
-                    descendants: vec![],
-                },
-            })?;
+            if launch {
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: Invocation {
+                        id: InvocationId(invocation_id.clone()),
+                        request_id: request_id.clone(),
+                        execution_id: execution_id.clone(),
+                        role: InvocationRole::Coding,
+                        state: InvocationState::Running,
+                        process_identity: None,
+                        required_artifacts: vec![],
+                        evidence_refs: vec![],
+                        descendants: vec![],
+                    },
+                })?;
+            }
             tx.apply(&Effect::InsertExecutorBinding {
                 binding: ExecutorBinding::new(ExecutorBindingFields {
                     installation_id: "install-a".into(),
@@ -582,6 +595,98 @@ fn lost_start_answer_replays_verbatim_and_adopts() {
     assert_eq!(report.adopted, vec![seeded.request_id.clone()]);
     assert!(report.fenced.is_empty());
     assert_eq!(inv_state(&store, &seeded), InvocationState::Running);
+}
+
+/// An unreceipted start on a request with no Invocation is the
+/// admission-deferral shape: the pass replays the recorded command —
+/// a `refused:limit_exceeded` answer is transient backpressure sealed
+/// on neither ledger — and the request stays `awaiting_dispatch` for
+/// the dispatch path that owns it. No observe is minted against a
+/// request that cannot have spawned, and no fault is counted.
+#[test]
+fn unreceipted_start_without_invocation_awaits_dispatch() {
+    let store = rig("awaiting");
+    let seeded = seed_pending(&store, "awaiting", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, None); // unreceipted
+
+    let mut transport =
+        FakeTransport::new(INCARNATION, vec![Step::Answer(refused("limit_exceeded"))]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        transport.sent[0].command_digest, start.command_digest,
+        "the recorded start is resent under its one identity"
+    );
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert!(report.faults.is_empty());
+    assert!(report.fenced.is_empty());
+    // The transient answer was never sealed: the start op stays
+    // unreceipted and no observe was minted.
+    let recorded = ops(&store, &seeded.request_id);
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .is_some_and(|o| o.receipt_body.is_none())
+    );
+}
+
+/// A start receipt a pre-upgrade build already sealed as
+/// `refused:limit_exceeded` is the same transient busy status: the
+/// reconcile pass reads it as an unanswered start and hands the
+/// request to `awaiting_dispatch` — no `refused` fact, no observe —
+/// and the start primitive's resend re-runs admission under the same
+/// command bytes. The real answer that lands replaces the recorded
+/// busy status — the single supersede the ledger admits.
+#[test]
+fn stored_transient_start_answer_resends_and_is_superseded() {
+    let store = rig("transient");
+    let seeded = seed_pending(&store, "transient", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert!(report.refused.is_empty());
+    assert!(report.fenced.is_empty());
+    assert!(
+        transport.sent.is_empty(),
+        "a stored busy answer is never settled on, but the pending dispatch owns its resend"
+    );
+
+    // The dispatch path's start primitive resends the recorded command
+    // verbatim; the `started` answer replaces the stored busy status.
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }))],
+    );
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+    assert!(
+        matches!(outcome, StartOutcome::Started { .. }),
+        "expected the resent start to admit, got {outcome:?}"
+    );
+    assert_eq!(transport.sent[0].command_digest, start.command_digest);
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    let receipt = ExecutorReceiptV1::parse(&recorded.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        receipt.result.get("status").and_then(|s| s.as_str()),
+        Some("started"),
+        "the real answer superseded the stored busy status"
+    );
 }
 
 /// The coordinator restart cannot reach the endpoint at all: every

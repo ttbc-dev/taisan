@@ -1641,6 +1641,96 @@ fn remote_coding_dispatch_prepares_the_writable_git_workspace() {
     assert!(!wire.workspace.read_only, "a writer needs a writable mount");
 }
 
+/// Capacity admission stays coordinator-side (`docs/remote-executor.md`
+/// §2.3): while a peer bound request's recorded ops still admit a live
+/// writer on the same endpoint, the next remote dispatch defers — the
+/// request stays `ready`, records no refusal, and never enters the
+/// port. Racing the start would seal a durable `limit_exceeded`
+/// refusal the request can never outlive: `executor_operations`
+/// admits exactly one start record per request, so a recorded refusal
+/// is an answer a resume replays byte-for-byte forever.
+#[test]
+fn a_peer_holding_the_execution_slot_defers_the_dispatch() {
+    let rig = rig("coding-slot-held");
+    let occupier = seed_remote_coding(&rig, "remote-coding-occupier");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    // The occupier launches first — a `started` receipt leaves its
+    // writer possibly-live coordinator-side.
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    assert!(invocation_for(&rig.store, &occupier.request_id).is_some());
+
+    // The exec-state gate shares the same `Ready` check every launch
+    // path applies, so the contended pass needs the Execution back at
+    // `Ready` — the shape a collect-driven stage advance leaves before
+    // the next request mints.
+    let mut execution = rig
+        .store
+        .transact(|tx| tx.execution(&occupier.execution_id))
+        .unwrap()
+        .unwrap();
+    let expected = execution.state.clone();
+    execution.state = ExecutionState::Ready;
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+
+    // The waiter — the coding → invariant_check ordering the
+    // GitHub-hosted replay hit, inside the one admitted Execution —
+    // defers: pending, untouched ops, no Invocation, no refusal fact,
+    // no transport at all.
+    let waiter_request = format!("{}:rem:2", occupier.execution_id.0);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    placement: Some(remote_placement()),
+                    request_id: waiter_request.clone(),
+                    work_id: occupier.work_id.clone(),
+                    execution_id: occupier.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    spec_revision: 1,
+                    payload: json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                },
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&rig.store, NOW + 1).unwrap();
+    assert!(
+        rig.store
+            .transact(|tx| Ok::<_, workloop_core::store::StoreError>(
+                tx.pending_requests()?
+                    .iter()
+                    .any(|r| r.request_id == waiter_request)
+            ))
+            .unwrap(),
+        "a held slot leaves the request pending for the next pass"
+    );
+    assert!(
+        op_kinds(&rig.store, &waiter_request).is_empty(),
+        "a deferred dispatch records no executor operations"
+    );
+    assert!(invocation_for(&rig.store, &waiter_request).is_none());
+    assert!(
+        execution_facts(&rig.store, &occupier.execution_id)
+            .iter()
+            .all(|f| !matches!(f, ObservationFact::DispatchRefused { .. })),
+        "a held slot records no terminal dispatch refusal"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "the deferred request never reaches the transport"
+    );
+}
+
 // =====================================================================
 // The sweep: collect + acknowledge emitting the producing facts
 // =====================================================================

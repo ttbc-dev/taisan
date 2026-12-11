@@ -582,6 +582,95 @@ fn concurrent_invocation_refuses_the_single_slot() {
     assert_eq!(fx.port.spawn_calls(), 1);
 }
 
+/// A `refused:limit_exceeded` start answer is the slot's transient
+/// busy status (docs/remote-executor.md §2.3), never the operation's
+/// verdict: it is not sealed on the operation, the request record
+/// stays `prepared`, and replaying the same command re-runs
+/// admission — the start admits once the slot frees, where a stored
+/// busy answer could only ever replay `refused`.
+#[test]
+fn a_busy_start_answer_is_transient_and_re_admitted() {
+    let fx = fixture("busy-start");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // A second request prepares fine; its start meets the taken slot.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&fx.service)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // The busy answer was never sealed: the operation stands
+    // unanswered and the staged launch is retained — the record stays
+    // `prepared` for the admission a replay re-runs.
+    let op = fx
+        .state
+        .operation("e-9:inv:9", "op-start-2")
+        .expect("read")
+        .expect("op record");
+    assert!(
+        op.receipt_body_b64.is_none(),
+        "a transient answer is never stored"
+    );
+    let record = fx
+        .state
+        .request("e-9:inv:9")
+        .expect("read")
+        .expect("record");
+    assert_eq!(record.state, "prepared");
+
+    // While the slot stays taken, the identical command re-derives
+    // the busy answer — admission runs, not a receipt lookup.
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 1);
+
+    // Once the slot frees, the same bytes admit.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the replayed start re-ran admission and admitted"
+    );
+}
+
 #[test]
 fn a_corrupt_binding_record_fails_the_slot_check_closed() {
     let fx = fixture("corrupt-slot");

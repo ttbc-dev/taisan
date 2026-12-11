@@ -126,11 +126,13 @@ pub struct RemoteDispatchOutcome {
     pub bound_incarnation_id: String,
 }
 
-/// Why a remote dispatch did not commit. The two arms are the
-/// placement failure semantics #379 specifies: `Unavailable` is the
-/// terminal bound verdict for this `request_id`; `Fault` is
-/// coordinator-side infrastructure the next pass resumes from the
-/// durable executor rows under.
+/// Why a remote dispatch did not commit. The three arms are the
+/// placement failure semantics #379 specifies plus the §2.3 transient
+/// slot verdict: `Unavailable` is the terminal bound verdict for this
+/// `request_id`, `Busy` is the endpoint's single execution slot
+/// answering `limit_exceeded`, and `Fault` is coordinator-side
+/// infrastructure the next pass resumes from the durable executor
+/// rows under.
 #[derive(Debug)]
 pub enum RemoteDispatchError {
     /// The bound endpoint cannot be reached or bound: the session
@@ -140,6 +142,14 @@ pub enum RemoteDispatchError {
     /// started. The caller records a `placement_unavailable` dispatch
     /// refusal — a named Attention, never a local re-dispatch.
     Unavailable { detail: String },
+    /// The endpoint's single execution slot answered `limit_exceeded`
+    /// for the recorded start — transient backpressure, never a
+    /// refusal: the answer is not sealed on the operation (the
+    /// endpoint stores no receipt for it either), so the request
+    /// stays pending and the next pass replays the same start
+    /// identity. The recorded-but-unanswered start is the request's
+    /// durable claim on the slot.
+    Busy { detail: String },
     /// Coordinator-side infrastructure (store, filesystem, git)
     /// failed before the verdict was reachable, or the wire answered
     /// `unknown`/`unavailable` — an unproven outcome, never a
@@ -153,6 +163,7 @@ impl std::fmt::Display for RemoteDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable { detail } => write!(f, "endpoint unavailable: {detail}"),
+            Self::Busy { detail } => write!(f, "endpoint execution slot busy: {detail}"),
             Self::Fault(detail) => write!(f, "remote dispatch fault: {detail}"),
         }
     }
