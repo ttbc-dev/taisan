@@ -1,21 +1,33 @@
 # Per-change security review — issue #686 (smoke replay harness)
 
-- **Reviewed head**: the `issue-686` branch tip at review time (change
-  `otvpqkko`); this record file itself is the only content not covered
-  by the pin. Scope was re-verified after the independent-review
-  finding fixes below.
+- **Reviewed head**: the `issue-686` branch tip at review time, pinned
+  by commit so the claims re-verify against a revision — round-1
+  converge `452363e1b6cc`, round-2 `fff774dc0731` (jj changes
+  `otvpqkko`→`vrkxnksm`); this record file itself is the only content
+  not covered by the pin, so the newest pushed head is the record's
+  own parent.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus one independent review round
-  (verdict CHANGES_REQUESTED: two blockers, two majors, three minors —
-  all dispositions recorded below).
+  `docs/security/audit-checklist.md`, plus independent review rounds
+  (first verdict CHANGES_REQUESTED: two blockers, two majors, three
+  minors; a later round added twenty more — all dispositions recorded
+  below).
 - **Scope**: `scripts/smoke-replay/` (`scenario.sh`, `capture.go`,
   `replay.go`, `sanitize.go`, `gitserve.go`, `recording.go`, `main.go`,
   `replay_test.go`, `README.md`), `fixtures/smoke-recording.json`,
-  `.github/workflows/smoke-replay.yml`, `.gitignore`. No production
-  crate is modified.
-- **Required tier**: `review-policy.md` "Review recommended" —
-  `scripts/` owner-side credential tooling (the capture mode handles a
-  PAT). A record is kept because findings were produced.
+  `.github/workflows/smoke-replay.yml`, `.gitignore`, and the
+  production surfaces the remote-slot admission work touches:
+  `crates/workloop-exec/src/supervisor.rs`, `remote_reconcile.rs`,
+  `remote_verify.rs`, `remote_driver.rs`, `remote_dispatch.rs`,
+  `crates/workloop-executor/src/service.rs`,
+  `crates/workloop-core/src/store.rs`,
+  `crates/workloop-store/src/sqlite.rs`, plus the normative text in
+  `docs/executor-transport-contract.md` §4 and
+  `docs/remote-executor.md` §2.3.
+- **Required tier**: `review-policy.md` "Review required" — the diff
+  touches `supervisor.rs`, `service.rs`, and transport-contract §4,
+  all named trust-boundary surfaces; `scripts/` credential tooling and
+  `workloop-store` add the "recommended" surfaces. A record is kept
+  because findings were produced.
 
 ## Invariants checked at the settling code
 
@@ -167,6 +179,65 @@
   mid-append is deleted alone, never range-deleted to EOF), a
   `known_hosts` the run itself created is removed once empty, and
   `chmod` now applies only to files the run itself created.
+
+## Fourth review round (verdict on `452363e1`) dispositions
+
+- **`refused:limit_exceeded` was recorded as a durable verdict**
+  (`service.rs`, `remote_reconcile.rs`, `remote_driver.rs`,
+  `supervisor.rs`, `remote_verify.rs`): a start refused for slot
+  contention was sealed on both ledgers, so the one-start identity
+  could never outlive a busy answer and the supervisor recorded a
+  terminal `PlacementUnavailable`. **Resolved** — the answer class is
+  transient backpressure, never stored (endpoint `finish` leaves the
+  operation unanswered, the coordinator's `attach_receipt` declines to
+  seal it, replaying the command re-runs admission, a `prepared`
+  record re-dispatches under the same start identity); the staged
+  credential is retained; dispatch maps it to `RemoteDispatchError::Busy`
+  and the supervisor defers instead of refusing; rows written before
+  the rule resend rather than replay, and the store permits exactly
+  one receipt supersede (`refused:limit_exceeded` → the real answer)
+  for a recorded start. Pinned by `run_holds_execution_slot`'s
+  fail-closed rewrite — an undecodable run detail now counts as
+  holding the slot — and the stop-proof release.
+- **`remote_slot_busy` scanned every binding in per-row transactions**
+  (`remote_reconcile.rs`, `store.rs`, `sqlite.rs`). **Resolved** —
+  endpoint-scoped batched reads (`executor_bindings_for_endpoint`,
+  `executor_operations_for_requests`); an unresolvable placement counts
+  as same-endpoint (fail closed).
+- **Evidence asserted traffic, not answers** (`scenario.sh`): the
+  check-runs stage proved only that a URI was served. **Resolved** —
+  each served check-runs interaction must carry a 200 status and a
+  non-empty run list whose `head_sha` binds the pushed head, and the
+  recorded base is rebound `{base_head}` to the seeded stand-in's base
+  ref.
+- **Fixture retained private-repository metadata** (`sanitize.go`,
+  `fixtures/smoke-recording.json`): repository responses kept
+  `id`/`node_id`/`private`, and a foreign single-pull object survived
+  the ownership filter. **Resolved** — the repository allowlist is
+  `default_branch`+`permissions` only, a `/pulls/{n}` object naming a
+  pull this run did not create fails the sanitize, and the fixture
+  was regenerated under the tightened rules.
+- **`sameBody` collapsed numbers above 2^53** (`replay.go`).
+  **Resolved** — `json.Number` decoding; pinned by
+  `TestSameBodyNumericFidelity`.
+- **`writeRecording` left an overwritten file at its old mode**
+  (`recording.go`). **Resolved** — explicit `chmod 0600` after write;
+  pinned by `TestWriteRecordingForcesMode`.
+- **Secret-bearing artifacts were not ignored** (`.gitignore`).
+  **Resolved** — `recording.raw.json` and `out-*/` under
+  `scripts/smoke-replay/` are ignored.
+- **Cleanup could signal an unrelated process** (`scenario.sh`):
+  the trap was armed before the PID slots were initialized, and kills
+  trusted the values. **Resolved** — the slots are initialized empty
+  before the trap is armed, and `kill_owned` verifies the PID still
+  names the program this run spawned.
+- **`last-stage` named the in-flight stage** (`scenario.sh`).
+  **Resolved** — the marker is written when a stage completes.
+- **Workflow gaps** (`smoke-replay.yml`): no `go test` gate, no
+  `--locked` on the candidate build, elapsed missing on early
+  failure, the binary publish skipped on a failed replay, SHA256SUMS
+  excluded `build.json`, and superseded PR heads did not cancel.
+  **Resolved** — all six.
 
 ## Accepted residues
 

@@ -214,21 +214,36 @@ impl RunDetail {
 /// Whether the run's endpoint request record may still hold the
 /// endpoint's single execution slot — the coordinator-side admission
 /// probe `remote_slot_busy` runs before any start mint. `started` and
-/// `stopping` map to a live record, and a `prepared` run that already
-/// spent a start op may sit `live_unknown` endpoint-side: the answer
-/// was lost but the endpoint's durable start intent could still have
-/// spawned the task. Later phases are proven past live.
+/// `stopping` map to a live record until a stop receipt bound to the
+/// run's incarnation proves the writer gone — the collect/record tail
+/// past that proof holds no slot. A `prepared` run that already spent
+/// a start op may sit `live_unknown` endpoint-side: the answer was
+/// lost but the endpoint's durable start intent could still have
+/// spawned the task. Later phases are proven past live. An
+/// undecodable or absent detail proves nothing about the ops the run
+/// spent — the answer fails closed rather than let a corrupt record
+/// admit a second start over a possibly-live verifier.
 pub(crate) fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
+    let detail = run
+        .detail
+        .as_deref()
+        .map(|raw| serde_json::from_str::<RunDetail>(raw).ok());
     match run.phase.as_str() {
-        "started" | "stopping" => true,
-        "prepared" => {
-            RunDetail::decode(run.detail.as_deref())
-                .op_counts
-                .get(OperationKind::Start.as_str())
-                .copied()
-                .unwrap_or(0)
-                > 0
-        }
+        "started" | "stopping" => match detail {
+            Some(Some(detail)) => detail.stop_receipt.is_none(),
+            _ => true,
+        },
+        "prepared" => match detail {
+            Some(Some(detail)) => {
+                detail
+                    .op_counts
+                    .get(OperationKind::Start.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            }
+            _ => true,
+        },
         _ => false,
     }
 }
@@ -462,12 +477,15 @@ pub fn drive(
     {
         Ok(t) => t,
         Err(RemoteDispatchError::Unavailable { detail })
-        | Err(RemoteDispatchError::Fault(detail)) => {
+        | Err(RemoteDispatchError::Fault(detail))
+        | Err(RemoteDispatchError::Busy { detail }) => {
             // A session that cannot be established is a typed
             // transient deferral: the marker row names the reason,
             // the gate keeps the requirement pending on the next
             // pass's concrete retry — never an opaque pass-fault
-            // (#602 Stage C, M05).
+            // (#602 Stage C, M05). `Busy` cannot arise from session
+            // establishment, but it too is a transient busy status —
+            // the deferral marker is its only safe outcome.
             return record_deferral(
                 store,
                 handoff,
@@ -1039,10 +1057,10 @@ fn persist_run(
 /// every still-unsettled requirement records one `Inconclusive`
 /// whose environment digest is the `bound-marker-v1:deferred:<class>`
 /// marker. The marker names the class the lane classifier reads
-/// (`session_unavailable` stays pending; the rest are repair-owed
-/// unavailable); it is a bound-marker row, so it never satisfies
-/// proof, and real evidence supersedes it the pass the drive
-/// recovers.
+/// (`session_unavailable`/`slot_busy` stay pending; the rest are
+/// repair-owed unavailable); it is a bound-marker row, so it never
+/// satisfies proof, and real evidence supersedes it the pass the
+/// drive recovers.
 #[allow(clippy::too_many_arguments)]
 pub fn record_deferral(
     store: &impl Store,
@@ -1382,7 +1400,22 @@ fn drive_run(
                     &run.endpoint_id,
                     &run.verification_id,
                 )? {
-                    return Ok(());
+                    // The wait is typed knowledge, not a silent pass:
+                    // a `slot_busy` deferred marker records why the
+                    // live run is not advancing — transient
+                    // backpressure the lane classifier keeps pending,
+                    // superseded by real evidence the pass the slot
+                    // frees.
+                    return record_deferral(
+                        store,
+                        handoff,
+                        &seed.verification_argv,
+                        &produced,
+                        recorded,
+                        "slot_busy",
+                        "the endpoint's single execution slot is held by a \
+                         possibly-live peer binding or verification run",
+                    );
                 }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["prepared_id"] = json!(
@@ -1411,13 +1444,19 @@ fn drive_run(
                     }
                     // A start-leg `limit_exceeded` is the endpoint's
                     // single execution slot holding another live
-                    // request — transient backpressure, not a verdict
-                    // on this run: the record stays `prepared` and the
-                    // next pass re-mints the start under a fresh
-                    // ordinal once the occupier completes. Spending a
-                    // bounded `refused` attempt on a busy slot would
-                    // burn the retry bound on a condition the run can
-                    // simply wait out.
+                    // request — transient backpressure, never a
+                    // durable verdict: neither ledger seals it (the
+                    // endpoint keeps the operation unanswered and its
+                    // request `prepared`; the run detail's minted
+                    // ordinal only records that a start was spent, so
+                    // no `refused`-then-`started` pair is ever
+                    // recorded for one request identity). The record
+                    // stays `prepared` and the next pass re-mints the
+                    // start under a fresh ordinal once the occupier
+                    // completes — the deadline bounds the wait, and
+                    // spending a bounded `refused` attempt on a busy
+                    // slot would burn the retry bound on a condition
+                    // the run can simply wait out.
                     "refused" if receipt_reason(Some(&receipt)) == "limit_exceeded" => {
                         return Ok(());
                     }
@@ -2687,4 +2726,63 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, ()> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod slot_hold_tests {
+    use super::*;
+    use workloop_core::executor::EXECUTOR_PROTOCOL_V1;
+
+    fn run(phase: &str, detail: Option<&str>) -> VerificationRunRecord {
+        VerificationRunRecord {
+            verification_id: "verify/a.json".into(),
+            artifact_id: "a.json".into(),
+            endpoint_id: "edge-1".into(),
+            bound_incarnation_id: "inc-1".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+            capabilities_digest: "0".repeat(64),
+            launch_config_digest: "0".repeat(64),
+            request_digest: "0".repeat(64),
+            deadline_unix_seconds: 1_800_000_000,
+            phase: phase.into(),
+            stop_intent: false,
+            collection_body: None,
+            collection_digest: None,
+            detail: detail.map(str::to_string),
+            updated_seq: 1,
+        }
+    }
+
+    /// A `started`/`stopping` run holds the endpoint's single slot
+    /// until a stop receipt bound to the incarnation proves the writer
+    /// gone; anything that cannot prove the detail fails closed — a
+    /// corrupt record never admits a second start over a possibly-live
+    /// verifier.
+    #[test]
+    fn slot_hold_is_fail_closed_and_released_by_stop_proof() {
+        for (phase, detail, want) in [
+            ("started", None, true),
+            ("started", Some("not json"), true),
+            ("started", Some("{}"), true),
+            ("stopping", Some("{}"), true),
+            ("started", Some(r#"{"stop_receipt":"rcpt"}"#), false),
+            ("stopping", Some(r#"{"stop_receipt":"rcpt"}"#), false),
+            ("prepared", None, true),
+            ("prepared", Some("not json"), true),
+            ("prepared", Some("{}"), false),
+            ("prepared", Some(r#"{"op_counts":{"prepare":1}}"#), false),
+            ("prepared", Some(r#"{"op_counts":{"start":1}}"#), true),
+            ("collected", None, false),
+            ("acknowledged", Some("not json"), false),
+            ("lost", None, false),
+            ("refused", None, false),
+        ] {
+            assert_eq!(
+                run_holds_execution_slot(&run(phase, detail)),
+                want,
+                "phase={phase} detail={detail:?}"
+            );
+        }
+    }
 }

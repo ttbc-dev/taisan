@@ -33,6 +33,12 @@ type interaction struct {
 	Response recordedResponse `json:"response"`
 }
 
+// Request headers are deliberately not part of the recorded contract:
+// `Accept`/`X-GitHub-Api-Version` are uniform client-version
+// decoration with no per-request semantics, and `Authorization` never
+// reaches the fixture (forwarded upstream in capture, a forced dummy
+// in replay). Matching is (method, target, body) — see README
+// "Replay matching semantics".
 type recordedRequest struct {
 	Method string          `json:"method"`
 	Target string          `json:"target"`
@@ -96,7 +102,13 @@ func writeRecording(path string, rec recording) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0600)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	// WriteFile's mode applies only at creation — an existing file
+	// keeps its mode, so force it: a raw capture carries private
+	// repository data and must never stay world-readable.
+	return os.Chmod(path, 0600)
 }
 
 // substitute replaces every `{name}` token in data with the bound

@@ -182,13 +182,28 @@ func (r *replay) match(w http.ResponseWriter, req *http.Request) (recordedRespon
 
 // sameBody compares request bodies semantically: object key order and
 // whitespace are client serialization details, not part of the call.
-// A non-JSON body (gh never sends one) compares byte-exact.
+// Numbers keep their exact digits — decoding through float64 would
+// let adjacent integers above 2^53 compare equal. A non-JSON body (gh
+// never sends one) compares byte-exact.
 func sameBody(actual, expected []byte) bool {
 	if len(actual) == 0 || len(expected) == 0 {
 		return len(actual) == len(expected)
 	}
-	var actualJSON, expectedJSON any
-	if json.Unmarshal(actual, &actualJSON) != nil || json.Unmarshal(expected, &expectedJSON) != nil {
+	decode := func(data []byte) (any, bool) {
+		var value any
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		if decoder.Decode(new(any)) != io.EOF {
+			return nil, false
+		}
+		return value, true
+	}
+	actualJSON, okA := decode(actual)
+	expectedJSON, okE := decode(expected)
+	if !okA || !okE {
 		return bytes.Equal(actual, expected)
 	}
 	return reflect.DeepEqual(actualJSON, expectedJSON)
@@ -211,7 +226,12 @@ func writeServed(path string, entries []servedRequest) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0600)
+	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+		return err
+	}
+	// WriteFile's mode applies only at creation — force it so an
+	// existing file with a wider mode is never left behind.
+	return os.Chmod(path, 0600)
 }
 
 func scenarioEnv(ambient []string, dir string) []string {

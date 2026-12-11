@@ -202,7 +202,13 @@ The executor also keeps one start slot keyed by installation, request, and
 Invocation. A second start ID for that Invocation returns the recorded start
 state or a conflict. It never creates another process. Start and stop intents
 serialize on that slot. Once stop intent is durable, a delayed start is
-refused. The coordinator retains operation IDs and receipts for as long as the
+refused. A `start` answer `refused`/`limit_exceeded` is the single exception
+to receipt durability: it is transient slot backpressure, not the operation's
+verdict, so neither side stores it — the operation stays recorded-but-
+unanswered, the request stays `prepared` with its staged credential, and a
+replay of the identical command re-runs admission (a `prepared` record proves
+the start effect never ran, since start intent commits before spawn). The
+coordinator retains operation IDs and receipts for as long as the
 Invocation or an unresolved recovery decision can refer to them. The executor
 retains operation receipts and acknowledgement tombstones as durable metadata
 for the lifetime of their installation records. It retains WIP and body data

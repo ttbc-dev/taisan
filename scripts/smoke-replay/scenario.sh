@@ -71,7 +71,15 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
 STAGE_FILE="$OUT/last-stage"
-stage() { echo "$1" > "$STAGE_FILE"; printf '\n===== stage: %s =====\n' "$1"; }
+STAGE=""
+# last-stage names the furthest *completed* stage: the marker is
+# written when the next stage begins, so a failed run reports the
+# last stage that actually finished rather than the one it died in.
+stage() {
+    [ -z "$STAGE" ] || printf '%s\n' "$STAGE" > "$STAGE_FILE"
+    STAGE=$1
+    printf '\n===== stage: %s =====\n' "$1"
+}
 stage start
 
 TAISAN="$BIN/taisan"
@@ -82,7 +90,8 @@ SR="$BIN/taisan-smoke-replay"
 for b in "$TAISAN" "$EXEC" "$VERIFIER" "$WORKER" "$SR"; do
     [ -x "$b" ] || die "missing binary: $b (build with: cargo build --workspace; cd scripts/smoke-replay && go build -o <bin>/taisan-smoke-replay .)"
 done
-for t in git ssh ssh-keygen python3; do
+for t in git ssh ssh-keygen ssh-agent ssh-add ssh-keyscan gh getent python3 \
+         find wc sed ps tail seq cut tr grep; do
     command -v "$t" >/dev/null || die "missing tool: $t"
 done
 command -v bwrap >/dev/null || die "missing bubblewrap (taisan-reference-v0.1 containment needs bwrap)"
@@ -154,27 +163,64 @@ HANDOFF="$OUT/coord/workspaces/.handoff/repo.git"
 MARK="smoke-replay-$$"
 AK="$REAL_HOME/.ssh/authorized_keys"
 AGENT_SOCK="$OUT/ssh/agent.sock"
+# The trap fires before the background processes exist too — the PID
+# slots are initialized empty here so an early exit never expands an
+# inherited or unset value into a kill.
+AGENT_PID="" SERVE_PID="" GITSERVE_PID=""
+AK_CREATED="" SSHDIR_CREATED="" KNOWN_HOSTS_CREATED=""
+kill_owned() {
+    # Signal only a process this run still owns: the PID must name a
+    # live process whose program is the one this run spawned — a
+    # recycled PID that now belongs to an unrelated process is left
+    # alone. `ps -o comm=` truncates to the kernel's 15-char task name
+    # on Linux, so both sides compare at that bound — a longer binary
+    # name (taisan-smoke-replay) still matches.
+    local pid=$1 program=$2
+    [ -n "$pid" ] || return 0
+    [ "$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/.*\///' | tr -d ' ' | cut -c1-15)" \
+        = "${program:0:15}" ] \
+        && kill "$pid" 2>/dev/null || true
+}
+strip_lines() {
+    # Remove matching lines in place without touching sibling files:
+    # stream through a scratch file under $OUT and back into the
+    # target, so a `.bak` the operator owns is never created or
+    # deleted and the file keeps its inode and mode.
+    local file=$1 pattern=$2
+    sed "$pattern" "$file" > "$OUT/strip.$$" && cat "$OUT/strip.$$" > "$file"
+    rm -f "$OUT/strip.$$"
+}
 cleanup() {
-    sed -i.bak "/ $MARK\$/d" "$AK" 2>/dev/null || true
-    rm -f "$AK.bak"
+    # Strip our key only when the marker is actually present — a die
+    # before the append must not rewrite the operator's file at all.
+    if [ -f "$AK" ] && grep -q " $MARK\$" "$AK" 2>/dev/null; then
+        strip_lines "$AK" "/ $MARK\$/d"
+    fi
     if [ -n "${KNOWN_HOSTS:-}" ] && [ -f "$KNOWN_HOSTS" ]; then
         if grep -q "# $MARK end\$" "$KNOWN_HOSTS" 2>/dev/null; then
-            sed -i.bak "/# $MARK\$/,/# $MARK end\$/d" "$KNOWN_HOSTS" 2>/dev/null || true
-        else
+            strip_lines "$KNOWN_HOSTS" "/# $MARK\$/,/# $MARK end\$/d"
+        elif grep -q "# $MARK\$" "$KNOWN_HOSTS" 2>/dev/null; then
             # A kill mid-append can leave a begin marker without its
             # end — drop the marker only, never range-delete to EOF.
-            sed -i.bak "/# $MARK\$/d" "$KNOWN_HOSTS" 2>/dev/null || true
+            strip_lines "$KNOWN_HOSTS" "/# $MARK\$/d"
         fi
-        rm -f "$KNOWN_HOSTS.bak"
         # If this run invented the file, what remains after the markers
         # are stripped is ours too — but only take it when it is empty.
         if [ -n "${KNOWN_HOSTS_CREATED:-}" ] && [ ! -s "$KNOWN_HOSTS" ]; then
             rm -f "$KNOWN_HOSTS"
         fi
     fi
-    [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null || true
-    [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null || true
-    [ -n "${GITSERVE_PID:-}" ] && kill "$GITSERVE_PID" 2>/dev/null || true
+    # Same invented-file reclaim for authorized_keys and a `~/.ssh`
+    # directory this run created: take them only when empty.
+    if [ -n "${AK_CREATED:-}" ] && [ -f "$AK" ] && [ ! -s "$AK" ]; then
+        rm -f "$AK"
+    fi
+    if [ -n "${SSHDIR_CREATED:-}" ]; then
+        rmdir "$REAL_HOME/.ssh" 2>/dev/null || true
+    fi
+    kill_owned "$AGENT_PID" ssh-agent
+    kill_owned "$SERVE_PID" taisan-executor
+    kill_owned "$GITSERVE_PID" taisan-smoke-replay
 }
 trap cleanup EXIT
 
@@ -359,9 +405,9 @@ ssh-keygen -q -t ed25519 -N "" -f "$OUT/ssh/id"
 # Permissions change only what this run creates — an operator's
 # existing ~/.ssh and authorized_keys keep whatever modes they had.
 if [ ! -d "$REAL_HOME/.ssh" ]; then
-    mkdir "$REAL_HOME/.ssh"; chmod 700 "$REAL_HOME/.ssh"
+    mkdir "$REAL_HOME/.ssh"; chmod 700 "$REAL_HOME/.ssh"; SSHDIR_CREATED=1
 fi
-[ -f "$AK" ] || { touch "$AK"; chmod 600 "$AK"; }
+[ -f "$AK" ] || { touch "$AK"; chmod 600 "$AK"; AK_CREATED=1; }
 FORCED="$EXEC connect --config $EP_CFG"
 # An authorized_keys lacking a trailing newline would glue this line
 # onto the operator's last key — and cleanup's `sed "/ $MARK$/d"` would
@@ -430,9 +476,13 @@ else
     # Replay never sees the capture credential: the dummy is forced
     # even when the caller's shell still exports SMOKE_GH_TOKEN, and
     # scenarioEnv scrubs and re-binds it inside the scenario again.
+    # The recorded base head is a `{base_head}` token too: it rebinds
+    # to the seeded stand-in's base ref, so the fixture can never
+    # assert a captured base the replay did not actually stand up.
     SMOKE_GH_TOKEN=replay-dummy GH_TOKEN=replay-dummy \
         "$SR" replay "$RECORDING" \
         --bind "produced_head=gitref:$BARE:refs/heads/$WORK_BRANCH" \
+        --bind "base_head=gitref:$BARE:refs/heads/$TARGET_BRANCH" \
         --bind "work_branch=literal:$WORK_BRANCH" \
         --bind "work_branch_url=literal:$WORK_BRANCH_URL" \
         --served "$OUT/served.json" -- \
@@ -452,16 +502,19 @@ DETAIL="$OUT/work-detail.json"
 if [ "$MODE" = replay ]; then
     PUSHED=$(git -C "$BARE" rev-parse "refs/heads/$WORK_BRANCH" 2>/dev/null || echo MISSING)
     [ "$PUSHED" != MISSING ] || die "replay never pushed $WORK_BRANCH to the stand-in remote"
+    BASE=$(git -C "$BARE" rev-parse "refs/heads/$TARGET_BRANCH") \
+        || die "stand-in remote has no $TARGET_BRANCH"
 else
     PUSHED=$(GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/$WORK_BRANCH" --jq .object.sha)
+    BASE=""
 fi
 note "pushed head: $PUSHED"
 
-python3 - "$MODE" "$DETAIL" "$RECORDING" "$PUSHED" "$SUBMIT_WORK" "$WORK_BRANCH" "$OUT/served.json" "$OUT/evidence.json" <<'PY'
+python3 - "$MODE" "$DETAIL" "$RECORDING" "$PUSHED" "$SUBMIT_WORK" "$WORK_BRANCH" "$OUT/served.json" "$OUT/evidence.json" "$BASE" <<'PY'
 import json, re, sys
 
 (mode, detail_path, rec_path, pushed, work_id, work_branch,
- served_path, evidence_path) = sys.argv[1:9]
+ served_path, evidence_path, base) = sys.argv[1:10]
 d = json.load(open(detail_path))
 r = d.get("result") or d
 rec = json.load(open(rec_path))
@@ -472,6 +525,7 @@ report = {
     "repository": rec.get("repository"),
     "work_branch": work_branch,
     "pushed": pushed,
+    "base": base,
     "pull_node": "",
     "pull_number": None,
     "check_uri": "",
@@ -507,6 +561,14 @@ else:
     expected_head = "{work_branch}" if mode == "replay" else work_branch
     if create_body.get("head") != expected_head:
         errors.append(f"recorded pull head {create_body.get('head')} != {expected_head}")
+    # The recorded base is bound to the seeded stand-in, not left as a
+    # captured literal: `{base_head}` resolves to the base ref this
+    # replay actually stood up, so a captured-base/recording mismatch
+    # can never go unnoticed.
+    if mode == "replay":
+        recorded_base = (create_resp.get("base") or {}).get("sha")
+        if recorded_base != "{base_head}":
+            errors.append(f"recorded pull base {recorded_base} is not bound as {{base_head}}")
 
 # The observed change request is the PR the replayed run actually
 # created, including repository, node id, and display number.
@@ -565,14 +627,69 @@ if mode == "replay":
         errors.append("this replay did not serve a pull-request create")
     pull_reads = [x for x in served
                   if x.get("method") == "GET" and re.search(r"/pulls/\d+", x.get("uri", ""))]
-    if not any(str(report["pull_number"]) in x.get("uri", "") for x in pull_reads):
+    # Exact path-segment match: `/pulls/1312` must not satisfy a read
+    # of pull 131 — the number is pinned as a whole path component.
+    pull_read_re = re.compile(
+        r"/pulls/%s(?:[/?#]|$)" % re.escape(str(report["pull_number"])))
+    if not any(pull_read_re.search(x.get("uri", "")) for x in pull_reads):
         errors.append("this replay did not serve a read of the created pull number")
     check_served = [x for x in served
                     if x.get("method") == "GET" and f"/commits/{pushed}/check-runs" in x.get("uri", "")]
     if check_served:
         report["check_uri"] = check_served[-1].get("uri") or ""
+        # Served traffic is not evidence of a correct answer — the
+        # recorded response this run consumed must carry an accepted
+        # status and a non-empty run list bound to the pushed head.
+        for x in check_served:
+            idx = x.get("interaction")
+            try:
+                resp = rec["interactions"][idx - 1]["response"]
+            except Exception:
+                errors.append(f"served check-runs names unknown interaction {idx}")
+                continue
+            if resp.get("status") != 200:
+                errors.append(f"check-runs interaction {idx} recorded status {resp.get('status')} != 200")
+                continue
+            runs = obj(resp.get("body")).get("check_runs") or []
+            if not runs:
+                errors.append(f"check-runs interaction {idx} carries an empty run list")
+            for run_ in runs:
+                if run_.get("head_sha") not in (pushed, "{produced_head}"):
+                    errors.append(
+                        f"check-runs interaction {idx} run head_sha "
+                        f"{run_.get('head_sha')} != pushed {pushed}")
     else:
         errors.append("this replay did not serve check-runs for the pushed head")
+    # The run must also have read the base ref `{base_head}` rebinds —
+    # the recorded object.sha it was served must be the token, which
+    # resolves to the stand-in's real base (never a captured literal).
+    target_branch = (create_body.get("base") or "main")
+    base_reads = [x for x in served
+                  if x.get("method") == "GET"
+                  and x.get("uri", "").split("?")[0].endswith(f"/git/ref/heads/{target_branch}")]
+    if not base_reads:
+        errors.append(f"this replay did not serve a read of the base ref heads/{target_branch}")
+    for x in base_reads:
+        idx = x.get("interaction")
+        try:
+            resp = rec["interactions"][idx - 1]["response"]
+        except Exception:
+            errors.append(f"served base-ref read names unknown interaction {idx}")
+            continue
+        sha = (obj(resp.get("body")).get("object") or {}).get("sha")
+        if sha != "{base_head}":
+            errors.append(f"base-ref interaction {idx} recorded object.sha {sha} is not bound as {{base_head}}")
+    # The replay must reproduce the whole recorded exchange: every
+    # recorded interaction served at least once — an unserved entry
+    # means the run diverged from what the fixture captured.
+    covered = {x.get("interaction") for x in served}
+    unserved = [i + 1 for i in range(len(rec["interactions"]))
+                if i + 1 not in covered]
+    report["unserved_interactions"] = unserved
+    if unserved:
+        errors.append(
+            "recorded interactions never served: "
+            f"{unserved[:10]}{'…' if len(unserved) > 10 else ''}")
 
 # The fixture itself must carry a check-runs shape that can bind the
 # produced head; in capture the produced SHA is still literal.
@@ -640,4 +757,5 @@ for i in r["interactions"]:
 fi
 
 stage done
+printf 'done\n' > "$STAGE_FILE"
 note "mode=$MODE complete — artifacts under $OUT"

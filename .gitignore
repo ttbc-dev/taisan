@@ -31,3 +31,8 @@ graft/
 
 # Local build output of the replay tool (`go build`).
 scripts/smoke-replay/taisan-smoke-replay
+
+# Capture/replay artifacts hold the throwaway SSH private key, endpoint
+# credentials, and raw (unsanitized) GitHub responses — never commit.
+scripts/smoke-replay/recording.raw.json
+scripts/smoke-replay/out-*/
