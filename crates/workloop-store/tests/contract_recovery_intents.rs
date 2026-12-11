@@ -627,6 +627,17 @@ fn unmet_repair_prerequisites_hold_the_intent() {
         &execution_id,
         vec![RepairPrerequisite::SpecReapproval],
     );
+    // SpecReapproval releases once the recorded gate is non-blocking
+    // (#703): hold it genuinely unmet with a `Changed` gate — the
+    // state a real spec-source move leaves behind.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.unwrap();
+            let expected = work.version;
+            work.source_gate = SourceGate::Changed;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
     let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
 
     let scan = consume(&store, NOW, None, None, 16);

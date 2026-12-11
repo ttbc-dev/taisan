@@ -38,7 +38,7 @@
 //!   [`crate::api::GitHubApi`] operation can merge; `succeeded` turns
 //!   on evidence, never on a merge.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use workloop_core::coverage::{CoverageReport, ScanBounds};
@@ -1614,6 +1614,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         if scope.is_none() {
             self.report_capabilities(store, config, now)?;
         }
+        let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             if !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)? {
                 continue;
@@ -1661,6 +1662,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                // The read itself still happened: the recorded gate
+                // re-derives on it after the pass (below). No new fact
+                // is ingested — the reread stays a no-op for the log.
+                deduped.insert(work_id);
                 report.unchanged += 1;
                 continue;
             }
@@ -1683,6 +1688,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             )?;
             report.ingested += 1;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         for (work_id, change) in attributed_change_pairs(store, scope)? {
             let key = format!("{}:{change}", work_id.0);
             if let Some(d) = deadline

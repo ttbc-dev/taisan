@@ -1163,6 +1163,69 @@ fn grouped_issues_keep_the_spec_order_and_materialize_in_order() {
     );
 }
 
+/// #703: `source_revision` churn on an unchanged issue re-baselines the
+/// dispatch binding: the request resolves the freshest same-digest read
+/// — the snapshot the refresh keeps retained — and the wire carries the
+/// effective revision, not the approval-time token that went stale.
+#[test]
+fn a_moved_revision_resolves_the_freshest_matching_snapshot() {
+    let root = tmp_root("moved-rev");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (s9, _snap1) =
+        retained_issue_source(&store, &state_root, 9, "rev-1", "title nine", "body nine");
+    let (w, _e, rid) = admit(&store, "v2-moved", vec![s9]);
+
+    // The remote's token moved while the content recomputes to the spec
+    // digest: the refresh retained the read under the fresh pair and
+    // ingested the drift observation.
+    let (_s2, snap2) =
+        retained_issue_source(&store, &state_root, 9, "rev-2", "title nine", "body nine");
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Issue {
+                issue: issue(9),
+                source_revision: "rev-2".into(),
+                content_digest: snap2.content_digest.clone(),
+                state: IssueState::Open,
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid).canonical_body).unwrap();
+    let TaskBody::Coding { issues, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        issues[0].source_revision, "rev-2",
+        "the binding tracks the freshest same-digest read"
+    );
+    assert_eq!(issues[0].body.digest, snap2.wire_digest());
+    let invocation = invocation_for(&store, &rid).unwrap();
+    let input = invocation_io_root(&root.join("ws"))
+        .join(&invocation.id.0)
+        .join("input");
+    assert_eq!(
+        std::fs::read(input.join("issue-0.json")).unwrap(),
+        snap2.canonical_bytes(),
+        "the materialized input is the fresh-pair snapshot"
+    );
+}
+
 #[test]
 fn a_missing_issue_snapshot_refuses_dispatch_before_any_process() {
     let root = tmp_root("missing");

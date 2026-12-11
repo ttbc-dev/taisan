@@ -18,6 +18,7 @@
 //! fault ([`BuildError::Fault`]) fails the pass so the request stays
 //! pending for the next one.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use workloop_core::command::FindingChoice;
@@ -29,6 +30,7 @@ use workloop_core::domain::{
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
 };
+use workloop_core::observation::{IssueState, ObservationFact};
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
@@ -582,12 +584,12 @@ fn resolve_grouped_issue(
     bodies: &BodyStore,
     catalog: &dyn BodyCatalog,
     source: &workloop_core::identity::SourceSnapshot,
+    effective: &(String, String),
     order: u64,
     total: &mut u64,
 ) -> Result<GroupedIssue, BuildError> {
     let expected = wire_issue(&source.issue);
-    let path =
-        IssueSnapshotBody::lookup_path(&expected, &source.source_revision, &source.content_digest);
+    let path = IssueSnapshotBody::lookup_path(&expected, &effective.0, &effective.1);
     let resolved = bodies
         .resolve_at(catalog, CAS_CATEGORY, &path)
         .map_err(|e| {
@@ -597,7 +599,7 @@ fn resolve_grouped_issue(
             refusal(DispatchRefusal::SnapshotMissing {
                 detail: format!(
                     "no retained snapshot for issue {} at {}",
-                    source.issue.issue, source.source_revision
+                    source.issue.issue, effective.0
                 ),
             })
         })?;
@@ -621,11 +623,15 @@ fn resolve_grouped_issue(
             detail: format!("issue {} snapshot: {e}", source.issue.issue),
         })
     })?;
-    // The retained body must be exactly the spec-bound read: identity,
-    // revision, and content digest all agree, and the body's own
-    // title/body recompute to the recorded content digest.
+    // The retained body must be exactly the effective read: identity,
+    // the effective revision, and the spec's content digest all agree,
+    // and the body's own title/body recompute to the recorded content
+    // digest. `effective` is the freshest same-digest authoritative
+    // read (or the spec pair itself), so a refresh keeps this snapshot
+    // retained while a spec-bound revision token would go stale under
+    // benign `source_revision` drift (#703).
     if snapshot.issue != expected
-        || snapshot.source_revision != source.source_revision
+        || snapshot.source_revision != effective.0
         || snapshot.content_digest != source.content_digest
         || issue_content_digest(&snapshot.title, &snapshot.body) != snapshot.content_digest
     {
@@ -639,7 +645,7 @@ fn resolve_grouped_issue(
     Ok(GroupedIssue {
         order,
         issue: expected,
-        source_revision: source.source_revision.clone(),
+        source_revision: effective.0.clone(),
         snapshot_digest: resolved.body_id.clone(),
         body: IssueBodyRef {
             body_ref: path,
@@ -713,6 +719,14 @@ struct Durable {
     /// a review-only Work reads its base and target-branch revisions
     /// from in place of a producing handoff.
     adopted_binding: Option<workloop_core::arm::ChangeBinding>,
+    /// Per spec source, in declared order: the freshest authoritative
+    /// `(source_revision, content_digest)` read whose digest equals the
+    /// spec's — the read the retained snapshot resolves to — falling
+    /// back to the spec-bound pair when no matching read is recorded.
+    /// `source_revision` drift without a digest move re-baselines the
+    /// freshness check instead of letting the spec-recorded token go
+    /// stale under a `Matches` gate (#703).
+    effective_sources: Vec<(String, String)>,
 }
 
 fn gather(
@@ -743,6 +757,61 @@ fn gather(
     let spec = tx
         .spec(&work.id, Some(request.spec_revision))?
         .ok_or_else(|| refusal(invalid("request spec revision is not recorded")))?;
+    // The effective read a source resolves against is the freshest
+    // authoritative Issue observation whose content digest equals the
+    // spec's — the same latest-wins (observed time, then record order)
+    // rule the source gate evaluates, restricted to Open reads. The
+    // filter cannot diverge from the gate's pick: gather runs only
+    // under a `Matches` gate, and under `Matches` the gate's own latest
+    // observation per source is already an Open read with the spec's
+    // digest — a newer Closed/Unavailable/digest-moved read would have
+    // held the gate upstream in the same ingest that wrote it. The
+    // spec is immutable, so the freshness baseline tracks the latest
+    // same-digest read rather than holding the token recorded at
+    // approval (#703).
+    let mut latest_reads: BTreeMap<&IssueRef, (i64, usize, (String, String))> = BTreeMap::new();
+    let observations = tx.observations_for_work(&work.id)?;
+    for (index, observation) in observations.iter().enumerate() {
+        if let ObservationFact::Issue {
+            issue,
+            source_revision,
+            content_digest,
+            state,
+        } = &observation.fact
+            && state == &IssueState::Open
+        {
+            let replace = latest_reads
+                .get(issue)
+                .is_none_or(|(t, i, _)| (*t, *i) < (observation.observed_unix_seconds, index));
+            if replace {
+                latest_reads.insert(
+                    issue,
+                    (
+                        observation.observed_unix_seconds,
+                        index,
+                        (source_revision.clone(), content_digest.clone()),
+                    ),
+                );
+            }
+        }
+    }
+    let effective_sources = spec
+        .payload
+        .sources
+        .iter()
+        .map(|source| {
+            latest_reads
+                .get(&source.issue)
+                .filter(|(_, _, (_, digest))| digest == &source.content_digest)
+                .map(|(_, _, read)| read.clone())
+                .unwrap_or_else(|| {
+                    (
+                        source.source_revision.clone(),
+                        source.content_digest.clone(),
+                    )
+                })
+        })
+        .collect();
     let adopted_binding = if work.provenance == WorkProvenance::Adopted {
         tx.change_binding_for_work(&work.id)?
     } else {
@@ -840,6 +909,7 @@ fn gather(
         failed_verification,
         verification,
         adopted_binding,
+        effective_sources,
     })
 }
 
@@ -880,11 +950,19 @@ pub fn build_request_body(
     let mut input_total: u64 = 0;
     let mut issues = Vec::new();
     if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
-        for (order, source) in durable.spec.payload.sources.iter().enumerate() {
+        for (order, (source, effective)) in durable
+            .spec
+            .payload
+            .sources
+            .iter()
+            .zip(&durable.effective_sources)
+            .enumerate()
+        {
             issues.push(resolve_grouped_issue(
                 &dispatch.bodies,
                 catalog,
                 source,
+                effective,
                 order as u64,
                 &mut input_total,
             )?);

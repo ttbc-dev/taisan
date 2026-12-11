@@ -7,7 +7,7 @@
 //! recheck, and the lifecycle assessment land in the same durable
 //! pipeline a real adapter would use.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
@@ -2303,6 +2303,7 @@ impl FixtureGithub {
         // closed source and an unreadable one both hold dispatch. Only
         // declared sources are ever read — broader remote activity is
         // never ingested as a substitute.
+        let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             let key = source.issue.to_string();
             if let Some(d) = deadline {
@@ -2336,6 +2337,10 @@ impl FixtureGithub {
             }
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                // The read itself still happened: the recorded gate
+                // re-derives on it after the pass (below). No new fact
+                // is ingested — the reread stays a no-op for the log.
+                deduped.insert(work_id);
                 report.unchanged += 1;
                 continue;
             }
@@ -2358,6 +2363,13 @@ impl FixtureGithub {
             )?;
             report.ingested += 1;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts.

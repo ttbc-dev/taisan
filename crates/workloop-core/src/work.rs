@@ -1979,8 +1979,25 @@ fn prerequisites_satisfied(
     for p in &execution.repair_prerequisites {
         match p {
             RepairPrerequisite::SpecReapproval => {
-                // `resume` can never create a new approved spec revision.
-                unmet.push("spec reapproval required".into());
+                // The prerequisite exists because the approved spec's
+                // sources stopped matching the authoritative reads (or
+                // the current spec is not the approved revision —
+                // mirroring the `spec_unapproved` hold that records
+                // this same prerequisite). Once the gate is
+                // non-blocking on the approved revision again —
+                // `Matches`, or `NotApplicable` for a source-less Work,
+                // the same pair the admission rule treats as
+                // non-blocking — the recorded reason no longer exists
+                // and `resume` releases the pause exactly like a fresh
+                // matching read releases `SourceRead` (#703).
+                if work.spec != work.approved_spec
+                    || !matches!(
+                        work.source_gate,
+                        SourceGate::Matches | SourceGate::NotApplicable
+                    )
+                {
+                    unmet.push("spec reapproval required".into());
+                }
             }
             RepairPrerequisite::SourceRead => {
                 if work.source_gate != SourceGate::Matches {
@@ -4267,6 +4284,31 @@ pub fn handle_observation(
         })
 }
 
+/// Re-evaluate the persisted source gate against the recorded
+/// observations without ingesting a new fact, for every work whose
+/// fresh authoritative read deduped against the latest recorded
+/// `Issue` fact this pass. The read itself still happened, so a gate
+/// recorded under an older basis re-derives rather than holding a
+/// stale classification until the remote happens to move (#703).
+/// Under a fixed rule it is a no-op: the recompute lands on the same
+/// gate the last ingest wrote. Batching keeps the dedupe hot path at
+/// one write transaction per refresh pass, not one per source.
+pub fn reassess_source_gates(
+    store: &impl Store,
+    work_ids: &BTreeSet<WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    if work_ids.is_empty() {
+        return Ok(());
+    }
+    store.transact(|tx| {
+        for work_id in work_ids {
+            assess_source_gate(tx, work_id, now_unix_seconds)?;
+        }
+        Ok(())
+    })
+}
+
 /// Only the observations dedupe index classifies an insert as a replay;
 /// every other uniqueness violation is a real invariant breach and must
 /// propagate instead of being mistaken for a duplicate delivery. SQLite
@@ -5619,6 +5661,13 @@ pub fn classify_failure(fact: &ObservationFact) -> Option<FailureClass> {
 /// `complete` coverage requires every spec source to carry a matching
 /// fresh read; a mismatch holds as `changed` (new spec + reapproval),
 /// an unavailable read holds as `unavailable`.
+///
+/// "Matching" is defined over the spec-relevant content — the canonical
+/// `content_digest` and the lifecycle `state`. `source_revision` is the
+/// host's read token (GitHub's `updated_at`, e.g.): it moves on every
+/// kind of remote activity — labels, comments, cross-references — so a
+/// token move with identical content is recorded evidence of activity,
+/// never spec invalidation (#703).
 fn assess_source_gate(
     tx: &mut dyn TxView,
     work_id: &WorkId,
@@ -5655,7 +5704,6 @@ fn assess_source_gate(
             }
             Some((_, _, o)) => match &o.fact {
                 ObservationFact::Issue {
-                    source_revision,
                     content_digest,
                     state,
                     ..
@@ -5663,7 +5711,6 @@ fn assess_source_gate(
                     if state == &IssueState::Unavailable {
                         gate = gate.min_gate(SourceGate::Unavailable);
                     } else if state == &IssueState::Closed
-                        || source_revision != &source.source_revision
                         || content_digest != &source.content_digest
                     {
                         gate = gate.min_gate(SourceGate::Changed);

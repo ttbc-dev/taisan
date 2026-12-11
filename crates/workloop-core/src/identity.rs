@@ -561,7 +561,10 @@ impl DiffSnapshot {
 
 /// The immutable snapshot of one source issue's authoritative read,
 /// recorded inside a spec revision. A `source_revision` is a
-/// host-supplied version token or content digest — never a timestamp.
+/// host-supplied read token — GitHub binds `updated_at`, which moves
+/// on any remote activity including non-content edits — so the gate
+/// treats it as evidence of a read, never as spec-relevant content;
+/// `content_digest` is the only content coordinate (#703).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SourceSnapshot {
     pub issue: IssueRef,
@@ -582,8 +585,9 @@ pub enum SourceGate {
     NeedsCheck,
     /// The latest authoritative reads match the approved spec snapshot.
     Matches,
-    /// A read showed changed or closed source content; a new spec
-    /// revision and reapproval are required.
+    /// A read showed the spec's content digest moved or the source
+    /// closed; `source_revision` drift with an identical digest is
+    /// evidence of activity, not a content change (#703).
     Changed,
     /// The source could not be read; this is a hold, not proof of
     /// unchanged content.

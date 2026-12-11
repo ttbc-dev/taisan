@@ -25,7 +25,7 @@ use workloop_config::load_or_create;
 use workloop_core::domain::*;
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef, HostActorId,
-    HostActorRef, HostCapability,
+    HostActorRef, HostCapability, IssueRef,
 };
 use workloop_core::observation::*;
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
@@ -362,12 +362,29 @@ fn ensure_capability_report(ctx: &Ctx) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// `(source_revision, content_digest, state, display_number)` for one
+/// spec source issue — `gh issue view` in production, a stub in tests.
+type SourceReader = dyn Fn(&IssueRef) -> Result<(String, String, IssueState, u64), String>;
+
 /// Authoritative read of every declared spec source issue.
 fn source_reads(ctx: &Ctx) -> Result<(), String> {
+    source_reads_with(ctx, &|issue| {
+        issue_identity(
+            issue.repository.repository.as_str(),
+            issue.display_number.unwrap_or(0),
+        )
+    })
+}
+
+/// The read loop separated from the remote so tests can inject a fake
+/// `gh issue view` — the dedupe-collect-and-reaffirm wiring is what
+/// this exercises, not the transport (#703).
+fn source_reads_with(ctx: &Ctx, read: &SourceReader) -> Result<(), String> {
     let works = ctx
         .store
         .transact_deferred(|tx| tx.works())
         .map_err(|e| e.to_string())?;
+    let mut deduped = std::collections::BTreeSet::new();
     for work in works {
         let spec = ctx
             .store
@@ -375,10 +392,7 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let Some(spec) = spec else { continue };
         for source in &spec.payload.sources {
-            match issue_identity(
-                source.issue.repository.repository.as_str(),
-                source.issue.display_number.unwrap_or(0),
-            ) {
+            match read(&source.issue) {
                 Ok((revision, digest, state, num)) => {
                     let fact = ObservationFact::Issue {
                         issue: source.issue.clone(),
@@ -390,11 +404,16 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
                     // `(scope, source, event_id)`, so the Work identity
                     // is part of the id: two Works reading the same
                     // issue are distinct subject observations (#186).
-                    let _ = ctx.emit(
+                    // An identical reread dedupes before `assess` runs,
+                    // but the read still happened — the recorded gate
+                    // re-derives on it after the pass (#703).
+                    if let Ok(IngestReceipt::Duplicate) = ctx.emit(
                         Some((&work.id, None)),
                         format!("issue:{}:{num}:{revision}", work.id.0),
                         fact,
-                    );
+                    ) {
+                        deduped.insert(work.id.clone());
+                    }
                 }
                 Err(e) => {
                     let _ = ctx.emit(
@@ -417,6 +436,8 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
             }
         }
     }
+    workloop_core::work::reassess_source_gates(&ctx.store, &deduped, now())
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2044,8 +2065,8 @@ mod tests {
     use super::*;
     use workloop_core::command::{CommandBody, CommandDecision, CommandRequest};
     use workloop_core::identity::{
-        ActorRole, AdapterId, CredentialRef, HostInstanceId, RepositoryId, RepositoryRef,
-        RoleBinding,
+        ActorRole, AdapterId, CredentialRef, HostInstanceId, IssueId, RepositoryId, RepositoryRef,
+        RoleBinding, SourceGate, SourceSnapshot,
     };
     use workloop_core::store::Effect;
     use workloop_core::work::{HostTemplate, handle_command};
@@ -2084,6 +2105,7 @@ mod tests {
                     HostCapability::ChangeRequestRead,
                     HostCapability::ChecksRead,
                     HostCapability::ReviewFindingsRead,
+                    HostCapability::IssueRead,
                 ]),
                 lanes: LanePolicy::default(),
                 required_checks: vec![],
@@ -2392,6 +2414,86 @@ mod tests {
         ));
         let no_effect = push_intent("work-test", HostActionStatus::Applied, "work/test", false);
         assert!(!push_landed_in(&[no_effect], &work, "work/test"));
+    }
+
+    fn submit_work_with_source(ctx: &Ctx, key: &str) -> WorkId {
+        let decision = handle_command(
+            &ctx.store,
+            &ctx.config,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("test".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Submit {
+                    intent: "poll the target branch".into(),
+                    sources: vec![SourceSnapshot {
+                        issue: IssueRef {
+                            repository: ctx.config.host.repository.clone(),
+                            issue: IssueId::trusted("issue-9"),
+                            display_number: Some(9),
+                        },
+                        source_revision: "rev-1".into(),
+                        content_digest: "d-1".into(),
+                    }],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                },
+            },
+            now(),
+        )
+        .unwrap();
+        match decision {
+            CommandDecision::Accepted { work_id, .. } => work_id.expect("accepted work"),
+            other => panic!("expected accepted, got {other:?}"),
+        }
+    }
+
+    fn gate_of(ctx: &Ctx, work_id: &WorkId) -> SourceGate {
+        ctx.store
+            .transact(|tx| Ok(tx.work(work_id)?.unwrap().source_gate))
+            .unwrap()
+    }
+
+    /// #703: an identical reread dedupes before `assess` runs — the
+    /// delivery id embeds only the revision — but the read still
+    /// happened, so `source_reads` collects the work and re-derives
+    /// the recorded gate after the pass. A `Changed` recorded under
+    /// the pre-#703 revision-compare rule flips back to `Matches`
+    /// without the remote moving (the w-126 rescue path).
+    #[test]
+    fn an_identical_reread_reaffirms_the_gate_on_the_bridge() {
+        let ctx = test_ctx();
+        let w = submit_work_with_source(&ctx, "k-bridge-rescue");
+        // The remote's token moved while the content did not — the
+        // shape of GitHub's `updated_at` churn.
+        let read = |_issue: &IssueRef| Ok(("rev-2".into(), "d-1".into(), IssueState::Open, 9u64));
+
+        source_reads_with(&ctx, &read).unwrap();
+        assert_eq!(gate_of(&ctx, &w), SourceGate::Matches);
+
+        // Record the pre-upgrade state: gate Changed with the same
+        // read already latest-recorded, so the next pass dedupes.
+        ctx.store
+            .transact(|tx| {
+                let mut work = tx.work(&w)?.unwrap();
+                let expected = work.version;
+                work.source_gate = SourceGate::Changed;
+                tx.apply(&Effect::UpdateWork { work, expected })
+            })
+            .unwrap();
+
+        // The identical reread ingests nothing (Duplicate receipt),
+        // but the reaffirm re-derives the stale gate.
+        source_reads_with(&ctx, &read).unwrap();
+        assert_eq!(
+            gate_of(&ctx, &w),
+            SourceGate::Matches,
+            "the deduped reread must still re-evaluate the recorded gate"
+        );
     }
 
     #[test]

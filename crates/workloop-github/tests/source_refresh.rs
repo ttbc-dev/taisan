@@ -530,6 +530,414 @@ fn a_closed_source_counts_as_changed() {
     assert_eq!(execution_of(&store, &e).state, ExecutionState::Paused);
 }
 
+/// #703: `source_revision` is the host's read token — it moves on any
+/// remote activity, including activity nothing in the spec covers. The
+/// gate matches on spec-relevant content (the canonical digest), so a
+/// token move with an identical digest is recorded evidence of a
+/// re-read, never spec invalidation.
+#[test]
+fn a_same_digest_read_with_moved_revision_stays_matching() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(&store, "k-drift", vec![source(9, "rev-1", "d-1")]);
+    let mut gh = FixtureGithub::new();
+    gh.set_issue(&issue(9), "rev-1", "d-1", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(gate_of(&store, &w), SourceGate::Matches);
+    store
+        .transact(|tx| dispatch_once(tx, &config_with_issue_read(), NOW).map(|_| ()))
+        .unwrap();
+    assert_eq!(execution_of(&store, &e).state, ExecutionState::Ready);
+
+    // The remote's token moves — a label, a cross-reference, a comment —
+    // while the spec's content recomputes to the recorded digest.
+    gh.set_issue(&issue(9), "rev-2", "d-1", IssueState::Open);
+    let report = gh
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(
+        report.ingested, 1,
+        "the drift read is still recorded evidence"
+    );
+    assert_eq!(gate_of(&store, &w), SourceGate::Matches);
+    assert_eq!(
+        execution_of(&store, &e).state,
+        ExecutionState::Ready,
+        "content-identical token drift must not pause the admitted work"
+    );
+    assert_eq!(
+        issue_observations(&store, &w).last(),
+        Some(&("rev-2".to_string(), "d-1".to_string(), IssueState::Open)),
+        "the moved token lands in the log — the gate ignores it, the log does not"
+    );
+}
+
+/// #703: the same drift cannot pause work the lane already admitted —
+/// a Waiting execution whose source token moved under the lane's own
+/// open change request (the cross-reference bump the issue reports)
+/// stays waiting.
+#[test]
+fn a_waiting_execution_survives_same_digest_revision_drift() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(&store, "k-wait", vec![source(9, "rev-1", "d-1")]);
+    let mut gh = FixtureGithub::new();
+    gh.set_issue(&issue(9), "rev-1", "d-1", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    // The lane opened its change request — the remote activity #703
+    // reports is the cross-reference moving the source's token.
+    queue_open_change(&store, &w);
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            execution.state = ExecutionState::Waiting;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    gh.set_issue(&issue(9), "rev-2", "d-1", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(gate_of(&store, &w), SourceGate::Matches);
+    let execution = execution_of(&store, &e);
+    assert_eq!(
+        execution.state,
+        ExecutionState::Waiting,
+        "token drift on the lane's own activity must not pause the work"
+    );
+    assert!(execution.repair_prerequisites.is_empty());
+}
+
+/// #703: a Work paused under the revision-compare rule — its recorded
+/// `Changed` predating the digest-based gate — re-derives on the next
+/// refresh pass even though the fresh read is byte-identical to the
+/// recorded fact: an unchanged reread ingests nothing but still
+/// re-evaluates the gate. Once the gate holds `Matches` again the
+/// recorded `SpecReapproval` prerequisite no longer blocks `resume` —
+/// the paused work is rescuable, not a dead end (the VPS w-126 shape).
+#[test]
+fn an_unchanged_reread_reaffirms_the_gate_and_rescues_the_pause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(&store, "k-rescue", vec![source(9, "rev-1", "d-1")]);
+    let mut gh = FixtureGithub::new();
+    gh.set_issue(&issue(9), "rev-2", "d-1", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(gate_of(&store, &w), SourceGate::Matches);
+
+    // Record the pre-upgrade state: gate Changed, Execution paused for
+    // SpecReapproval — while `(rev-2, d-1, Open)` is already the latest
+    // recorded read, so the next refresh dedupes it.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.source_gate = SourceGate::Changed;
+            tx.apply(&Effect::UpdateWork { work, expected })?;
+            let mut execution = tx.execution(&e)?.unwrap();
+            execution.state = ExecutionState::Paused;
+            execution.repair_prerequisites = vec![RepairPrerequisite::SpecReapproval];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    // While the recorded gate still says Changed the pause holds.
+    let version = store
+        .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+        .unwrap();
+    let held = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-rescue-held".into(),
+            body: CommandBody::Resume {
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match held {
+        CommandDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectionCode::Ineligible);
+        }
+        other => panic!("resume while the gate is Changed: {other:?}"),
+    }
+
+    // The identical reread records nothing, but the read still
+    // re-evaluates the recorded gate: the pre-upgrade `Changed`
+    // re-derives to `Matches` instead of sticking until the remote
+    // happens to move again.
+    let report = gh
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(report.ingested, 0, "the identical reread records nothing");
+    assert_eq!(report.unchanged, 1);
+    assert_eq!(
+        gate_of(&store, &w),
+        SourceGate::Matches,
+        "the reaffirmed gate releases the stale Changed"
+    );
+
+    let version = store
+        .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-rescue-go".into(),
+            body: CommandBody::Resume {
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Accepted { .. } => {}
+        other => panic!("resume after the gate recovered: {other:?}"),
+    }
+    let execution = execution_of(&store, &e);
+    assert_eq!(execution.state, ExecutionState::Queued);
+    assert!(execution.repair_prerequisites.is_empty());
+}
+
+/// #703 companion: a paused SpecReapproval work whose gate is still
+/// `Changed` — the recorded read's digest genuinely differs from the
+/// spec's — stays held: the reaffirm path never rewrites a real
+/// content move into a match.
+#[test]
+fn a_real_content_move_keeps_the_pause_held() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(&store, "k-held", vec![source(9, "rev-1", "d-1")]);
+    let mut gh = FixtureGithub::new();
+    gh.set_issue(&issue(9), "rev-2", "d-2", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(gate_of(&store, &w), SourceGate::Changed);
+    assert_eq!(
+        execution_of(&store, &e).repair_prerequisites,
+        vec![RepairPrerequisite::SpecReapproval]
+    );
+
+    // A deduped identical reread reaffirms Changed, and resume refuses.
+    let report = gh
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(report.ingested, 0);
+    assert_eq!(report.unchanged, 1);
+    assert_eq!(gate_of(&store, &w), SourceGate::Changed);
+
+    let version = store
+        .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-held-resume".into(),
+            body: CommandBody::Resume {
+                work_id: w,
+                expected_work_version: version,
+                execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectionCode::Ineligible);
+        }
+        other => panic!("resume under a real content move: {other:?}"),
+    }
+    assert_eq!(execution_of(&store, &e).state, ExecutionState::Paused);
+}
+
+/// #703 review finding: with two declared sources a benign token drift
+/// on one neither rescues nor masks a real content move on the other —
+/// the gate fold keeps the strictest contributor and the queued work
+/// pauses for `SpecReapproval`.
+#[test]
+fn a_digest_move_in_one_source_still_pauses_with_a_drifted_sibling() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(
+        &store,
+        "k-mixed",
+        vec![source(9, "rev-1", "d-1"), source(10, "rev-a", "d-a")],
+    );
+    let mut gh = FixtureGithub::new();
+    // Issue 9: bare token drift — same digest, moved revision.
+    gh.set_issue(&issue(9), "rev-2", "d-1", IssueState::Open);
+    // Issue 10: a real content move.
+    gh.set_issue(&issue(10), "rev-b", "d-b", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        gate_of(&store, &w),
+        SourceGate::Changed,
+        "the moved digest holds the gate even while the sibling merely drifted"
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &config_with_issue_read(), NOW).map(|_| ()))
+        .unwrap();
+    let execution = execution_of(&store, &e);
+    assert_eq!(execution.state, ExecutionState::Paused);
+    assert_eq!(
+        execution.repair_prerequisites,
+        vec![RepairPrerequisite::SpecReapproval]
+    );
+}
+
+/// #703 review finding: `SpecReapproval` releases on a non-blocking
+/// gate — `Matches` or `NotApplicable` alike, the same pair admission
+/// treats as unblocked. A source-less Work pauses for SpecReapproval
+/// only via the spec-unapproved path; once the spec is approved its
+/// `NotApplicable` gate must not hold the pause forever.
+#[test]
+fn a_source_less_spec_reapproval_pause_releases_on_resume() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit(&store, "k-nosrc");
+    assert_eq!(
+        gate_of(&store, &w),
+        SourceGate::NotApplicable,
+        "a source-less work's gate is never Matches"
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            execution.state = ExecutionState::Paused;
+            execution.repair_prerequisites = vec![RepairPrerequisite::SpecReapproval];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    let version = store
+        .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-nosrc-resume".into(),
+            body: CommandBody::Resume {
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Accepted { .. } => {}
+        other => panic!("resume with a non-blocking gate: {other:?}"),
+    }
+    let execution = execution_of(&store, &e);
+    assert_eq!(execution.state, ExecutionState::Queued);
+    assert!(execution.repair_prerequisites.is_empty());
+}
+
+/// #703 review finding: the `spec != approved_spec` arm of the
+/// SpecReapproval release is scaffolding — no production path mutates
+/// `work.spec` after admission today — but the hold it mirrors must
+/// still block resume while the current spec is not the approved
+/// revision, even with a clean gate.
+#[test]
+fn an_unapproved_spec_holds_resume_even_with_a_matching_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = submit_with_sources(&store, "k-specdrift", vec![source(9, "rev-1", "d-1")]);
+    let mut gh = FixtureGithub::new();
+    gh.set_issue(&issue(9), "rev-1", "d-1", IssueState::Open);
+    gh.refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(gate_of(&store, &w), SourceGate::Matches);
+
+    // spec 2 is recorded but never approved: approved_spec stays 1
+    // while work.spec moves on — the condition pause_for_repair's
+    // spec_unapproved arm would hold under.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.spec = 2;
+            tx.apply(&Effect::UpdateWork { work, expected })?;
+            let mut execution = tx.execution(&e)?.unwrap();
+            execution.state = ExecutionState::Paused;
+            execution.repair_prerequisites = vec![RepairPrerequisite::SpecReapproval];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    let version = store
+        .transact(|tx| Ok(tx.work(&w)?.unwrap().version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-specdrift-resume".into(),
+            body: CommandBody::Resume {
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectionCode::Ineligible);
+        }
+        other => panic!("resume with an unapproved spec: {other:?}"),
+    }
+    assert_eq!(execution_of(&store, &e).state, ExecutionState::Paused);
+}
+
 /// The read-compare makes refresh idempotent: a re-read that matches the
 /// recorded fact ingests nothing, so a restart re-entering phase order
 /// is a no-op.

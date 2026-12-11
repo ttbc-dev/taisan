@@ -402,8 +402,11 @@ pub const ISSUE_SNAPSHOT_FORMAT: &str = "taisan.issue-snapshot/1";
 /// The wire-digest domain tag for [`IssueSnapshotBody`] bytes.
 const ISSUE_SNAPSHOT_DIGEST_TAG: &str = "issue-snapshot-v1";
 /// The catalogue path prefix every issue snapshot retains under; the
-/// lookup suffix is derived from the spec-bound identity only, so
-/// dispatch resolves a snapshot without scanning the catalogue.
+/// lookup suffix is derived from the bound `(issue, source_revision,
+/// content_digest)` identity only, so dispatch resolves a snapshot
+/// without scanning the catalogue. The bound revision is the freshest
+/// recorded read whose digest equals the spec's — the effective read —
+/// not necessarily the spec-recorded token (#703).
 pub const ISSUE_SNAPSHOT_PATH_PREFIX: &str = "bodies/issue-snapshot/";
 
 /// The immutable snapshot of one source issue's authoritative read —
@@ -877,8 +880,9 @@ pub enum DispatchRefusal {
     /// file cannot be read — including a body the retention sweep
     /// already reclaimed.
     SnapshotMissing { detail: String },
-    /// The retained body's recomputed source digest or recorded
-    /// revision disagrees with the approved spec snapshot.
+    /// The retained body's recomputed source digest disagrees with the
+    /// approved spec's, or its recorded revision disagrees with the
+    /// effective read the request bound.
     SnapshotStale { detail: String },
     /// The request's base object is not present in the source
     /// repository or is not the workspace's recorded start.
