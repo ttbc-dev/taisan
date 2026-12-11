@@ -622,12 +622,13 @@ fn run_request(args: &Args, ws: &Path) {
     }
 }
 
-/// Whether this run answers to the executor transport: the remote
-/// endpoint marks every Worker it launches with
-/// `TAISAN_REMOTE_INVOCATION=1`; only then does the remote custody
-/// contract apply — declared outputs live in the produced commit and
-/// `out/handoff.json` names it (`docs/handoff-manifest-custody.md`).
-/// A local launch never sees the marker.
+/// Whether this run is under managed custody: the remote endpoint
+/// marks every Worker it launches with `TAISAN_REMOTE_INVOCATION=1`,
+/// and the local supervisor marks every contained launch the same
+/// way; only then does the custody contract apply — declared outputs
+/// live in the produced commit and `out/handoff.json` names it
+/// (`docs/handoff-manifest-custody.md`). An uncontained local launch
+/// never sees the marker.
 fn remote_invocation() -> bool {
     std::env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
 }

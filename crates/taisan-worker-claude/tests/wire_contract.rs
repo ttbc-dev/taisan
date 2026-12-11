@@ -3127,6 +3127,63 @@ fn a_remote_invocation_produces_the_handoff_manifest() {
     assert_eq!(artifact.bytes, manifest_bytes.len() as u64);
 }
 
+/// Under managed custody the declared `verification_argv` defers to
+/// the supervisor verification stage — the custody sandbox holds no
+/// toolchain, so a shim-side run could only claim exit-127 results
+/// (#699). The report claims no checks and the run's verdict comes
+/// from the runtime outcome alone: a check argv that would have
+/// failed in-sandbox does not turn the report negative.
+#[test]
+fn a_marked_invocation_defers_the_declared_checks() {
+    let dir = tmp("remote-defer-checks");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            // Would exit 3 if the shim ran it — under custody it is
+            // never exec'd here.
+            "verification_argv": [["sh", "-c", "exit 3"]],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-defer-checks", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+    let r = report(&out_dir);
+    assert_eq!(
+        r["claimed_checks"].as_array().unwrap().len(),
+        0,
+        "custody claims no worker-side checks: {r}"
+    );
+    assert_eq!(
+        r["status"].as_str().unwrap(),
+        "success",
+        "the deferred check cannot mark the run negative: {r}"
+    );
+}
+
 /// Remote custody puts the produced commit's bound manifest in the
 /// tree, so a successor's checkout holds the *predecessor's* manifest
 /// as tracked bytes. That tracked file is superseded shim evidence,
