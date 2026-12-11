@@ -505,6 +505,40 @@ fn persist_pin(store: &impl Store, handoff: &mut ArtifactHandoff) -> Result<(), 
     })
 }
 
+/// The run loop's settled test: a recorded terminal (or contested)
+/// row under this exact argv and produced commit — anything else
+/// owes a run.
+fn requirement_settled(r: &VerificationResult, argv: &[String], produced: Option<&str>) -> bool {
+    (matches!(
+        r.result,
+        VerificationOutcome::Pass | VerificationOutcome::Fail
+    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+        && r.argv == argv
+        && produced == Some(r.produced.as_str())
+}
+
+/// Record one requirement slot's verify-environment pin (#693):
+/// the environment key the settle-side split joins that slot's
+/// failure on. `INSERT OR REPLACE` makes a same-key replay a no-op.
+fn pin_verify_env(
+    store: &impl Store,
+    artifact_id: &str,
+    requirement: &str,
+    environment_key: &str,
+) -> Result<(), StoreError> {
+    store.transact(|tx| {
+        let recorded_seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertArtifactVerifyEnv {
+            env: ArtifactVerifyEnv {
+                artifact_id: artifact_id.to_string(),
+                requirement: requirement.to_string(),
+                environment_key: environment_key.to_string(),
+                recorded_seq,
+            },
+        })
+    })
+}
+
 /// Each declared verification argv runs once per artifact on the exact
 /// produced commit. Recorded terminal results are final, so a crash
 /// between runs resumes without duplicating evidence; an inconclusive
@@ -636,6 +670,103 @@ fn run_verifications(
         return Ok(());
     }
     let scratch = layout.out_dir_of(handoff);
+    // #693: the environment each slot's newest result ran under is
+    // pinned per requirement — the settle-side split joins on it, so
+    // only a baseline measured under the same environment key may
+    // classify that requirement's failure. The pin is written
+    // *before* the run: it declares the environment the next result
+    // will land under, so a crash can never leave a fresh result
+    // beside a stale pin — a pinned slot with no terminal result is
+    // unsettled and simply re-runs (and re-pins) on the next drive.
+    // A settled slot whose pin is absent is backfilled up front
+    // (covering artifacts whose terminal results predate the pin,
+    // e.g. an upgraded store — the retroactive baseline can then
+    // classify them). A partial re-drive therefore leaves each
+    // result joined to its own environment: the re-run slot re-pins
+    // while the settled sibling keeps the key its result ran under.
+    let enforcement =
+        prepare_enforcement(layout, &seed.verification_egress_hosts, credential_source);
+    // The pin keys on the environment the results actually ran under
+    // — the mounts resolved on the *produced* tree, the same tree
+    // `verify` resolves them against. A mount declaration the
+    // produced tree cannot satisfy resolves nothing: no honest key
+    // exists and the slot records no pin (its verify evidence is an
+    // inconclusive refusal, so a later drive retries).
+    let pin_env_material: Option<(Vec<PathBuf>, Vec<verify_mounts::ResolvedDependencyMount>)> =
+        match &enforcement {
+            Ok(Enforcement::Contained(ctx)) => verify_mounts::check_writable_paths(
+                &layout.repository,
+                handoff.produced.as_deref().unwrap_or_default(),
+                &seed.verification_writable_paths,
+            )
+            .and_then(|rels| {
+                verify_mounts::resolve_dependency_mounts(
+                    &layout.repository,
+                    handoff.produced.as_deref().unwrap_or_default(),
+                    &ctx.dependency_mounts,
+                    &rels,
+                )
+                .map(|mounts| (rels, mounts))
+            })
+            .ok(),
+            _ => Some((Vec::new(), Vec::new())),
+        };
+    let pin_environment_key = pin_env_material.as_ref().map(|(_, dep_mounts)| {
+        baseline_environment_key(&enforcement, &seed.verification_writable_paths, dep_mounts)
+    });
+    let pinned: std::collections::BTreeSet<String> = store
+        .transact(|tx| tx.artifact_verify_envs(&handoff.artifact_id))?
+        .into_iter()
+        .map(|p| p.requirement)
+        .collect();
+    for (i, argv) in seed.verification_argv.iter().enumerate() {
+        if argv.is_empty() {
+            continue;
+        }
+        let requirement = format!("verification_argv[{i}]");
+        if pinned.contains(&requirement) {
+            continue;
+        }
+        let (Some(key), Some((writable_rels, dep_mounts)), Ok(env)) = (
+            pin_environment_key.as_deref(),
+            pin_env_material.as_ref(),
+            &enforcement,
+        ) else {
+            continue;
+        };
+        let Some(result) = recorded.get(&requirement) else {
+            continue;
+        };
+        if !requirement_settled(result, argv, handoff.produced.as_deref()) {
+            continue;
+        }
+        // Pin only a result whose recorded digest proves it ran
+        // under this drive's environment — a settled row left over
+        // from a drifted environment (or one bound to a marker
+        // rather than a digest) stays unpinned, so the settle-side
+        // split reads it unclassified instead of crediting a
+        // baseline measured under a foreign environment.
+        let proven = match env {
+            Enforcement::Hygiene => workloop_core::domain::hygiene_verification_env_digest(
+                argv,
+                handoff.produced.as_deref().unwrap_or_default(),
+                &artifact_ref(&handoff.artifact_id),
+            ),
+            Enforcement::Contained(ctx) => {
+                workloop_core::domain::contained_verification_env_digest(
+                    argv,
+                    handoff.produced.as_deref().unwrap_or_default(),
+                    &artifact_ref(&handoff.artifact_id),
+                    &ctx.identity,
+                    writable_rels,
+                    &dep_mounts_json(dep_mounts),
+                )
+            }
+        };
+        if result.environment_digest == proven {
+            pin_verify_env(store, &handoff.artifact_id, &requirement, key)?;
+        }
+    }
     for (i, argv) in seed.verification_argv.iter().enumerate() {
         if argv.is_empty() {
             continue;
@@ -644,15 +775,18 @@ fn run_verifications(
         // A contested slot is settled too — nothing under the same
         // binding may rewrite it, so the drive does not re-run it
         // into an overwrite loop (#602 Stage C, M11).
-        if let Some(r) = recorded.get(&requirement)
-            && (matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
-            && r.argv == *argv
-            && Some(&r.produced) == handoff.produced.as_ref()
+        if recorded
+            .get(&requirement)
+            .is_some_and(|r| requirement_settled(r, argv, handoff.produced.as_deref()))
         {
             continue;
+        }
+        // Pin first: the key is deterministic from the resolved
+        // mounts, so declaring it before the run closes the
+        // crash-between-result-and-pin window — a slot left pinned
+        // but unresulted is unsettled and re-runs next drive.
+        if let Some(key) = pin_environment_key.as_deref() {
+            pin_verify_env(store, &handoff.artifact_id, &requirement, key)?;
         }
         verify(
             store,
@@ -667,11 +801,335 @@ fn run_verifications(
             clock,
         )?;
     }
+    // #693: the base-revision baseline runs after the work's own
+    // slots — the declared argv once on the unmodified base tree so a
+    // later failure settles classified as `introduced_by_change` vs
+    // `pre_existing`. Ordering matters: the baseline shares the same
+    // Execution deadline and must never starve the work's own
+    // terminal results — a tight remaining budget degrades the
+    // baseline, never the verify.
+    ensure_verification_baseline(store, layout, handoff, seed, &scratch, &enforcement, clock)?;
     Ok(())
 }
 
-/// What `drive` needs beyond the durable row: the launch context that
-/// is *not* re-readable after a crash (workspace path, out dir, base).
+/// The environment identity a baseline row keys on (#693): the
+/// enforcement identity plus the declared writable-path set plus
+/// each resolved dependency mount's key material and measured
+/// subtree — the pieces that can change what a command sees on the
+/// *same* commit. Unlike the §14.5 `environment_digest` it binds no
+/// produced commit or ref — a base tree has neither — and an
+/// unresolved enforcement keys on its refusal reason so the same
+/// refusal replays idempotently under the same key. Resolved mounts
+/// go in so a provisioned dependency subtree that changed between
+/// trees re-keys rather than letting a foreign baseline classify.
+fn baseline_environment_key(
+    enforcement: &Result<Enforcement, String>,
+    writable_paths: &[String],
+    dep_mounts: &[crate::verify_mounts::ResolvedDependencyMount],
+) -> String {
+    let enforcement = match enforcement {
+        Ok(Enforcement::Hygiene) => serde_json::json!({"kind": "hygiene-only"}),
+        Ok(Enforcement::Contained(ctx)) => ctx.identity.clone(),
+        Err(reason) => serde_json::json!({"kind": "unresolved", "refusal": reason}),
+    };
+    sha256_hex(
+        "verification-baseline-env-v1",
+        &canonical_json(&serde_json::json!({
+            "enforcement": enforcement,
+            "writable_paths": writable_paths,
+            "dependency_mounts": dep_mounts_json(dep_mounts),
+        })),
+    )
+}
+
+/// The resolved-mount descriptor both the §14.5 `environment_digest`
+/// and the #693 baseline environment key bind: destination, key
+/// material, and the measured subtree digest.
+fn dep_mounts_json(
+    dep_mounts: &[crate::verify_mounts::ResolvedDependencyMount],
+) -> Vec<serde_json::Value> {
+    dep_mounts
+        .iter()
+        .map(|mount| {
+            serde_json::json!({
+                "tree_path": mount.tree_path,
+                "key_file": mount.key_file,
+                "key_sha256": mount.key_sha256,
+                "content_digest": mount.content_digest,
+            })
+        })
+        .collect()
+}
+
+/// The #693 base-revision baseline, run lazily after the work's own
+/// verification slots: the first artifact needing `(repository, base,
+/// environment, command set)` runs every declared argv once on the
+/// unmodified base tree and records `known_base_failures` — the
+/// requirement slots a work-verify failure classifies `pre_existing`
+/// against. Idempotent: a `Recorded` row durable under the exact key
+/// — repository, base, environment key, command set — is a no-op,
+/// and an environment drift (enforcement, writable set, or resolved
+/// mount content) re-keys rather than reuses a baseline measured
+/// elsewhere. A `Degraded` row is *not*
+/// terminal — it records a measurement that never ran (declaration
+/// refused, base commit unresolvable, deadline exhausted, every
+/// command inconclusive), so a later drive re-attempts it; only a
+/// `Recorded` row makes the key idempotent. A baseline minted
+/// retroactively still classifies the artifacts that verified under
+/// its environment: the settle join is the artifact's pinned
+/// `environment_key`, never the row's mint order — the base commit
+/// is immutable, so the measurement is order-independent.
+#[allow(clippy::too_many_arguments)]
+fn ensure_verification_baseline(
+    store: &impl Store,
+    layout: &HandoffLayout,
+    handoff: &ArtifactHandoff,
+    seed: &HandoffSeed,
+    scratch: &Path,
+    enforcement: &Result<Enforcement, String>,
+    clock: &mut dyn FnMut() -> i64,
+) -> Result<(), HandoffError> {
+    // Baselines key on the recorded fork point; a handoff with none,
+    // or a spec declaring nothing runnable, owes none.
+    if handoff.base.is_empty() || seed.verification_argv.iter().all(|argv| argv.is_empty()) {
+        return Ok(());
+    }
+    let command_set_digest =
+        match workloop_core::executor::verify_command_set_digest(&seed.verification_argv) {
+            Ok(digest) => digest,
+            Err(e) => {
+                return Err(HandoffError::Transport(format!("command-set digest: {e}")));
+            }
+        };
+    // Degradation classes mirror the work-verify refusals: an
+    // unresolved enforcement boundary, a writable-path declaration
+    // the hygiene runner cannot honor, or a mount declaration the
+    // base tree cannot satisfy means the baseline cannot run — the
+    // row records `degraded` with the typed reason rather than
+    // silently absent.
+    let mut degraded: Option<String> = None;
+    let mut writable_rels: Vec<PathBuf> = Vec::new();
+    let mut dep_mounts = Vec::new();
+    match enforcement {
+        Err(reason) => degraded = Some(reason.clone()),
+        Ok(Enforcement::Hygiene) if !seed.verification_writable_paths.is_empty() => {
+            degraded = Some(
+                "verification.writable_paths_uncontained: the spec declares writable \
+                 output areas but the installation configures no verification containment — \
+                 the read-only tracked-input guarantee cannot be honored"
+                    .to_string(),
+            );
+        }
+        Ok(Enforcement::Contained(ctx)) => {
+            match verify_mounts::check_writable_paths(
+                &layout.repository,
+                &handoff.base,
+                &seed.verification_writable_paths,
+            )
+            .and_then(|rels| {
+                verify_mounts::resolve_dependency_mounts(
+                    &layout.repository,
+                    &handoff.base,
+                    &ctx.dependency_mounts,
+                    &rels,
+                )
+                .map(|mounts| (rels, mounts))
+            }) {
+                Ok((rels, mounts)) => {
+                    writable_rels = rels;
+                    dep_mounts = mounts;
+                }
+                Err(reason) => {
+                    degraded = Some(format!("verification.declaration_refused: {reason}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    // The environment key binds the mounts resolved on the *base*
+    // tree — the tree the measurement ran on. A produced tree whose
+    // provisioned mounts differ keys differently, so a baseline
+    // measured under a changed dependency subtree can never classify
+    // the artifact's failures.
+    let environment_key =
+        baseline_environment_key(enforcement, &seed.verification_writable_paths, &dep_mounts);
+    // The baseline keys on the repository the work's binding names —
+    // the same `HostInstanceId/RepositoryId` display the settle-side
+    // classifier reads.
+    let (repository, matching) = store.transact(|tx| {
+        let execution =
+            tx.execution(&handoff.execution_id)?
+                .ok_or_else(|| StoreError::Internal {
+                    detail: format!("handoff {} names a missing execution", handoff.artifact_id),
+                })?;
+        let work = tx
+            .work(&execution.work_id)?
+            .ok_or_else(|| StoreError::Internal {
+                detail: format!("handoff {} names a missing work", handoff.artifact_id),
+            })?;
+        let repository = work.binding.repository.to_string();
+        let matching: Vec<VerificationBaseline> = tx
+            .verification_baselines(&repository, &handoff.base)?
+            .into_iter()
+            .filter(|b| b.command_set_digest == command_set_digest)
+            .collect();
+        Ok((repository, matching))
+    })?;
+    // A `Recorded` baseline under this exact environment key is
+    // already durable — idempotent re-drive. Rows minted under a
+    // different environment do not satisfy it: the settle-side split
+    // joins on the artifact's pinned key, so a drive under a drifted
+    // environment must mint that environment's own row. A `Degraded`
+    // row falls through either way — it recorded a measurement that
+    // never ran, so this drive re-attempts it.
+    if matching.iter().any(|b| {
+        b.environment_key == environment_key && b.state == VerificationBaselineState::Recorded
+    }) {
+        return Ok(());
+    }
+    // The baseline's subject is the recorded base commit — a base the
+    // repository cannot resolve is a custody refusal, degraded rather
+    // than absent so the classification read stays explicit.
+    if degraded.is_none()
+        && git(
+            &layout.repository,
+            &["rev-parse", "--verify", &handoff.base],
+        )
+        .is_err()
+    {
+        degraded = Some(
+            "verification.base_unresolvable: the recorded base commit is not in \
+             the handoff repository"
+                .to_string(),
+        );
+    }
+    let runnable = seed
+        .verification_argv
+        .iter()
+        .filter(|argv| !argv.is_empty())
+        .count();
+    let mut known_base_failures = Vec::new();
+    let mut ran = 0usize;
+    let mut inconclusive = 0usize;
+    if degraded.is_none() {
+        // The work's own unsettled slots have priority on the
+        // remaining Execution budget: the baseline shares that
+        // deadline, so running argv while a slot still owes a
+        // terminal result could leave that slot's re-drive nothing
+        // but a deadline marker. Degraded rows above mint without
+        // spending, so the measurement alone defers to the drive
+        // that settles the last declared slot — an already-spent
+        // deadline degrades honestly rather than silently absent.
+        let (timeout, _) = verification_bounds(store, &handoff.artifact_id, clock())?;
+        if timeout.is_zero() {
+            degraded = Some(format!(
+                "verification.baseline_deadline: the Execution deadline was \
+                 exhausted after 0 of {runnable} declared commands"
+            ));
+        } else {
+            let recorded: std::collections::HashMap<String, VerificationResult> = store
+                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .into_iter()
+                .map(|r| (r.requirement.clone(), r))
+                .collect();
+            let all_settled = seed.verification_argv.iter().enumerate().all(|(i, argv)| {
+                argv.is_empty()
+                    || recorded
+                        .get(&format!("verification_argv[{i}]"))
+                        .is_some_and(|r| requirement_settled(r, argv, handoff.produced.as_deref()))
+            });
+            if !all_settled {
+                return Ok(());
+            }
+        }
+    }
+    if degraded.is_none() {
+        let enforcement = enforcement
+            .as_ref()
+            .expect("baseline runs only under resolved enforcement");
+        for (i, argv) in seed.verification_argv.iter().enumerate() {
+            if argv.is_empty() {
+                continue;
+            }
+            // The deadline clamp is per command, recomputed like the
+            // work-verify path: N declared commands may never consume
+            // N times the remaining Execution deadline. A deadline
+            // spent mid-set degrades the row — a partial failure list
+            // recorded as conclusive would classify base failures the
+            // unrun slots might carry as `introduced_by_change`.
+            let (timeout, output_cap) = verification_bounds(store, &handoff.artifact_id, clock())?;
+            if timeout.is_zero() {
+                degraded = Some(format!(
+                    "verification.baseline_deadline: the Execution deadline was \
+                     exhausted after {ran} of {runnable} declared commands"
+                ));
+                break;
+            }
+            let tag = format!("baseline-{}-{i}", handoff.artifact_id.replace('/', "-"));
+            let (outcome, _output, operational) = execute_verification_command(
+                layout,
+                enforcement,
+                argv,
+                &handoff.base,
+                scratch,
+                &tag,
+                &writable_rels,
+                &dep_mounts,
+                timeout,
+                output_cap,
+            );
+            ran += 1;
+            // Machinery failure on base is not a known failure — an
+            // inconclusive command says nothing about what the work
+            // inherited.
+            if operational || outcome == VerificationOutcome::Inconclusive {
+                inconclusive += 1;
+                continue;
+            }
+            if outcome == VerificationOutcome::Fail {
+                known_base_failures.push(format!("verification_argv[{i}]"));
+            }
+        }
+        // A `Recorded` row must be complete: every runnable slot ran
+        // to a conclusive verdict. An inconclusive slot leaves its
+        // base behavior unknown — persisting it as a non-failure
+        // would misclassify a work's inherited failure as introduced.
+        if degraded.is_none() && inconclusive > 0 {
+            degraded = Some(format!(
+                "verification.baseline_inconclusive: {inconclusive} of {runnable} \
+                 declared commands failed to run to a verdict on the base tree"
+            ));
+        }
+    }
+    store
+        .transact(|tx| {
+            let baseline = VerificationBaseline {
+                id: tx.alloc_id("verify-baseline")?,
+                repository,
+                base: handoff.base.clone(),
+                environment_key: environment_key.to_string(),
+                command_set_digest,
+                known_base_failures,
+                state: if degraded.is_some() {
+                    VerificationBaselineState::Degraded
+                } else {
+                    VerificationBaselineState::Recorded
+                },
+                detail: degraded,
+                recorded_seq: tx.alloc_seq()?,
+            };
+            tx.apply(&Effect::InsertVerificationBaseline { baseline })
+        })
+        .or_else(|e| match e {
+            // A recorded baseline under this key stands — two writers
+            // racing the same base keep the first committed failure
+            // set; the constraint is structural, never a fault that
+            // stalls the work's own verification.
+            StoreError::ConstraintConflict { .. } => Ok(()),
+            other => Err(other),
+        })?;
+    Ok(())
+}
 #[derive(Debug, Clone)]
 pub struct HandoffSeed {
     pub invocation: Invocation,
@@ -1898,37 +2356,20 @@ pub fn verify_with_timeout(
         let (_, result) = workloop_core::work::record_verification_result(store, result)?;
         return Ok(result);
     }
+    // The applied #672 environment — declared writable areas plus
+    // each resolved dependency mount's destination, key material,
+    // and measured subtree — binds what the command actually read.
     let environment_digest = enforcement.as_ref().ok().map(|e| match e {
-        Enforcement::Hygiene => sha256_hex(
-            "verification-env-v1",
-            &canonical_json(&serde_json::json!({
-                "argv": argv,
-                "produced": produced,
-                "ref": reference,
-                "enforcement": {"kind": "hygiene-only"},
-            })),
-        ),
-        Enforcement::Contained(ctx) => sha256_hex(
-            "verification-env-v1",
-            &canonical_json(&serde_json::json!({
-                "argv": argv,
-                "produced": produced,
-                "ref": reference,
-                "enforcement": ctx.identity,
-                // The applied #672 environment: declared writable
-                // areas plus each resolved dependency mount's
-                // destination, key material, and measured subtree —
-                // the result binds what the command actually read.
-                "writable_paths": writable_rels,
-                "dependency_mounts": dep_mounts.iter().map(|mount| {
-                    serde_json::json!({
-                        "tree_path": mount.tree_path,
-                        "key_file": mount.key_file,
-                        "key_sha256": mount.key_sha256,
-                        "content_digest": mount.content_digest,
-                    })
-                }).collect::<Vec<_>>(),
-            })),
+        Enforcement::Hygiene => {
+            workloop_core::domain::hygiene_verification_env_digest(argv, &produced, &reference)
+        }
+        Enforcement::Contained(ctx) => workloop_core::domain::contained_verification_env_digest(
+            argv,
+            &produced,
+            &reference,
+            &ctx.identity,
+            &writable_rels,
+            &dep_mounts_json(&dep_mounts),
         ),
     });
     let environment_digest = environment_digest.unwrap_or_else(|| {
@@ -1946,236 +2387,25 @@ pub fn verify_with_timeout(
         artifact_id.replace('/', "-"),
         requirement.replace(['/', '[', ']'], "-")
     );
-    let worktree = scratch.join(format!("verify-{tag}"));
-    let log_path = scratch.join(format!("verify-out-{tag}.log"));
-    let _ = std::fs::create_dir_all(scratch);
-    // A crashed earlier run can leave a registered worktree whose
-    // directory was swept: prune stale registrations, clear the path,
-    // then add fresh — `worktree add` refuses a registered path.
-    let _ = git(&layout.repository, &["worktree", "prune"]);
-    let _ = std::fs::remove_dir_all(&worktree);
     // A refused enforcement boundary never registers a worktree —
     // mutating the handoff repository is part of the cost the
     // refusal exists to avoid, and cleanup below is only
     // best-effort.
     let (result, output, operational) = match &enforcement {
         Err(reason) => (VerificationOutcome::Inconclusive, reason.clone(), false),
-        Ok(enforcement) => match git(
-            &layout.repository,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                worktree.to_str().unwrap_or_default(),
-                &produced,
-            ],
-        ) {
-            Err(e) => (
-                VerificationOutcome::Inconclusive,
-                format!("worktree: {e}"),
-                true,
-            ),
-            Ok(_) => {
-                let env_root = scratch.join(format!("verify-env-{tag}"));
-                // The worktree's own gitdir is the single writable
-                // metadata bind: `git status` can refresh its index
-                // without ever reaching another artifact's refs.
-                let gitdir = git(&worktree, &["rev-parse", "--absolute-git-dir"])
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| {
-                        layout
-                            .repository
-                            .join("worktrees")
-                            .join(format!("verify-{tag}"))
-                    });
-                let run = match enforcement {
-                    Enforcement::Hygiene => {
-                        // The recorded v1 hygiene-only environment:
-                        // allowlisted env, fresh HOME/TMPDIR, git config
-                        // scrubbed of credential helpers — required, not
-                        // sufficient; the namespace slice is the
-                        // contained path below.
-                        let _ = std::fs::create_dir_all(env_root.join("home"));
-                        let _ = std::fs::create_dir_all(env_root.join("tmp"));
-                        let env = WorkerEnv {
-                            vars: vec![
-                                (
-                                    "PATH".to_string(),
-                                    std::env::var("PATH").unwrap_or_default(),
-                                ),
-                                (
-                                    "HOME".to_string(),
-                                    env_root.join("home").to_string_lossy().into_owned(),
-                                ),
-                                (
-                                    "TMPDIR".to_string(),
-                                    env_root.join("tmp").to_string_lossy().into_owned(),
-                                ),
-                                ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-                                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
-                            ],
-                        };
-                        run_verification_command(argv, &worktree, &log_path, &env, timeout)
-                    }
-                    Enforcement::Contained(ctx) => {
-                        // #672: mount points materialize host-side in
-                        // the disposable worktree (empty dirs the
-                        // per-command binds shadow); each declared
-                        // writable path gets a fresh scratch directory
-                        // under this command's own out area — argv slot
-                        // i can never read slot j's outputs. Dependency
-                        // mounts bind their provisioned subtree
-                        // read-only at the declared destination. A torn
-                        // earlier attempt's scratch is removed before
-                        // the binds are assembled, the same freshness
-                        // rule the worktree itself gets above.
-                        let scratch_out = scratch.join(format!("verify-scratch-{tag}"));
-                        let mount_setup = (|| -> Result<Vec<containment::TreeBind>, String> {
-                            // The scratch tag is fixed per requirement,
-                            // not per attempt — a torn earlier attempt
-                            // leaves outputs behind that this command
-                            // must not read. A wipe that fails is a
-                            // refusal, not a retry with stale content:
-                            // the same freshness rule the remote runner
-                            // applies.
-                            match std::fs::symlink_metadata(&scratch_out) {
-                                Ok(meta) if meta.file_type().is_symlink() => {
-                                    std::fs::remove_file(&scratch_out).map_err(|e| {
-                                        format!(
-                                            "verification scratch {}: {e}",
-                                            scratch_out.display()
-                                        )
-                                    })?;
-                                }
-                                Ok(_) => {
-                                    std::fs::remove_dir_all(&scratch_out).map_err(|e| {
-                                        format!(
-                                            "verification scratch {}: {e}",
-                                            scratch_out.display()
-                                        )
-                                    })?;
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(e) => {
-                                    return Err(format!(
-                                        "verification scratch {}: {e}",
-                                        scratch_out.display()
-                                    ));
-                                }
-                            }
-                            let mut bind_rels = writable_rels.clone();
-                            bind_rels
-                                .extend(dep_mounts.iter().map(|m| PathBuf::from(&m.tree_path)));
-                            verify_mounts::materialize_mountpoints(&worktree, &bind_rels)?;
-                            let mut binds = Vec::with_capacity(bind_rels.len());
-                            for rel in &writable_rels {
-                                let host = scratch_out.join("tree").join(rel);
-                                std::fs::create_dir_all(&host).map_err(|e| {
-                                    format!("writable scratch {}: {e}", host.display())
-                                })?;
-                                // A writable area must never cover a
-                                // dependency mount's source — the
-                                // scratch root is supervisor-owned, but
-                                // an insane installation could point a
-                                // provision root inside it.
-                                let host = host.canonicalize().unwrap_or(host);
-                                for mount in &dep_mounts {
-                                    if mount
-                                        .source
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| mount.source.clone())
-                                        .starts_with(&host)
-                                    {
-                                        return Err(format!(
-                                            "dependency mount source {} lies inside a writable \
-                                             scratch area — the verified code could mutate the cache",
-                                            mount.source.display()
-                                        ));
-                                    }
-                                }
-                                binds.push(containment::TreeBind {
-                                    host,
-                                    dest: worktree.join(rel),
-                                    writable: true,
-                                });
-                            }
-                            for mount in &dep_mounts {
-                                binds.push(containment::TreeBind {
-                                    host: mount.source.clone(),
-                                    dest: worktree.join(&mount.tree_path),
-                                    writable: false,
-                                });
-                            }
-                            Ok(binds)
-                        })();
-                        match mount_setup {
-                            Err(reason) => VerificationRun::Refused(format!(
-                                "verification.mount_setup_failed: {reason}"
-                            )),
-                            Ok(tree_binds) => run_verification_contained(
-                                ctx,
-                                layout,
-                                argv,
-                                &worktree,
-                                &gitdir,
-                                &log_path,
-                                &env_root,
-                                &scratch_out,
-                                &tag,
-                                tree_binds,
-                                timeout,
-                            ),
-                        }
-                    }
-                };
-                // Read back only the bounded tail — never the whole file:
-                // a large writer must not size the supervisor's memory.
-                // The cap is the dispatch profile's: 64 KiB recorded v1,
-                // 8 MiB approved v2.
-                let captured = read_log_tail(&log_path, output_cap);
-                // A spawn refusal, a typed pre-launch refusal, or a
-                // relay-reported infrastructure failure is operational —
-                // the machinery could not run the command; the marker,
-                // not the resolved environment, is the honest digest
-                // (#602 Stage C, M06/M16). A forged relay sentinel can
-                // only downgrade a genuine Fail to Inconclusive — never
-                // fabricate a Pass.
-                let operational = matches!(
-                    &run,
-                    VerificationRun::SpawnFailed(_) | VerificationRun::Refused(_)
-                ) || (matches!(
-                    &run,
-                    VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
-                ) && (crate::egress::relay_status(&captured).is_some()
-                    || crate::containment::bwrap_setup_failure(&captured)));
-                let (outcome, output) = settle_outcome(run, &captured, timeout);
-                // An operational failure is never a verdict: the
-                // machinery could not run the command, so the outcome
-                // is `Inconclusive` under the marker — the same shape
-                // the remote collector records for `unavailable`
-                // (#602 Stage D final, L1). A `Fail` here would mint a
-                // certified negative for a command that never ran.
-                (
-                    if operational {
-                        VerificationOutcome::Inconclusive
-                    } else {
-                        outcome
-                    },
-                    output,
-                    operational,
-                )
-            }
-        },
+        Ok(enforcement) => execute_verification_command(
+            layout,
+            enforcement,
+            argv,
+            &produced,
+            scratch,
+            &tag,
+            &writable_rels,
+            &dep_mounts,
+            timeout,
+            output_cap,
+        ),
     };
-    let _ = git(
-        &layout.repository,
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            worktree.to_str().unwrap_or_default(),
-        ],
-    );
 
     let result = VerificationResult {
         id: String::new(),
@@ -2194,6 +2424,245 @@ pub fn verify_with_timeout(
     };
     let (_, result) = workloop_core::work::record_verification_result(store, result)?;
     Ok(result)
+}
+
+/// Materialize a clean detached worktree of `commit` inside `scratch`,
+/// run one declared argv under the resolved enforcement, and settle
+/// `(outcome, captured output, operational)`. `operational` marks
+/// machinery failure — worktree, spawn, mount setup, relay — never a
+/// verdict: the caller records `Inconclusive` under the operational
+/// marker for a work result, or degrades a baseline (#693) — the
+/// machinery could not run the command either way. The worktree is
+/// always removed; removal failure is best-effort.
+#[allow(clippy::too_many_arguments)]
+fn execute_verification_command(
+    layout: &HandoffLayout,
+    enforcement: &Enforcement,
+    argv: &[String],
+    commit: &str,
+    scratch: &Path,
+    tag: &str,
+    writable_rels: &[PathBuf],
+    dep_mounts: &[crate::verify_mounts::ResolvedDependencyMount],
+    timeout: Duration,
+    output_cap: u64,
+) -> (VerificationOutcome, String, bool) {
+    let worktree = scratch.join(format!("verify-{tag}"));
+    let log_path = scratch.join(format!("verify-out-{tag}.log"));
+    let _ = std::fs::create_dir_all(scratch);
+    // A crashed earlier run can leave a registered worktree whose
+    // directory was swept: prune stale registrations, clear the path,
+    // then add fresh — `worktree add` refuses a registered path.
+    let _ = git(&layout.repository, &["worktree", "prune"]);
+    let _ = std::fs::remove_dir_all(&worktree);
+    let (result, output, operational) = match git(
+        &layout.repository,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap_or_default(),
+            commit,
+        ],
+    ) {
+        Err(e) => (
+            VerificationOutcome::Inconclusive,
+            format!("worktree: {e}"),
+            true,
+        ),
+        Ok(_) => {
+            let env_root = scratch.join(format!("verify-env-{tag}"));
+            // The worktree's own gitdir is the single writable
+            // metadata bind: `git status` can refresh its index
+            // without ever reaching another artifact's refs.
+            let gitdir = git(&worktree, &["rev-parse", "--absolute-git-dir"])
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    layout
+                        .repository
+                        .join("worktrees")
+                        .join(format!("verify-{tag}"))
+                });
+            let run = match enforcement {
+                Enforcement::Hygiene => {
+                    // The recorded v1 hygiene-only environment:
+                    // allowlisted env, fresh HOME/TMPDIR, git config
+                    // scrubbed of credential helpers — required, not
+                    // sufficient; the namespace slice is the
+                    // contained path below.
+                    let _ = std::fs::create_dir_all(env_root.join("home"));
+                    let _ = std::fs::create_dir_all(env_root.join("tmp"));
+                    let env = WorkerEnv {
+                        vars: vec![
+                            (
+                                "PATH".to_string(),
+                                std::env::var("PATH").unwrap_or_default(),
+                            ),
+                            (
+                                "HOME".to_string(),
+                                env_root.join("home").to_string_lossy().into_owned(),
+                            ),
+                            (
+                                "TMPDIR".to_string(),
+                                env_root.join("tmp").to_string_lossy().into_owned(),
+                            ),
+                            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+                            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                        ],
+                    };
+                    run_verification_command(argv, &worktree, &log_path, &env, timeout)
+                }
+                Enforcement::Contained(ctx) => {
+                    // #672: mount points materialize host-side in
+                    // the disposable worktree (empty dirs the
+                    // per-command binds shadow); each declared
+                    // writable path gets a fresh scratch directory
+                    // under this command's own out area — argv slot
+                    // i can never read slot j's outputs. Dependency
+                    // mounts bind their provisioned subtree
+                    // read-only at the declared destination. A torn
+                    // earlier attempt's scratch is removed before
+                    // the binds are assembled, the same freshness
+                    // rule the worktree itself gets above.
+                    let scratch_out = scratch.join(format!("verify-scratch-{tag}"));
+                    let mount_setup = (|| -> Result<Vec<containment::TreeBind>, String> {
+                        // The scratch tag is fixed per requirement,
+                        // not per attempt — a torn earlier attempt
+                        // leaves outputs behind that this command
+                        // must not read. A wipe that fails is a
+                        // refusal, not a retry with stale content:
+                        // the same freshness rule the remote runner
+                        // applies.
+                        match std::fs::symlink_metadata(&scratch_out) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                std::fs::remove_file(&scratch_out).map_err(|e| {
+                                    format!("verification scratch {}: {e}", scratch_out.display())
+                                })?;
+                            }
+                            Ok(_) => {
+                                std::fs::remove_dir_all(&scratch_out).map_err(|e| {
+                                    format!("verification scratch {}: {e}", scratch_out.display())
+                                })?;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "verification scratch {}: {e}",
+                                    scratch_out.display()
+                                ));
+                            }
+                        }
+                        let mut bind_rels = writable_rels.to_vec();
+                        bind_rels.extend(dep_mounts.iter().map(|m| PathBuf::from(&m.tree_path)));
+                        verify_mounts::materialize_mountpoints(&worktree, &bind_rels)?;
+                        let mut binds = Vec::with_capacity(bind_rels.len());
+                        for rel in writable_rels {
+                            let host = scratch_out.join("tree").join(rel);
+                            std::fs::create_dir_all(&host)
+                                .map_err(|e| format!("writable scratch {}: {e}", host.display()))?;
+                            // A writable area must never cover a
+                            // dependency mount's source — the
+                            // scratch root is supervisor-owned, but
+                            // an insane installation could point a
+                            // provision root inside it.
+                            let host = host.canonicalize().unwrap_or(host);
+                            for mount in dep_mounts {
+                                if mount
+                                    .source
+                                    .canonicalize()
+                                    .unwrap_or_else(|_| mount.source.clone())
+                                    .starts_with(&host)
+                                {
+                                    return Err(format!(
+                                        "dependency mount source {} lies inside a writable \
+                                         scratch area — the verified code could mutate the cache",
+                                        mount.source.display()
+                                    ));
+                                }
+                            }
+                            binds.push(containment::TreeBind {
+                                host,
+                                dest: worktree.join(rel),
+                                writable: true,
+                            });
+                        }
+                        for mount in dep_mounts {
+                            binds.push(containment::TreeBind {
+                                host: mount.source.clone(),
+                                dest: worktree.join(&mount.tree_path),
+                                writable: false,
+                            });
+                        }
+                        Ok(binds)
+                    })();
+                    match mount_setup {
+                        Err(reason) => VerificationRun::Refused(format!(
+                            "verification.mount_setup_failed: {reason}"
+                        )),
+                        Ok(tree_binds) => run_verification_contained(
+                            ctx,
+                            layout,
+                            argv,
+                            &worktree,
+                            &gitdir,
+                            &log_path,
+                            &env_root,
+                            &scratch_out,
+                            tag,
+                            tree_binds,
+                            timeout,
+                        ),
+                    }
+                }
+            };
+            // Read back only the bounded tail — never the whole file:
+            // a large writer must not size the supervisor's memory.
+            // The cap is the dispatch profile's: 64 KiB recorded v1,
+            // 8 MiB approved v2.
+            let captured = read_log_tail(&log_path, output_cap);
+            // A spawn refusal, a typed pre-launch refusal, or a
+            // relay-reported infrastructure failure is operational —
+            // the machinery could not run the command; the marker,
+            // not the resolved environment, is the honest digest
+            // (#602 Stage C, M06/M16). A forged relay sentinel can
+            // only downgrade a genuine Fail to Inconclusive — never
+            // fabricate a Pass.
+            let operational = matches!(
+                &run,
+                VerificationRun::SpawnFailed(_) | VerificationRun::Refused(_)
+            ) || (matches!(
+                &run,
+                VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
+            ) && (crate::egress::relay_status(&captured).is_some()
+                || crate::containment::bwrap_setup_failure(&captured)));
+            let (outcome, output) = settle_outcome(run, &captured, timeout);
+            // An operational failure is never a verdict: the
+            // machinery could not run the command, so the outcome
+            // is `Inconclusive` under the marker — the same shape
+            // the remote collector records for `unavailable`
+            // (#602 Stage D final, L1). A `Fail` here would mint a
+            // certified negative for a command that never ran.
+            (
+                if operational {
+                    VerificationOutcome::Inconclusive
+                } else {
+                    outcome
+                },
+                output,
+                operational,
+            )
+        }
+    };
+    let _ = git(
+        &layout.repository,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktree.to_str().unwrap_or_default(),
+        ],
+    );
+    (result, output, operational)
 }
 
 /// Record one typed operational-failure row (#602 Stage C, M05/M06):

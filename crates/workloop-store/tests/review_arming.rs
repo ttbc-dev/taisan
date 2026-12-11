@@ -1702,7 +1702,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 25, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 26, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()

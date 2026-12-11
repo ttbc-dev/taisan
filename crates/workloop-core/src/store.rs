@@ -257,6 +257,31 @@ pub enum Effect {
     InsertVerificationResult {
         result: VerificationResult,
     },
+    /// Immutable base-revision verification baseline (#693): the
+    /// declared argv set's failure list observed on the unmodified
+    /// base tree. Unique per
+    /// `(repository, base, environment_key, command_set_digest)` —
+    /// a second insert naming the same key replays when the recorded
+    /// failure set is identical and conflicts when it differs: two
+    /// writers must never disagree about what failed on one base.
+    /// The exception is a `Degraded` row: it records a measurement
+    /// that never ran, so a later attempt replaces it — a transient
+    /// degradation (deadline spent, base not yet fetched) must not
+    /// pin the key forever.
+    InsertVerificationBaseline {
+        baseline: VerificationBaseline,
+    },
+    /// The environment pin one requirement slot's newest local verify
+    /// result ran under (#693): the join the settle-side split needs —
+    /// only a baseline under the same `environment_key` classifies
+    /// that slot's failure. Unique per `(artifact_id, requirement)` —
+    /// a partial re-drive can leave an artifact's results split across
+    /// environments, so each slot carries its own pin. A replay with
+    /// identical content is absorbed; a drifted environment re-pins
+    /// the slot's row to the newest drive's key.
+    InsertArtifactVerifyEnv {
+        env: ArtifactVerifyEnv,
+    },
     /// The durable WorkerRequest export for one Invocation. Written
     /// before any process is launched; a launch that fails or never
     /// returns leaves the export behind for reconciliation.
@@ -1045,6 +1070,34 @@ pub trait ReadView {
         &self,
         artifact_id: &str,
     ) -> Result<Vec<VerificationResult>, StoreError>;
+
+    /// Base-revision verification baselines recorded for one
+    /// `(repository, base)` pair (#693), all environment and
+    /// command-set keys — callers pick the row their key set names
+    /// (the one matching the artifact's pinned environment). Stores
+    /// that cannot enumerate them return none; absent rows classify
+    /// every work failure as `introduced_by_change`, the status-quo
+    /// behavior.
+    fn verification_baselines(
+        &self,
+        _repository: &str,
+        _base: &str,
+    ) -> Result<Vec<VerificationBaseline>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The environment pins one artifact's local verify drives
+    /// recorded, one row per requirement slot whose newest result ran
+    /// under that environment (#693); empty = remote-placed or never
+    /// locally verified. Stores that cannot read them return an
+    /// empty vec — the settle split then attributes nothing to the
+    /// base, the status-quo read.
+    fn artifact_verify_envs(
+        &self,
+        _artifact_id: &str,
+    ) -> Result<Vec<ArtifactVerifyEnv>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// The durable record of one remote verification attempt (#383);
     /// `None` = never driven under this identity. Stores that cannot

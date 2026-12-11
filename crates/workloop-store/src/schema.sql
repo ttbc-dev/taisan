@@ -1,6 +1,6 @@
--- workloop v24 store: current-state tables enforcing structural
+-- workloop v26 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 24` marks the format; a stamped older file with
+-- `PRAGMA user_version = 26` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -34,7 +34,14 @@
 -- docs/review-arming.md §6); v25 reshapes review_arms into the
 -- producer-liveness gate's arm ledger, replaces review_arm_events with
 -- the append-only review_arm_decisions log, adds the change_bindings
--- durable change→Work mapping, and adds works.provenance (#311).
+-- durable change→Work mapping, and adds works.provenance (#311); v26
+-- adds the verification_baselines base-revision failure record (#693):
+-- each work's declared argv set run once on the unmodified base tree,
+-- keyed by (repository, base, environment, command set), so a later
+-- work-verify failure can split introduced-by-change failures from
+-- ones the base already exhibited — and the artifact_verify_envs
+-- environment pin that joins an artifact's own verify environment to
+-- the one baseline row allowed to classify its failures.
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -840,4 +847,44 @@ CREATE TABLE IF NOT EXISTS review_coverage (
 CREATE TABLE IF NOT EXISTS review_repository_service (
     repository TEXT PRIMARY KEY,
     recorded_seq INTEGER NOT NULL
+);
+
+-- Base-revision verification baseline (#693): every declared
+-- verification argv run once on the unmodified base commit, before
+-- the first work's verify under that (repository, base, environment,
+-- command set) needs it. `known_base_failures` names the requirement
+-- slots (`verification_argv[i]`) that failed on base; `state`
+-- distinguishes a recorded baseline from a `degraded` one (the
+-- baseline itself could not run — declaration refused or the base
+-- commit unresolvable — `detail` carries the reason). No artifact FK:
+-- a baseline exists independent of any work's handoff.
+CREATE TABLE IF NOT EXISTS verification_baselines (
+    id TEXT PRIMARY KEY,
+    repository TEXT NOT NULL,
+    base TEXT NOT NULL,
+    environment_key TEXT NOT NULL,
+    command_set_digest TEXT NOT NULL,
+    known_base_failures TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT,
+    recorded_seq INTEGER NOT NULL,
+    UNIQUE (repository, base, environment_key, command_set_digest)
+);
+CREATE INDEX IF NOT EXISTS verification_baselines_lookup
+    ON verification_baselines (repository, base);
+
+-- Which environment each requirement slot's newest local verify
+-- result ran under (#693): the join key the settle-side split reads
+-- — only the baseline row under the same environment_key may
+-- classify that requirement's failure. One row per (artifact,
+-- requirement): a partial re-drive can leave an artifact's results
+-- split across environments, so a slot that re-ran under a drifted
+-- environment re-pins while a settled sibling keeps the key its own
+-- result ran under. Remote-placed artifacts never carry a row.
+CREATE TABLE IF NOT EXISTS artifact_verify_envs (
+    artifact_id TEXT NOT NULL,
+    requirement TEXT NOT NULL,
+    environment_key TEXT NOT NULL,
+    recorded_seq INTEGER NOT NULL,
+    PRIMARY KEY (artifact_id, requirement)
 );

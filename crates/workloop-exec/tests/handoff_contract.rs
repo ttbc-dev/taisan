@@ -1067,6 +1067,399 @@ fn an_acknowledged_handoff_runs_declared_verification() {
     );
 }
 
+/// #693: after the artifact's own verification runs, the declared
+/// argv set runs once on the unmodified base tree and the recorded
+/// baseline names the requirement slots the base already fails —
+/// `artifact.json` exists only on the produced commit, `never-there`
+/// on neither. The drive pins the artifact's verify environment so
+/// the settle-side split can join on it. A re-drive does not
+/// duplicate either row, and a second artifact sharing the base
+/// reuses the recorded baseline.
+#[test]
+fn an_acknowledged_handoff_baselines_the_declared_verification() {
+    let root = tmp_root("baseline");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-baseline");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-baseline");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![
+        vec!["sh".into(), "-c".into(), "test -f artifact.json".into()],
+        vec!["sh".into(), "-c".into(), "test -f never-there".into()],
+    ];
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+
+    // The work's own results stand: slot 0 fails on base but passes
+    // on the produced commit, slot 1 fails on both.
+    let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+    assert_eq!(results[0].result, VerificationOutcome::Pass);
+    assert_eq!(results[1].result, VerificationOutcome::Fail);
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1, "one baseline per key set");
+    let baseline = &baselines[0];
+    assert_eq!(baseline.repository, "fixture/repo");
+    assert_eq!(baseline.base, base);
+    assert_eq!(baseline.state, VerificationBaselineState::Recorded);
+    assert_eq!(
+        baseline.known_base_failures,
+        vec![
+            "verification_argv[0]".to_string(),
+            "verification_argv[1]".to_string()
+        ],
+        "both declared argv fail on the unmodified base tree"
+    );
+
+    // The drive pinned, per requirement slot, the environment the
+    // artifact's verify ran under — the join the settle-side split
+    // reads.
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert_eq!(envs.len(), 2, "one pin per declared slot");
+    assert!(
+        envs.iter()
+            .all(|e| e.environment_key == baseline.environment_key),
+        "every slot's pin names the drive's environment"
+    );
+
+    // A re-drive records nothing twice — the durable key absorbs it.
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.artifact_verify_envs(&aid))
+            .unwrap()
+            .iter()
+            .map(|e| e.environment_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        envs.iter()
+            .map(|e| e.environment_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        "a re-drive re-pins the identical environments"
+    );
+    let _ = produced;
+}
+
+/// #693: an artifact whose terminal results predate the pin — an
+/// upgraded store, or a drive that crashed between the last result
+/// and the pin write — still gets pinned on the next drive so the
+/// settle-side join is never empty forever. The settled row keeps
+/// the drive from re-running the slot.
+#[test]
+fn a_pre_pin_artifact_is_pinned_on_the_next_drive() {
+    let root = tmp_root("baseline-prepin");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-prepin");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-prepin");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    let argv = vec!["sh".into(), "-c".into(), "true".into()];
+    s.verification_argv = vec![argv.clone()];
+
+    // The v25-upgrade shape: an acknowledged handoff plus a settled
+    // terminal row, no environment pin.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(produced.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-prepin".into(),
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv.clone(),
+                    produced: produced.clone(),
+                    // The digest a hygiene-run result under the current
+                    // environment carries — the backfill pins only a
+                    // result provably recorded under this drive's key.
+                    environment_digest: hygiene_verification_env_digest(
+                        &argv,
+                        &produced,
+                        &artifact_ref(&aid),
+                    ),
+                    result: VerificationOutcome::Pass,
+                    output: "ok".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&aid))
+            .unwrap()
+            .len(),
+        1,
+        "the settled row absorbs the slot — nothing re-ran"
+    );
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert_eq!(
+        envs.iter()
+            .map(|e| e.requirement.as_str())
+            .collect::<Vec<_>>(),
+        vec!["verification_argv[0]"],
+        "a drive observing results mints the missing pin"
+    );
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(envs[0].environment_key, baselines[0].environment_key);
+}
+
+/// #693: the pre-pin backfill never assigns the current drive's key
+/// to a settled row whose digest it cannot reproduce — a result left
+/// over from a drifted environment stays unpinned, so the settle-side
+/// split reads it unclassified rather than crediting a baseline
+/// measured under the foreign environment.
+#[test]
+fn a_settled_row_from_a_foreign_environment_is_never_pinned() {
+    let root = tmp_root("baseline-foreign");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-foreign");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-foreign");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    let argv = vec!["sh".into(), "-c".into(), "true".into()];
+    s.verification_argv = vec![argv.clone()];
+
+    // A settled row whose digest names an environment this drive
+    // cannot reproduce — the v25-era shape after a toolchain drift.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(produced.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-foreign".into(),
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv.clone(),
+                    produced: produced.clone(),
+                    environment_digest: "ab".repeat(32),
+                    result: VerificationOutcome::Fail,
+                    output: "failed under the old toolchain".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.artifact_verify_envs(&aid))
+            .unwrap()
+            .is_empty(),
+        "an unproven environment earns no pin"
+    );
+}
+
+/// #693: a `Recorded` baseline minted under a *different* environment
+/// key does not satisfy the idempotency guard — the settle-side split
+/// joins on the artifact's pinned key, so a drive under a drifted
+/// environment must mint that environment's own row even when the
+/// artifact's own slots are fully settled.
+#[test]
+fn a_baseline_under_a_different_environment_does_not_cover_this_drive() {
+    let root = tmp_root("baseline-envdrift");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-envdrift");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-envdrift");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![vec!["sh".into(), "-c".into(), "true".into()]];
+
+    // The env-A measurement a previous toolchain generation left
+    // behind — same command set, different environment key.
+    let command_set_digest =
+        workloop_core::executor::verify_command_set_digest(&s.verification_argv).unwrap();
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: VerificationBaseline {
+                    id: "vb-env-a".into(),
+                    repository: "fixture/repo".into(),
+                    base: base.clone(),
+                    environment_key: "cc".repeat(32),
+                    command_set_digest,
+                    known_base_failures: vec![],
+                    state: VerificationBaselineState::Recorded,
+                    detail: None,
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 2, "the drifted environment keys a new row");
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert!(
+        envs.iter().any(|e| {
+            baselines.iter().any(|b| {
+                b.environment_key == e.environment_key
+                    && b.state == VerificationBaselineState::Recorded
+            })
+        }),
+        "this drive's environment earns its own Recorded row: {:?}",
+        baselines
+    );
+}
+
+/// #693: a baseline the environment refuses to run records `degraded`
+/// with the typed refusal — declared writable paths under the
+/// hygiene-only runner — rather than silently absent, so the
+/// classification read stays explicit.
+#[test]
+fn a_refused_baseline_records_degraded() {
+    let root = tmp_root("baseline-deg");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-bdeg");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-bdeg");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![vec!["sh".into(), "-c".into(), "true".into()]];
+    s.verification_writable_paths = vec!["out".into()];
+
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].state, VerificationBaselineState::Degraded);
+    assert!(
+        baselines[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("writable_paths_uncontained")),
+        "detail names the refusal: {:?}",
+        baselines[0].detail
+    );
+}
+
+/// #693: the baseline defers while a declared slot still owes a
+/// terminal result — it shares the Execution deadline, so running it
+/// early could consume the budget a re-drive of the pending slot
+/// needs. The drive that settles the last slot mints the row.
+#[test]
+fn a_pending_slot_defers_the_baseline_until_it_settles() {
+    let root = tmp_root("baseline-defer");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-bdefer");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-bdefer");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![
+        vec!["no-such-verification-binary".into()],
+        vec!["sh".into(), "-c".into(), "true".into()],
+    ];
+
+    // Slot 0 cannot spawn (Inconclusive — unsettled), slot 1 passes.
+    // The baseline defers rather than spending budget slot 0's
+    // re-drive still needs.
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&aid))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+            .unwrap()
+            .is_empty(),
+        "a pending slot defers the baseline"
+    );
+
+    // The spec revision points slot 0 at a runnable command; the
+    // drive that settles it is the drive that mints the baseline.
+    s.verification_argv = vec![
+        vec!["git".into(), "rev-parse".into(), "HEAD".into()],
+        vec!["sh".into(), "-c".into(), "true".into()],
+    ];
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1, "the settled drive mints the baseline");
+    assert_eq!(baselines[0].state, VerificationBaselineState::Recorded);
+}
+
 /// A Coding/Fix branch that never moved past base produced nothing —
 /// `nothing_produced` is a distinct classification, not an exportable
 /// artifact (docs/worker-protocol.md evidence table).
