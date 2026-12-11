@@ -1,6 +1,6 @@
--- workloop v26 store: current-state tables enforcing structural
+-- workloop v27 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 26` marks the format; a stamped older file with
+-- `PRAGMA user_version = 27` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -41,7 +41,8 @@
 -- work-verify failure can split introduced-by-change failures from
 -- ones the base already exhibited — and the artifact_verify_envs
 -- environment pin that joins an artifact's own verify environment to
--- the one baseline row allowed to classify its failures.
+-- the one baseline row allowed to classify its failures; v27 widens
+-- review_coverage.class for the `declined` coverage class (#694).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -828,7 +829,8 @@ CREATE TABLE IF NOT EXISTS review_coverage (
     "change" TEXT NOT NULL,
     head TEXT NOT NULL,
     class TEXT NOT NULL CHECK (class IN
-        ('covered', 'never_run', 'in_flight', 'failed', 'incomplete')),
+        ('covered', 'never_run', 'in_flight', 'failed', 'incomplete',
+         'declined')),
     decision TEXT NOT NULL,
     work_id TEXT,
     arm_id TEXT,

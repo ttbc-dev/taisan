@@ -562,6 +562,91 @@ fn a_reobserved_superseded_head_rearms_through_the_scan() {
     assert_eq!(open.event_head, rev("h-1"));
 }
 
+/// A `dropped{automatic_time_exhausted}` arm whose bound Work's
+/// ceiling is still spent is a decided verdict for the head: the scan
+/// classifies `declined`, records the decline as coverage evidence,
+/// and emits no arm — without it every scan re-arms a copy that can
+/// only drop the same way, an unbounded ledger for one spent budget
+/// (#694). Raising the bound Work's budget un-declines the head: the
+/// next scan re-arms under the bound.
+#[test]
+fn a_spent_ceiling_drop_declines_the_head_until_the_budget_moves() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-declined");
+
+    arm_now(&store, &request(&cr, &rev("h-1")));
+    // The gate's terminal drop for the head, bound to the Work.
+    store
+        .transact(|tx| {
+            let mut arm = tx
+                .open_arm(&cr.repository, cr.change_request.as_str())?
+                .unwrap();
+            let expected_seq = arm.recorded_seq;
+            arm.state = ArmState::Dropped;
+            arm.closed_reason = Some("automatic_time_exhausted".into());
+            arm.bound_work_id = Some(work.clone());
+            arm.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
+        })
+        .unwrap();
+    // The bound Work's automatic-time budget is already spent.
+    let limit = config().policy.automatic_time_limit_seconds;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work)?
+                .unwrap_or_else(|| WorkUsage::new(&work));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    // Every scan records the decline — no emit, no new arm row.
+    for _ in 0..2 {
+        let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+        assert_eq!(report.armed, 0, "a declined head emits nothing");
+        let row = coverage_of(&store, &repository)
+            .into_iter()
+            .find(|r| r.change == cr)
+            .expect("the coverage row recorded");
+        assert_eq!(row.class, CoverageClass::Declined);
+        assert!(
+            row.decision.starts_with("declined:"),
+            "the decline names its arm evidence: {row:?}"
+        );
+        assert_eq!(arms_of(&store, &cr).len(), 1, "no re-arm row minted");
+    }
+
+    // A raised budget un-declines the head — the next scan re-arms
+    // under the bound.
+    store
+        .transact(|tx| {
+            let mut work_row = tx.work(&work)?.expect("work exists");
+            let expected = work_row.spec;
+            work_row.policy.automatic_time_limit_seconds += 100_000;
+            work_row.spec += 1;
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 1, "an unspent ceiling re-arms the head");
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed);
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        2,
+        "the re-arm minted a fresh arm"
+    );
+}
+
 /// A `deferred` open arm retargeted by a newer head keeps its hold and
 /// revisit bookkeeping — only the target moves.
 #[test]
@@ -690,17 +775,17 @@ fn coverage_classification_follows_the_six_classes() {
     let (work, execution) = submit_work(&store, "k-armed2");
 
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None, NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::NeverRun, "no arm, no round");
 
     arm_now(&store, &request(&cr, &rev("h-1")));
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None, NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Covered, "the open arm names the head");
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-2"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-2"), None, NOW))
         .unwrap();
     assert_eq!(
         class,
@@ -716,11 +801,11 @@ fn coverage_classification_follows_the_six_classes() {
     arm_now(&store, &request(&cr, &rev("h-2")));
     mark_armed(&store, &cr, &work, &execution);
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None, NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Failed, "superseded re-observed");
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-2"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-2"), None, NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Covered, "armed owns the head");
 
@@ -755,7 +840,7 @@ fn coverage_classification_follows_the_six_classes() {
         })
         .unwrap();
     let class = store
-        .transact(|tx| classify_coverage(tx, &owned, &owned_head, Some(&work)))
+        .transact(|tx| classify_coverage(tx, &owned, &owned_head, Some(&work), NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Incomplete);
     store
@@ -783,7 +868,7 @@ fn coverage_classification_follows_the_six_classes() {
         })
         .unwrap();
     let class = store
-        .transact(|tx| classify_coverage(tx, &owned, &owned_head, Some(&work)))
+        .transact(|tx| classify_coverage(tx, &owned, &owned_head, Some(&work), NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Covered);
 }
@@ -1061,7 +1146,7 @@ fn an_armed_head_stays_covered_while_another_head_holds_the_open_arm() {
     assert_eq!(open.event_head, rev("h-1"));
 
     let class = store
-        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None))
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None, NOW))
         .unwrap();
     assert_eq!(
         class,
@@ -1240,7 +1325,7 @@ fn a_partial_review_observation_classifies_incomplete() {
         .unwrap();
 
     let class = store
-        .transact(|tx| classify_coverage(tx, &owned, &head, Some(&work)))
+        .transact(|tx| classify_coverage(tx, &owned, &head, Some(&work), NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Incomplete);
 
