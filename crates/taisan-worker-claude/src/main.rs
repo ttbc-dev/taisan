@@ -1572,7 +1572,12 @@ fn write_report(
     } else {
         git_rev_parse_head(workspace)
     };
-    let claimed_checks = if read_only {
+    // Under managed custody the declared checks defer to the
+    // supervisor verification stage — the custody sandbox has no
+    // toolchain, so a shim-side run would only produce exit-127
+    // claims. `claimed_checks` is honestly empty, as it is for a
+    // read-only grant.
+    let claimed_checks = if read_only || remote_invocation() {
         Vec::new()
     } else {
         run_verification(request, workspace, outcome.limit.is_some(), adapter)
@@ -1901,13 +1906,16 @@ fn write_artifact_manifest(
     }
 }
 
-/// Whether this run answers to the executor transport. The remote
-/// endpoint marks every Worker it launches with
-/// `TAISAN_REMOTE_INVOCATION=1`; only then does the remote custody
-/// contract apply — declared outputs live in the produced commit and
-/// `out/handoff.json` names it
-/// (`docs/handoff-manifest-custody.md`). A local launch never sees
-/// the marker and keeps the workspace-manifest evidence path.
+/// Whether this run is under managed custody. The remote endpoint
+/// marks every Worker it launches with `TAISAN_REMOTE_INVOCATION=1`,
+/// and the local supervisor marks every contained launch the same
+/// way — the custody sandbox cannot run the declared checks, so they
+/// defer to the supervisor verification stage and the custody
+/// contract applies: declared outputs live in the produced commit
+/// and `out/handoff.json` names it
+/// (`docs/handoff-manifest-custody.md`). An uncontained local launch
+/// never sees the marker and keeps the workspace-manifest evidence
+/// path.
 fn remote_invocation() -> bool {
     env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
 }

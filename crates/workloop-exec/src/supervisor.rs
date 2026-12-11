@@ -1595,9 +1595,20 @@ impl<P: ProcessControlPort> Supervisor<P> {
         if let Some(reason) = containment::plan_denial(&plan) {
             return Err(reason);
         }
+        // A contained launch is managed custody: the toolchain-less
+        // sandbox cannot run the declared `verification_argv`, so the
+        // Worker defers its checks to the supervisor verification
+        // stage — the same custody contract the remote endpoint marks
+        // on every launch. The marker is a non-credential constant;
+        // it also selects the produced-commit evidence shape, which
+        // the local collection reads identically.
+        let mut custody_env = env.clone();
+        custody_env
+            .vars
+            .push(("TAISAN_REMOTE_INVOCATION".into(), "1".into()));
         Ok((
             containment::bwrap_args(primitive, &plan, &exec_argv, inner_cwd),
-            containment::contained_env(env, egress_proxy),
+            containment::contained_env(&custody_env, egress_proxy),
         ))
     }
 

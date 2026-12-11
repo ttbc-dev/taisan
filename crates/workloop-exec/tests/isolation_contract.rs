@@ -18,10 +18,10 @@ use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::ObservationFact;
-use workloop_core::ports::WorkerEnv;
+use workloop_core::ports::{ProbeOutcome, WorkerEnv};
 use workloop_core::store::Store;
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
-use workloop_core::worker::isolation_profile;
+use workloop_core::worker::{IsolationProfile, isolation_profile};
 use workloop_exec::isolation;
 use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
@@ -384,6 +384,72 @@ fn the_describe_probe_runs_under_the_scrubbed_environment() {
         &spawn_envs[0],
         &isolation::scratch_root(&root)
             .join(format!("inv-{}", isolation::sanitize_key(&invocation.id.0))),
+    );
+}
+
+/// A contained launch is managed custody: its scrubbed environment
+/// carries `TAISAN_REMOTE_INVOCATION=1`, the marker under which the
+/// Worker defers its declared checks to the supervisor verification
+/// stage — the custody sandbox holds no toolchain — and applies the
+/// produced-commit evidence shape the collection reads identically
+/// (#699). The endpoint marks every launch the same way; locally the
+/// marker is the contained gate's answer, so the worker `describe`
+/// probe is marked too while the gate's own battery probes — not
+/// Workers — stay unmarked. An uncontained launch never sees the
+/// marker: `a_spawned_worker_runs_under_an_allowlisted_environment`
+/// already pins the fixture-profile env to the allowlist without it.
+#[test]
+fn a_contained_launch_marks_managed_custody() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("custody-marker");
+    let port = ScriptedProcessControl::new();
+    port.set_default_plan(SpawnPlan::Resident);
+    // The contained gate's own battery consumes scripted outcomes —
+    // the version probe plus the nine-probe battery — before the
+    // worker `describe` probe and launch run.
+    for _ in 0..10 {
+        port.push_probe(Ok(ProbeOutcome::Exited {
+            stdout: b"bubblewrap 0.9.0\n".to_vec(),
+            success: true,
+        }));
+    }
+    let sup = Supervisor::new(port.clone(), root.clone(), vec!["/bin/sh".into()], config())
+        .with_isolation_profile(IsolationProfile {
+            id: "test-custody-marker",
+            env_passthrough: &["PATH"],
+            sandbox_primitive: Some("sh"),
+            ca_trust_paths: &[],
+            commit_identity: None,
+        });
+    let (_work_id, _eid) = submit_and_admit(&store, "k-custody-1");
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let spawn_envs = port.spawn_envs();
+    assert_eq!(spawn_envs.len(), 1, "exactly one launch ran");
+    assert!(
+        spawn_envs[0]
+            .vars
+            .iter()
+            .any(|(k, v)| k == "TAISAN_REMOTE_INVOCATION" && v == "1"),
+        "the contained launch env carries the custody marker: {:?}",
+        spawn_envs[0].vars
+    );
+    let probe_envs = port.probe_envs();
+    assert!(
+        probe_envs.iter().any(|env| {
+            env.vars
+                .iter()
+                .any(|(k, v)| k == "TAISAN_REMOTE_INVOCATION" && v == "1")
+        }),
+        "the worker describe probe runs under the marked env: {probe_envs:?}"
+    );
+    assert!(
+        probe_envs.iter().any(|env| {
+            !env.vars
+                .iter()
+                .any(|(k, _)| k == "TAISAN_REMOTE_INVOCATION")
+        }),
+        "the gate's own battery probes stay unmarked"
     );
 }
 
