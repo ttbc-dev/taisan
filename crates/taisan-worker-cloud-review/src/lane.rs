@@ -478,14 +478,19 @@ fn review_inner(
             request.repository.host
         )));
     }
+    // `target_revision` is the coordinator's freshness axis (the
+    // dispatch-time target-branch revision `bind_review` compares when
+    // the report lands): the lane never diffs it, but it is part of the
+    // bound target — an absent member reports `missing` here rather
+    // than spending a cloud run on an unbindable report.
     let Some(target_revision) = target.target_revision.clone() else {
         return Err(LaneFail::missing(
-            "target_revision is absent — the bound base-branch revision cannot be proven",
+            "target_revision is absent — the bound target-branch revision cannot be proven",
         ));
     };
-    // All three pinned objects land in `git diff` argv — shape-check
-    // them to the 40-lowercase-hex contract before any use; a non-SHA
-    // `base` like `--output=…` would be parsed as a flag.
+    // The pinned object ids are shape-checked to the 40-lowercase-hex
+    // contract before any use — `base`/`head` land in `git diff` argv,
+    // where a non-SHA `base` like `--output=…` would parse as a flag.
     for (name, sha) in [
         ("target.base", &target.base),
         ("target.head", &target.head),
@@ -550,7 +555,7 @@ fn review_inner(
 
     // --- resolve the change id → PR number + pin --------------------------
     let pr = resolve_pull(&cfg.gh, &gh_env, &repo, &target.change, deadline, log)?;
-    check_pull_pins(&pr, &target.head, &target_revision)?;
+    check_pull_pins(&pr, &target.head, &target.base)?;
     log.note(format!("resolved {} -> PR #{}", target.change, pr.number));
 
     // --- capture from the sealed workspace diff ----------------------------
@@ -567,7 +572,6 @@ fn review_inner(
             repo: &repo,
             pr: pr.number,
             target,
-            target_revision: &target_revision,
             env: &local_env,
             deadline,
         },
@@ -575,7 +579,7 @@ fn review_inner(
     )?;
     let capture_dir = bundle.join("capture");
     write_member(&capture_dir.join("capture.json"), &capture).map_err(LaneFail::unavailable)?;
-    check_capture(&capture, &repo, pr.number, &target_revision, &target.head)?;
+    check_capture(&capture, &repo, pr.number, &target.base, &target.head)?;
 
     let snapshot_path = bundle.join("snapshot/snapshot.json");
     tool(
@@ -877,18 +881,23 @@ fn pull_ref_from_node(node: &Value, repo: &str) -> Result<PullRef, LaneFail> {
 }
 
 /// The live ref pins must equal the bound target — a moved head or base
-/// means the request's review target no longer exists (INV-002).
-fn check_pull_pins(pr: &PullRef, bound_head: &str, bound_revision: &str) -> Result<(), LaneFail> {
+/// means the request's review target no longer exists (INV-002). The
+/// base pin is the bound DIFF base `target.base` — the fork point the
+/// sealed capture diffs from — compared against the PR's recorded
+/// `baseRefOid`. A rebase or retarget moves it; an ordinary advance of
+/// the target branch (merge-base trailing the branch head) does not —
+/// the review still examines exactly the diff it was armed for.
+fn check_pull_pins(pr: &PullRef, bound_head: &str, bound_base: &str) -> Result<(), LaneFail> {
     if pr.head_oid != bound_head {
         return Err(LaneFail::missing(format!(
             "review target stale: live head {} != bound head {}",
             pr.head_oid, bound_head
         )));
     }
-    if pr.base_oid != bound_revision {
+    if pr.base_oid != bound_base {
         return Err(LaneFail::missing(format!(
-            "review target stale: live base {} != bound target revision {}",
-            pr.base_oid, bound_revision
+            "review target stale: live base {} != bound diff base {}",
+            pr.base_oid, bound_base
         )));
     }
     Ok(())
@@ -1277,7 +1286,6 @@ struct CaptureArgs<'a> {
     repo: &'a str,
     pr: u64,
     target: &'a DiffTarget,
-    target_revision: &'a str,
     env: &'a [(String, String)],
     deadline: Option<Instant>,
 }
@@ -1288,7 +1296,6 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         repo,
         pr,
         target,
-        target_revision,
         env,
         deadline,
     } = args;
@@ -1426,7 +1433,10 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         "pr": pr,
         "captured_at": captured_at,
         "pull_request": {
-            "base_sha": target_revision,
+            // The base the sealed diff was computed against — the same
+            // pin `check_pull_pins` verifies against the live
+            // `baseRefOid`, never the moving target-branch head.
+            "base_sha": target.base,
             "head_sha": target.head,
             "head_pinned": true,
         },
@@ -1930,7 +1940,8 @@ mod tests {
     }
 
     /// INV-002 / FIND-006: live ref pins must equal the bound target —
-    /// a moved head or moved base is a typed miss, never a submission.
+    /// a moved head or a moved recorded base is a typed miss, never a
+    /// submission.
     #[test]
     fn pull_pins_refuse_a_moved_target() {
         let pr = PullRef {
@@ -1958,6 +1969,65 @@ mod tests {
         assert_eq!(
             (err.status, err.reason),
             ("unavailable", "missing_required_input")
+        );
+    }
+
+    /// #706: the base pin compares the bound DIFF base (`target.base`),
+    /// not `target_revision` — the two are distinct revisions whenever
+    /// the target branch advanced past the merge-base after the lane
+    /// forked. Such a PR must still pass; a live `baseRefOid` that
+    /// equals only the moved branch head is exactly the retarget case
+    /// the check exists to refuse.
+    #[test]
+    fn diff_base_is_the_staleness_axis() {
+        // Merge-base `a…` trails the bound target-branch revision
+        // `d…`: the pre-#706 wiring compared `d…` and refused every
+        // stale-base PR; the live `baseRefOid` `a…` must pass.
+        let target = DiffTarget {
+            change: "PR_kw".into(),
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+            diff_digest: "c".repeat(64),
+            target_revision: Some("d".repeat(40)),
+        };
+        let stale_base_pr = PullRef {
+            number: 7,
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        check_pull_pins(&stale_base_pr, &target.head, &target.base).unwrap();
+
+        // A live `baseRefOid` that moved to the current branch head is
+        // a retarget/rebase against a different base — refused.
+        let retargeted = PullRef {
+            number: 7,
+            base_oid: "d".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        let err = check_pull_pins(&retargeted, &target.head, &target.base).unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "missing_required_input")
+        );
+
+        // The capture member follows the same axis: `base_sha` is the
+        // diff base, verified against `target.base` — the branch
+        // revision never enters it.
+        let capture = json!({
+            "kind": "live-pr-capture", "schema_version": 1,
+            "repo": "o/r", "pr": 7,
+            "pull_request": {"base_sha": target.base, "head_sha": target.head},
+        });
+        check_capture(&capture, "o/r", 7, &target.base, &target.head).unwrap();
+        assert!(
+            check_capture(
+                &capture,
+                "o/r",
+                7,
+                target.target_revision.as_deref().unwrap(),
+                &target.head
+            )
+            .is_err()
         );
     }
 
@@ -2198,6 +2268,75 @@ mod tests {
             Some("succeeded".into())
         );
         assert_eq!(parse_remote_state("no state"), None);
+    }
+
+    /// #706 / INV-003: `build_capture` writes `pull_request.base_sha`
+    /// from `target.base` — the fork point the sealed diff is computed
+    /// against — never `target_revision` (the dispatch-time branch
+    /// head). Verified against a real `git diff` workspace.
+    #[test]
+    fn capture_records_the_bound_diff_base() {
+        let dir = tmpdir("capbase");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let env: Vec<(String, String)> = [
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let git = |args: &[&str]| -> Option<String> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .envs(env.iter().cloned())
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        if git(&["init", "-q"]).is_none() {
+            return; // no git on this host — axis is covered by the pin tests
+        }
+        fs::write(ws.join("f.txt"), "one\n").unwrap();
+        git(&["add", "f.txt"]).unwrap();
+        git(&["commit", "-q", "-m", "base"]).unwrap();
+        let base = git(&["rev-parse", "HEAD"]).unwrap();
+        fs::write(ws.join("f.txt"), "two\n").unwrap();
+        git(&["commit", "-q", "-am", "head"]).unwrap();
+        let head = git(&["rev-parse", "HEAD"]).unwrap();
+
+        let target = DiffTarget {
+            change: "PR_kw".into(),
+            base: base.clone(),
+            head: head.clone(),
+            diff_digest: "c".repeat(64),
+            // A distinct moved branch head — the pre-#706 write would
+            // have put this in `base_sha`.
+            target_revision: Some("d".repeat(40)),
+        };
+        let mut log = report::RuntimeLog::new();
+        let capture = build_capture(
+            &CaptureArgs {
+                workspace: &ws,
+                repo: "o/r",
+                pr: 7,
+                target: &target,
+                env: &env,
+                deadline: None,
+            },
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(capture["pull_request"]["base_sha"], json!(base));
+        assert_eq!(capture["pull_request"]["head_sha"], json!(head));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
