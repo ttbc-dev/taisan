@@ -39,10 +39,17 @@ remotely — the capture is built from the supervisor-bound checkout
    extension member (lane config) and the staged env-style credential
    file.
 3. Resolve `target.change` — the GitHub PR **node/database id** — to
-   the display number plus `baseRefOid`/`headRefOid` via
-   `gh api graphql`. The live refs must equal `target.head` and
-   `target.target_revision`; a moved target reports
-   `unavailable/missing_required_input`.
+   the display number plus `headRefOid`/`baseRefName` via
+   `gh api graphql`, then the live merge-base via
+   `gh api repos/<repo>/compare/<baseRefName>...<headRefOid>`. The live
+   head must equal `target.head` and the live merge-base must equal
+   `target.base` — the bound diff base the sealed capture is computed
+   from — so a rebase or retarget refuses while an ordinary
+   base-branch advance (or a head push under one) does not; a moved
+   target reports `unavailable/missing_required_input`.
+   `baseRefOid` is deliberately not the comparison axis: it records
+   the base-branch head at the PR's last sync event, which trails or
+   leads the merge-base in both of those cases.
 4. Verify the sealed review input: `input/review-source.json` must
    parse as `taisan.review-source/1`, digest to `review_source.digest`,
    and bind the same `target` (transitively binding `diff_digest`) —
@@ -79,9 +86,9 @@ remotely — the capture is built from the supervisor-bound checkout
 | --- | --- | --- |
 | `repository.repository` (`owner/name`, `host` must be `github.com`) | `repo` | bound into the capture; a cross-repo node resolution is refused |
 | `target.change` (PR node id) | `pr` | resolved via `gh api graphql` |
-| `target.target_revision` | `base_sha` | the base-branch head — cross-checked vs `baseRefOid` and capture |
+| `target.base` | `base_sha` | the bound diff base (workspace fork point) — cross-checked vs the live merge-base (`compare <baseRefName>...<head>`) and capture; `git diff <base> <head>` produces the capture's files/patches |
 | `target.head` | `head_sha` | cross-checked vs `headRefOid` and capture |
-| `target.base` | capture diff base | the workspace fork point — `git diff <base> <head>` produces the capture's files/patches |
+| `target.target_revision` | — | the dispatch-time target-branch revision: the coordinator's review-freshness axis (`bind_review` supersedes a report when the branch moved), required and shape-checked but never a lane comparison input |
 | `task.review_source` | — | verified: the materialized `input/review-source.json` must digest-match `review_source.digest` and bind the same `target` (transitively `diff_digest`) |
 | `budget.max_runtime_seconds` | `timeout_seconds` | clamped to `1..=3600` |
 | `budget.max_turns` | `judge.max_steps` | only when `cloud_review.judge` does not pin it |
