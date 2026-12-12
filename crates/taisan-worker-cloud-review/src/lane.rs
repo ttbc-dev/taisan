@@ -29,7 +29,7 @@ use workloop_core::{
 use crate::{Config, procutil, read_bounded, report};
 
 // --- tool wall-clock bounds (each also clamped to the request deadline) ---
-const GRAPHQL_TIMEOUT: Duration = Duration::from_secs(60);
+const GH_API_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const CWCTL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -478,14 +478,19 @@ fn review_inner(
             request.repository.host
         )));
     }
+    // `target_revision` is the coordinator's freshness axis (the
+    // dispatch-time target-branch revision `bind_review` compares when
+    // the report lands): the lane never diffs it, but it is part of the
+    // bound target — an absent member reports `missing` here rather
+    // than spending a cloud run on an unbindable report.
     let Some(target_revision) = target.target_revision.clone() else {
         return Err(LaneFail::missing(
-            "target_revision is absent — the bound base-branch revision cannot be proven",
+            "target_revision is absent — the bound target-branch revision cannot be proven",
         ));
     };
-    // All three pinned objects land in `git diff` argv — shape-check
-    // them to the 40-lowercase-hex contract before any use; a non-SHA
-    // `base` like `--output=…` would be parsed as a flag.
+    // The pinned object ids are shape-checked to the 40-lowercase-hex
+    // contract before any use — `base`/`head` land in `git diff` argv,
+    // where a non-SHA `base` like `--output=…` would parse as a flag.
     for (name, sha) in [
         ("target.base", &target.base),
         ("target.head", &target.head),
@@ -550,7 +555,7 @@ fn review_inner(
 
     // --- resolve the change id → PR number + pin --------------------------
     let pr = resolve_pull(&cfg.gh, &gh_env, &repo, &target.change, deadline, log)?;
-    check_pull_pins(&pr, &target.head, &target_revision)?;
+    check_pull_pins(&pr, &target.head, &target.base)?;
     log.note(format!("resolved {} -> PR #{}", target.change, pr.number));
 
     // --- capture from the sealed workspace diff ----------------------------
@@ -567,7 +572,6 @@ fn review_inner(
             repo: &repo,
             pr: pr.number,
             target,
-            target_revision: &target_revision,
             env: &local_env,
             deadline,
         },
@@ -575,7 +579,7 @@ fn review_inner(
     )?;
     let capture_dir = bundle.join("capture");
     write_member(&capture_dir.join("capture.json"), &capture).map_err(LaneFail::unavailable)?;
-    check_capture(&capture, &repo, pr.number, &target_revision, &target.head)?;
+    check_capture(&capture, &repo, pr.number, &target.base, &target.head)?;
 
     let snapshot_path = bundle.join("snapshot/snapshot.json");
     tool(
@@ -789,8 +793,17 @@ fn interpret_collected(
 
 struct PullRef {
     number: u64,
-    base_oid: String,
+    merge_base_oid: String,
     head_oid: String,
+}
+
+/// The node resolution stage — the GraphQL fields `resolve_pull`
+/// needs before the compare call: display number, the live head pin,
+/// and the base branch name the merge-base is computed against.
+struct PullNode {
+    number: u64,
+    head_oid: String,
+    base_ref_name: String,
 }
 
 /// `gh api graphql` argv for the node-id resolution — every
@@ -822,25 +835,39 @@ fn resolve_pull(
     // node id minted on another repository must never resolve through
     // this repository's pull namespace (mirrors the reference
     // resolver in workloop-github).
-    const QUERY: &str = "query($id:ID!){node(id:$id){__typename ... on PullRequest{number baseRefOid headRefOid repository{nameWithOwner}}}}";
+    const QUERY: &str = "query($id:ID!){node(id:$id){__typename ... on PullRequest{number headRefOid baseRefName repository{nameWithOwner}}}}";
     let out = tool(
         "gh api graphql",
         &[gh.to_string()],
         &graphql_node_args(QUERY, node_id),
         env,
-        GRAPHQL_TIMEOUT,
+        GH_API_TIMEOUT,
         deadline,
         log,
     )?;
     let v: Value = serde_json::from_str(out.stdout_text().trim())
         .map_err(|e| LaneFail::unavailable(format!("graphql response parse: {e}")))?;
-    pull_ref_from_node(&v["data"]["node"], repo)
+    let node = pull_ref_from_node(&v["data"]["node"], repo)?;
+    let merge_base_oid = resolve_merge_base(
+        gh,
+        env,
+        repo,
+        &node.base_ref_name,
+        &node.head_oid,
+        deadline,
+        log,
+    )?;
+    Ok(PullRef {
+        number: node.number,
+        merge_base_oid,
+        head_oid: node.head_oid,
+    })
 }
 
 /// Interpret the resolved `node` as this repository's pull request. A
 /// node id minted on another repository — or on a non-PR object — is a
 /// typed refusal, never a number to bundle (INV-002).
-fn pull_ref_from_node(node: &Value, repo: &str) -> Result<PullRef, LaneFail> {
+fn pull_ref_from_node(node: &Value, repo: &str) -> Result<PullNode, LaneFail> {
     if node.get("__typename").and_then(|t| t.as_str()) != Some("PullRequest") {
         return Err(LaneFail::missing(format!(
             "change id does not resolve to a PullRequest on {repo}"
@@ -859,36 +886,107 @@ fn pull_ref_from_node(node: &Value, repo: &str) -> Result<PullRef, LaneFail> {
         .get("number")
         .and_then(|n| n.as_u64())
         .ok_or_else(|| LaneFail::missing("pull number absent from node resolution"))?;
-    let base_oid = node
-        .get("baseRefOid")
+    let base_ref_name = node
+        .get("baseRefName")
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
+    // Remote data bound for a REST path segment — hold it to a
+    // conservative ref grammar before it enters argv.
+    if !is_branch_ref(&base_ref_name) {
+        return Err(LaneFail::missing(format!(
+            "pull base ref name absent or unsafe: {base_ref_name:?}"
+        )));
+    }
     let head_oid = node
         .get("headRefOid")
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
-    Ok(PullRef {
+    Ok(PullNode {
         number,
-        base_oid,
         head_oid,
+        base_ref_name,
     })
 }
 
-/// The live ref pins must equal the bound target — a moved head or base
-/// means the request's review target no longer exists (INV-002).
-fn check_pull_pins(pr: &PullRef, bound_head: &str, bound_revision: &str) -> Result<(), LaneFail> {
+/// A ref name headed for a REST compare path segment: ref-format
+/// characters only, no traversal or absolute path.
+fn is_branch_ref(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.contains("..")
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// `gh api` argv for the live merge-base: REST `compare` answers
+/// `merge_base_commit` — the commit the PR's diff is actually computed
+/// against — which GraphQL `baseRefOid` is NOT (it records the base
+/// branch head at the PR's last sync event).
+fn merge_base_args(repo: &str, base_ref_name: &str, head_oid: &str) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{repo}/compare/{base_ref_name}...{head_oid}"),
+        "--jq".into(),
+        ".merge_base_commit.sha".into(),
+    ]
+}
+
+/// The live merge-base of the pull's base branch and head —
+/// `merge_base(baseRefName, headRefOid)`. `--jq` keeps the stdout
+/// under the cap: the REST compare body itself can carry hundreds of
+/// file entries past the output bound.
+fn resolve_merge_base(
+    gh: &str,
+    env: &[(String, String)],
+    repo: &str,
+    base_ref_name: &str,
+    head_oid: &str,
+    deadline: Option<Instant>,
+    log: &mut report::RuntimeLog,
+) -> Result<String, LaneFail> {
+    let out = tool(
+        "gh api compare",
+        &[gh.to_string()],
+        &merge_base_args(repo, base_ref_name, head_oid),
+        env,
+        GH_API_TIMEOUT,
+        deadline,
+        log,
+    )?;
+    let stdout = out.stdout_text();
+    let sha = stdout.trim();
+    if !is_sha40(sha) {
+        return Err(LaneFail::missing(format!(
+            "merge-base unresolved for {repo} {base_ref_name}...{head_oid}"
+        )));
+    }
+    Ok(sha.to_string())
+}
+
+/// The live ref pins must equal the bound target — a moved head or a
+/// moved diff base means the request's review target no longer exists
+/// (INV-002). The base pin is the PR's live merge-base compared
+/// against the bound diff base `target.base` — the fork point the
+/// sealed capture diffs from. A rebase or retarget moves the
+/// merge-base; an ordinary advance of the target branch does not —
+/// and a head push under an advanced base does not either, so the
+/// publish→re-review arc survives a moving base.
+fn check_pull_pins(pr: &PullRef, bound_head: &str, bound_base: &str) -> Result<(), LaneFail> {
     if pr.head_oid != bound_head {
         return Err(LaneFail::missing(format!(
             "review target stale: live head {} != bound head {}",
             pr.head_oid, bound_head
         )));
     }
-    if pr.base_oid != bound_revision {
+    if pr.merge_base_oid != bound_base {
         return Err(LaneFail::missing(format!(
-            "review target stale: live base {} != bound target revision {}",
-            pr.base_oid, bound_revision
+            "review target stale: live merge-base {} != bound diff base {}",
+            pr.merge_base_oid, bound_base
         )));
     }
     Ok(())
@@ -1277,7 +1375,6 @@ struct CaptureArgs<'a> {
     repo: &'a str,
     pr: u64,
     target: &'a DiffTarget,
-    target_revision: &'a str,
     env: &'a [(String, String)],
     deadline: Option<Instant>,
 }
@@ -1288,7 +1385,6 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         repo,
         pr,
         target,
-        target_revision,
         env,
         deadline,
     } = args;
@@ -1426,7 +1522,10 @@ fn build_capture(args: &CaptureArgs<'_>, log: &mut report::RuntimeLog) -> Result
         "pr": pr,
         "captured_at": captured_at,
         "pull_request": {
-            "base_sha": target_revision,
+            // The base the sealed diff was computed against — the same
+            // pin `check_pull_pins` verifies against the live
+            // merge-base, never the moving target-branch head.
+            "base_sha": target.base,
             "head_sha": target.head,
             "head_pinned": true,
         },
@@ -1930,18 +2029,19 @@ mod tests {
     }
 
     /// INV-002 / FIND-006: live ref pins must equal the bound target —
-    /// a moved head or moved base is a typed miss, never a submission.
+    /// a moved head or a moved merge-base is a typed miss, never a
+    /// submission.
     #[test]
     fn pull_pins_refuse_a_moved_target() {
         let pr = PullRef {
             number: 7,
-            base_oid: "a".repeat(40),
+            merge_base_oid: "a".repeat(40),
             head_oid: "b".repeat(40),
         };
         assert!(check_pull_pins(&pr, &"b".repeat(40), &"a".repeat(40)).is_ok());
         let moved_head = PullRef {
             number: 7,
-            base_oid: "a".repeat(40),
+            merge_base_oid: "a".repeat(40),
             head_oid: "c".repeat(40),
         };
         let err = check_pull_pins(&moved_head, &"b".repeat(40), &"a".repeat(40)).unwrap_err();
@@ -1951,13 +2051,74 @@ mod tests {
         );
         let moved_base = PullRef {
             number: 7,
-            base_oid: "d".repeat(40),
+            merge_base_oid: "d".repeat(40),
             head_oid: "b".repeat(40),
         };
         let err = check_pull_pins(&moved_base, &"b".repeat(40), &"a".repeat(40)).unwrap_err();
         assert_eq!(
             (err.status, err.reason),
             ("unavailable", "missing_required_input")
+        );
+    }
+
+    /// #706: the base pin is the PR's live merge-base against the bound
+    /// DIFF base (`target.base`), never `target_revision` — the two are
+    /// distinct revisions whenever the target branch advanced past the
+    /// merge-base after the lane forked, and whenever a head was pushed
+    /// under an advanced base (`baseRefOid` tracks the branch head at
+    /// last sync, not the merge-base). Such a PR must still pass; a
+    /// merge-base that moved to the branch head is the retarget case
+    /// the check exists to refuse.
+    #[test]
+    fn diff_base_is_the_staleness_axis() {
+        // Merge-base `a…` trails the bound target-branch revision
+        // `d…`: the pre-#706 wiring compared `d…` and refused every
+        // stale-base PR; the live merge-base `a…` must pass.
+        let target = DiffTarget {
+            change: "PR_kw".into(),
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+            diff_digest: "c".repeat(64),
+            target_revision: Some("d".repeat(40)),
+        };
+        let stale_base_pr = PullRef {
+            number: 7,
+            merge_base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        check_pull_pins(&stale_base_pr, &target.head, &target.base).unwrap();
+
+        // A live merge-base that moved to the current branch head is a
+        // rebase/retarget against a different base — refused.
+        let retargeted = PullRef {
+            number: 7,
+            merge_base_oid: "d".repeat(40),
+            head_oid: "b".repeat(40),
+        };
+        let err = check_pull_pins(&retargeted, &target.head, &target.base).unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "missing_required_input")
+        );
+
+        // The capture member follows the same axis: `base_sha` is the
+        // diff base, verified against `target.base` — the branch
+        // revision never enters it.
+        let capture = json!({
+            "kind": "live-pr-capture", "schema_version": 1,
+            "repo": "o/r", "pr": 7,
+            "pull_request": {"base_sha": target.base, "head_sha": target.head},
+        });
+        check_capture(&capture, "o/r", 7, &target.base, &target.head).unwrap();
+        assert!(
+            check_capture(
+                &capture,
+                "o/r",
+                7,
+                target.target_revision.as_deref().unwrap(),
+                &target.head
+            )
+            .is_err()
         );
     }
 
@@ -1969,7 +2130,7 @@ mod tests {
         let node = serde_json::json!({
             "__typename": "PullRequest",
             "number": 42,
-            "baseRefOid": "a".repeat(40),
+            "baseRefName": "main",
             "headRefOid": "b".repeat(40),
             "repository": {"nameWithOwner": "other-owner/other-repo"},
         });
@@ -1983,7 +2144,7 @@ mod tests {
             &serde_json::json!({
                 "__typename": "PullRequest",
                 "number": 42,
-                "baseRefOid": "a".repeat(40),
+                "baseRefName": "main",
                 "headRefOid": "b".repeat(40),
                 "repository": {"nameWithOwner": "TTBC-DEV/TAISAN"},
             }),
@@ -1991,13 +2152,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(own.number, 42);
-        assert_eq!(own.base_oid, "a".repeat(40));
+        assert_eq!(own.base_ref_name, "main");
+        assert_eq!(own.head_oid, "b".repeat(40));
 
         let not_pr = pull_ref_from_node(
             &serde_json::json!({"__typename": "Issue", "number": 42}),
             "ttbc-dev/taisan",
         );
         assert!(not_pr.is_err());
+    }
+
+    /// The REST compare path carries a remote-controlled ref name —
+    /// the grammar check keeps traversal out of the API path, and the
+    /// argv pins the merge-base member extraction.
+    #[test]
+    fn merge_base_argv_and_ref_grammar() {
+        let args = merge_base_args("o/r", "release/1.x", &"b".repeat(40));
+        assert_eq!(
+            args[1],
+            format!("repos/o/r/compare/release/1.x...{}", "b".repeat(40))
+        );
+        assert_eq!(args[3], ".merge_base_commit.sha");
+        for ok in ["main", "release/1.x", "feat_a-b.c"] {
+            assert!(is_branch_ref(ok), "{ok}");
+        }
+        for bad in ["", "../x", "/x", "x/", "x..y", "x y", "x:y", "@/file"] {
+            assert!(!is_branch_ref(bad), "{bad}");
+        }
+        let node = serde_json::json!({
+            "__typename": "PullRequest",
+            "number": 42,
+            "baseRefName": "../x",
+            "headRefOid": "b".repeat(40),
+            "repository": {"nameWithOwner": "o/r"},
+        });
+        assert!(pull_ref_from_node(&node, "o/r").is_err());
     }
 
     /// FIND-033: a request-supplied node id must ride `-f` (raw
@@ -2198,6 +2387,75 @@ mod tests {
             Some("succeeded".into())
         );
         assert_eq!(parse_remote_state("no state"), None);
+    }
+
+    /// #706 / INV-003: `build_capture` writes `pull_request.base_sha`
+    /// from `target.base` — the fork point the sealed diff is computed
+    /// against — never `target_revision` (the dispatch-time branch
+    /// head). Verified against a real `git diff` workspace.
+    #[test]
+    fn capture_records_the_bound_diff_base() {
+        let dir = tmpdir("capbase");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let env: Vec<(String, String)> = [
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let git = |args: &[&str]| -> Option<String> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .envs(env.iter().cloned())
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        if git(&["init", "-q"]).is_none() {
+            return; // no git on this host — axis is covered by the pin tests
+        }
+        fs::write(ws.join("f.txt"), "one\n").unwrap();
+        git(&["add", "f.txt"]).unwrap();
+        git(&["commit", "-q", "-m", "base"]).unwrap();
+        let base = git(&["rev-parse", "HEAD"]).unwrap();
+        fs::write(ws.join("f.txt"), "two\n").unwrap();
+        git(&["commit", "-q", "-am", "head"]).unwrap();
+        let head = git(&["rev-parse", "HEAD"]).unwrap();
+
+        let target = DiffTarget {
+            change: "PR_kw".into(),
+            base: base.clone(),
+            head: head.clone(),
+            diff_digest: "c".repeat(64),
+            // A distinct moved branch head — the pre-#706 write would
+            // have put this in `base_sha`.
+            target_revision: Some("d".repeat(40)),
+        };
+        let mut log = report::RuntimeLog::new();
+        let capture = build_capture(
+            &CaptureArgs {
+                workspace: &ws,
+                repo: "o/r",
+                pr: 7,
+                target: &target,
+                env: &env,
+                deadline: None,
+            },
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(capture["pull_request"]["base_sha"], json!(base));
+        assert_eq!(capture["pull_request"]["head_sha"], json!(head));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
