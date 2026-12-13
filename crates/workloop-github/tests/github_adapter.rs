@@ -1386,6 +1386,39 @@ fn a_stale_head_with_a_refused_fresh_read_reports_the_reads_refusal() {
     );
 }
 
+/// #455 (shadow review on #717): `fail_after` arms a failure for the
+/// named operation — any operation, not only `read_branch`: an arm on
+/// an operation that never consulted it would silently no-op, letting
+/// a test assert behavior whose staged failure never fired. For a
+/// write operation the staged failure fires before the effect lands.
+#[test]
+fn a_fail_after_armed_for_a_non_read_operation_fires() {
+    let mut client = InMemoryGitHub::new();
+    client.seed_branch(&repo(), "work/w", "head-old");
+    client.fail_after(
+        "write_ref",
+        1,
+        ApiError::Refused {
+            reason: "staged refusal".into(),
+        },
+    );
+
+    client
+        .write_ref(&repo(), "work/w", "head-new", Some("head-old"))
+        .expect("the first call counts toward the staged successes");
+    match client.write_ref(&repo(), "work/w", "head-newer", Some("head-new")) {
+        Err(ApiError::Refused { reason }) => {
+            assert_eq!(reason, "staged refusal");
+        }
+        other => panic!("an armed fail_after fires for the named operation: {other:?}"),
+    }
+    assert_eq!(
+        client.branch_head(&repo(), "work/w").as_deref(),
+        Some("head-new"),
+        "the staged failure lands before the effect: the ref does not move"
+    );
+}
+
 /// #455: an `unknown` push that reconciles to absent records the
 /// `Absent` position before the settle receipt — the receipt-driven
 /// re-issue binds `Absent` as its `expected_prior`, matching remote

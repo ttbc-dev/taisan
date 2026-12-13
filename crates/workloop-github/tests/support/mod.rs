@@ -468,11 +468,18 @@ impl InMemoryGitHub {
     }
 
     /// Test control: after `successes` successful calls of
-    /// `operation`, the next call fails with `err` — one-shot. Stages
-    /// the failure behind leading reads a flow performs before the
-    /// call under test (e.g. a reconcile read ahead of a post-refusal
-    /// read on the same operation). An armed `lose_response` on the
-    /// same operation wins over this control — do not arm both.
+    /// `operation`, the next call fails with `err` — one-shot. Applies
+    /// to every operation returning `Result<_, ApiError>`; operations
+    /// on other error types (`authenticate`, `set_credential`, …) are
+    /// not covered. Stages the failure behind leading reads a flow
+    /// performs before the call under test (e.g. a reconcile read
+    /// ahead of a post-refusal read on the same operation). For a
+    /// write operation the failure fires before the effect lands —
+    /// this control is consulted ahead of `lose_response` there, so
+    /// a landed write whose response is lost remains
+    /// `lose_response`'s case. An armed `lose_response` on the same
+    /// operation wins over this control on reads (it is consulted
+    /// first); on writes this control wins — do not arm both.
     pub fn fail_after(&mut self, operation: &str, successes: usize, err: ApiError) {
         self.later.insert(operation.to_string(), (successes, err));
     }
@@ -499,6 +506,9 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         if let Some(err) = self.take_lost("viewer") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("viewer") {
             return Err(err);
         }
         if let Some(value) = &self.active_credential {
@@ -537,6 +547,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("read_repository") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("read_repository") {
+            return Err(err);
+        }
         Ok(self.branch_head(repository, "main"))
     }
 
@@ -548,6 +561,9 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         if let Some(err) = self.take_lost("read_permissions") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("read_permissions") {
             return Err(err);
         }
         Ok(self.permissions)
@@ -575,6 +591,9 @@ impl GitHubApi for InMemoryGitHub {
         expected_prior: Option<&str>,
     ) -> Result<String, ApiError> {
         if let Some(err) = self.take_refusal("write_ref") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("write_ref") {
             return Err(err);
         }
         let actual = self.branch_head(repository, branch);
@@ -619,6 +638,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("read_pull") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("read_pull") {
+            return Err(err);
+        }
         self.pulls
             .get(&Self::pull_key(repository, change_id))
             .map(|p| p.remote())
@@ -636,6 +658,9 @@ impl GitHubApi for InMemoryGitHub {
         body: &str,
     ) -> Result<RemotePull, ApiError> {
         if let Some(err) = self.take_refusal("open_pull") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("open_pull") {
             return Err(err);
         }
         let head_sha =
@@ -689,6 +714,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_refusal("update_pull") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("update_pull") {
+            return Err(err);
+        }
         let key = Self::pull_key(repository, change_id);
         let Some(pull) = self.pulls.get_mut(&key) else {
             return Err(ApiError::Refused {
@@ -718,6 +746,9 @@ impl GitHubApi for InMemoryGitHub {
         body: &str,
     ) -> Result<RemoteComment, ApiError> {
         if let Some(err) = self.take_refusal("comment_on_pull") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("comment_on_pull") {
             return Err(err);
         }
         let key = Self::pull_key(repository, change_id);
@@ -754,6 +785,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("find_comment") {
+            return Err(err);
+        }
         Ok(self
             .comments
             .iter()
@@ -770,6 +804,12 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         target_branch: &str,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_lost("list_open_pulls_on_base") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("list_open_pulls_on_base") {
+            return Err(err);
+        }
         Ok(self
             .pulls
             .iter()
@@ -786,6 +826,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
     ) -> Result<Vec<RemotePull>, ApiError> {
         if let Some(err) = self.take_lost("list_open_pull_requests") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("list_open_pull_requests") {
             return Err(err);
         }
         Ok(self
@@ -805,6 +848,9 @@ impl GitHubApi for InMemoryGitHub {
         head_sha: Option<&str>,
     ) -> Result<Vec<RemotePull>, ApiError> {
         if let Some(err) = self.take_lost("list_pulls_on_branch") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("list_pulls_on_branch") {
             return Err(err);
         }
         let repository = repository.to_string();
@@ -828,6 +874,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("check_runs") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("check_runs") {
+            return Err(err);
+        }
         let repository = repository.to_string();
         Ok(self
             .checks
@@ -845,6 +894,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("reviews") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("reviews") {
+            return Err(err);
+        }
         Ok(self
             .reviews
             .get(&Self::pull_key(repository, change_id))
@@ -860,6 +912,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("review_findings") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("review_findings") {
+            return Err(err);
+        }
         let repository = repository.to_string();
         Ok(self
             .findings
@@ -871,6 +926,9 @@ impl GitHubApi for InMemoryGitHub {
 
     fn read_issue(&mut self, issue: &IssueRef) -> Result<RemoteIssue, ApiError> {
         if let Some(err) = self.take_lost("read_issue") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("read_issue") {
             return Err(err);
         }
         self.issue_read(issue).ok_or_else(|| ApiError::Refused {
@@ -885,6 +943,9 @@ impl GitHubApi for InMemoryGitHub {
         descendant: &str,
     ) -> Result<bool, ApiError> {
         if let Some(err) = self.take_lost("contains_revision") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("contains_revision") {
             return Err(err);
         }
         let repository = repository.to_string();

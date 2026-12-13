@@ -1,15 +1,18 @@
 # Per-change security review — issue #455 (push-ref verdict convergence)
 
-- **Reviewed head**: `8148dd0b14e0` — the commit containing all
-  reviewed code including the post-refusal read propagation and the
-  hold's staleness skip; this record file is the only unpinned
-  content (it is the artifact under revision, matching the
-  established convention).
+- **Reviewed head**: `5f36913bb589` — the commit containing all
+  reviewed code including the post-refusal read propagation, the
+  hold's staleness skip, and the off-`waiting` terminal park; the
+  unpinned content is this record file plus the `fail_after`
+  test-fixture wiring in `crates/workloop-github/tests/` (the record
+  is the artifact under revision and the fixture edit lands in the
+  same commit, matching the established convention).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus independent shadow-review
   rounds on the PR (verdicts `78d79f52bf6f` on `9fdbe69`,
   `38928f6f317a` on `a0c52828`, `c08f8d5ba38d` on `9922264e`,
-  `0148489d9212` on `0824c3b4`, `a7b66de6f69e` on `8148dd0` —
+  `0148489d9212` on `0824c3b4`, `a7b66de6f69e` on `8148dd0`,
+  `89d56299c6ff` on `87a4320`, `66cc877758d3` on `5f36913` —
   dispositions recorded below).
 - **Scope**: the push-ref publish path —
   `crates/workloop-github/src/gh_cli.rs` (transport classification and
@@ -18,17 +21,18 @@
   `adapter.rs:2938-3000` and post-refusal fresh-position reads
   `adapter.rs:3523-3607`),
   `crates/workloop-core/src/work.rs` (verdict classes
-  `work.rs:5633-5683`, receipt arm `work.rs:4665-4704`, receipt-driven
-  re-issue `work.rs:8419-8448`, unpublished-head hold
+  `work.rs:5633-5683`, receipt arm `work.rs:4665-4766`, receipt-driven
+  re-issue `work.rs:8419-8492`, unpublished-head hold
   `work.rs:3748-3990`, `expected_prior` derivation
-  `work.rs:8658-8672`), plus the covering tests in
+  `work.rs:8727-8742`), plus the covering tests in
   `crates/workloop-github/tests/` and
   `crates/workloop-store/tests/contract_commands.rs`.
 - **Required tier**: `review-policy.md` "Review required" — the diff
   touches `gh_cli.rs`, a named trust-boundary surface (credential-
   carrying `gh`/`git` invocation and its error classification).
-- **Verdict**: converged — every posted finding across five review
-  rounds is resolved in-change; accepted residues recorded below.
+- **Verdict**: converged — every posted finding across the review
+  rounds through `66cc877758d3` is resolved in-change; accepted
+  residues recorded below.
 
 ## Invariants checked at the settling code
 
@@ -56,7 +60,7 @@
   `classify_push` `gh_cli.rs:1069-1085` via
   `returned_error_status`/`transient_http_status` `gh_cli.rs:1040-1060`
   — resolving through the bounded transport retry account
-  (`work.rs:8441-8447`), never as a durable refusal.
+  (`work.rs:8465-8471`), never as a durable refusal.
 - **`Failed{stale_head}` claims a fresh position that exists.** The
   adapter records the post-refusal `read_branch` result before the
   refusal receipt (`adapter.rs:3529-3560`); when that read is
@@ -65,14 +69,14 @@
   read stays `failed` under its own deterministic reason
   (`adapter.rs:3571-3606`). A bare `stale_head` receipt therefore
   never reaches durable state, so the free re-issue path
-  (`work.rs:8433-8448`) always binds observed remote truth.
+  (`work.rs:8457-8471,8491`) always binds observed remote truth.
 - **An uncharged verdict class never parks on the charged account.**
   `stale_head` receipts are classified deterministic and never touch
-  `transport_retries_used` (`work.rs:4684-4704`), so both re-issue
+  `transport_retries_used` (`work.rs:4684-4714`), so both re-issue
   sites skip the `transport_retries_used > transport_max_retries`
   gate under the same predicate — `maybe_publish`
-  (`work.rs:8441-8447`) and `unpublished_produced_hold`
-  (`work.rs:3895-3905`). The charged path is unchanged: a
+  (`work.rs:8465-8471`) and `unpublished_produced_hold`
+  (`work.rs:3895-3915`). The charged path is unchanged: a
   non-deterministic `Failed` still parks on the same `>` threshold.
   Pinned by
   `contract_commands.rs::a_stale_head_verdict_reissues_past_a_charged_transport_account`.
@@ -124,14 +128,14 @@
   derivable only from the fresh `Absent` record
   (`contract_commands.rs:13563-13679`).
 - **`stale_head` re-mint parked by a counter it never charged**
-  (verdict `0148489d9212`, `work.rs:3895-3905`):
+  (verdict `0148489d9212`, `work.rs:3895-3915`):
   `unpublished_produced_hold`'s Failed arm let `stale_head` fall
   through the terminal branch but still gate the re-mint on
   `transport_retries_used > transport_max_retries` — a curable
   re-issue parked for an operator decision on a counter its receipt
   class never charges. **Resolved** — the usage gate is wrapped in
   the same `!is_staleness_refusal(reason)` skip `maybe_publish`
-  applies (`work.rs:8441-8447`); the charged path's `>` threshold
+  applies (`work.rs:8465-8471`); the charged path's `>` threshold
   and park are unchanged. Pinned by
   `contract_commands.rs::a_stale_head_verdict_reissues_past_a_charged_transport_account`.
 - **Record form/citation defects** (verdict `c08f8d5ba38d`, this
@@ -154,6 +158,38 @@
   `8148dd0b14e0`, the hold diff is folded into scope, invariants, and
   dispositions, and every cited range was re-verified at the
   checked-out tree.
+- **Terminal refusals stranded off-`waiting`** (verdict
+  `89d56299c6ff`, `work.rs:4665-4714,8421-8490`): a deterministic
+  non-transport refusal receipt for a non-push stage paused only
+  while the Execution was `Waiting`, but the outbox drains pending
+  intents in any Execution state — a receipt landing while the lane
+  was parked or requeued left it `waiting` on a terminal verdict
+  with no operator signal. **Resolved** — the terminal classes are
+  also checked level-triggered on the publish/hold paths, so the
+  lane parks on resume. Pinned by
+  `contract_commands.rs::a_terminal_refusal_resolved_off_the_waiting_lane_parks_on_resume`
+  and
+  `contract_commands.rs::a_terminal_open_refusal_resolved_off_the_waiting_lane_parks_on_resume`.
+- **`fail_after` consulted only by `read_branch`** (verdict
+  `66cc877758d3`, `support/mod.rs:470-485`): the documented
+  operation-keyed test control armed a failure for any named
+  operation, but only `read_branch` consulted `take_later` — an arm
+  on any other operation silently did nothing, letting a test assert
+  behavior whose staged failure never fired. **Resolved** — every
+  `ApiError`-returning operation consults `take_later`; for write
+  operations the staged failure fires before the effect lands
+  (consulted ahead of `lose_response`, which keeps its post-effect
+  case), and on reads `lose_response` keeps its consult-first
+  precedence. Pinned by
+  `github_adapter.rs::a_fail_after_armed_for_a_non_read_operation_fires`.
+- **Citation drift, third occurrence** (verdict `66cc877758d3`, this
+  file): the off-`waiting` park commit moved the cited ranges — the
+  record's `work.rs:8441-8447` had become the `effect_refused` pause
+  block (the staleness skip sits at `work.rs:8465-8471`), and the
+  `expected_prior` derivation sits at `work.rs:8727-8742`, not the
+  cited `work.rs:8658-8672`. **Resolved** — every `file:line`
+  citation in this record was re-verified against the checked-out
+  tree at `5f36913bb589`.
 
 ## Accepted residues
 
