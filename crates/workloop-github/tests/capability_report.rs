@@ -7,11 +7,14 @@
 //! durable rows; a changed one becomes the latest evidence Core's
 //! publish gate reads.
 
+use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
-use workloop_core::work::{HostTemplate, WorkloopConfig};
+use workloop_core::work::{
+    HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
+};
 use workloop_github::adapter::GitHubAdapter;
 use workloop_store::sqlite::SqliteStore;
 
@@ -341,6 +344,299 @@ fn a_foreign_probe_credential_reports_unknown_authorization() {
             "a foreign credential's permissions are never granted: {e:?}"
         );
     }
+}
+
+fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
+    let decision = handle_command(
+        store,
+        config,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: format!("intent-{key}"),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = decision
+    else {
+        panic!("submit {key}: {decision:?}")
+    };
+    (work, execution_id)
+}
+
+/// Drive the Execution to `waiting` with every publish precondition
+/// satisfied — the producing Invocation `Done` with its required
+/// artifact `Present`, the invariant lane's check `Done` with a proven
+/// `Exited{0}` — so the capability gate alone still holds the mint.
+fn park_on_capability_gate(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work: &WorkId,
+    execution_id: &ExecutionId,
+) {
+    let coding = InvocationId(format!("{}:coding", execution_id.0));
+    let check = InvocationId(format!("{}:check", execution_id.0));
+    store
+        .transact(|tx| {
+            admit_queued(tx, config, execution_id, NOW)?;
+            for invocation in [
+                Invocation {
+                    request_id: format!("{}:inv:coding", execution_id.0),
+                    id: coding.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: Some(ProcessIdentity {
+                        pid: 1,
+                        started_at: "test-start".into(),
+                        pgid: Some(1),
+                    }),
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "commit.json".into(),
+                        path: "commit.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+                Invocation {
+                    request_id: format!("{}:inv:check", execution_id.0),
+                    id: check.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: Some(ProcessIdentity {
+                        pid: 2,
+                        started_at: "test-start".into(),
+                        pgid: Some(2),
+                    }),
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            ] {
+                tx.apply(&Effect::InsertInvocation { invocation })?;
+            }
+            for fact in [
+                ObservationFact::Artifact {
+                    invocation_id: coding.clone(),
+                    required_artifact: "commit.json".into(),
+                    state: ArtifactFact::Present {
+                        digest: "produced-digest".into(),
+                    },
+                },
+                ObservationFact::ProcessState {
+                    invocation_id: check,
+                    process_identity: "checker".into(),
+                    state: ProcessStateFact::Exited,
+                    exit_code: Some(0),
+                },
+            ] {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: Some(work.clone()),
+                        subject_execution_id: Some(execution_id.clone()),
+                        fact,
+                        observed_unix_seconds: NOW,
+                    },
+                })?;
+            }
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Ready,
+            })
+        })
+        .unwrap();
+    // The writer's proven exit settles the Execution `waiting`; the
+    // publish gate evaluates at once and — while the ledger holds no
+    // authorized capability — mints nothing.
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: coding,
+                process_identity: "writer".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// The poisoned ledger run-5 recorded: a report whose every entry is
+/// `unknown` — evidence a weaker-credential pass deposited over the
+/// previously authorized rows.
+fn poison_ledger(store: &SqliteStore, config: &WorkloopConfig) {
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Unknown,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn intents(store: &SqliteStore) -> Vec<HostActionIntent> {
+    store.transact(|tx| tx.action_intents()).unwrap()
+}
+
+/// #454: a scoped (`run --work`) pass issues a bounded
+/// `CapabilityReport` — the poisoned-ledger → `push_ref` never minted
+/// chain now recovers without an unscoped pass. The report refreshes
+/// only the scoped Work's required set — entries outside it carry the
+/// previous values — and its subject bounds the `capability_held`
+/// re-drive, so an equally-parked Work outside the scope stays parked.
+#[test]
+fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The weaker-credential report (run-5's obs 41) poisons the
+    // ledger: every entry `unknown`, so both waiters are held.
+    poison_ledger(&store, &config);
+    assert!(intents(&store).is_empty(), "no capability is authorized");
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w1))
+        .unwrap();
+
+    // The scoped pass issued a second report bounded to w1's scope.
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records a report");
+    let latest = reports.last().unwrap();
+    for capability in [
+        HostCapability::PushRef,
+        HostCapability::ChangeRequestCreate,
+        HostCapability::RepositoryRead,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Authorized,
+            "the scoped Work's required capability takes the probed grant: {capability:?}"
+        );
+    }
+    for capability in [
+        HostCapability::CommentWrite,
+        HostCapability::IssueRead,
+        HostCapability::BranchRead,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Unknown,
+            "outside the scope's granted set the report cannot widen: {capability:?}"
+        );
+    }
+    // The bounded re-drive released the scoped Work's publish chain
+    // only: w1's `push_ref` intent is minted, w2 stays parked.
+    let intents = intents(&store);
+    assert_eq!(intents.len(), 1, "only the scoped Work's intent mints");
+    assert_eq!(intents[0].work_id, w1);
+    assert!(matches!(intents[0].action, HostAction::PushRef { .. }));
+}
+
+/// A scoped pass whose probe cannot prove the bound credential
+/// refreshes nothing: every entry carries the previous report's value,
+/// so the merged report is byte-identical to it and costs no durable
+/// row — a weaker-credential pass can neither widen authorization nor
+/// poison entries a stronger report recorded.
+#[test]
+fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 1);
+
+    // The ambient identity can no longer attest the bound actor: the
+    // scoped probe proves nothing and every entry carries forward.
+    adapter.client_mut().clear_viewer();
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        1,
+        "the bounded report repeats the latest — no durable row"
+    );
+    assert_eq!(
+        entry(&reports[0], HostCapability::PushRef).authorization,
+        CapabilityState::Authorized
+    );
+}
+
+/// A scope naming no Work this transport serves emits no report at
+/// all — the bounded report has nothing to bind its probe to.
+#[test]
+fn a_scope_naming_no_servable_work_emits_no_report() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || NOW,
+            None,
+            Some(&WorkId("w-missing".into())),
+        )
+        .unwrap();
+    assert!(capability_reports(&store).is_empty());
 }
 
 /// The `default` slot is the shared ambient login: its permission

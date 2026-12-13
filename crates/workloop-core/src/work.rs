@@ -4368,9 +4368,18 @@ fn assess(
     // turn a capability-blocked publish chain loose: re-drive every
     // Waiting execution on the reported host. `maybe_publish`
     // re-checks each precondition itself, so the sweep is safe on
-    // every report — changed or not.
+    // every report — changed or not. A report carrying a work
+    // subject — one a scoped `run --work` pass issued — bounds the
+    // sweep to that Work, so the diagnostic pass records intents only
+    // inside its scope.
     if let ObservationFact::CapabilityReport { host, .. } = &obs.fact {
-        redrive_capability_waiters(tx, config, host, now_unix_seconds)?;
+        redrive_capability_waiters(
+            tx,
+            config,
+            host,
+            obs.subject_work_id.as_ref(),
+            now_unix_seconds,
+        )?;
     }
     // Material progress resets the equivalent-failure streak and stamps
     // the no-progress clock with its durable basis.
@@ -6295,19 +6304,24 @@ fn assess_artifact(
 
 /// Re-drive `maybe_publish` for every Waiting execution whose Work
 /// binds the reported host. A capability report carries no work or
-/// execution subject, so without this sweep a publish chain blocked
-/// on `capability_held` would wait for an unrelated observation to
-/// re-fire — the level-triggered gap that left authorized work
-/// parked at `waiting` with zero intents.
+/// execution subject of its own, so without this sweep a publish chain
+/// blocked on `capability_held` would wait for an unrelated observation
+/// to re-fire — the level-triggered gap that left authorized work
+/// parked at `waiting` with zero intents. `bound` — the subject Work a
+/// scoped `run --work` report was issued under — narrows the sweep to
+/// that Work, so the scoped pass never records intents for
+/// out-of-scope Works.
 fn redrive_capability_waiters(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     host: &HostInstanceId,
+    bound: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     for work in tx.works()? {
-        if canonical_host_instance(work.binding.repository.host.as_str())
-            != canonical_host_instance(host.as_str())
+        if bound.is_some_and(|w| work.id != *w)
+            || canonical_host_instance(work.binding.repository.host.as_str())
+                != canonical_host_instance(host.as_str())
         {
             continue;
         }
