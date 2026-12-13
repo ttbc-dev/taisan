@@ -3885,24 +3885,33 @@ fn unpublished_produced_hold(
                     }
                     consume_intent(tx, &retry.intent_id)?;
                 }
-                // The receipt already charged this failure — the gate
-                // reads the durable counter exactly as it was left, on
-                // the same `>` threshold `maybe_publish` and the retry
-                // firing apply, so `== max` still permits the re-issue.
-                let usage = tx
-                    .work_usage(&work.id)?
-                    .unwrap_or_else(|| WorkUsage::new(&work.id));
-                if usage.transport_retries_used > work.policy.transport_max_retries {
-                    return park(
-                        tx,
-                        format!(
-                            "produced commit {produced_object} is unpublished: the republish \
-                             push to {branch} keeps failing ({reason}); publish \
-                             {produced_object} to {branch} manually, then resume once the \
-                             head observation lands"
-                        ),
-                        vec![RepairPrerequisite::OperatorDecision],
-                    );
+                // A stale-position verdict skips the transport account
+                // entirely — the refusal's receipt never charged it —
+                // so the counter gates only verdicts whose receipts
+                // could have charged it: a `stale_head` re-issues free
+                // of an account earlier failures exhausted, bound to
+                // the fresh position the refusal recorded — the same
+                // free re-issue `maybe_publish` gives (#717 review).
+                if !is_staleness_refusal(reason) {
+                    // The receipt already charged this failure — the gate
+                    // reads the durable counter exactly as it was left, on
+                    // the same `>` threshold `maybe_publish` and the retry
+                    // firing apply, so `== max` still permits the re-issue.
+                    let usage = tx
+                        .work_usage(&work.id)?
+                        .unwrap_or_else(|| WorkUsage::new(&work.id));
+                    if usage.transport_retries_used > work.policy.transport_max_retries {
+                        return park(
+                            tx,
+                            format!(
+                                "produced commit {produced_object} is unpublished: the republish \
+                                 push to {branch} keeps failing ({reason}); publish \
+                                 {produced_object} to {branch} manually, then resume once the \
+                                 head observation lands"
+                            ),
+                            vec![RepairPrerequisite::OperatorDecision],
+                        );
+                    }
                 }
             }
             HostActionStatus::Unsupported { reason } => {

@@ -12038,6 +12038,138 @@ fn a_resume_during_retry_backoff_defers_the_republish_to_the_scheduled_retry() {
     );
 }
 
+/// #717 shadow review, transport-account parity with `maybe_publish`:
+/// a `stale_head` verdict on the newest push skips the
+/// `transport_retries_used > max` gate in `unpublished_produced_hold`
+/// — the receipt never charged the account, so a counter exhausted by
+/// earlier transport failures must not park the curable re-issue; the
+/// mint binds the fresh position the refusal recorded.
+#[test]
+fn a_stale_head_verdict_reissues_past_a_charged_transport_account() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("sc1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "sc2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "sc1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // Charge the account past the policy bound before the hold ever
+    // evaluates: four earlier pushes resolved `declined`, each receipt
+    // charging once regardless of hold evaluation.
+    for i in 1..=4 {
+        fail_push_ref(&store, &w, &e1, &format!("act-f{i}"), "p2");
+    }
+    assert_eq!(transport_retries_used(&store, &w), 4);
+
+    // The newest attempt resolves `stale_head` with its fresh position
+    // recorded first — the receipt itself charges nothing.
+    let stale_id = "act-stale";
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: stale_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: format!("work/{}", w.0),
+                state: BranchState::At {
+                    revision: rev("head-fresh"),
+                },
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: stale_id.into(),
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        4,
+        "a stale_head receipt charges nothing"
+    );
+
+    // The charged counter cannot gate a verdict class that never
+    // charges it: the curable re-issue mints, bound to the recorded
+    // fresh position — the same free re-issue `maybe_publish` gives.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the republish effect");
+    let pushes = push_ref_intents(&store);
+    assert_eq!(
+        pushes.len(),
+        6,
+        "the curable verdict re-issues free of the charged account"
+    );
+    let minted = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the fresh-position-bound republish intent");
+    match &minted.action {
+        HostAction::PushRef { expected_prior, .. } => assert_eq!(
+            expected_prior.as_ref().map(|p| p.object.as_str()),
+            Some("head-fresh"),
+            "the re-issue binds the recorded fresh position"
+        ),
+        other => panic!("expected push intent: {other:?}"),
+    }
+}
+
 /// Issue #589, re-issue ordering: a failed `latest_push` may re-issue
 /// only while no effect is outstanding — the same `outstanding` gate
 /// `maybe_publish` applies on the `waiting` lane. An unrelated in-flight
