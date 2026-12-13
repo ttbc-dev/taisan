@@ -4309,6 +4309,27 @@ pub fn reassess_source_gates(
     })
 }
 
+/// Re-drive the `capability_held` publish evaluation for one scoped
+/// Work without ingesting a fact, for a scoped (`run --work`)
+/// capability pass whose merged report deduped against the latest
+/// recorded report. The report's re-drive is the only event that
+/// releases a Work parked at the capability gate, so suppressing the
+/// observation must not suppress the sweep — a Work whose merged
+/// report repeats the latest (its required set already authorized by
+/// an earlier bounded report) would otherwise stay parked behind an
+/// authorized ledger forever. The bound keeps the sweep inside the
+/// pass's scope, exactly as the suppressed observation's subject
+/// would have.
+pub fn reassess_capability_waiters(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    host: &HostInstanceId,
+    bound: &WorkId,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    store.transact(|tx| redrive_capability_waiters(tx, config, host, Some(bound), now_unix_seconds))
+}
+
 /// Only the observations dedupe index classifies an insert as a replay;
 /// every other uniqueness violation is a real invariant breach and must
 /// propagate instead of being mistaken for a duplicate delivery. SQLite

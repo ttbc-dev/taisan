@@ -576,10 +576,37 @@ fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
     }
     // The bounded re-drive released the scoped Work's publish chain
     // only: w1's `push_ref` intent is minted, w2 stays parked.
-    let intents = intents(&store);
-    assert_eq!(intents.len(), 1, "only the scoped Work's intent mints");
-    assert_eq!(intents[0].work_id, w1);
-    assert!(matches!(intents[0].action, HostAction::PushRef { .. }));
+    let minted = intents(&store);
+    assert_eq!(minted.len(), 1, "only the scoped Work's intent mints");
+    assert_eq!(minted[0].work_id, w1);
+    assert!(matches!(minted[0].action, HostAction::PushRef { .. }));
+
+    // w2's own scoped pass merges to a report byte-identical to the
+    // latest (same required set, same carried entries): dedupe
+    // suppresses the durable row but must still re-drive the scoped
+    // lane — the sweep is the only event that releases a parked
+    // publish chain, so without it w2 stays parked behind an
+    // authorized ledger forever.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an identical merged report records no durable row"
+    );
+    let after = intents(&store);
+    assert_eq!(
+        after.len(),
+        2,
+        "the deduped scoped pass still releases its own waiter"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|i| i.work_id == w2 && matches!(i.action, HostAction::PushRef { .. })),
+        "w2's publish chain unblocks on its own scoped pass: {after:?}"
+    );
 }
 
 /// A scoped pass whose probe cannot prove the bound credential

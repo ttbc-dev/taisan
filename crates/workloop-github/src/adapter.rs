@@ -1593,6 +1593,24 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             .as_ref()
             .is_some_and(|entries| same_capability_set(entries, &capabilities))
         {
+            // An unchanged report costs no durable row — but a scoped
+            // pass still owes its Work the `capability_held` re-drive
+            // the suppressed ingest would have run: the sweep is the
+            // only event that releases a parked publish chain, and a
+            // Work whose merged report repeats the latest (an earlier
+            // bounded report already recorded its grant) would
+            // otherwise stay parked behind an authorized ledger
+            // forever. The bound keeps the re-drive inside the pass's
+            // scope, as the suppressed observation's subject would.
+            if let Some(work) = &scoped_work {
+                workloop_core::work::reassess_capability_waiters(
+                    store,
+                    config,
+                    &host,
+                    &work.id,
+                    now_unix_seconds,
+                )?;
+            }
             return Ok(());
         }
         self.ingest(
