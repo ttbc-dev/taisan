@@ -220,7 +220,7 @@ full predicate text belongs to the implementing units:
 | `ack.collected_expired` | H7 | `collected` run past the acknowledge bound | Mechanical | `defer`, bounded `lost` transition | #667 |
 | `writer.never_launched` | H7 | Request/invocation ledger proves no writer ever started | Mechanical | `defer`, settlement path | #711 |
 | `execution.repair_resumed` | H5 | Paused Execution whose recorded repair precondition is revalidated | Assisted-apply | `resume` | #704 |
-| `publish.transport_deferred` | H3 | Transport refusal within remaining budget, no conflicting effect | Assisted-apply | `defer`, `requeue` | #455 |
+| `publish.transport_deferred` | H3 | Transport refusal within remaining budget, no conflicting effect | Mechanical | `defer`, `requeue` | #455 |
 
 ## 4. Automation tiers, holds, and the opt-in policy
 

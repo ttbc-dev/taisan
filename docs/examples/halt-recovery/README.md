@@ -32,7 +32,9 @@ with the policy's recovery and diagnosis configuration surface.
 - Opting a class into `assisted-apply` lets Core apply that class's
   *matched-case*, allowlisted typed proposals after live
   revalidation — within every bound in §8 of the policy. An episode
-  matching no recovery case stays propose-only under any opt-in.
+  matching no recovery case gains no automatic authority under any
+  opt-in: propose-only when diagnosis is enabled, and escalating to
+  a human under the shipped `enabled = false` (policy §3).
 - The all-human-gated classes (resource_auth, approval_spec) are
   intentionally absent from the example: they cannot be spelled in
   configuration. `unknown_writer_effect` (H7) has a spelling — shown
