@@ -8127,6 +8127,142 @@ fn an_adopted_head_change_reverifies_the_new_artifact_id() {
     assert_eq!(new_results[0].produced, head2);
 }
 
+/// A live verification run on a superseded adopted head is still
+/// driven (#664): the sweep collects live `adopted/` runs independent
+/// of the current target, so a head move never strands an in-flight
+/// run — the drive reconciles it under the recorded identity. The
+/// seeded run binds a different endpoint than the pinned drive, so
+/// its reconcile records the `pin_mismatch` deferral on the old
+/// artifact id — observable proof the pass visited it — while the new
+/// head mints and drives its own subject.
+#[test]
+fn a_live_run_on_a_superseded_adopted_head_is_still_driven() {
+    let root = tmp_root("adopt-live-run");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-live", 15, &head, &base);
+    let mut handoff = layout(&root);
+    handoff.verification_placement = PlacementTarget::Remote;
+    handoff.remote_verification_executor = Some("executor-a".into());
+    handoff.remote_verify = Some(workloop_exec::remote_verify::RemoteVerifyDrive {
+        port: std::sync::Arc::new(NeverDispatch),
+        endpoint: workloop_core::placement::BoundEndpoint {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            kind: "ssh".into(),
+            host: "executor.internal".into(),
+            port: 22,
+            expected_identity_digest: "e".repeat(64),
+            endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+            coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+            allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: ExecutorLimits::default(),
+        },
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        },
+        scratch_root: root.join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    });
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut profile = dispatch_profile(&state_root, &src);
+    profile.verification_egress_hosts = vec![];
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(profile);
+
+    // First pass: the current head mints, pins remote, and defers.
+    sup.drive_handoffs(&store).unwrap();
+    let old_id = format!("adopted/{}/{}", w.0, head);
+
+    // A run goes live on the head, bound to a different endpoint
+    // than the pinned drive's — the reconcile-visible shape an
+    // in-flight remote run holds.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: format!("verify/{old_id}"),
+                    artifact_id: old_id.clone(),
+                    endpoint_id: "executor-b".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    // The head moves: the run's artifact id is now the superseded
+    // subject, but the live set still owes it the drive.
+    std::fs::write(src.join("seed.txt"), "moved").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "moved"]);
+    let head2 = git(&src, &["rev-parse", "HEAD"]);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-adopt-live"),
+                    display_number: Some(15),
+                },
+                head: CommitRevision::new(repo(), head2.clone()).unwrap(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    sup.drive_handoffs(&store).unwrap();
+
+    let rows = store
+        .transact(|tx| tx.verification_results(&old_id))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| deferred_marker_class(&r.environment_digest) == Some("pin_mismatch")),
+        "the superseded head's live run still drove — its reconcile \
+         recorded the pin-mismatch deferral: {rows:?}"
+    );
+    let new_id = format!("adopted/{}/{}", w.0, head2);
+    assert!(
+        store
+            .transact(|tx| tx.adopted_artifact(&new_id))
+            .unwrap()
+            .is_some(),
+        "the moved head minted and drove its own subject too"
+    );
+}
+
 /// A semantic-only adopted Work is untouched by the refusal:
 /// admission accepts it (D-2 compatibility; the adopted check lane
 /// itself is covered by the #653 regression test).

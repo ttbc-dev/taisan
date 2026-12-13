@@ -1,6 +1,6 @@
--- workloop v27 store: current-state tables enforcing structural
+-- workloop v28 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 27` marks the format; a stamped older file with
+-- `PRAGMA user_version = 28` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -42,7 +42,13 @@
 -- ones the base already exhibited — and the artifact_verify_envs
 -- environment pin that joins an artifact's own verify environment to
 -- the one baseline row allowed to classify its failures; v27 widens
--- review_coverage.class for the `declined` coverage class (#694).
+-- review_coverage.class for the `declined` coverage class (#694); v28
+-- drops the `REFERENCES artifact_handoffs` fence from
+-- verification_results and verification_runs so an adopted_artifacts
+-- row is a durable verification subject — the union cannot be a schema
+-- foreign key, so the write path enforces it — and adds the
+-- adopted_artifacts.verification_placement pin (#664,
+-- docs/existing-pr-adoption.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
