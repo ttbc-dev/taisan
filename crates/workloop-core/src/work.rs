@@ -173,17 +173,22 @@ pub fn handle_command(
 
         let decision = decide_attempts(tx, config, req, now_unix_seconds)?;
 
-        // A capacity refusal is transient, not a decision about facts:
-        // persisting it under the caller's idempotency key would replay
-        // the refusal forever — for a selector candidate the key is the
-        // proposal's replay key, and deferral requires the lookup to
-        // find nothing so a later proposal is decided fresh against
-        // then-current capacity (docs/intake-identity-storage.md). Every
-        // other outcome, accepted or rejected, keeps its durable record.
+        // A refusal of a re-checkable condition — capacity, or the
+        // `transient` flag marking an exclusion-marker rejection (#326)
+        // — is not a decision about facts: persisting it under the
+        // caller's idempotency key would replay the refusal forever —
+        // for a selector candidate the key is the proposal's replay
+        // key, and deferral requires the lookup to find nothing so a
+        // later proposal is decided fresh against then-current state
+        // (docs/intake-identity-storage.md). Every other outcome,
+        // accepted or rejected, keeps its durable record.
         if !matches!(
             decision,
             CommandDecision::Rejected {
                 reason: RejectionCode::CapacityExhausted,
+                ..
+            } | CommandDecision::Rejected {
+                transient: true,
                 ..
             }
         ) {
@@ -445,6 +450,49 @@ fn rejected_now(
         current_version: current.map(|w| w.version),
         evidence,
         committed_at: tx.last_seq().unwrap_or(0),
+        transient: false,
+    }
+}
+
+/// A refusal of a re-checkable marker state — like a capacity refusal,
+/// not a decision about facts (#326). `handle_command` does not persist
+/// it under the caller's idempotency key, so an identical resubmission
+/// is decided fresh against then-current exclusion state rather than
+/// replaying a refusal whose marker may since have been superseded.
+fn rejected_transient(
+    tx: &mut dyn TxView,
+    code: RejectionCode,
+    work_id: Option<WorkId>,
+    evidence: Vec<String>,
+) -> CommandDecision {
+    let mut decision = rejected_now(tx, code, work_id, evidence);
+    if let CommandDecision::Rejected { transient, .. } = &mut decision {
+        *transient = true;
+    }
+    decision
+}
+
+/// Re-check a recorded issue claim's liveness before it excludes
+/// anything (#326): the `issue_claims` row is the "one owner per
+/// issue" marker, but the marker holds only while its owner has a
+/// non-terminal Execution. A row that outlived its owner is residue
+/// — released in-transaction rather than trusted — so a dead or
+/// archived Work's leftover marker can never suppress admission.
+/// Returns the still-holding claimant and its live Execution's state
+/// for diagnostics.
+fn live_issue_claim(
+    tx: &mut dyn TxView,
+    issue: &IssueRef,
+) -> Result<Option<(WorkId, ExecutionState)>, StoreError> {
+    let Some(owner) = tx.issue_claim(issue)? else {
+        return Ok(None);
+    };
+    match tx.active_execution(&owner)? {
+        Some(execution) => Ok(Some((owner, execution.state))),
+        None => {
+            tx.apply(&Effect::ReleaseIssueClaims { work_id: owner })?;
+            Ok(None)
+        }
     }
 }
 
@@ -462,6 +510,7 @@ fn check_work(
             current_version: None,
             evidence: vec!["unknown work_id".into()],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if work.version != expected_version {
@@ -472,6 +521,7 @@ fn check_work(
             current_version: Some(work.version),
             evidence: vec![],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     Ok(Ok(work))
@@ -1012,19 +1062,32 @@ fn decide_submit(
         ));
     }
     // A source issue already claimed by live Work is a conflict — the
-    // overlap rule that keeps one owner per issue.
+    // overlap rule that keeps one owner per issue. The claim row is a
+    // marker that is re-checked against the claimant's live state
+    // (#326): a row whose owner holds no non-terminal Execution is
+    // released, never trusted — a dead Work's leftover cannot refuse.
+    // A live claim names every claimed member of the group and the
+    // holder's current Execution state, so a parked holder is told
+    // apart from live contention, and the refusal is a re-checkable
+    // condition — never a replayable decision.
+    let mut claimed: Vec<String> = Vec::new();
+    let mut claimed_by: Option<WorkId> = None;
     for s in sources {
-        if let Some(owner) = tx.issue_claim(&s.issue)? {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(owner.clone()),
-                    vec![format!("issue {} already claimed by {}", s.issue, owner.0)],
-                ),
-                vec![],
+        if let Some((owner, state)) = live_issue_claim(tx, &s.issue)? {
+            claimed_by.get_or_insert(owner.clone());
+            claimed.push(format!(
+                "issue {} already claimed by {} (execution {})",
+                s.issue,
+                owner.0,
+                execution_state_name(&state)
             ));
         }
+    }
+    if !claimed.is_empty() {
+        return Ok((
+            rejected_transient(tx, RejectionCode::Ineligible, claimed_by, claimed),
+            vec![],
+        ));
     }
     // Source issue membership must be unique within the submission.
     let seen: BTreeSet<&IssueRef> = sources.iter().map(|s| &s.issue).collect();
@@ -1054,7 +1117,7 @@ fn decide_submit(
     let pending = tx.pending_queue_count()?;
     if pending >= u64::from(pending_limit) {
         return Ok((
-            rejected_now(
+            rejected_transient(
                 tx,
                 RejectionCode::CapacityExhausted,
                 None,
@@ -1378,18 +1441,28 @@ fn decide_adopt(
             vec![],
         ));
     }
+    // Same claim liveness re-check submit applies (#326): a claim row
+    // whose owner holds no non-terminal Execution is released, never
+    // trusted; a live claim refuses the whole group with the holder's
+    // current Execution state named per member.
+    let mut claimed: Vec<String> = Vec::new();
+    let mut claimed_by: Option<WorkId> = None;
     for s in sources {
-        if let Some(owner) = tx.issue_claim(&s.issue)? {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(owner.clone()),
-                    vec![format!("issue {} already claimed by {}", s.issue, owner.0)],
-                ),
-                vec![],
+        if let Some((owner, state)) = live_issue_claim(tx, &s.issue)? {
+            claimed_by.get_or_insert(owner.clone());
+            claimed.push(format!(
+                "issue {} already claimed by {} (execution {})",
+                s.issue,
+                owner.0,
+                execution_state_name(&state)
             ));
         }
+    }
+    if !claimed.is_empty() {
+        return Ok((
+            rejected_transient(tx, RejectionCode::Ineligible, claimed_by, claimed),
+            vec![],
+        ));
     }
     let seen: BTreeSet<&IssueRef> = sources.iter().map(|s| &s.issue).collect();
     if seen.len() != sources.len() {
@@ -1413,7 +1486,7 @@ fn decide_adopt(
     let pending = tx.pending_queue_count()?;
     if pending >= u64::from(pending_limit) {
         return Ok((
-            rejected_now(
+            rejected_transient(
                 tx,
                 RejectionCode::CapacityExhausted,
                 None,
@@ -1881,18 +1954,28 @@ fn decide_retry(
     }
     // The successor Execution re-acquires the Work's source claims;
     // they were released at terminal settlement. A newer Work owning
-    // any of them blocks the retry.
+    // any of them blocks the retry. The claim row is re-checked
+    // against its owner's live state (#326): a leftover claim of a
+    // Work with no non-terminal Execution — including this Work's own
+    // residue after the failed Execution's release — is released
+    // in-transaction rather than trusted, and a live claim is a
+    // re-checkable condition, not a replayable decision.
     let issue_refs = tx.issue_refs(work_id)?;
     for issue in &issue_refs {
-        if let Some(owner) = tx.issue_claim(issue)?
+        if let Some((owner, state)) = live_issue_claim(tx, issue)?
             && &owner != work_id
         {
             return Ok((
-                rejected_now(
+                rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
                     Some(owner.clone()),
-                    vec![format!("issue {} now owned by {}", issue, owner.0)],
+                    vec![format!(
+                        "issue {} now owned by {} (execution {})",
+                        issue,
+                        owner.0,
+                        execution_state_name(&state)
+                    )],
                 ),
                 vec![],
             ));
@@ -2822,6 +2905,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec![format!("no observed change target for {}", work_id.0)],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if &target.head != expected_head {
@@ -2832,6 +2916,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec![format!("current head {}", target.head)],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     let rounds = tx.rounds_for_work(work_id)?;
@@ -2857,6 +2942,7 @@ fn current_round_for(
             current_version: None,
             evidence,
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if !round.completeness.starts_with("complete") {
@@ -2867,6 +2953,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec!["latest review round is incomplete".into()],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     Ok(Ok((round.clone(), tx.occurrences(&round.id)?)))
@@ -5131,7 +5218,7 @@ fn trigger_conflict_repair(
     }
     let issue_refs = tx.issue_refs(work_id)?;
     for issue in &issue_refs {
-        if let Some(owner) = tx.issue_claim(issue)?
+        if let Some((owner, _)) = live_issue_claim(tx, issue)?
             && &owner != work_id
         {
             return escalate_conflict(

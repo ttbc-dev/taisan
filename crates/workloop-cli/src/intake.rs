@@ -291,6 +291,25 @@ pub struct IntakeDriver {
     /// list so a still-stale lease cannot be overwritten by a later
     /// invocation's identity.
     orphaned_invocations: Vec<RunLeaseOwner>,
+    /// The wall-clock bound the in-flight invocation must finish
+    /// inside — spawn time plus the adapter timeout plus the stall
+    /// margin. Past it the invocation is a stall, not a valid run
+    /// (#326): it moves to `stalled_invocations` and stops counting
+    /// as `active` instead of silently suppressing every due.
+    invocation_bound_unix_seconds: Option<i64>,
+    /// Invocations that crossed their bound while still running.
+    /// The thread is never killed and its run/lease are never
+    /// touched while it lives — that would break the single-flight
+    /// lease under a live owner. Each entry keeps the handle and the
+    /// exact owner identity so that once the thread provably
+    /// finishes its leftovers go through the ordinary orphan
+    /// reconcile; one that never finishes leaves rows a recovery
+    /// pass or `taisan intake-release` closes only once the owner
+    /// process is gone — release refuses a provably-alive owner.
+    stalled_invocations: Vec<(std::thread::JoinHandle<InvocationOutcome>, RunLeaseOwner)>,
+    /// The durable run id whose stall was already announced on
+    /// stderr — the same wedge is reported once, not every tick.
+    stalled_run_reported: Option<String>,
     /// The last profile diagnostic already reported on stderr — the
     /// same failure is announced once, not every tick.
     last_diagnostic: Option<String>,
@@ -322,6 +341,9 @@ impl IntakeDriver {
             invocation: None,
             invocation_owner: None,
             orphaned_invocations: Vec::new(),
+            invocation_bound_unix_seconds: None,
+            stalled_invocations: Vec::new(),
+            stalled_run_reported: None,
             last_diagnostic: None,
         }
     }
@@ -345,10 +367,63 @@ impl IntakeDriver {
                 }
                 Err(_) => eprintln!("taisan: intake invocation thread panicked"),
             }
+            self.invocation_bound_unix_seconds = None;
             if let Some(owner) = owner {
                 self.orphaned_invocations.push(owner);
             }
         }
+        if self.invocation.is_some()
+            && self
+                .invocation_bound_unix_seconds
+                .is_some_and(|bound| now_unix_seconds > bound)
+        {
+            // The invocation consumed its due slot but never emitted
+            // its run's terminal marker inside the declared bound —
+            // that is a stall, not a valid in-flight run (#326). The
+            // thread itself is never killed and its run/lease are
+            // never reconciled while it lives: closing them under a
+            // live owner would break the single-flight lease and let
+            // a second intake run beside it. The invocation moves to
+            // the stalled list — it stops counting as `active` so
+            // dues are evaluated instead of silently skipped, and
+            // its leftovers are reconciled only once it provably
+            // finishes — a never-finishing thread's rows wait for
+            // owner proof (process exit) before the sweep or
+            // `taisan intake-release` may close them.
+            let handle = self.invocation.take().expect("checked is_some");
+            self.invocation_bound_unix_seconds = None;
+            eprintln!(
+                "taisan: intake invocation stalled: exceeded its bound \
+                 without completing — it no longer suppresses the \
+                 schedule; its run and lease are reconciled once the \
+                 thread provably ends, or after the owner process is \
+                 gone via `taisan intake-release`"
+            );
+            if let Some(owner) = self.invocation_owner.take() {
+                self.stalled_invocations.push((handle, owner));
+            } else {
+                drop(handle);
+            }
+        }
+        // Reap stalled invocations that provably finished since the
+        // last tick — only then do their run/lease leftovers become
+        // orphans the exact-owner reconcile may close.
+        let mut still_running = Vec::new();
+        for (handle, owner) in std::mem::take(&mut self.stalled_invocations) {
+            if handle.is_finished() {
+                match handle.join() {
+                    Ok(outcome) => eprintln!(
+                        "taisan: stalled intake invocation finished: {}",
+                        outcome.summary()
+                    ),
+                    Err(_) => eprintln!("taisan: stalled intake invocation thread panicked"),
+                }
+                self.orphaned_invocations.push(owner);
+            } else {
+                still_running.push((handle, owner));
+            }
+        }
+        self.stalled_invocations = still_running;
         self.reconcile_orphans(store, now_unix_seconds);
         self.invocation.is_some()
     }
@@ -392,13 +467,18 @@ impl IntakeDriver {
         }
     }
 
-    /// Whether a durable `open`/`admitting` run exists — the other
-    /// half of "intake active". Read through the driver's own
-    /// connection; a store fault suppresses the tick (fail closed).
-    fn durable_active(store: &SqliteStore) -> bool {
+    /// Whether a durable `open`/`admitting` run still validly counts
+    /// as in-flight — the other half of "intake active". A run that
+    /// outlived its declared bound is a stall record (#326): it does
+    /// not suppress the due decision — each due is evaluated and the
+    /// refusal the coordinator returns is the recorded evidence the
+    /// stall exists, rather than the schedule being silently skipped.
+    /// Read through the driver's own connection; a store fault
+    /// suppresses the tick (fail closed).
+    fn durable_active(store: &SqliteStore, now_unix_seconds: i64) -> bool {
         store
             .transact_deferred(|tx| tx.active_intake_run())
-            .map(|r| r.is_some())
+            .map(|r| r.is_some_and(|run| !workloop_intake::run_is_stalled(&run, now_unix_seconds)))
             .unwrap_or(true)
     }
 
@@ -417,9 +497,13 @@ impl IntakeDriver {
         // forever: the active-run check below never distinguishes a
         // live owner from a corpse. The sweep is idempotent and
         // owner-proof-gated, so live or uninspectable owners are left
-        // untouched; a fault is reported and retried next tick.
-        if let Err(e) = workloop_intake::recover_intake(store, &self.actor, now_unix_seconds) {
-            eprintln!("taisan: intake recovery: {e}");
+        // untouched; a fault is reported and retried next tick. A run
+        // that outlived its declared bound under a still-unproven
+        // owner is classified a stall (#326): reported once and left
+        // in place for owner proof or `taisan intake-release`.
+        match workloop_intake::recover_intake(store, &self.actor, now_unix_seconds) {
+            Ok(report) => self.report_stall(&report),
+            Err(e) => eprintln!("taisan: intake recovery: {e}"),
         }
 
         let resolved = match resolve_intake(self.config_flag.as_deref(), self.state_flag.as_deref())
@@ -446,15 +530,40 @@ impl IntakeDriver {
             }
         };
         let settings = resolved.as_ref().map(|c| &c.settings);
+        // A stalled invocation or a stall-classified durable run is
+        // not a valid in-flight run: it does not suppress the due
+        // decision — the spawned invocation's bounded refusal is the
+        // recorded evidence the stall still exists (#326).
         let active = self.invocation.is_some()
             || !self.orphaned_invocations.is_empty()
-            || Self::durable_active(store);
+            || Self::durable_active(store, now_unix_seconds);
         let decision = self.scheduler.tick(now_unix_seconds, settings, active);
         if let (TickDecision::Due { trigger }, Some(config)) = (decision, resolved)
             && let Some(selector) = config.selector.clone()
         {
-            self.spawn(trigger, config, selector);
+            self.spawn(trigger, config, selector, now_unix_seconds);
         }
+    }
+
+    /// Announce a stall-classified active run once per run id — the
+    /// wedge keeps reporting through each refused due, so the
+    /// recovery-line diagnostic is a one-shot.
+    fn report_stall(&mut self, report: &workloop_intake::RecoveryReport) {
+        let workloop_intake::RecoveryOutcome::Stalled { evidence } = &report.outcome else {
+            return;
+        };
+        if self.stalled_run_reported == report.active_run {
+            return;
+        }
+        self.stalled_run_reported = report.active_run.clone();
+        eprintln!(
+            "taisan: intake run {} is stalled: outlived its declared \
+             bound (owner evidence: {evidence:?}) — release it with \
+             `taisan intake-release --run {}` once its owner is known \
+             gone",
+            report.active_run.as_deref().unwrap_or("?"),
+            report.active_run.as_deref().unwrap_or("?"),
+        );
     }
 
     fn report_diagnostic(&mut self, diagnostic: Option<String>) {
@@ -467,7 +576,13 @@ impl IntakeDriver {
         }
     }
 
-    fn spawn(&mut self, trigger: IntakeTrigger, config: IntakeConfig, selector: SelectorConfig) {
+    fn spawn(
+        &mut self,
+        trigger: IntakeTrigger,
+        config: IntakeConfig,
+        selector: SelectorConfig,
+        now_unix_seconds: i64,
+    ) {
         // Record the owner before spawning so a thread that panics or
         // cannot write its own close still leaves the driver able to
         // name the exact run and lease to reconcile.
@@ -479,6 +594,14 @@ impl IntakeDriver {
             }
         };
         self.invocation_owner = Some(owner.clone());
+        // The invocation's own declared bound: spawn plus the adapter
+        // timeout plus the stall margin. Past it the thread is a
+        // stall, not a valid run (#326).
+        self.invocation_bound_unix_seconds = Some(
+            now_unix_seconds
+                .saturating_add(i64::try_from(config.settings.timeout_seconds).unwrap_or(i64::MAX))
+                .saturating_add(workloop_intake::STALL_MARGIN_SECONDS),
+        );
         let owned = OwnedInvocation {
             db_path: self.db_path.clone(),
             capacity: self.capacity,
@@ -517,6 +640,24 @@ impl IntakeDriver {
                     eprintln!("taisan: intake invocation finished: {}", outcome.summary())
                 }
                 Err(_) => eprintln!("taisan: intake invocation thread panicked"),
+            }
+        }
+        // Stalled threads already outlived their declared bound — one
+        // may never finish, and joining it here would hang every
+        // bounded exit path. Finished handles are still joined so the
+        // outcome reports; a still-running one detaches — process exit
+        // ends it, and its durable run/lease leftovers reconcile on
+        // the next start's owner proof exactly like a dead owner.
+        for (handle, _) in self.stalled_invocations.drain(..) {
+            if !handle.is_finished() {
+                continue;
+            }
+            match handle.join() {
+                Ok(outcome) => eprintln!(
+                    "taisan: stalled intake invocation finished: {}",
+                    outcome.summary()
+                ),
+                Err(_) => eprintln!("taisan: stalled intake invocation thread panicked"),
             }
         }
     }
@@ -1057,5 +1198,273 @@ pending_queue_limit = {limit}
         driver.maybe_tick(&store, TICK_NOW);
 
         assert!(settings_record(&store).is_none());
+    }
+
+    /// Regression (#326): a durable run past its declared bound under
+    /// a still-live owner stops suppressing the schedule — the tick
+    /// classifies it stalled, evaluates the due anyway, and the
+    /// spawned invocation's bounded refusal is the recorded evidence
+    /// the marker still exists. The stall record itself is left for
+    /// the operator: a live owner is never closed by a pass.
+    #[test]
+    fn a_stalled_run_stops_suppressing_the_due_decision() {
+        let dir = root("stalled-due");
+        let selector = selector_empty_success_script(&dir);
+        let profile = dir.join("config.toml");
+        std::fs::write(&profile, enabled_profile_toml(&selector, 4)).unwrap();
+        let store = SqliteStore::open(&dir.join("workloop.db"), 4).unwrap();
+        let mut driver = driver_for(&profile, &dir);
+
+        // A run recorded by this live process whose declared bound
+        // already passed — the wedge a stalled invocation leaves when
+        // its process outlives the request deadline.
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        let run = IntakeRun {
+            run_id: "intake-stalled".into(),
+            trigger: IntakeTrigger::ScheduledInterval,
+            selector_id: AdapterId::trusted("test-sel"),
+            selector_version: 1,
+            policy_revision: 7,
+            settings_revision: None,
+            state: IntakeRunState::Open,
+            detail_code: None,
+            request_payload: format!("{{\"deadline_unix_ms\":{}}}", (TICK_NOW - 4000) * 1000)
+                .into_bytes(),
+            request_digest: "d".repeat(64),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at.clone(),
+            owner_nonce: owner.nonce.clone(),
+            created_unix_seconds: TICK_NOW - 4000,
+            finished_unix_seconds: None,
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
+            .unwrap();
+
+        // One tick: recovery classifies the run stalled and leaves it
+        // (live owner), the stall does not suppress the due decision,
+        // and the spawned invocation runs — its `ActiveRun` refusal is
+        // the bounded evidence the marker still exists.
+        driver.maybe_tick(&store, TICK_NOW);
+        assert!(
+            driver.invocation.is_some(),
+            "the stalled marker no longer suppresses the scheduled due"
+        );
+        driver.finish();
+
+        let stalled = store
+            .transact_deferred(|tx| tx.intake_run("intake-stalled"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stalled.state,
+            IntakeRunState::Open,
+            "a stalled run under a live owner is left for the operator"
+        );
+        let runs = store.transact_deferred(|tx| tx.intake_runs()).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "the refused invocation mints no run of its own: {runs:?}"
+        );
+    }
+
+    /// Regression (#326): the no-begin-marker wedge — an intake
+    /// lease whose owner never recorded an `open` run. With no
+    /// invocation tracked, the lease alone must not silently
+    /// suppress the schedule: the due is evaluated, and the spawned
+    /// invocation's bounded refusal is the recorded evidence the
+    /// marker still exists. The lease itself stays held — a live
+    /// owner is never released by a pass.
+    #[test]
+    fn a_lease_without_a_begin_marker_does_not_silently_suppress() {
+        let dir = root("stall-no-begin");
+        let selector = selector_empty_success_script(&dir);
+        let profile = dir.join("config.toml");
+        std::fs::write(&profile, enabled_profile_toml(&selector, 4)).unwrap();
+        let store = SqliteStore::open(&dir.join("workloop.db"), 4).unwrap();
+        let mut driver = driver_for(&profile, &dir);
+
+        // The wedge shape: a held lease with no run row — an
+        // invocation that hung between acquiring the lease and
+        // recording its begin marker.
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        store
+            .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), TICK_NOW)
+            .unwrap();
+
+        // The due is still evaluated: the spawned invocation's
+        // bounded Busy refusal is the evidence the marker exists.
+        driver.maybe_tick(&store, TICK_NOW);
+        assert!(
+            driver.invocation.is_some(),
+            "a lease without a begin marker does not suppress the due decision"
+        );
+        driver.finish();
+
+        // Single-flight holds: no run was minted beside the held
+        // lease, and the lease row itself is untouched.
+        let runs = store.transact_deferred(|tx| tx.intake_runs()).unwrap();
+        assert!(runs.is_empty(), "no begin marker minted: {runs:?}");
+        assert!(
+            store
+                .acquire_intake_lease(
+                    &workloop_intake::new_lease_owner().unwrap(),
+                    |r| PosixProcessControl.inspect(r),
+                    TICK_NOW,
+                )
+                .is_err(),
+            "the lease stays held under the live owner"
+        );
+    }
+
+    /// Regression (#326): a still-running invocation thread that
+    /// crosses its declared bound is classified stalled — never
+    /// killed, and its run and lease are never torn down while it
+    /// lives: closing them under a live owner would break the
+    /// single-flight lease and let a second intake run beside it.
+    /// Once the thread provably finishes, the exact-owner orphan
+    /// reconcile closes what it left behind.
+    #[test]
+    fn a_live_invocation_past_its_bound_is_classified_stalled() {
+        let dir = root("stall-classify");
+        let profile = write_profile(&dir, 3);
+        let store = SqliteStore::in_memory(4).unwrap();
+        let mut driver = driver_for(&profile, &dir);
+
+        // The durable markers a real invocation leaves: an open run
+        // and the intake lease under the same recorded owner.
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        let run = IntakeRun {
+            run_id: "intake-stall-live".into(),
+            trigger: IntakeTrigger::ScheduledInterval,
+            selector_id: AdapterId::trusted("test-sel"),
+            selector_version: 1,
+            policy_revision: 7,
+            settings_revision: None,
+            state: IntakeRunState::Open,
+            detail_code: None,
+            request_payload: b"{}".to_vec(),
+            request_digest: "d".repeat(64),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at.clone(),
+            owner_nonce: owner.nonce.clone(),
+            created_unix_seconds: TICK_NOW - 10,
+            finished_unix_seconds: None,
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
+            .unwrap();
+        store
+            .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), TICK_NOW)
+            .unwrap();
+
+        driver.invocation_owner = Some(owner);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            InvocationOutcome {
+                run_id: None,
+                state: None,
+                detail_code: None,
+                launched: false,
+                accepted: 0,
+                replayed: 0,
+                rejected: 0,
+                capacity_deferred: 0,
+                unknown: 0,
+                interrupted: 0,
+                error: Some("simulated hang".into()),
+            }
+        }));
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW - 1);
+
+        // The stall is classified: the thread moves to the stalled
+        // list and stops counting as live — but its run and lease
+        // are untouched while it runs, so the single-flight markers
+        // still exclude a second intake.
+        assert!(
+            !driver.invocation_alive(&store, TICK_NOW),
+            "a stalled invocation no longer counts as live"
+        );
+        assert_eq!(driver.stalled_invocations.len(), 1);
+        assert!(driver.invocation_owner.is_none());
+        assert!(
+            driver.orphaned_invocations.is_empty(),
+            "nothing is orphaned while the thread lives"
+        );
+        let run = store
+            .transact_deferred(|tx| tx.intake_run("intake-stall-live"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.state,
+            IntakeRunState::Open,
+            "a live owner's run is never closed by the stall pass"
+        );
+        assert!(
+            store
+                .acquire_intake_lease(
+                    &workloop_intake::new_lease_owner().unwrap(),
+                    |r| PosixProcessControl.inspect(r),
+                    TICK_NOW,
+                )
+                .is_err(),
+            "the lease stays held under the stalled invocation's owner"
+        );
+
+        // Once the thread provably finishes, the next pass reaps it
+        // and the exact-owner reconcile closes its run and frees
+        // the lease.
+        while !driver.stalled_invocations[0].0.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!driver.invocation_alive(&store, TICK_NOW));
+        assert!(driver.stalled_invocations.is_empty());
+        let run = store
+            .transact_deferred(|tx| tx.intake_run("intake-stall-live"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, IntakeRunState::Interrupted);
+        assert!(
+            store
+                .acquire_intake_lease(
+                    &workloop_intake::new_lease_owner().unwrap(),
+                    |r| PosixProcessControl.inspect(r),
+                    TICK_NOW,
+                )
+                .is_ok(),
+            "the lease is released once the stalled thread provably ends"
+        );
+    }
+
+    /// A stalled thread that never finishes must not hang `finish()`:
+    /// joining it would block every bounded exit path on exactly the
+    /// runaway the stall classification exists for (#326). Shutdown
+    /// joins only provably-finished handles; a still-running one
+    /// detaches and process exit ends it.
+    #[test]
+    fn finish_does_not_block_on_a_never_finishing_stalled_thread() {
+        let dir = root("stall-finish");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.stalled_invocations.push((
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(600));
+                unreachable!("the test never waits this long")
+            }),
+            workloop_intake::new_lease_owner().unwrap(),
+        ));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            driver.finish();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "finish() blocked on a stalled invocation that never finishes"
+        );
     }
 }

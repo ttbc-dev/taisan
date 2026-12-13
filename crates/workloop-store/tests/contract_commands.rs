@@ -10924,6 +10924,291 @@ fn claimed_source_issue_rejects_the_overlap() {
     );
 }
 
+/// Regression (#326): an `issue_claims` row is a re-checkable marker,
+/// never a permanent veto — a row whose owner holds no non-terminal
+/// Execution is the residue a lost release write left behind: the
+/// gate releases it in-transaction and never trusts it to refuse.
+#[test]
+fn a_stale_claim_is_released_not_trusted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-stale-owner", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    // The stale shape: the Execution is terminal but the claim row
+    // its settle path should have released still names it — the
+    // residue a crash between those writes leaves behind.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(owner.clone()),
+        "the residue row still names the dead owner"
+    );
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-fresh", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&second);
+    assert_ne!(new_owner, owner);
+    // The gate released the residue and re-claimed under the live
+    // Work — the row now names the new owner, not the dead one.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(new_owner)
+    );
+}
+
+/// Regression (#326): a live claim still excludes — and the refusal
+/// names the holder's current Execution state, so a triage-parked
+/// claimant is told apart from live contention.
+#[test]
+fn a_live_refusal_names_the_holders_execution_state() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-holder", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    let (_, holder_exec) = accepted_with_execution(&first);
+    // Parked the way triage leaves a Work — non-terminal, so its
+    // marker stays live.
+    force_state(&store, &holder_exec, ExecutionState::Paused);
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-parked-overlap", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&second), RejectionCode::Ineligible);
+    match &second {
+        CommandDecision::Rejected { evidence, .. } => assert!(
+            evidence.iter().any(|e| e.contains("(execution paused)")),
+            "the refusal must name the holder's live state: {evidence:?}"
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): a claim-conflict refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the marker freed is decided fresh,
+/// not replayed as a stale rejection.
+#[test]
+fn a_claim_refusal_is_rechecked_never_replayed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck-owner", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &actor(),
+                "k-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a claim-conflict refusal must never persist for replay"
+    );
+    // The marker frees the way residue does: the owner's Execution
+    // went terminal and the release write never reached the row.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    // The identical resubmission is re-decided — admitted, the stale
+    // residue released in-transaction, never replayed as refused.
+    let retried = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&retried);
+    assert_ne!(new_owner, owner);
+}
+
+/// Regression (#326): a grouped submission resolves every member's
+/// marker — one live claim refuses the whole group and the refusal
+/// names each claimed member with its holder; a group whose claimed
+/// members are all stale residue is admitted.
+#[test]
+fn a_grouped_submit_names_every_live_claim() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (owner_a, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-a", vec![source(41)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let (owner_b, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-b", vec![source(42)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group", vec![source(41), source(42), source(43)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    match &refused {
+        CommandDecision::Rejected { evidence, .. } => {
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-41") && e.contains(&owner_a.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-42") && e.contains(&owner_b.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): the grouped gate re-checks each member's marker
+/// the same way — a group whose only claimed member is stale residue
+/// is admitted and the residue released.
+#[test]
+fn a_group_with_only_stale_claims_is_admitted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (_, owner_exec) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-stale", vec![source(51)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    let group = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group-fresh", vec![source(51), source(52)]),
+        NOW,
+    )
+    .unwrap();
+    accepted(&group);
+}
+
+/// Regression (#326): retry re-checks the Work's claim rows too — a
+/// failed Execution whose release write never reached its claim row
+/// leaves residue that must be released in-transaction, never wedged
+/// on by the successor's `InsertIssueClaims`.
+#[test]
+fn retry_rechecks_and_releases_stale_self_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-retry-claim", vec![source(61)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    // The stale shape: E1's claim release never reached the row —
+    // `issue_key` is the primary key, so an un-released residue would
+    // wedge the successor's re-claim on a constraint.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id.clone()),
+        "the residue row still names this Work"
+    );
+    let d = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &req(
+            "k-retry",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    // The residue was released and re-claimed under the same Work —
+    // the row is still held, by the still-live owner.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id)
+    );
+    assert_ne!(e2, e1);
+}
+
 /// Regression (upgrade): claims and immutable membership rows
 /// persisted before host canonicalization carry the raw endpoint
 /// spelling (`https://api.github.com`). An upgraded store must still

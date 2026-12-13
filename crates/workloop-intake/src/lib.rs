@@ -28,7 +28,7 @@ use workloop_core::domain::{
     Actor, EventSequence, Origin, ProcessIdentity, WorkId, canonical_json, new_id, sha256_hex,
 };
 use workloop_core::identity::{IssueRef, RepositoryRef};
-use workloop_core::ports::ProcessControlPort;
+use workloop_core::ports::{ProcessControlPort, ProcessEvidence};
 use workloop_core::store::{
     Effect, IntakeCandidate, IntakeCandidateStatus, IntakeRun, IntakeRunState, IntakeTrigger,
     Store, StoreError,
@@ -742,6 +742,31 @@ fn admit_one(
                     false => Ok(AdmitStep::Halted),
                 };
             }
+            if is_transient_refusal(&decision) {
+                // A condition refusal — deliberately not persisted, so
+                // no ledger row exists to link. The candidate records
+                // the deferrable status carrying the refusal code: a
+                // later run decides it fresh once the condition
+                // clears (#326). Only this candidate is refused;
+                // the remainder still decides on its own.
+                let reason = match &decision {
+                    CommandDecision::Rejected { reason, .. } => Some(rejection_tag(reason)),
+                    _ => None,
+                };
+                return match mark_candidate(
+                    store,
+                    run_id,
+                    ordinal,
+                    IntakeCandidateStatus::CapacityDeferred,
+                    reason,
+                    None,
+                    None,
+                    None,
+                )? {
+                    true => Ok(AdmitStep::Continue),
+                    false => Ok(AdmitStep::Halted),
+                };
+            }
             match resolve_decided(store, run_id, ordinal, &decision, false)? {
                 true => Ok(AdmitStep::Continue),
                 false => Ok(AdmitStep::Halted),
@@ -822,6 +847,19 @@ fn is_capacity_refusal(decision: &CommandDecision) -> bool {
         decision,
         CommandDecision::Rejected {
             reason: RejectionCode::CapacityExhausted,
+            ..
+        }
+    )
+}
+
+/// Whether the decision is a condition refusal `handle_command`
+/// deliberately did not persist (#326) — no ledger row exists under
+/// the command id, so the candidate can never link `rejected` to it.
+fn is_transient_refusal(decision: &CommandDecision) -> bool {
+    matches!(
+        decision,
+        CommandDecision::Rejected {
+            transient: true,
             ..
         }
     )
@@ -1114,6 +1152,47 @@ fn rejection_tag(code: &RejectionCode) -> String {
 
 // --- Recovery (#208) --------------------------------------------------------
 
+/// Grace on top of a run's declared request deadline before an
+/// `open`/`admitting` run is classified a stall (#326): the bounded
+/// exchange kills the adapter at `deadline_unix_ms`, and admission is
+/// a bounded per-candidate loop, so a run that is still non-terminal
+/// this far past its deadline is not making progress.
+pub const STALL_MARGIN_SECONDS: i64 = 120;
+
+/// The profile-validated maximum adapter timeout — the fallback bound
+/// used when a run's recorded request payload cannot be parsed for
+/// its `deadline_unix_ms` (a run record with an unreadable request is
+/// already anomalous; the maximum declared bound keeps the
+/// classification conservative).
+const MAX_REQUEST_TIMEOUT_SECONDS: i64 = 300;
+
+/// Whether an `open`/`admitting` run outlived its declared bound
+/// (#326): once `now` passes the recorded `deadline_unix_ms` plus
+/// [`STALL_MARGIN_SECONDS`], the bounded exchange cannot still be in
+/// flight and admission cannot still be running, so the run is a
+/// stall record — not a valid in-flight run — whatever the owner's
+/// liveness. A terminal run is never a stall.
+pub fn run_is_stalled(run: &IntakeRun, now_unix_seconds: i64) -> bool {
+    if !matches!(run.state, IntakeRunState::Open | IntakeRunState::Admitting) {
+        return false;
+    }
+    let exchange_deadline = request_deadline_unix_seconds(run).unwrap_or_else(|| {
+        run.created_unix_seconds
+            .saturating_add(MAX_REQUEST_TIMEOUT_SECONDS)
+    });
+    now_unix_seconds > exchange_deadline.saturating_add(STALL_MARGIN_SECONDS)
+}
+
+/// The run's declared adapter deadline in whole seconds, read back
+/// from the recorded request context.
+fn request_deadline_unix_seconds(run: &IntakeRun) -> Option<i64> {
+    let payload: serde_json::Value = serde_json::from_slice(&run.request_payload).ok()?;
+    payload
+        .get("deadline_unix_ms")?
+        .as_i64()
+        .map(|ms| ms / 1000)
+}
+
 /// What the recovery pass found and did.
 #[derive(Debug)]
 pub struct RecoveryReport {
@@ -1133,6 +1212,14 @@ pub enum RecoveryOutcome {
     /// Owner liveness could not be proven — exclusion retained, the
     /// run is untouched.
     OwnerUnknown,
+    /// The run outlived its declared bound under a live or
+    /// uninspectable owner (#326): it is a stall record, not a valid
+    /// in-flight run — reported and left untouched, since a live or
+    /// unproven owner is never closed by a pass.
+    Stalled {
+        /// The owner-liveness reading at classification time.
+        evidence: ProcessEvidence,
+    },
     /// The owner is proven gone; the run was closed and its
     /// unresolved candidates reconciled against the command ledger.
     Recovered { final_state: IntakeRunState },
@@ -1191,18 +1278,36 @@ pub fn recover_intake(
         started_at: run.owner_started_at.clone(),
         pgid: None,
     };
-    match PosixProcessControl.inspect(&identity) {
+    let evidence = PosixProcessControl.inspect(&identity);
+    match &evidence {
         workloop_core::ports::ProcessEvidence::Alive { .. } => {
+            // A live owner's run is never closed — but one that has
+            // outlived its declared bound is reported as a stall, not
+            // consumed as a valid in-flight run (#326).
+            let outcome = if run_is_stalled(&run, now_unix_seconds) {
+                RecoveryOutcome::Stalled {
+                    evidence: evidence.clone(),
+                }
+            } else {
+                RecoveryOutcome::OwnerAlive
+            };
             return Ok(RecoveryReport {
                 active_run: Some(run.run_id),
-                outcome: RecoveryOutcome::OwnerAlive,
+                outcome,
                 candidates_reconciled: 0,
             });
         }
         workloop_core::ports::ProcessEvidence::Unknown { .. } => {
+            let outcome = if run_is_stalled(&run, now_unix_seconds) {
+                RecoveryOutcome::Stalled {
+                    evidence: evidence.clone(),
+                }
+            } else {
+                RecoveryOutcome::OwnerUnknown
+            };
             return Ok(RecoveryReport {
                 active_run: Some(run.run_id),
-                outcome: RecoveryOutcome::OwnerUnknown,
+                outcome,
                 candidates_reconciled: 0,
             });
         }
@@ -1256,6 +1361,109 @@ pub fn recover_ended_invocation(
         }
         _ => recover_intake(store, actor, now_unix_seconds),
     }
+}
+
+/// Why an operator release of an intake run was refused (#326).
+#[derive(Debug)]
+pub enum IntakeReleaseError {
+    /// No intake run carries this id.
+    UnknownRun { run_id: String },
+    /// The run exists but is already terminal — there is no marker
+    /// left to release.
+    NotActive { run_id: String, state: String },
+    /// The run's recorded owner is provably alive — a live
+    /// invocation is never torn down by an outside release; stop the
+    /// owner or let recovery prove it gone first.
+    OwnerAlive { run_id: String, owner_pid: i32 },
+    /// The close or reconcile write faulted.
+    Store(StoreError),
+}
+
+impl std::fmt::Display for IntakeReleaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownRun { run_id } => write!(f, "unknown intake run {run_id}"),
+            Self::NotActive { run_id, state } => {
+                write!(f, "intake run {run_id} is already terminal ({state})")
+            }
+            Self::OwnerAlive { run_id, owner_pid } => write!(
+                f,
+                "intake run {run_id}'s owner pid {owner_pid} is alive; \
+                 stop the owner or let recovery prove it gone"
+            ),
+            Self::Store(e) => write!(f, "store: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for IntakeReleaseError {}
+
+/// The explicit operator release path for a parked or stalled intake
+/// run (#326). The named run must still be `open`/`admitting` — a
+/// terminal run refuses — and its recorded owner must not be
+/// provably alive: an uninspectable or proven-gone owner is released
+/// under the operator's recorded authority. Every unresolved
+/// candidate is reconciled against the command ledger exactly as a
+/// recovery close does — a saved decision fixes the terminal status,
+/// an absent decision marks the candidate `interrupted` — and the
+/// run closes `interrupted` with `operator_release` (or `completed`
+/// when every candidate reconciled to a decided outcome). The intake
+/// lease row is released afterwards — only when it still names the
+/// run's recorded owner, so a lease already reclaimed by another
+/// owner is never cut under them.
+pub fn release_intake_run(
+    store: &SqliteStore,
+    actor: &Actor,
+    run_id: &str,
+    now_unix_seconds: i64,
+) -> Result<RecoveryReport, IntakeReleaseError> {
+    let run = store
+        .transact_deferred(|tx| tx.intake_run(run_id))
+        .map_err(IntakeReleaseError::Store)?
+        .ok_or_else(|| IntakeReleaseError::UnknownRun {
+            run_id: run_id.to_string(),
+        })?;
+    if !matches!(run.state, IntakeRunState::Open | IntakeRunState::Admitting) {
+        return Err(IntakeReleaseError::NotActive {
+            run_id: run.run_id,
+            state: format!("{:?}", run.state).to_lowercase(),
+        });
+    }
+    let identity = ProcessIdentity {
+        pid: run.owner_pid,
+        started_at: run.owner_started_at.clone(),
+        pgid: None,
+    };
+    if let ProcessEvidence::Alive { .. } = PosixProcessControl.inspect(&identity) {
+        return Err(IntakeReleaseError::OwnerAlive {
+            run_id: run.run_id,
+            owner_pid: run.owner_pid,
+        });
+    }
+    let report = reconcile_and_close_run(
+        store,
+        actor,
+        &run,
+        now_unix_seconds,
+        "operator_release",
+        "operator_release",
+    )
+    .map_err(IntakeReleaseError::Store)?;
+    // Release the lease only after the run is closed (a concurrent
+    // acquirer must never find a free lease under a live run row) and
+    // only when the row still names this run's recorded owner — a
+    // reclaimed lease is untouched. An `Incomplete` report means the
+    // run is still open: the lease stays put and the operator
+    // retries. Best-effort: a fault leaves the row for the next
+    // owner-proof acquire.
+    if matches!(report.outcome, RecoveryOutcome::Recovered { .. }) {
+        let _ = store.release_intake_lease(&RunLeaseOwner {
+            pid: run.owner_pid,
+            started_at: run.owner_started_at.clone(),
+            nonce: run.owner_nonce.clone(),
+        });
+    }
+    Ok(report)
 }
 
 /// The shared candidate reconciliation and guarded run close. The two
