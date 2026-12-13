@@ -3974,6 +3974,7 @@ fn a_finished_v2_invocation_records_classified_report_evidence() {
         classification,
         report,
         log,
+        ..
     } = fact
     else {
         unreachable!()
@@ -11658,6 +11659,8 @@ fn record_worker_report(
                 invocation_id: invocation_id.clone(),
                 request_id: request_id.to_string(),
                 classification,
+                reason_code: None,
+                detail: None,
                 report: None,
                 log: None,
             },
@@ -12095,6 +12098,8 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
                             invocation_id: InvocationId("inv-current".into()),
                             request_id: rid.clone(),
                             classification: classification.clone(),
+                            reason_code: None,
+                            detail: None,
                             report: None,
                             log: None,
                         },

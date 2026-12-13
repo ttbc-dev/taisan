@@ -4652,6 +4652,19 @@ fn assess(
         ObservationFact::HostActionResult {
             status, action_id, ..
         } => {
+            // The #320 review-effect split: verdict posting is a
+            // required effect whose failures park under review-scoped
+            // names, while thread resolve / status comments are
+            // advisory — a failed side effect records a warning on
+            // the decision ledger, never a pause or a transport
+            // charge.
+            let effect_kind = tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == *action_id)
+                .map(|i| i.action);
+            let advisory = effect_kind.as_ref().is_some_and(is_advisory_review_effect);
+            let verdict_post = effect_kind.as_ref().is_some_and(is_verdict_post_effect);
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
             if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
@@ -4663,7 +4676,14 @@ fn assess(
                 })?;
             }
             if let HostActionStatus::Failed { reason } = status {
-                if is_authorization_verdict(reason) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        format!("advisory review side effect failed ({reason})"),
+                    )?;
+                } else if is_authorization_verdict(reason) {
                     if execution.state == ExecutionState::Waiting {
                         // An authorization/eligibility verdict is terminal
                         // for the intent: retrying cannot change the
@@ -4674,7 +4694,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_authorization_denied",
+                            if verdict_post {
+                                "review_permission_denied"
+                            } else {
+                                "effect_authorization_denied"
+                            },
                             "the stage effect was denied or the actor was ineligible; \
                              human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4705,7 +4729,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_refused",
+                            if verdict_post {
+                                "review_refused"
+                            } else {
+                                "effect_refused"
+                            },
                             "the stage effect was refused; an identical re-issue \
                              buys the same verdict — human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4765,23 +4793,35 @@ fn assess(
                     }
                 }
             }
-            if matches!(status, HostActionStatus::Unsupported { .. })
-                && execution.state == ExecutionState::Waiting
-            {
-                // The operation is outside the host's capability map:
-                // terminal and explicit, never a transport failure and
-                // never retried. Pause for an operator decision instead
-                // of wedging on an effect that can never land or
-                // re-issuing the intent without bound.
-                pause_for_repair(
-                    tx,
-                    &execution,
-                    "unsupported_effect",
-                    "the stage effect is outside the host's capability map; \
-                     human action required",
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
-                )?;
+            if matches!(status, HostActionStatus::Unsupported { .. }) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        "advisory review side effect is outside the host's capability map"
+                            .to_string(),
+                    )?;
+                } else if execution.state == ExecutionState::Waiting {
+                    // The operation is outside the host's capability map:
+                    // terminal and explicit, never a transport failure and
+                    // never retried. Pause for an operator decision instead
+                    // of wedging on an effect that can never land or
+                    // re-issuing the intent without bound.
+                    pause_for_repair(
+                        tx,
+                        &execution,
+                        if verdict_post {
+                            "review_permission_denied"
+                        } else {
+                            "unsupported_effect"
+                        },
+                        "the stage effect is outside the host's capability map; \
+                         human action required",
+                        vec![RepairPrerequisite::OperatorDecision],
+                        now_unix_seconds,
+                    )?;
+                }
             }
             // A terminal settle that deferred on this outstanding effect
             // may complete now — but only when every writer is already
@@ -5638,6 +5678,57 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
 /// transport retry account or re-issue the intent.
 fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
+}
+
+/// Whether the intent's effect is an advisory review side-effect —
+/// the thread bookkeeping and status comments the #320 contract
+/// degrades to a warning rather than a lane block: a failed resolve
+/// or comment cannot change the recorded verdict, so it never pauses
+/// the lane and never holds settlement. Verdict posting
+/// (`publish_review_feedback`) and the delivery effects keep the
+/// required mandatory-receipt semantics.
+pub(crate) fn is_advisory_review_effect(action: &HostAction) -> bool {
+    matches!(
+        action,
+        HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
+    )
+}
+
+/// Whether the intent is the review lane's verdict posting — the
+/// required side of the #320 split whose failures park with
+/// review-scoped verdicts rather than the generic stage-effect names.
+fn is_verdict_post_effect(action: &HostAction) -> bool {
+    matches!(action, HostAction::PublishReviewFeedback { .. })
+}
+
+/// A durable warning for a failed advisory review side effect (#320):
+/// the decision ledger records the failure class without pausing the
+/// lane or charging the transport account — the effect was never
+/// Outcome-required.
+fn record_advisory_effect_warning(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    action_id: &str,
+    detail: String,
+) -> Result<(), StoreError> {
+    let usage = tx
+        .work_usage(&execution.work_id)?
+        .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: execution.work_id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "review_side_effect_warning".into(),
+            signature: Some(action_id.to_string()),
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
 }
 
 /// Whether a failed host-action receipt reports a stale-position
@@ -9130,6 +9221,303 @@ fn review_lane_satisfied(
         }))
 }
 
+/// The #320 reviewer/judge failure taxonomy (`docs/halt-recovery-policy.md`
+/// §6): the recovery action a failed Review Invocation earns, derived
+/// from its durable `WorkerReport` classification plus the envelope's
+/// own `reason_code` — the fact keeps the code exactly so
+/// `auth_unavailable` and `provider_unavailable` no longer collapse
+/// into one flattened `Unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewFailureClass {
+    /// Crash or provider outage — a bounded retry under the Work-wide
+    /// `recovery.unavailable_retries` account buys a fresh attempt;
+    /// exhaustion parks for an operator decision.
+    Transient,
+    /// Authentication/credential failure — a bounded retry buys the
+    /// same verdict until the credential is renewed (#319), so the
+    /// Execution parks scoped to the review.
+    Credential,
+    /// Deterministic provider/worker verdict — an identical re-issue
+    /// buys the same refusal, so the Execution parks rather than
+    /// spending retry budget or settling a generic failure.
+    NonRetryableProvider,
+    // The taxonomy's fourth class — a permission/capability denial —
+    // has no `WorkerReport` encoding: the §6.2 reason set is closed
+    // and the worker cannot express it. Permission denials surface on
+    // the host-effect path instead, where the verdict-posting receipt
+    // parks under the same `review_permission_denied` name.
+}
+
+/// Classify one review Invocation's durable report verdict.
+/// `None` is not a failure disposition — judgment classes
+/// (`success`/`negative`/`unproven`) and the `limit_exceeded`-only
+/// `invalid` that `collection_limit_exceeded` owns.
+fn classify_review_failure(
+    classification: &ReportClassification,
+    reason_code: Option<&str>,
+) -> Option<ReviewFailureClass> {
+    match classification {
+        ReportClassification::Success
+        | ReportClassification::Negative
+        | ReportClassification::Unproven => None,
+        // No report after a confirmed exit — the crash class.
+        ReportClassification::Absent => Some(ReviewFailureClass::Transient),
+        ReportClassification::Unavailable => Some(match reason_code {
+            Some("auth_unavailable") => ReviewFailureClass::Credential,
+            // The request could never be fulfilled — an identical
+            // re-issue buys the same verdict.
+            Some("missing_required_input") => ReviewFailureClass::NonRetryableProvider,
+            // `provider_unavailable` — and pre-#320 facts that carry
+            // no code keep today's retry-eligible reading.
+            _ => ReviewFailureClass::Transient,
+        }),
+        ReportClassification::Failure { code } => Some(match code.as_str() {
+            // Fresh bounds come with each retry, and a worker's own
+            // internal fault may not recur — both stay retry-eligible;
+            // the account still bounds the loop.
+            "deadline_reached"
+            | "max_turns_reached"
+            | "output_limit_reached"
+            | "internal_error" => ReviewFailureClass::Transient,
+            // `provider_refused`, `invalid_request`, `unsupported_role`
+            // — and any future code: a deterministic verdict parks
+            // rather than retrying blind.
+            _ => ReviewFailureClass::NonRetryableProvider,
+        }),
+        ReportClassification::Invalid { reasons } => {
+            // The collection-bound refusal keeps its own terminal
+            // disposition (#670); any other `invalid` is a report the
+            // worker wrote badly — possibly a torn write — so it
+            // stays retry-eligible under the same account.
+            if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") {
+                None
+            } else {
+                Some(ReviewFailureClass::Transient)
+            }
+        }
+    }
+}
+
+/// The `(classification, reason_code, detail)` triple a
+/// `WorkerReport` fact recorded.
+type ReportVerdict = (ReportClassification, Option<String>, Option<String>);
+
+/// The newest `Done` Review Invocation's durable report verdict —
+/// the `(classification, reason_code, detail)` its first-accepted
+/// `WorkerReport` fact recorded. `None` when no review ran or its
+/// report slot is still unresolved.
+fn newest_review_report(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+) -> Result<Option<ReportVerdict>, StoreError> {
+    let Some(review) = invocations
+        .iter()
+        .rev()
+        .find(|i| i.role == InvocationRole::Review)
+    else {
+        return Ok(None);
+    };
+    if review.state != InvocationState::Done {
+        return Ok(None);
+    }
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            reason_code,
+            detail,
+            ..
+        } = &observation.fact
+            && invocation_id == &review.id
+        {
+            return Ok(Some((
+                classification.clone(),
+                reason_code.clone(),
+                detail.clone(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The Work-wide transient-review account (#320), counted like
+/// `unavailable_check_results`: every Review Invocation's
+/// first-accepted `WorkerReport` fact classing `Transient` is one
+/// unit, across all executions and heads — `recovery.unavailable_retries`
+/// tolerates that many failures before the park.
+fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, StoreError> {
+    let mut used = 0u32;
+    for execution in tx.executions_for_work(work_id)? {
+        let observations = tx.observations_for_execution(&execution.id)?;
+        let mut reported = std::collections::HashMap::new();
+        for observation in &observations {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                classification,
+                reason_code,
+                ..
+            } = &observation.fact
+            {
+                reported.entry(invocation_id).or_insert(matches!(
+                    classify_review_failure(classification, reason_code.as_deref()),
+                    Some(ReviewFailureClass::Transient)
+                ));
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if invocation.role == InvocationRole::Review
+                && reported.get(&invocation.id).copied().unwrap_or(false)
+            {
+                used += 1;
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Park the Execution on a classified review failure: the named pause
+/// reason records the verdict class durably (plus its `RecoveryDecision`
+/// row), `OperatorDecision` gates the resume, and `next_role = Review`
+/// sends the resumed queue slot straight back into the review rather
+/// than re-producing — the same continuation the arm dispatch's
+/// `Paused` branch records.
+fn park_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    class: ReviewFailureClass,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let classification = match class {
+        ReviewFailureClass::Transient => "review_transient_exhausted",
+        ReviewFailureClass::Credential => "review_credential_denied",
+        ReviewFailureClass::NonRetryableProvider => "review_refused",
+    };
+    pause_for_repair(
+        tx,
+        execution,
+        classification,
+        detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        now_unix_seconds,
+    )?;
+    let Some(mut current) = tx.execution(&execution.id)? else {
+        return Ok(());
+    };
+    if current.next_role != Some(InvocationRole::Review)
+        && matches!(
+            current.state,
+            ExecutionState::Stopping | ExecutionState::Paused
+        )
+    {
+        let mut next = current.clone();
+        next.next_role = Some(InvocationRole::Review);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next.clone(),
+            expected_state: current.state.clone(),
+        })?;
+        current = next;
+    }
+    // Every writer is already resolved (both callers prove it before
+    // reaching here), so the recorded pause settles immediately — the
+    // same writer-stop proof `pause_for_undispositioned_findings` and
+    // `settle_terminal_report` apply.
+    if current.state == ExecutionState::Stopping {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+/// The #320 review-failure disposition for the newest `Done` review
+/// Invocation — the settle seam both `assess_completion` (producing
+/// and adopted works) and `assess_review_arm_discharge` (review-arm
+/// vehicles) share so identical world state earns an identical park.
+/// Returns `true` when this pass recorded a park. A `Transient`
+/// failure inside the retry account returns `false`: the coverage
+/// scan's arm re-drive owns the bounded retry — the account, not the
+/// settle, decides when retries stop.
+fn settle_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    invocations: &[Invocation],
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let Some((classification, reason_code, detail)) =
+        newest_review_report(tx, &execution.id, invocations)?
+    else {
+        return Ok(false);
+    };
+    let Some(class) = classify_review_failure(&classification, reason_code.as_deref()) else {
+        return Ok(false);
+    };
+    let detail = detail.unwrap_or_default();
+    let detail = if detail.is_empty() {
+        match class {
+            ReviewFailureClass::Transient => {
+                "transient review failure under bounded retry".to_string()
+            }
+            ReviewFailureClass::Credential => {
+                "review authentication failed; credential renewal required".to_string()
+            }
+            ReviewFailureClass::NonRetryableProvider => {
+                "review refused deterministically; an identical re-issue buys the same verdict"
+                    .to_string()
+            }
+        }
+    } else {
+        detail
+    };
+    if class == ReviewFailureClass::Transient {
+        let used = review_transient_results(tx, &work.id)?;
+        if used <= work.policy.unavailable_retries {
+            // An arming recorded without a minted request — the
+            // `paused` dispatch's `next_role = Review` continuation —
+            // keeps its head covered while this Execution lives: the
+            // coverage scan can never observe the discharged review
+            // as uncovered, so the bounded retry it owes mints here.
+            // Every other dispatch's consumed request already reads
+            // uncovered once its Invocation resolves, and the scan's
+            // re-arm owns the retry for it.
+            let continuation_armed = tx.arms_for_work(&work.id)?.iter().any(|arm| {
+                arm.state == crate::arm::ArmState::Armed
+                    && arm.armed_execution_id.as_ref() == Some(&execution.id)
+                    && arm.armed_request_id.is_none()
+            });
+            if continuation_armed {
+                admit_queued_role(
+                    tx,
+                    config,
+                    &execution.id,
+                    InvocationRole::Review,
+                    now_unix_seconds,
+                )?;
+                return Ok(true);
+            }
+            // Retry budget remains — the coverage scan's re-arm
+            // machinery re-drives the review; no settle record.
+            return Ok(false);
+        }
+        park_review_failure(
+            tx,
+            config,
+            execution,
+            class,
+            &format!(
+                "transient review failures exhausted recovery.unavailable_retries \
+                 ({used} recorded): {detail}"
+            ),
+            now_unix_seconds,
+        )?;
+    } else {
+        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+    }
+    Ok(true)
+}
+
 fn settle_terminal_report(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -9508,7 +9896,7 @@ fn assess_completion(
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
         if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
-            return assess_review_arm_discharge(tx, &work, execution);
+            return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());
     }
@@ -9594,6 +9982,25 @@ fn assess_completion(
             "review collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 reviewer/judge failure taxonomy: the newest `Done`
+    // review's durable class decides — a `Transient` failure inside
+    // the Work-wide `recovery.unavailable_retries` account is left
+    // to the coverage scan's re-arm with no settle record, while
+    // exhaustion and every deterministic class parks the Execution
+    // with a named verdict instead of wedging `waiting` until the
+    // runtime bound or degrading to a generic failure. A lane
+    // already satisfied by a sealed complete round is never
+    // displaced by a later refusal.
+    let review_lane_declared = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .is_some_and(|spec| spec.payload.lanes.code_review);
+    if review_lane_declared
+        && let Some(target) = current_target(tx, &work.id)?
+        && !review_lane_satisfied(tx, &work.id, &target)?
+        && settle_review_failure(tx, config, &work, execution, &invocations, now_unix_seconds)?
+    {
+        return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
@@ -9928,8 +10335,10 @@ fn assess_completion(
 /// no `budget` RecoveryDecision: nothing here spent a bound.
 fn assess_review_arm_discharge(
     tx: &mut dyn TxView,
+    config: &WorkloopConfig,
     work: &Work,
     execution: &Execution,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
@@ -9966,6 +10375,18 @@ fn assess_review_arm_discharge(
             "review arm collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 taxonomy the producing lane's settle applies, under
+    // the same still-owed gate: a `Transient` failure inside the
+    // Work-wide account leaves the vehicle `waiting` for the
+    // coverage re-arm minted under it; exhaustion and every
+    // deterministic class parks the vehicle scoped to the review —
+    // the bound ship's own outcome is untouched either way.
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    if !round.as_ref().is_some_and(|r| r.completeness == "complete")
+        && settle_review_failure(tx, config, work, execution, &invocations, now_unix_seconds)?
+    {
+        return Ok(());
     }
     let Some(round) = round else {
         return Ok(());
@@ -11335,6 +11756,117 @@ mod lifecycle_tests {
                 ),
                 want,
                 "class {class}"
+            );
+        }
+    }
+
+    /// The #320 review/judge failure taxonomy's full decision table:
+    /// the durable classification plus the envelope's own
+    /// `reason_code` decide bounded retry vs scoped park, with
+    /// judgment classes and the `limit_exceeded`-only refusal owning
+    /// no disposition here.
+    #[test]
+    fn review_failure_taxonomy_decision_table() {
+        use ReportClassification as RC;
+        use ReviewFailureClass as FC;
+        let cases: &[(&RC, Option<&str>, Option<FC>)] = &[
+            // Judgment classes are outcomes, never failures.
+            (&RC::Success, None, None),
+            (&RC::Negative, None, None),
+            (&RC::Unproven, None, None),
+            // No report after a confirmed exit — the crash class.
+            (&RC::Absent, None, Some(FC::Transient)),
+            // The envelope code splits the flattened `unavailable`.
+            (
+                &RC::Unavailable,
+                Some("auth_unavailable"),
+                Some(FC::Credential),
+            ),
+            (
+                &RC::Unavailable,
+                Some("missing_required_input"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Unavailable,
+                Some("provider_unavailable"),
+                Some(FC::Transient),
+            ),
+            // Pre-#320 facts carry no code — retry-eligible reading.
+            (&RC::Unavailable, None, Some(FC::Transient)),
+            // Bounds and worker-internal faults stay retry-eligible;
+            // every other failure code is a deterministic verdict.
+            (
+                &RC::Failure {
+                    code: "deadline_reached".into(),
+                },
+                Some("deadline_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "max_turns_reached".into(),
+                },
+                Some("max_turns_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "output_limit_reached".into(),
+                },
+                Some("output_limit_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "internal_error".into(),
+                },
+                Some("internal_error"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "provider_refused".into(),
+                },
+                Some("provider_refused"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Failure {
+                    code: "invalid_request".into(),
+                },
+                Some("invalid_request"),
+                Some(FC::NonRetryableProvider),
+            ),
+            // `limit_exceeded`-only is #670's own terminal class; any
+            // other `invalid` is a possibly-torn write — retryable.
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into()],
+                },
+                None,
+                None,
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into(), "report.unreadable".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["report.unsafe_path".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+        ];
+        for (classification, reason_code, want) in cases {
+            assert_eq!(
+                classify_review_failure(classification, *reason_code),
+                *want,
+                "{classification:?} / {reason_code:?}"
             );
         }
     }
