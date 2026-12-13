@@ -1436,15 +1436,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// An unscoped pass issues the host's complete declaration. A
     /// scoped (`run --work`) pass issues a bounded report instead
     /// (#454): the probe reads the scoped Work's bound repository under
-    /// its bound publication credential, and an entry's authorization
-    /// is refreshed only when the capability sits in the Work's
-    /// required set — every other entry carries the previous report's
-    /// value, so the bounded report can neither widen authorization
-    /// beyond the scope's granted set nor, when its probe cannot prove
-    /// the bound credential, poison entries a stronger report recorded.
-    /// The observation carries the scoped Work as subject, bounding
-    /// Core's `capability_held` re-drive to it — the diagnostic pass
-    /// mints no intents for out-of-scope Works.
+    /// its bound publication credential, and an entry is refreshed
+    /// only when the capability sits in the Work's required set —
+    /// every other entry repeats the previous report's row verbatim,
+    /// so the bounded report can neither widen authorization beyond
+    /// the scope's granted set nor, when its probe cannot prove the
+    /// bound credential, poison entries a stronger report recorded.
+    /// A scope whose frozen publication binding no longer matches the
+    /// configured one emits nothing: stale-generation evidence never
+    /// speaks for the current binding. The observation carries the
+    /// scoped Work as subject, bounding Core's `capability_held`
+    /// re-drive to it — the diagnostic pass mints no intents for
+    /// out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
@@ -1455,9 +1458,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // The scoped pass's probe subject: the Work's own binding —
         // its repository, publication credential, and required
         // capability set — is what the scope bounds the probe to. A
-        // scope naming no servable Work — absent, or bound to a host
-        // this transport does not serve — emits nothing: the same
-        // `work_bound_to_config` rule the source reads apply.
+        // scope naming no servable Work — absent, bound to a host
+        // this transport does not serve, or frozen onto a publication
+        // binding the config no longer binds — emits nothing: the
+        // `work_bound_to_config` rule the source reads apply, plus
+        // the report's own host-global rule that stale-generation
+        // evidence never speaks for the current binding.
         let scoped_work = match scope {
             Some(work_id) => {
                 let work = store.transact(|tx| tx.work(work_id))?;
@@ -1469,6 +1475,24 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             .bound_host
                             .as_ref()
                             .is_none_or(|bound| *bound == work.binding.repository.host)
+                        // The bounded report is host-global evidence
+                        // about this installation's publish path: a
+                        // Work whose frozen publication binding no
+                        // longer matches the configured one — a
+                        // credential rotation since acceptance — is
+                        // not served by this binding, and its probe
+                        // must not flip host-wide state for Works on
+                        // the current binding.
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Publication)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Publication)
                 });
                 if !served {
                     return Ok(());
@@ -1556,15 +1580,24 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             .map(|capability| {
                 // The scope's granted set is the Work's required
                 // capability set: under a scope only those entries
-                // take the fresh probed authorization; every other
-                // entry carries the previous report's value — the
-                // bounded report cannot widen authorization beyond
-                // the scope's grant, and a probe that could not prove
-                // the bound credential cannot downgrade what a
-                // stronger report recorded.
+                // take the fresh probed declaration; every other
+                // entry repeats the previous report's row verbatim —
+                // `support` included — so the bounded report cannot
+                // widen authorization beyond the scope's grant, and a
+                // carried grant can never become usable through a
+                // support bit a pass neither owns nor probed. A probe
+                // that could not prove the bound credential cannot
+                // downgrade what a stronger report recorded.
                 let scoped_refresh = scoped_work
                     .as_ref()
                     .is_none_or(|work| work.binding.required_capabilities.contains(capability));
+                if !scoped_refresh
+                    && let Some(previous) = latest
+                        .as_ref()
+                        .and_then(|entries| entries.iter().find(|e| e.capability == *capability))
+                {
+                    return previous.clone();
+                }
                 CapabilityEntry {
                     capability: *capability,
                     support: if Self::implements(*capability) {

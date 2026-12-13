@@ -666,6 +666,87 @@ fn a_scope_naming_no_servable_work_emits_no_report() {
     assert!(capability_reports(&store).is_empty());
 }
 
+/// A scope whose frozen publication binding no longer matches the
+/// configured one emits no report: the bounded report is host-global
+/// evidence about this installation's publish path, and a Work
+/// accepted before a credential rotation must not flip host-wide
+/// state for Works on the current binding.
+#[test]
+fn a_rotated_publication_binding_emits_no_report() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = config();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    // Credential rotation after acceptance: the config's publication
+    // slot moved, while the Work's binding froze the old one.
+    config.host.actors[0].credential_ref = CredentialRef::trusted("env:ROTATED");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, Some(&work))
+        .unwrap();
+    assert!(
+        capability_reports(&store).is_empty(),
+        "a stale-generation binding speaks for no report"
+    );
+    // The current binding still reports on an unscoped pass — only
+    // the mismatched scope is refused.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 1);
+}
+
+/// A scoped report repeats out-of-scope rows verbatim — `support`
+/// included: a carried `authorized` can never become usable through
+/// a support bit a bounded pass recomputed without owning or probing
+/// the capability.
+#[test]
+fn a_scoped_report_repeats_out_of_scope_rows_verbatim() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    // A previous declaration recorded `denied` support under an
+    // authorized grant — e.g. a declared capability the adapter had
+    // not yet shipped an operation for.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::CommentWrite,
+                    support: CapabilityState::Denied,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records its report");
+    let comment_write = entry(reports.last().unwrap(), HostCapability::CommentWrite);
+    assert_eq!(
+        (comment_write.support, comment_write.authorization),
+        (CapabilityState::Denied, CapabilityState::Authorized),
+        "the bounded report repeats the row verbatim — the adapter's \
+         support bit cannot promote a carried grant"
+    );
+    assert!(!comment_write.usable());
+}
+
 /// The `default` slot is the shared ambient login: its permission
 /// bits count toward the report only when the ambient identity
 /// proves to be the bound publication actor — the same attestation a
