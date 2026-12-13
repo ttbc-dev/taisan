@@ -55,7 +55,7 @@ The [v0.3 operational profile](v0.3.md#14-operational-launch-verification-and-ho
 
 The operational acceptance cases OPS-01–OPS-19 in [v0.3 §14.9](v0.3.md#149-operational-acceptance-matrix) extend this loop's failure matrix; they are planned tests, not executed results.
 
-Commands are loop-independent: `submit`, `retry`, `resume`, `cancel`, `judge-findings`, `release-judgment`, `acknowledge`, `check`, and `retention` transact directly against the store and succeed whether or not `run` is live. The loop only progresses already-accepted Work. If the loop is down, Work holds in its recorded state and resumes progress on the next pass — a stopped loop is backpressure, not failure.
+Commands are loop-independent: `submit`, `retry`, `resume`, `extend-budget`, `cancel`, `judge-findings`, `release-judgment`, `acknowledge`, `check`, and `retention` transact directly against the store and succeed whether or not `run` is live. The loop only progresses already-accepted Work. If the loop is down, Work holds in its recorded state and resumes progress on the next pass — a stopped loop is backpressure, not failure.
 
 ## Intake scheduling
 

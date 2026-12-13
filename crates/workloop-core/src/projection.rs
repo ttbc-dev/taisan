@@ -1478,9 +1478,13 @@ pub fn supervision(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
+    // Durable bounds are u64 and can exceed the i64 instant domain —
+    // an `extend-budget`-widened ceiling is one reachable writer. Clamp
+    // each term and saturate the sum: a bound past i64::MAX reads as
+    // "far future", never a wrapped or panicking deadline.
     let mut deadline = execution
         .started_unix_seconds
-        .map(|s| s + execution.budget.runtime_limit_seconds as i64);
+        .map(|s| s.saturating_add(bounded_seconds(execution.budget.runtime_limit_seconds)));
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
@@ -1489,8 +1493,8 @@ pub fn supervision(
         // First dispatch + the limit + excluded human waiting = the
         // wall-clock instant the automatic-time ceiling fires.
         let work_deadline = first
-            + work.policy.automatic_time_limit_seconds as i64
-            + usage.human_wait_seconds_total as i64;
+            .saturating_add(bounded_seconds(work.policy.automatic_time_limit_seconds))
+            .saturating_add(bounded_seconds(usage.human_wait_seconds_total));
         deadline = Some(deadline.map_or(work_deadline, |d| d.min(work_deadline)));
     }
     let holder = ReservationHolder::Execution {
@@ -1515,6 +1519,12 @@ pub fn supervision(
         capacity_slot,
         writer_state: writer_state_of(tx, &execution)?,
     }))
+}
+
+/// A recorded u64 seconds bound clamped into the i64 wall-clock domain
+/// the deadline arithmetic works in.
+fn bounded_seconds(seconds: u64) -> i64 {
+    seconds.min(i64::MAX as u64) as i64
 }
 
 /// The writer liveness the record reports. An unresolved writer reads

@@ -15691,3 +15691,65 @@ fn extend_budget_applies_to_a_work_that_is_not_exhausted() {
     assert_eq!(work.policy.automatic_time_limit_seconds, limit + 600);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
 }
+
+/// #709: an extension that carries the recorded ceiling to or past the
+/// i64 deadline domain saturates the derived supervision deadline — the
+/// widened bound reads as "far future", never a wrapped instant or a
+/// panicking add.
+#[test]
+fn an_extension_past_i64_saturates_the_supervision_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xg1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // Exactly i64::MAX: `first + limit` overflows the i64 domain.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg2",
+            &work_id,
+            work_version(&store, &work_id),
+            i64::MAX as u64 - limit,
+            "effectively unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+
+    // Beyond i64::MAX: the cast itself would wrap negative.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg3",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "still unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+}
