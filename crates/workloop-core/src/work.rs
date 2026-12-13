@@ -8419,16 +8419,40 @@ fn maybe_publish(
             match &latest_push.status {
                 HostActionStatus::Failed { reason } => {
                     // An authorization/eligibility verdict is terminal:
-                    // its receipt already paused for an operator
-                    // decision, and a re-issued push would be refused
-                    // the same way — as is any other deterministic
-                    // non-transport refusal, whose receipt records under
-                    // its own class instead of the transport account
-                    // (#455).
-                    if is_authorization_verdict(reason)
-                        || (is_deterministic_refusal(reason) && !is_staleness_refusal(reason))
-                    {
-                        return Ok(());
+                    // a re-issued push would be refused the same way —
+                    // as is any other deterministic non-transport
+                    // refusal, whose receipt records under its own
+                    // class instead of the transport account (#455).
+                    // The park is level-triggered here, not only at the
+                    // receipt: the outbox drains pending intents in any
+                    // Execution state, so the receipt can land while the
+                    // Execution is parked or requeued — without this
+                    // backstop the lane would sit `waiting` on a
+                    // terminal verdict with no operator signal (#717
+                    // review).
+                    if is_authorization_verdict(reason) {
+                        return pause_for_repair(
+                            tx,
+                            execution,
+                            "effect_authorization_denied",
+                            "the stage effect was denied or the actor was ineligible; \
+                             human action required",
+                            vec![RepairPrerequisite::OperatorDecision],
+                            now_unix_seconds,
+                        )
+                        .map(|_| ());
+                    }
+                    if is_deterministic_refusal(reason) && !is_staleness_refusal(reason) {
+                        return pause_for_repair(
+                            tx,
+                            execution,
+                            "effect_refused",
+                            "the stage effect was refused; an identical re-issue \
+                             buys the same verdict — human action required",
+                            vec![RepairPrerequisite::OperatorDecision],
+                            now_unix_seconds,
+                        )
+                        .map(|_| ());
                     }
                     // A stale-position verdict skips the transport
                     // account entirely — the refusal's receipt never
@@ -8447,7 +8471,20 @@ fn maybe_publish(
                         }
                     }
                 }
-                HostActionStatus::Unsupported { .. } => return Ok(()),
+                HostActionStatus::Unsupported { .. } => {
+                    // Terminal like a deterministic refusal — level-
+                    // triggered for the same off-`waiting` receipt case.
+                    return pause_for_repair(
+                        tx,
+                        execution,
+                        "unsupported_effect",
+                        "the stage effect is outside the host's capability map; \
+                         human action required",
+                        vec![RepairPrerequisite::OperatorDecision],
+                        now_unix_seconds,
+                    )
+                    .map(|_| ());
+                }
                 _ => {}
             }
         }
@@ -8486,9 +8523,19 @@ fn maybe_publish(
         matches!(i.action, HostAction::OpenChangeRequest { .. })
             && matches!(i.status, HostActionStatus::Unsupported { .. })
     }) {
-        // An unsupported open is terminal — its receipt pauses the
-        // execution for an operator decision; never re-issue it.
-        return Ok(());
+        // An unsupported open is terminal — level-triggered like the
+        // push arm above, since the unsupported receipt can also land
+        // while the Execution is parked or requeued.
+        return pause_for_repair(
+            tx,
+            execution,
+            "unsupported_effect",
+            "the stage effect is outside the host's capability map; \
+             human action required",
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )
+        .map(|_| ());
     }
     if let Some(latest_open) = work_intents
         .iter()
@@ -8499,9 +8546,32 @@ fn maybe_publish(
         // open too: the receipt records under its own class and an
         // identical re-mint buys the same refusal. Transport failures
         // own a persisted backoff — the pending-intent gate above
-        // already defers to it — and re-issue here once it fires.
-        if is_authorization_verdict(reason) || is_deterministic_refusal(reason) {
-            return Ok(());
+        // already defers to it — and re-issue here once it fires. The
+        // terminal park is level-triggered for the same off-`waiting`
+        // receipt case as the push arm.
+        if is_authorization_verdict(reason) {
+            return pause_for_repair(
+                tx,
+                execution,
+                "effect_authorization_denied",
+                "the stage effect was denied or the actor was ineligible; \
+                 human action required",
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )
+            .map(|_| ());
+        }
+        if is_deterministic_refusal(reason) {
+            return pause_for_repair(
+                tx,
+                execution,
+                "effect_refused",
+                "the stage effect was refused; an identical re-issue \
+                 buys the same verdict — human action required",
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )
+            .map(|_| ());
         }
     }
     record_intent(

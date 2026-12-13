@@ -13936,6 +13936,254 @@ fn a_non_fast_forward_push_refusal_is_terminal() {
     );
 }
 
+/// #717 shadow review: the outbox drains pending intents in any
+/// Execution state, so a terminal verdict's receipt can land while the
+/// Execution is paused — the receipt-time park only fires `waiting`.
+/// On resume the refusal's terminality must still park the lane for an
+/// operator decision (level-triggered, like `unpublished_produced_hold`),
+/// never leave it `waiting` on a Failed intent with no signal.
+#[test]
+fn a_terminal_refusal_resolved_off_the_waiting_lane_parks_on_resume() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("tp1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "tp1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "tp1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "tp1-check"),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+
+    // The pending push drains while the Execution is parked: the
+    // deterministic refusal records the intent Failed but applies no
+    // park — the receipt-time gate only fires `waiting`.
+    force_state(&store, &e1, ExecutionState::Paused);
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/x (protected branch hook declined)".into(),
+        },
+        effects: vec![],
+    });
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the receipt cannot move a parked Execution"
+    );
+
+    // On resume the verdict is still terminal — the pass parks for an
+    // operator decision instead of wedging `waiting` on the Failed
+    // intent.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the resume-side park carries the refusal classification: {:?}",
+        e.pause_reason
+    );
+    assert_eq!(
+        pushes(&store).len(),
+        1,
+        "a terminal verdict never re-issues the intent"
+    );
+}
+
+/// Same level-triggered park for the `open_change_request` stage: a
+/// deterministic `gh api` refusal whose receipt lands off the waiting
+/// lane parks on resume instead of silently dropping the re-mint gate.
+#[test]
+fn a_terminal_open_refusal_resolved_off_the_waiting_lane_parks_on_resume() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("to1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "to1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "to1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "to1-check"),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![
+            CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+            CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+        ],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let intents = |store: &SqliteStore| store.transact(|tx| tx.action_intents()).unwrap();
+    let push = intents(&store)
+        .iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the push intent minted")
+        .clone();
+    emit(ObservationFact::HostActionResult {
+        action_id: push.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Applied,
+        effects: vec![NormalizedEffectFact::RefPublished {
+            repository: repo(),
+            branch: format!("work/{}", w.0),
+            produced: rev("artifact-digest"),
+            observed: rev("artifact-digest"),
+            relation: RefRelation::Equal,
+        }],
+    });
+    let open = intents(&store)
+        .iter()
+        .find(|i| matches!(i.action, HostAction::OpenChangeRequest { .. }))
+        .expect("the open intent minted after the applied push")
+        .clone();
+
+    // The pending open drains while the Execution is parked — the
+    // deterministic `gh api` refusal records Failed with no park.
+    force_state(&store, &e1, ExecutionState::Paused);
+    emit(ObservationFact::HostActionResult {
+        action_id: open.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "gh api repos/x/pulls: 422 Validation Failed".into(),
+        },
+        effects: vec![],
+    });
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the receipt cannot move a parked Execution"
+    );
+
+    // On resume the open arm parks instead of returning early on the
+    // terminal Failed intent.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the resume-side park carries the refusal classification: {:?}",
+        e.pause_reason
+    );
+}
+
 /// Regression: a `ChangeOpened` effect riding along on a NON-open
 /// receipt (e.g. a verified push) cannot establish the diff target —
 /// adoption requires an applied `open_change_request` intent whose
