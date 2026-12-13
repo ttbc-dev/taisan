@@ -566,6 +566,38 @@ impl SparseHost {
                     // possibly never attempted, so absence is not
                     // evidence of failure.
                     if let HostActionStatus::Unknown { .. } = intent.status {
+                        // The reconciliation's fresh read lands before
+                        // the settle — a receipt-driven re-issue guards
+                        // on the observed position, never the record's
+                        // older one (#455).
+                        if let HostAction::PushRef { branch, .. } = &intent.action {
+                            let state = match self
+                                .branches
+                                .get(&(intent.repository.to_string(), branch.clone()))
+                            {
+                                Some(head) => BranchState::At {
+                                    revision: CommitRevision::new(intent.repository.clone(), head)
+                                        .map_err(|detail| StoreError::Internal { detail })?,
+                                },
+                                None => BranchState::Absent,
+                            };
+                            self.emit(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: None,
+                                    subject_work_id: Some(intent.work_id.clone()),
+                                    subject_execution_id: execution_id.clone(),
+                                    fact: ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state,
+                                    },
+                                    observed_unix_seconds: now_unix_seconds,
+                                },
+                                now_unix_seconds,
+                            )?;
+                        }
                         self.emit(
                             store,
                             config,
@@ -920,6 +952,32 @@ impl SparseHost {
             // keeps its own record — a fault in one effect never
             // rewrites the receipts of the others.
             if let Some(reason) = self.forced_failures.remove(intent.action.name()) {
+                // A refused push surfaces the remote's position before
+                // the receipt — the same order the bridge reports it,
+                // so a receipt-driven re-issue derives its guard from
+                // the observed remote (#455).
+                if let HostAction::PushRef { branch, .. } = &intent.action {
+                    let state = match self
+                        .branches
+                        .get(&(intent.repository.to_string(), branch.clone()))
+                    {
+                        Some(head) => BranchState::At {
+                            revision: CommitRevision::new(intent.repository.clone(), head)
+                                .map_err(|detail| StoreError::Internal { detail })?,
+                        },
+                        None => BranchState::Absent,
+                    };
+                    self.emit(
+                        store,
+                        config,
+                        obs(ObservationFact::BranchState {
+                            repository: intent.repository.clone(),
+                            branch: branch.clone(),
+                            state,
+                        }),
+                        now,
+                    )?;
+                }
                 self.emit(
                     store,
                     config,

@@ -12281,6 +12281,138 @@ fn a_resume_during_retry_backoff_defers_the_republish_to_the_scheduled_retry() {
     );
 }
 
+/// #717 shadow review, transport-account parity with `maybe_publish`:
+/// a `stale_head` verdict on the newest push skips the
+/// `transport_retries_used > max` gate in `unpublished_produced_hold`
+/// — the receipt never charged the account, so a counter exhausted by
+/// earlier transport failures must not park the curable re-issue; the
+/// mint binds the fresh position the refusal recorded.
+#[test]
+fn a_stale_head_verdict_reissues_past_a_charged_transport_account() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("sc1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "sc2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "sc1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // Charge the account past the policy bound before the hold ever
+    // evaluates: four earlier pushes resolved `declined`, each receipt
+    // charging once regardless of hold evaluation.
+    for i in 1..=4 {
+        fail_push_ref(&store, &w, &e1, &format!("act-f{i}"), "p2");
+    }
+    assert_eq!(transport_retries_used(&store, &w), 4);
+
+    // The newest attempt resolves `stale_head` with its fresh position
+    // recorded first — the receipt itself charges nothing.
+    let stale_id = "act-stale";
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: stale_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: format!("work/{}", w.0),
+                state: BranchState::At {
+                    revision: rev("head-fresh"),
+                },
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: stale_id.into(),
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        4,
+        "a stale_head receipt charges nothing"
+    );
+
+    // The charged counter cannot gate a verdict class that never
+    // charges it: the curable re-issue mints, bound to the recorded
+    // fresh position — the same free re-issue `maybe_publish` gives.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the republish effect");
+    let pushes = push_ref_intents(&store);
+    assert_eq!(
+        pushes.len(),
+        6,
+        "the curable verdict re-issues free of the charged account"
+    );
+    let minted = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the fresh-position-bound republish intent");
+    match &minted.action {
+        HostAction::PushRef { expected_prior, .. } => assert_eq!(
+            expected_prior.as_ref().map(|p| p.object.as_str()),
+            Some("head-fresh"),
+            "the re-issue binds the recorded fresh position"
+        ),
+        other => panic!("expected push intent: {other:?}"),
+    }
+}
+
 /// Issue #589, re-issue ordering: a failed `latest_push` may re-issue
 /// only while no effect is outstanding — the same `outstanding` gate
 /// `maybe_publish` applies on the `waiting` lane. An unrelated in-flight
@@ -13510,6 +13642,787 @@ fn a_denied_stage_effect_is_terminal_not_a_transport_retry() {
             .unwrap_or("")
             .contains("denied or the actor was ineligible"),
         "the verdict's own classification surfaces: {:?}",
+        e.pause_reason
+    );
+}
+
+/// A stale-position refusal is terminal for the *intent* but never a
+/// transport failure (#455): the remote's fresh position is recorded
+/// before the receipt, so the re-issue mints immediately — bound to the
+/// observed head, charged to no account, owning no persisted backoff.
+#[test]
+fn a_stale_head_refusal_reissues_against_the_fresh_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sh1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.transport_max_retries = 3;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "sh1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "sh1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "sh1-check"),
+            },
+        ],
+    );
+    let branch = format!("work/{}", w.0);
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![
+            CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+            CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+        ],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+    // The leftover head the lease refused on is recorded before the
+    // refusal receipt — the order the adapter reports it.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-leftover"),
+        },
+    });
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "stale_head".into(),
+        },
+        effects: vec![],
+    });
+    let usage = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&w));
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "a deterministic refusal never consumes the transport account"
+    );
+    let retry = pushes(&store);
+    assert_eq!(
+        retry.len(),
+        2,
+        "the stale-position verdict re-issues immediately — no backoff \
+         owns a re-issue bound to fresh truth"
+    );
+    assert_eq!(retry[1].status, HostActionStatus::Pending);
+    match &retry[1].action {
+        HostAction::PushRef { expected_prior, .. } => {
+            assert_eq!(
+                expected_prior.as_ref().map(|p| p.object.as_str()),
+                Some("head-leftover"),
+                "the re-issue guards on the position the refusal recorded"
+            );
+        }
+        other => panic!("expected push intent: {other:?}"),
+    }
+    let pending_retry = store
+        .transact(|tx| {
+            Ok(tx.recovery_intents()?.iter().any(|i| {
+                i.execution_id.as_ref() == Some(&e1)
+                    && i.state == RecoveryIntentState::Pending
+                    && i.kind == "retry"
+            }))
+        })
+        .unwrap();
+    assert!(
+        !pending_retry,
+        "a deterministic refusal schedules no transport backoff"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the lane stays recoverable — no pause for a curable verdict"
+    );
+}
+
+/// The deleted-remote-head case (#455): the refusal's fresh read
+/// resolves to `Absent`, so the re-issued lease expects absence — never
+/// a stale `At` the remote no longer holds.
+#[test]
+fn a_deleted_remote_head_re_mints_against_absent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dh1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "dh1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "dh1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "dh1-check"),
+            },
+        ],
+    );
+    let branch = format!("work/{}", w.0);
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    // The remote once held a head the first mint binds as its guard —
+    // only the later `Absent` record can explain the re-mint's `None`:
+    // without it the re-mint would rebind the observed head.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-leftover"),
+        },
+    });
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+    match &pushes(&store)[0].action {
+        HostAction::PushRef { expected_prior, .. } => {
+            assert_eq!(
+                expected_prior.as_ref().map(|p| p.object.as_str()),
+                Some("head-leftover"),
+                "the first mint binds the observed head"
+            );
+        }
+        other => panic!("expected push intent: {other:?}"),
+    }
+    // The branch the intent guarded on was deleted: the refusal's read
+    // records `Absent` before the receipt, so the re-mint expects absence.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::Absent,
+    });
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "stale_head".into(),
+        },
+        effects: vec![],
+    });
+    let retry = pushes(&store);
+    assert_eq!(retry.len(), 2, "the absent position re-issues immediately");
+    match &retry[1].action {
+        HostAction::PushRef { expected_prior, .. } => {
+            assert_eq!(
+                *expected_prior, None,
+                "a deleted remote head resolves to Absent — the re-mint \
+                 never binds a stale At"
+            );
+        }
+        other => panic!("expected push intent: {other:?}"),
+    }
+}
+
+/// Regression: a deterministic non-transport refusal (`git push:`-class
+/// verdicts, transport configuration, contract violations) is terminal
+/// under its own class (#455) — it never consumes `transport_retries_used`,
+/// schedules no backoff, re-issues no intent, and pauses with the
+/// refusal's own classification rather than transport exhaustion.
+#[test]
+fn a_deterministic_refusal_is_terminal_under_its_own_class() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.transport_max_retries = 3;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "dr1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "dr1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "dr1-check"),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] refs/heads/x (protected branch hook declined)"
+                .into(),
+        },
+        effects: vec![],
+    });
+    let usage = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&w));
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "a deterministic refusal records under its own class, never the \
+         transport account"
+    );
+    assert_eq!(
+        pushes(&store).len(),
+        1,
+        "a terminal verdict never re-issues the intent"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the refusal's own classification surfaces: {:?}",
+        e.pause_reason
+    );
+}
+
+/// A `git push:` `non-fast-forward` / `fetch first` verdict is a
+/// server-side write-policy refusal, not a stale position: under
+/// `--force-with-lease` the lease check precedes the update, so the
+/// refusal already ran with the guard satisfied — the fresh read
+/// records the position the intent bound, and an identical re-issue
+/// buys the identical verdict forever, free of the transport account
+/// and never paused. Terminal under the deterministic class (#455,
+/// shadow review on #717).
+#[test]
+fn a_non_fast_forward_push_refusal_is_terminal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nf1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.transport_max_retries = 3;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "nf1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "nf1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "nf1-check"),
+            },
+        ],
+    );
+    let branch = format!("work/{}", w.0);
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    // The remote head the first mint binds as its guard.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-seen"),
+        },
+    });
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+    match &pushes(&store)[0].action {
+        HostAction::PushRef { expected_prior, .. } => assert_eq!(
+            expected_prior.as_ref().map(|p| p.object.as_str()),
+            Some("head-seen"),
+            "the mint bound the observed remote head"
+        ),
+        other => panic!("expected push intent: {other:?}"),
+    }
+    // The refusal's fresh read records the *unchanged* head: the lease
+    // held; the server-side fast-forward policy refused the update.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-seen"),
+        },
+    });
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/x (non-fast-forward)".into(),
+        },
+        effects: vec![],
+    });
+    let usage = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&w));
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "a deterministic refusal records under its own class, never the \
+         transport account"
+    );
+    assert_eq!(
+        pushes(&store).len(),
+        1,
+        "an identical re-issue buys the identical verdict — never re-issue"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the refusal's own classification surfaces: {:?}",
+        e.pause_reason
+    );
+}
+
+/// #717 shadow review: the outbox drains pending intents in any
+/// Execution state, so a terminal verdict's receipt can land while the
+/// Execution is paused — the receipt-time park only fires `waiting`.
+/// On resume the refusal's terminality must still park the lane for an
+/// operator decision (level-triggered, like `unpublished_produced_hold`),
+/// never leave it `waiting` on a Failed intent with no signal.
+#[test]
+fn a_terminal_refusal_resolved_off_the_waiting_lane_parks_on_resume() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("tp1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "tp1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "tp1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "tp1-check"),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+
+    // The pending push drains while the Execution is parked: the
+    // deterministic refusal records the intent Failed but applies no
+    // park — the receipt-time gate only fires `waiting`.
+    force_state(&store, &e1, ExecutionState::Paused);
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/x (protected branch hook declined)".into(),
+        },
+        effects: vec![],
+    });
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the receipt cannot move a parked Execution"
+    );
+
+    // On resume the verdict is still terminal — the pass parks for an
+    // operator decision instead of wedging `waiting` on the Failed
+    // intent.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the resume-side park carries the refusal classification: {:?}",
+        e.pause_reason
+    );
+    assert_eq!(
+        pushes(&store).len(),
+        1,
+        "a terminal verdict never re-issues the intent"
+    );
+}
+
+/// Same level-triggered park for the `open_change_request` stage: a
+/// deterministic `gh api` refusal whose receipt lands off the waiting
+/// lane parks on resume instead of silently dropping the re-mint gate.
+#[test]
+fn a_terminal_open_refusal_resolved_off_the_waiting_lane_parks_on_resume() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("to1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "to1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "to1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "to1-check"),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![
+            CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+            CapabilityEntry {
+                capability: HostCapability::ChangeRequestCreate,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            },
+        ],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let intents = |store: &SqliteStore| store.transact(|tx| tx.action_intents()).unwrap();
+    let push = intents(&store)
+        .iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the push intent minted")
+        .clone();
+    emit(ObservationFact::HostActionResult {
+        action_id: push.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Applied,
+        effects: vec![NormalizedEffectFact::RefPublished {
+            repository: repo(),
+            branch: format!("work/{}", w.0),
+            produced: rev("artifact-digest"),
+            observed: rev("artifact-digest"),
+            relation: RefRelation::Equal,
+        }],
+    });
+    let open = intents(&store)
+        .iter()
+        .find(|i| matches!(i.action, HostAction::OpenChangeRequest { .. }))
+        .expect("the open intent minted after the applied push")
+        .clone();
+
+    // The pending open drains while the Execution is parked — the
+    // deterministic `gh api` refusal records Failed with no park.
+    force_state(&store, &e1, ExecutionState::Paused);
+    emit(ObservationFact::HostActionResult {
+        action_id: open.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "gh api repos/x/pulls: 422 Validation Failed".into(),
+        },
+        effects: vec![],
+    });
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the receipt cannot move a parked Execution"
+    );
+
+    // On resume the open arm parks instead of returning early on the
+    // terminal Failed intent.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the resume-side park carries the refusal classification: {:?}",
         e.pause_reason
     );
 }

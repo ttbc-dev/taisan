@@ -11,8 +11,10 @@
 //! Failure classification follows the trait contract:
 //! - a spawn failure or a definite HTTP 4xx is [`ApiError::Refused`] —
 //!   the host (or the transport itself) refused before any effect;
-//! - a 5xx, a lost/garbled response, or an unclassifiable non-zero exit
-//!   is [`ApiError::Unknown`] — the effect may have landed;
+//! - a 5xx, a transient status (408/429, or a 403 naming a rate
+//!   limit — the request never reached a verdict), a lost/garbled
+//!   response, or an unclassifiable non-zero exit is
+//!   [`ApiError::Unknown`] — the effect may have landed;
 //! - `write_ref` re-reads the ref and enforces `expected_prior`
 //!   before issuing the write, returning `Refused { "stale_head" }` on
 //!   mismatch — the reason string the adapter's guarded-write path
@@ -541,7 +543,8 @@ impl GhCliApi {
 
     /// A JSON REST call that surfaces the HTTP status on failure —
     /// `read_branch` maps 404 to `None`. `Ok(Err(status))` carries the
-    /// status; transport-level failures stay `Err(ApiError)`.
+    /// status; transport-level failures and transient statuses (the
+    /// request never reached a verdict) stay `Err(ApiError)`.
     fn api_status(
         &self,
         method: &str,
@@ -559,7 +562,15 @@ impl GhCliApi {
             })?;
             return Ok(Ok(value));
         }
+        let detail = if output.stderr.is_empty() {
+            output.stdout.clone()
+        } else {
+            output.stderr.clone()
+        };
         match output.http_status {
+            Some(status) if transient_http_status(status, &detail) => Err(ApiError::Unknown {
+                reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+            }),
             Some(status) => Ok(Err(status)),
             None => Err(self.classify_err(endpoint, &output)),
         }
@@ -621,6 +632,9 @@ impl GhCliApi {
             output.stderr.clone()
         };
         match output.http_status {
+            Some(status) if transient_http_status(status, &detail) => ApiError::Unknown {
+                reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+            },
             Some(status) if (400..500).contains(&status) => ApiError::Refused {
                 reason: format!("gh api {endpoint}: {detail}"),
             },
@@ -1020,6 +1034,31 @@ fn http_status(detail: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
+/// Extract `NNN` from git's `The requested URL returned error: NNN`
+/// diagnostic. Absent for ref-update rejections and failures below
+/// HTTP.
+fn returned_error_status(detail: &str) -> Option<u16> {
+    let marker = "returned error: ";
+    let start = detail.find(marker)? + marker.len();
+    let digits: String = detail[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Whether an HTTP status names a transient condition — the request
+/// never reached a verdict, so it is never a definite refusal: 408
+/// (request timeout) and 429 (too many requests) are transient by
+/// status, and GitHub also answers rate limiting as a 403 whose
+/// diagnostic names the limit. A transient status classifies
+/// [`ApiError::Unknown`] like a 5xx — the transport retry account
+/// owns the re-issue, where a `Refused` receipt would pause the lane
+/// permanently (#455, shadow review on #717).
+fn transient_http_status(status: u16, detail: &str) -> bool {
+    status == 408 || status == 429 || (status == 403 && detail.contains("rate limit"))
+}
+
 /// Classify a failed `git push`. A ref update is atomic server-side,
 /// so a git-reported rejection — the lease verdict, a non-fast-forward,
 /// an auth refusal, or a client-side error that means no request ever
@@ -1036,6 +1075,17 @@ fn classify_push(output: &GhOutput) -> ApiError {
     if combined.contains("stale info") {
         return ApiError::Refused {
             reason: "stale_head".into(),
+        };
+    }
+    // A transient HTTP status never reached the update's verdict —
+    // `returned error: 40` below keeps definite 4xx refusals definite,
+    // but a throttle, a request timeout, or a rate-limited 403 is
+    // `Unknown` like a lost response (#455).
+    if let Some(status) = returned_error_status(&combined)
+        && transient_http_status(status, &combined)
+    {
+        return ApiError::Unknown {
+            reason: format!("git push: {detail}"),
         };
     }
     for marker in [

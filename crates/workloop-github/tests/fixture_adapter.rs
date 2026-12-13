@@ -449,8 +449,8 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
         .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
         .unwrap();
     // The realistic drain context: the execution is waiting on its
-    // outstanding host write, and the Work's recorded transport account
-    // is spent, so the definite failure pauses for repair.
+    // outstanding host write, so the guarded-write refusal pauses for
+    // repair under its own class.
     store
         .transact(|tx| {
             let mut w = tx.work(&work_id)?.unwrap();
@@ -498,18 +498,13 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
         ObservationFact::ChangeHead { change: c, head }
             if c.change_request.as_str() == "cr-1" && head.object == "sha-new"
     )));
-    // The exhausted transport account stops the writer before pausing:
-    // the Execution parks in `stopping` with a recorded `pause` desire
-    // until writer-stop proof settles it.
+    // A guarded-write verdict is terminal under its own class — never
+    // a transport charge: the Execution parks in `stopping` with a
+    // recorded `pause` desire until writer-stop proof settles it.
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(e.state, ExecutionState::Stopping);
     assert_eq!(e.desired_action, Some(DesiredAction::Pause));
-    assert!(
-        e.pause_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("transport")
-    );
+    assert!(e.pause_reason.as_deref().unwrap_or("").contains("refused"));
     gh.emit(
         &store,
         &config(),
@@ -530,6 +525,136 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
     .unwrap();
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(e.state, ExecutionState::Paused);
+}
+
+/// #455: a refused fixture push surfaces the remote's position before
+/// the receipt — the same order the real adapter reports it, so a
+/// receipt-driven re-issue derives its guard from observed truth.
+#[test]
+fn a_refused_fixture_push_surfaces_the_fresh_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "k-g-push-refused");
+    store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
+        .unwrap();
+    let mut gh = FixtureGithub::new();
+    // The remote holds a leftover head the intent's guard did not see.
+    gh.set_branch(&repo(), "work/w-1", "sha-leftover", &publisher());
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-1".into(),
+            produced: rev("sha-produced"),
+            expected_prior: None,
+        },
+    );
+    gh.force_failure("push_ref", "git push: ! [remote rejected] work/w-1");
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/w-1".into()
+        }
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w-1" && revision.object == "sha-leftover"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the fresh read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
+    }
+}
+
+/// #455: an `unknown` push that reconciles to absent records the
+/// `Absent` position before the settle receipt — the receipt-driven
+/// re-issue binds `Absent` as its `expected_prior`, matching remote
+/// truth.
+#[test]
+fn an_absent_fixture_reconcile_settle_surfaces_the_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "k-g-push-absent");
+    store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
+        .unwrap();
+    let gh = FixtureGithub::new();
+    // The write never landed — the intent carries `unknown` — and the
+    // remote never held the branch.
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-1".into(),
+            produced: rev("sha-produced"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        }
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w-1"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the absent read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
 }
 
 #[test]

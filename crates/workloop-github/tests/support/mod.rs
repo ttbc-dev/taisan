@@ -92,6 +92,10 @@ pub struct InMemoryGitHub {
     /// `operation` → lost response returned *after* the effect landed
     /// (or, for a read, instead of answering). One-shot per arming.
     lost: BTreeMap<String, ApiError>,
+    /// `operation` → `(successes left, error)` — an error armed for
+    /// the call after `successes` successful calls, staged behind the
+    /// leading calls a flow performs before the one under test.
+    later: BTreeMap<String, (usize, ApiError)>,
     /// The permission bits `read_permissions` reports — the fake
     /// credential's repository access.
     permissions: RepositoryPermissions,
@@ -463,6 +467,27 @@ impl InMemoryGitHub {
         self.lost.remove(operation)
     }
 
+    /// Test control: after `successes` successful calls of
+    /// `operation`, the next call fails with `err` — one-shot. Stages
+    /// the failure behind leading reads a flow performs before the
+    /// call under test (e.g. a reconcile read ahead of a post-refusal
+    /// read on the same operation). An armed `lose_response` on the
+    /// same operation wins over this control — do not arm both.
+    pub fn fail_after(&mut self, operation: &str, successes: usize, err: ApiError) {
+        self.later.insert(operation.to_string(), (successes, err));
+    }
+
+    fn take_later(&mut self, operation: &str) -> Option<ApiError> {
+        match self.later.get_mut(operation) {
+            Some((remaining, _)) if *remaining > 0 => {
+                *remaining -= 1;
+                None
+            }
+            Some(_) => self.later.remove(operation).map(|(_, err)| err),
+            None => None,
+        }
+    }
+
     fn pull_key(repository: &RepositoryRef, change_id: &ChangeRequestId) -> (String, String) {
         (repository.to_string(), change_id.as_str().to_string())
     }
@@ -534,6 +559,9 @@ impl GitHubApi for InMemoryGitHub {
         branch: &str,
     ) -> Result<Option<String>, ApiError> {
         if let Some(err) = self.take_lost("read_branch") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_later("read_branch") {
             return Err(err);
         }
         Ok(self.branch_head(repository, branch))

@@ -1318,6 +1318,103 @@ fn a_sparse_host_rebased_republish_fabricates_no_ancestry() {
             reason: "reconcile: effect not observed".into()
         },
     );
+    // The reconcile's fresh read lands before the settle receipt
+    // (#455): a receipt-driven re-issue guards on the observed
+    // position, never the record's older one.
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-new"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the fresh read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
+}
+
+/// #455: a forced-failure push on `SparseHost` surfaces the branch's
+/// `Absent` position before the refusal receipt — parity with the
+/// slice-0 fixture so a receipt-driven re-issue binds `Absent` as its
+/// `expected_prior`.
+#[test]
+fn a_sparse_host_refused_push_surfaces_the_absent_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-sparse-refused-push");
+    let mut gh = SparseHost::new();
+
+    // The remote never held the branch; the write is refused.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    gh.force_failure("push_ref", "git push: ! [remote rejected] work/w");
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/w".into()
+        },
+    );
+
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the absent read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
+    }
 }
 
 /// The create reconciles from the opener record, not the mutable

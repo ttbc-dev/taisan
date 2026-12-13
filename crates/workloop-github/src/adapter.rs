@@ -2727,6 +2727,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     terminal = true;
                                 }
                                 Ok(false) => {
+                                    // The reconciliation's fresh read
+                                    // lands before the settle: a
+                                    // receipt-driven re-issue guards on
+                                    // the observed position, never the
+                                    // record's older one (#455).
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(ObservationFact::BranchState {
+                                            repository: intent.repository.clone(),
+                                            branch: branch.clone(),
+                                            state: BranchState::At {
+                                                revision: CommitRevision::new(
+                                                    intent.repository.clone(),
+                                                    head.clone(),
+                                                )
+                                                .map_err(|detail| StoreError::Internal {
+                                                    detail,
+                                                })?,
+                                            },
+                                        }),
+                                        now_unix_seconds,
+                                    )?;
                                     record(
                                         self,
                                         HostActionStatus::Failed {
@@ -2744,6 +2767,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 Err(_) => {}
                             },
                             None => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state: BranchState::Absent,
+                                    }),
+                                    now_unix_seconds,
+                                )?;
                                 record(
                                     self,
                                     HostActionStatus::Failed {
@@ -3487,54 +3520,91 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Refused { reason }) if reason == "stale_head" => {
-                        // The fresh position is recorded before the
-                        // refusal receipt — a receipt-driven re-issue
-                        // derives its guard from the observed remote.
-                        if let Ok(actual) = self.client.read_branch(&intent.repository, branch) {
-                            let state = match &actual {
-                                Some(head) => BranchState::At {
-                                    revision: CommitRevision::new(
-                                        intent.repository.clone(),
-                                        head.clone(),
-                                    )
-                                    .map_err(|detail| StoreError::Internal { detail })?,
-                                },
-                                None => BranchState::Absent,
-                            };
-                            self.ingest(
-                                store,
-                                config,
-                                obs(ObservationFact::BranchState {
-                                    repository: intent.repository.clone(),
-                                    branch: branch.clone(),
-                                    state,
-                                }),
-                                now,
-                            )?;
-                        }
-                        self.ingest(
-                            store,
-                            config,
-                            obs(result(
-                                intent.action_id,
-                                HostActionStatus::Failed { reason },
-                                vec![],
-                            )),
-                            now,
-                        )?;
-                    }
                     Err(ApiError::Refused { reason }) => {
-                        self.ingest(
-                            store,
-                            config,
-                            obs(result(
-                                intent.action_id,
-                                HostActionStatus::Failed { reason },
-                                vec![],
-                            )),
-                            now,
-                        )?;
+                        // The fresh position is recorded before every
+                        // refusal receipt — a receipt-driven re-issue
+                        // derives its guard from the observed remote,
+                        // never the position the refused intent bound
+                        // (#455).
+                        match self.client.read_branch(&intent.repository, branch) {
+                            Ok(actual) => {
+                                let state = match &actual {
+                                    Some(head) => BranchState::At {
+                                        revision: CommitRevision::new(
+                                            intent.repository.clone(),
+                                            head.clone(),
+                                        )
+                                        .map_err(|detail| StoreError::Internal { detail })?,
+                                    },
+                                    None => BranchState::Absent,
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state,
+                                    }),
+                                    now,
+                                )?;
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // A `stale_head` refusal with no fresh record
+                            // must not mint the curable receipt — the free
+                            // re-issue would bind the guard that just failed
+                            // and buy the identical refusal forever. The
+                            // read's own verdict is reported instead:
+                            // `unknown` keeps the intent outstanding for
+                            // reconcile (bounded re-reads, no charge); a
+                            // definite read refusal stays `failed` under its
+                            // deterministic reason (#717 review).
+                            Err(read_error) if reason == "stale_head" => {
+                                let status = match read_error {
+                                    ApiError::Unknown {
+                                        reason: read_reason,
+                                    } => HostActionStatus::Unknown {
+                                        reason: format!(
+                                            "{read_reason} (stale_head: fresh position unobserved)"
+                                        ),
+                                    },
+                                    ApiError::Refused {
+                                        reason: read_reason,
+                                    } => HostActionStatus::Failed {
+                                        reason: format!(
+                                            "{read_reason} (stale_head: fresh position unobserved)"
+                                        ),
+                                    },
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(intent.action_id, status, vec![])),
+                                    now,
+                                )?;
+                            }
+                            Err(_) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                        }
                     }
                     Err(ApiError::Unknown { reason }) => {
                         self.ingest(
