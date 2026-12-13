@@ -6509,6 +6509,91 @@ fn recheck_invariant_lane(
     Ok(false)
 }
 
+/// The `unavailable` report class's own bounded re-drive (#456): an
+/// honest transient-failure report is never `checked` — the
+/// `waiting → ready` re-request mints through the same admission —
+/// but every `unavailable` check result consumes one unit of the
+/// Work-wide `recovery.unavailable_retries` account, counted over the
+/// durable `WorkerReport{Unavailable}` facts recorded for the Work's
+/// InvariantCheck Invocations across its whole Execution chain — a
+/// restart or a successor Execution can never reset it. Exhaustion
+/// pauses for an operator decision naming `invariant_check_unavailable`
+/// — the same attention the shared bound records — never an indefinite
+/// `waiting` park.
+fn recheck_unavailable_lane(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let used = unavailable_check_results(tx, &work.id)?;
+    if used > work.policy.unavailable_retries {
+        pause_for_repair(
+            tx,
+            execution,
+            "invariant_check_unavailable",
+            &format!(
+                "invariant check report unavailable after {used} unavailable results; \
+                 bound recovery.unavailable_retries reached"
+            ),
+            vec![RepairPrerequisite::OperatorDecision],
+            now_unix_seconds,
+        )?;
+        // Every writer is already resolved (the gate at the top of
+        // maybe_publish), so the recorded pause settles immediately —
+        // the same writer-stop proof the shared bound applies.
+        if let Some(current) = tx.execution(&execution.id)?
+            && current.state == ExecutionState::Stopping
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+        return Ok(false);
+    }
+    admit_queued_role(
+        tx,
+        config,
+        &execution.id,
+        InvocationRole::InvariantCheck,
+        now_unix_seconds,
+    )?;
+    Ok(false)
+}
+
+/// The durable, Work-wide count of `unavailable`-classified
+/// invariant-check results — the accepted `WorkerReport` facts for the
+/// Work's InvariantCheck Invocations across every Execution (#456).
+/// First-write-wins: the accepted fact decides the Invocation's class;
+/// a later differing emit records a `WorkerReportConflict`, never a
+/// second consumption.
+fn unavailable_check_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, StoreError> {
+    let mut used = 0u32;
+    for execution in tx.executions_for_work(work_id)? {
+        let observations = tx.observations_for_execution(&execution.id)?;
+        let mut reported = std::collections::HashMap::new();
+        for observation in &observations {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                classification,
+                ..
+            } = &observation.fact
+            {
+                reported
+                    .entry(invocation_id)
+                    .or_insert(matches!(classification, ReportClassification::Unavailable));
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if invocation.role == InvocationRole::InvariantCheck
+                && reported.get(&invocation.id).copied().unwrap_or(false)
+            {
+                used += 1;
+            }
+        }
+    }
+    Ok(used)
+}
+
 /// The newest `Assessment` fact on `target` the lane may count for its
 /// latest check: under a v2 dispatch only the fact bound to that
 /// check's own Invocation decides — the binder stamps `invocation_id`
@@ -7753,8 +7838,10 @@ fn mechanical_lane_settle(
 /// `WorkerReport` routes the disposition — `failure` is §6.1's
 /// no-automatic-retry class and pauses the lane naming the closed
 /// code; `invalid`/`absent`/`unavailable` are settled non-positive
-/// evidence earning the same bounded recheck a missing check gets
-/// (`unavailable` names its own exhaustion cause) — except the
+/// evidence earning a bounded recheck — `invalid`/`absent` the same
+/// per-subject bound a missing check gets, `unavailable` its own
+/// Work-wide `recovery.unavailable_retries` account and its own
+/// exhaustion cause (#456) — except the
 /// `invalid` row sealed solely for `limit_exceeded` (#650's
 /// undeliverable-collection wedge): the check's report exists but
 /// could not be delivered under the bound, and a recheck re-runs the
@@ -7866,17 +7953,7 @@ fn invariant_lane_gate(
                 if hold {
                     return Ok(false);
                 }
-                return recheck_invariant_lane(
-                    tx,
-                    config,
-                    work,
-                    execution,
-                    producing,
-                    trailing,
-                    "invariant_check_unavailable",
-                    "invariant check report unavailable",
-                    now_unix_seconds,
-                );
+                return recheck_unavailable_lane(tx, config, work, execution, now_unix_seconds);
             }
             Some(classification) => {
                 // `success`/`negative`/`unproven`: the bound subject

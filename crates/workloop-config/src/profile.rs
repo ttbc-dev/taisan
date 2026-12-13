@@ -303,6 +303,8 @@ pub struct RecoverySection {
     pub no_progress_seconds: LimitInput,
     #[serde(default = "default_automatic_time_limit_seconds")]
     pub automatic_time_limit_seconds: LimitInput,
+    #[serde(default = "default_unavailable_retries")]
+    pub unavailable_retries: LimitInput,
 }
 
 impl Default for RecoverySection {
@@ -314,6 +316,7 @@ impl Default for RecoverySection {
             equivalent_failure_limit: default_equivalent_failure_limit(),
             no_progress_seconds: default_no_progress_seconds(),
             automatic_time_limit_seconds: default_automatic_time_limit_seconds(),
+            unavailable_retries: default_unavailable_retries(),
         }
     }
 }
@@ -612,6 +615,9 @@ fn default_no_progress_seconds() -> LimitInput {
 }
 fn default_automatic_time_limit_seconds() -> LimitInput {
     LimitInput::Int(14400)
+}
+fn default_unavailable_retries() -> LimitInput {
+    LimitInput::Int(3)
 }
 fn default_sweep_interval_seconds() -> LimitInput {
     LimitInput::Int(3600)
@@ -956,6 +962,10 @@ impl Profile {
             (
                 "recovery.automatic_time_limit_seconds",
                 &self.recovery.automatic_time_limit_seconds,
+            ),
+            (
+                "recovery.unavailable_retries",
+                &self.recovery.unavailable_retries,
             ),
         ] {
             checked_limit(key, value, Unlimited::Forbidden, Zero::Refused)?;

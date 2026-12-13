@@ -193,6 +193,7 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         profile.recovery.automatic_time_limit_seconds,
         LimitInput::Int(14400)
     );
+    assert_eq!(profile.recovery.unavailable_retries, LimitInput::Int(3));
 
     // Retention defaults (docs/retention-policy.md), including the
     // archive `unlimited` pair.
@@ -712,6 +713,21 @@ fn limit_values_follow_the_approved_policies() {
     let err = parse_profile(&text).unwrap_err();
     assert!(
         err.contains("recovery.automatic_time_limit_seconds"),
+        "expected the key: {err}"
+    );
+
+    // `unavailable_retries` is a limit key too: zero and `unlimited`
+    // are refused.
+    let text = base_profile() + "[recovery]\nunavailable_retries = 0\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.unavailable_retries"),
+        "expected the key: {err}"
+    );
+    let text = base_profile() + "[recovery]\nunavailable_retries = \"unlimited\"\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.unavailable_retries"),
         "expected the key: {err}"
     );
 

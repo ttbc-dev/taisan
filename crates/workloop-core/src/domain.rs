@@ -384,6 +384,14 @@ pub struct WorkPolicy {
     /// decode to the documented default.
     #[serde(default = "default_max_review_arms_per_change")]
     pub max_review_arms_per_change: u32,
+    /// Bounded `unavailable`-class re-issues of the invariant check:
+    /// every `unavailable` check report consumes one durable, Work-wide
+    /// retry under `recovery.unavailable_retries` in the recovery
+    /// policy, and exhaustion pauses the lane for an operator decision
+    /// rather than parking `waiting` forever. Rows written before the
+    /// bound existed decode to the documented default.
+    #[serde(default = "default_unavailable_retries")]
+    pub unavailable_retries: u32,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
@@ -392,6 +400,10 @@ fn default_transport_backoff_seconds() -> Vec<u64> {
 
 fn default_max_review_arms_per_change() -> u32 {
     8
+}
+
+fn default_unavailable_retries() -> u32 {
+    3
 }
 
 impl Default for WorkPolicy {
@@ -405,6 +417,7 @@ impl Default for WorkPolicy {
             no_progress_seconds: 1800,
             automatic_time_limit_seconds: 4 * 3600,
             max_review_arms_per_change: default_max_review_arms_per_change(),
+            unavailable_retries: default_unavailable_retries(),
         }
     }
 }
