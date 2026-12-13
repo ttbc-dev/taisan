@@ -343,7 +343,24 @@ impl ExecutorService {
                                 detail: "stored receipt body does not decode".into(),
                             }
                         })?;
-                        return Ok(bytes);
+                        // A stored `limit_exceeded` start answer is a
+                        // busy status, not the operation's verdict —
+                        // re-run admission rather than replay it
+                        // forever (fresh records store no receipt for
+                        // it at all; this arm covers records written
+                        // before that rule).
+                        let transient = command.operation_kind == OperationKind::Start
+                            && ExecutorReceiptV1::parse(&bytes)
+                                .map(|r| {
+                                    r.result.get("status").and_then(|s| s.as_str())
+                                        == Some("refused")
+                                        && r.result.get("reason").and_then(|s| s.as_str())
+                                            == Some("limit_exceeded")
+                                })
+                                .unwrap_or(false);
+                        if !transient {
+                            return Ok(bytes);
+                        }
                     }
                     // Recorded but unanswered: resume from durable
                     // state — never re-run an effect blindly.
@@ -390,12 +407,23 @@ impl ExecutorService {
         command: &ExecutorCommandV1,
         result: serde_json::Value,
     ) -> Result<Vec<u8>, EnvelopeError> {
+        // A `start` refused `limit_exceeded` is the exception to
+        // receipt storage: the slot's busy answer is transient
+        // backpressure, not the operation's verdict — the command
+        // stays recorded but unanswered so a replay re-runs admission
+        // (a `prepared` record proves the effect never ran) instead of
+        // replaying a busy answer the request could never outlive.
+        // The returned receipt still carries the answer to the caller.
+        let transient = command.operation_kind == OperationKind::Start
+            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
+            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
-        if let Ok(Some(mut op)) = self
-            .state
-            .operation(&command.request_id, &command.operation_id)
+        if !transient
+            && let Ok(Some(mut op)) = self
+                .state
+                .operation(&command.request_id, &command.operation_id)
         {
             let receipt_digest = ExecutorReceiptV1::parse(&bytes)
                 .map(|r| r.receipt_digest)
@@ -468,6 +496,14 @@ impl ExecutorService {
                 None => self.dispatch(command),
             },
             OperationKind::Start => match record {
+                // A still-`prepared` record proves the recorded start
+                // never ran — start intent commits before spawn — so
+                // re-running admission is a resume, never a blind
+                // re-effect. This is also the transient
+                // `limit_exceeded` retry: the busy answer was never
+                // stored, so the replayed command re-evaluates the
+                // slot fresh.
+                Some(r) if r.state == "prepared" => self.dispatch(command),
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
                     Some(p) => json!({
                         "status": "started",
@@ -1435,9 +1471,11 @@ impl ExecutorService {
         // means this request can never consume the staged secret
         // (re-delivery re-stages idempotently while `prepared`), so
         // the file's retention ends with the answer — never waiting
-        // on a stop proof that requires a process record. The
-        // `incarnation_mismatch` refusal is the exception: the bound
-        // incarnation may still arrive and legitimately mount it.
+        // on a stop proof that requires a process record. Two refusals
+        // are exceptions: `incarnation_mismatch` (the bound
+        // incarnation may still arrive and legitimately mount it) and
+        // `limit_exceeded` (transient backpressure — the request can
+        // still consume the mount once the slot frees).
         let release_staged = |record: &RequestRecord| self.runner.release_credential(record);
         if payload_str("prepared_id") != record.prepared_id
             || payload_str("launch_config_digest") != record.launch_config_digest
@@ -1501,13 +1539,17 @@ impl ExecutorService {
         // The check fails closed — an enumeration error (one corrupt
         // binding record aborts the scan) cannot skip the guard and
         // admit a second live Invocation.
+        // `limit_exceeded` is transient backpressure, not a terminal
+        // answer: the staged credential stays (the record remains
+        // `prepared`, so its retention bound is unchanged) and the
+        // busy answer is never sealed as the operation's receipt — a
+        // replay re-runs this admission instead.
         match self.state.requests() {
             Ok(requests)
                 if requests
                     .iter()
                     .any(|r| r.request_id != record.request_id && r.is_live()) =>
             {
-                release_staged(&record);
                 return json!({
                     "status": "refused",
                     "reason": "limit_exceeded",

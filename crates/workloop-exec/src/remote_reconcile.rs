@@ -194,11 +194,77 @@ pub(crate) enum WriterState {
 
 /// Whether the state admits a possibly-live writer — the cases that
 /// keep the reservation and the fencing rules alive.
-fn possibly_live(state: &WriterState) -> bool {
+pub(crate) fn possibly_live(state: &WriterState) -> bool {
     matches!(
         state,
         WriterState::UnreceiptedStart | WriterState::UnknownStart | WriterState::Live
     )
+}
+
+/// Whether the bound endpoint's single execution slot may still be
+/// occupied — the coordinator-side capacity admission `docs/
+/// remote-executor.md` §2.3 assigns to every start mint. A peer bound
+/// request whose recorded ops still admit a possibly-live writer, or
+/// a live verification run bound to the same endpoint in a
+/// slot-holding phase, occupies it. The check is conservative over
+/// recorded state on purpose: deferring a start costs a pass, while
+/// racing the slot spends the one start record a request admits
+/// (`executor_operations` uniqueness) on a busy answer the reconcile
+/// pass must then re-drive.
+/// `excluding` names the caller's own request or verification id so a
+/// drive checking mid-lifecycle never fences itself.
+pub(crate) fn remote_slot_busy(
+    store: &impl Store,
+    endpoint_id: &str,
+    excluding: &str,
+) -> Result<bool, StoreError> {
+    // The endpoint-scoped read is one query, not a per-binding
+    // transaction: a missing or unmappable placement comes back as a
+    // same-endpoint candidate so the probe fails closed rather than
+    // admit a start over a writer it cannot attribute.
+    let bindings = store.transact(|tx| tx.executor_bindings_for_endpoint(endpoint_id))?;
+    let request_ids: Vec<String> = bindings
+        .iter()
+        .map(|b| b.request_id.clone())
+        .filter(|id| id != excluding)
+        .collect();
+    let mut ops_by_request: std::collections::BTreeMap<String, Vec<ExecutorOperation>> =
+        std::collections::BTreeMap::new();
+    if !request_ids.is_empty() {
+        for op in store.transact(|tx| tx.executor_operations_for_requests(&request_ids))? {
+            ops_by_request
+                .entry(op.request_id.clone())
+                .or_default()
+                .push(op);
+        }
+    }
+    for binding in &bindings {
+        if binding.request_id == excluding {
+            continue;
+        }
+        let ops = ops_by_request
+            .get(&binding.request_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let fields = binding.fields().map_err(|e| StoreError::Internal {
+            detail: format!(
+                "executor binding for {} does not parse: {e}",
+                binding.request_id
+            ),
+        })?;
+        if possibly_live(&writer_state(ops, &fields.bound_incarnation_id)) {
+            return Ok(true);
+        }
+    }
+    for run in store.transact(|tx| tx.live_verification_runs())? {
+        if run.verification_id == excluding || run.endpoint_id != endpoint_id {
+            continue;
+        }
+        if crate::remote_verify::run_holds_execution_slot(&run) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What one reconcile pass did for each bound request.
@@ -466,9 +532,23 @@ pub fn ensure_started(
         "known_not_started" => StartOutcome::KnownNotStarted {
             reason: receipt_reason(receipt.as_ref()),
         },
-        "refused" => StartOutcome::Refused {
-            reason: receipt_reason(receipt.as_ref()),
-        },
+        "refused" => {
+            // A `limit_exceeded` answer is the slot's transient
+            // backpressure — the start question stays open, so the
+            // outcome reads as unproven, never a durable refusal.
+            if receipt
+                .as_ref()
+                .is_some_and(|r| transient_admission_refusal(OperationKind::Start, r))
+            {
+                StartOutcome::Unknown {
+                    reason: receipt_reason(receipt.as_ref()),
+                }
+            } else {
+                StartOutcome::Refused {
+                    reason: receipt_reason(receipt.as_ref()),
+                }
+            }
+        }
         _ => StartOutcome::Unknown {
             reason: receipt_reason(receipt.as_ref()),
         },
@@ -501,7 +581,14 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
                 op.request_id, op.operation_id
             ))
         })?;
-        return Ok(Answer::Receipt(Box::new(receipt)));
+        // A recorded `limit_exceeded` start answer is resendable —
+        // it was never the operation's verdict, only a busy status
+        // (pre-upgrade rows can hold one): replaying the command
+        // re-runs the endpoint's admission rather than settling on a
+        // refusal the request could never outlive.
+        if !transient_admission_refusal(op.operation_kind, &receipt) {
+            return Ok(Answer::Receipt(Box::new(receipt)));
+        }
     }
     let command = ExecutorCommandV1::parse(&op.command_body).map_err(|e| {
         ExecError::Fault(format!(
@@ -518,11 +605,30 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     }
 }
 
+/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
+/// backpressure (docs/remote-executor.md §2.3), never the operation's
+/// verdict: neither ledger stores it — the endpoint leaves the
+/// operation unanswered too — so the next replay re-runs admission
+/// under the same start identity instead of replaying a busy answer
+/// the request could never outlive (`executor_one_start` admits
+/// exactly one start record per request).
+pub(crate) fn transient_admission_refusal(
+    kind: OperationKind,
+    receipt: &ExecutorReceiptV1,
+) -> bool {
+    kind == OperationKind::Start
+        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+}
+
 pub(crate) fn attach_receipt<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     store: &S,
     command: &ExecutorCommandV1,
     receipt: &ExecutorReceiptV1,
 ) -> Result<(), ExecError> {
+    if transient_admission_refusal(command.operation_kind, receipt) {
+        return Ok(());
+    }
     let body = receipt
         .to_canonical_bytes()
         .map_err(|e| ExecError::Fault(format!("receipt cannot seal: {e}")))?;
@@ -616,6 +722,13 @@ pub(crate) fn writer_state(ops: &[ExecutorOperation], bound_incarnation_id: &str
     let Ok(receipt) = ExecutorReceiptV1::parse(body) else {
         return WriterState::UnknownStart;
     };
+    // A stored `refused:limit_exceeded` start answer is a busy status,
+    // never the operation's verdict — rows sealed before the transient
+    // rule can hold one. The start stands unanswered: the pending
+    // dispatch replays the command and re-runs admission.
+    if transient_admission_refusal(start.operation_kind, &receipt) {
+        return WriterState::UnreceiptedStart;
+    }
     match receipt.result.get("status").and_then(|s| s.as_str()) {
         Some("started") => WriterState::Live,
         Some("known_not_started") | Some("refused") => WriterState::NeverStarted {
@@ -1040,6 +1153,19 @@ fn reconcile_driven(
 
     // --- no possibly-live writer: nothing to reconcile --------------------
     if !possibly_live(&state) {
+        report.awaiting_dispatch.push(request_id.clone());
+        return reset_cursor(store, &request_id, &prior);
+    }
+
+    // --- recorded-but-unanswered start, never consumed --------------------
+    // An unreceipted start on a request with no Invocation is the
+    // admission-deferral shape (docs/remote-executor.md §2.3): either
+    // the recorded command never ran or its only answer was a
+    // transient `limit_exceeded` — never sealed on either ledger. The
+    // pending-request dispatch owns the replay: driving an observe
+    // here would mint probes against a request that cannot have
+    // spawned and burn the bounded fault budget on a queued start.
+    if state == WriterState::UnreceiptedStart && invocation.is_none() {
         report.awaiting_dispatch.push(request_id.clone());
         return reset_cursor(store, &request_id, &prior);
     }
