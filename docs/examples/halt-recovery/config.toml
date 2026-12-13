@@ -20,9 +20,12 @@ adapter = "github"
 endpoint = "https://api.github.com"
 contract_version = 1
 
-# Repository id uses the `owner/name` slug form — the single spelling
-# that matches both the selector backend grammar and the store's
-# installation record (#468); a numeric id is refused by `check`.
+# Repository id uses the `owner/name` slug — the single repository
+# identity spelling #468 settles on, matching both the selector backend
+# grammar and the store's installation record. The `check`-side refusal
+# of a numeric id is part of #468's unlanded change; today `check`
+# accepts any opaque id, so a numeric value passes validation and fails
+# later at selector intake.
 [[hosts.h1.repositories]]
 id = "owner/reference-repository"
 display = "owner/reference-repository"

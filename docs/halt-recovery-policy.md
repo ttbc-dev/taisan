@@ -424,9 +424,11 @@ tick, so diagnosis can never run inside a phase's synchronous work:
   diagnosis is in flight; a second request on the same basis digest
   dedupes to the in-flight one rather than spending again.
 - Disabling, cancellation, and restart preserve the durable records:
-  a held `operator_hold` stops new mints, in-flight invocations drain
-  through supervision's stop/reconcile path, and restart re-attaches
-  by recorded process identity — §7 owns the crash windows.
+  a held `operator_hold` suppresses new applications without stopping
+  diagnosis mints (§4 — diagnosis may still run and record proposals
+  for the held scope), in-flight invocations drain through
+  supervision's stop/reconcile path, and restart re-attaches by
+  recorded process identity — §7 owns the crash windows.
 
 This is one owner with supervised helpers, not a second
 orchestrator: the resolver holds no scheduling authority and the
@@ -697,7 +699,7 @@ automatic_time_limit_seconds = 14400
 # absent classes are propose-only; human-gated classes have no
 # spelling here.
 [recovery.automation]
-stale_markers = "assisted-apply"      # H1 — opt-in example
+# stale_markers = "assisted-apply"    # H1 — opt-in example
 # review_fix        = "propose-only"  # H2 — default, shown for clarity
 # provider_error    = "propose-only"  # H3
 # missing_info      = "propose-only"  # H5

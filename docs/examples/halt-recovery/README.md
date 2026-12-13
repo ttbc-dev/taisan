@@ -35,5 +35,7 @@ with the policy's recovery and diagnosis configuration surface.
 - The human-gated classes are intentionally absent from the example:
   they cannot be spelled in configuration.
 - The repository `id` uses the `owner/name` slug — the single
-  spelling both the selector backend grammar and the store's
-  installation record accept (#468).
+  repository-identity spelling #468 settles on, matching both the
+  selector backend grammar and the store's installation record. The
+  `check`-side refusal of a numeric id is part of #468's unlanded
+  change — today `check` accepts any opaque id.
