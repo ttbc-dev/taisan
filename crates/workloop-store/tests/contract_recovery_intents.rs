@@ -618,6 +618,36 @@ fn an_operator_hold_is_never_released_automatically() {
     );
 }
 
+/// #713's counterpart to `an_operator_hold_is_never_released_automatically`:
+/// a pause that recorded `automatic_requeue` already authorized its
+/// continuation, so the scheduled intent fires without any operator
+/// Command — the firing guard distinguishes the two decision classes.
+#[test]
+fn an_automatic_requeue_pause_releases_the_scheduled_intent() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-auto-requeue");
+    pause(
+        &store,
+        &execution_id,
+        vec![RepairPrerequisite::AutomaticRequeue],
+    );
+    let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert!(scan.held.is_empty(), "{scan:?}");
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Queued,
+        "the authorized continuation releases the pause"
+    );
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Consumed
+    );
+}
+
 #[test]
 fn unmet_repair_prerequisites_hold_the_intent() {
     let store = SqliteStore::in_memory(2).unwrap();

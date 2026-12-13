@@ -2042,7 +2042,10 @@ fn prerequisites_satisfied(
                     unmet.push(format!("effect {action_id} still unresolved"));
                 }
             }
-            RepairPrerequisite::OperatorDecision => {}
+            // `resume` releases a recorded decision directly — the
+            // operator's own call for an explicit hold, or an early
+            // fire of an already-authorized automatic requeue (#713).
+            RepairPrerequisite::OperatorDecision | RepairPrerequisite::AutomaticRequeue => {}
         }
     }
     let _ = now_unix_seconds;
@@ -4036,6 +4039,29 @@ fn pause_for_repair(
     prerequisites: Vec<RepairPrerequisite>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        classification,
+        detail,
+        prerequisites,
+        None,
+        now_unix_seconds,
+    )
+}
+
+/// `pause_for_repair` plus an optional continuation: `Some(role)`
+/// records the role the pause's authorized requeue admits — the same
+/// `next_role` an arm or a judgment records on the paused row.
+fn pause_for_repair_continuation(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    classification: &str,
+    detail: &str,
+    prerequisites: Vec<RepairPrerequisite>,
+    continuation: Option<InvocationRole>,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();
@@ -4043,6 +4069,9 @@ fn pause_for_repair(
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
             next.paused_since_unix_seconds = Some(now_unix_seconds);
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Queued,
@@ -4060,6 +4089,9 @@ fn pause_for_repair(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: execution.state.clone(),
@@ -4070,6 +4102,9 @@ fn pause_for_repair(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Uncertain,
@@ -7628,14 +7663,51 @@ fn mechanical_lane_settle(
                 "invariant item's bound verification recorded a failure".to_string(),
             ),
         };
-        pause_for_repair(
-            tx,
-            execution,
-            classification,
-            &detail,
-            vec![RepairPrerequisite::OperatorDecision],
-            now_unix_seconds,
-        )?;
+        // #713: a bound verification failure on an artifact this
+        // Execution produced is repairable by the next coding round —
+        // the pause authorizes its own continuation instead of holding
+        // for an operator Command. The already-scheduled `requeue`
+        // intent fires on the next recovery pass and admits a `fix`
+        // invocation whose `prepublication` origin carries the stored
+        // verify output verbatim; the Work-wide
+        // `recovery.max_fix_invocations` bound re-pauses on
+        // `operator_decision` when the account is spent. Every other
+        // class keeps the operator hold: an all-pre-existing failure
+        // (`invariant_base_degradation` — the change is not the
+        // defect), and an adopted-head artifact — no producing writer
+        // this Execution owns means nothing was produced to repair
+        // (adopted Works carry no proof-bound items by admission, so
+        // the arm is defensive).
+        if classification == "invariant_violation" && !artifact.adopted {
+            let evidence = negative_result_ids
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            pause_for_repair_continuation(
+                tx,
+                execution,
+                classification,
+                &format!(
+                    "{detail} — automatic fix requeue authorized: artifact \
+                     {}, failed verification results [{evidence}]; bound \
+                     recovery.max_fix_invocations",
+                    artifact.artifact_id,
+                ),
+                vec![RepairPrerequisite::AutomaticRequeue],
+                Some(InvocationRole::Fix),
+                now_unix_seconds,
+            )?;
+        } else {
+            pause_for_repair(
+                tx,
+                execution,
+                classification,
+                &detail,
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )?;
+        }
         if let Some(current) = tx.execution(&execution.id)?
             && current.state == ExecutionState::Stopping
         {

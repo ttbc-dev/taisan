@@ -36,8 +36,8 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     HostTemplate, VerificationRecordOutcome, WorkloopConfig, admit_queued, admit_queued_role,
-    classify_failure, handle_command, handle_observation, material_progress_basis,
-    record_verification_result, sweep,
+    classify_failure, consume_due_recovery_intents, dispatch_scan, handle_command,
+    handle_observation, material_progress_basis, record_verification_result, sweep,
 };
 use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
@@ -5948,7 +5948,10 @@ fn multi_requirement_proof_resolves_conjunctively() {
     };
 
     // pass + sibling fail → conjunctive negative: the violated pause
-    // and the machine-minted Negative verdict, no checker.
+    // and the machine-minted Negative verdict, no checker. On a
+    // produced artifact the pause authorizes its own bounded fix
+    // requeue (#713) — the rig never consumes recovery intents, so the
+    // recorded authorization is what persists here.
     {
         let set = multi(&["verification_argv[0]", "verification_argv[1]"]);
         let cfg = stamped_cfg(&set);
@@ -5960,6 +5963,16 @@ fn multi_requirement_proof_resolves_conjunctively() {
             e.state,
             ExecutionState::Paused,
             "the bound failure settles the lane to the repair hold: {e:?}"
+        );
+        assert_eq!(
+            e.repair_prerequisites,
+            vec![RepairPrerequisite::AutomaticRequeue],
+            "the recorded pause authorized its bounded fix round: {e:?}"
+        );
+        assert_eq!(
+            e.next_role,
+            Some(InvocationRole::Fix),
+            "the requeue's armed role is the bounded fix: {e:?}"
         );
         assert!(
             rig.store
@@ -6404,8 +6417,11 @@ fn an_all_mechanical_set_settles_with_no_invariant_check_invocation() {
 
 /// A bound `Fail` is conclusive negative machine evidence (#602): the
 /// lane records the violation — a `Negative` verdict item on the
-/// Core-minted fact — and pauses for the same operator decision a
-/// negative report earns, without an `invariant_check` Invocation.
+/// Core-minted fact — and pauses, without an `invariant_check`
+/// Invocation. On a produced artifact the pause authorizes its own
+/// bounded continuation (#713): `automatic_requeue` — never an
+/// operator hold — with `fix` armed as the recorded continuation and
+/// the failed evidence named in the pause detail.
 #[test]
 fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
     // `verification_argv[1]` is the fixture's `fail` row.
@@ -6427,15 +6443,32 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
         ExecutionState::Paused,
         "the bound failure settles the lane to the repair hold: {e:?}"
     );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the produced artifact's pause authorized its own continuation: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the armed continuation is the bounded fix round: {e:?}"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("vr-a") && r.contains("automatic fix requeue")),
+        "the pause detail names the failed evidence and its continuation: {e:?}"
+    );
     let decisions = rig
         .store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
         .unwrap();
     assert!(
-        decisions
-            .iter()
-            .any(|d| d.classification == "invariant_violation"),
-        "the decision ledger names the violation: {decisions:?}"
+        decisions.iter().any(|d| {
+            d.classification == "invariant_violation"
+                && d.prerequisites == vec![RepairPrerequisite::AutomaticRequeue]
+        }),
+        "the decision ledger names the violation and its authorized requeue: {decisions:?}"
     );
     let (complete, bound_to, verdicts) =
         newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
@@ -6455,6 +6488,143 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
             .iter()
             .all(|i| i.role != InvocationRole::InvariantCheck),
         "the violation never owed a checker: {invocations:?}"
+    );
+}
+
+/// #713 end to end: the `automatic_requeue` pause's scheduled intent
+/// fires without any operator Command, the queued Execution admits a
+/// `fix` Invocation whose `prepublication` origin binds the stored
+/// `Fail` row — the verify output verbatim, materialized read-only in
+/// the writer's staged input — and once the Work-wide fix account is
+/// spent a further failure's requeue settles on `operator_decision`,
+/// the same human gate every other repair class keeps.
+#[test]
+fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
+    // `verification_argv[1]` is the fixture's `fail` row.
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-autoreq", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the pause authorizes its own requeue: {e:?}"
+    );
+
+    // The scheduled requeue intent fires with no operator Command.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "the authorized requeue fired: {scan:?}");
+    assert!(scan.held.is_empty(), "no hold fired on the fire: {scan:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert!(
+        e.pause_reason.is_none() && e.repair_prerequisites.is_empty(),
+        "the requeue cleared the recorded hold: {e:?}"
+    );
+
+    // Dispatch admission mints the armed role: a Fix whose
+    // prepublication origin binds the stored `Fail` row.
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert_eq!(scan.admitted, vec![rig.execution_id.clone()]);
+    let fix_rid = format!("{}:inv:1", rig.execution_id.0);
+
+    // The fix invocation launches — consume builds the durable body —
+    // and its staged input carries the verify output verbatim as the
+    // retained evidence body.
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&request_body(&rig.store, &fix_rid).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Fix);
+    let TaskBody::Fix {
+        predecessor,
+        origin,
+        ..
+    } = &wire.task
+    else {
+        panic!("expected fix task: {:?}", wire.task)
+    };
+    assert_eq!(predecessor.artifact_id, rig.artifact_id);
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("expected prepublication origin: {origin:?}")
+    };
+    assert_eq!(
+        failed_evidence
+            .iter()
+            .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [("vr-a", "verification")],
+        "the fix binds exactly the stored `Fail` row"
+    );
+    let invocation = invocation_for(&rig.store, &fix_rid).expect("fix invocation");
+    let input = invocation_io_root(&rig.sup.workspace_root)
+        .join(&invocation.id.0)
+        .join("input");
+    let evidence = std::fs::read_to_string(input.join("evidence-0.json"))
+        .expect("the failed-evidence body materializes");
+    assert!(
+        evidence.contains("error: lint `needless_borrow` failed"),
+        "the stored verify output is fed back verbatim: {evidence}"
+    );
+    drive_to_done(&rig.sup, &rig.store, &fix_rid);
+
+    // The bound is the escalation: with the Work-wide fix account
+    // already holding one charged fix, the next failure's automatic
+    // requeue meets the spent bound and re-pauses on the operator
+    // hold — never an unbounded loop.
+    rig.store
+        .transact(|tx| {
+            let mut work = tx.work(&rig.work_id)?.unwrap();
+            let expected = work.version;
+            work.policy.max_fix_invocations = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    for _ in 0..80 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+        rig.store
+            .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+            .unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state == ExecutionState::Paused
+            && e.repair_prerequisites
+                .contains(&RepairPrerequisite::OperatorDecision)
+        {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the spent fix bound re-pauses for the operator: {e:?}\n{decisions:?}"
+    );
+    assert!(
+        e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the bound escalation is the operator gate: {e:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the recorded decision names the spent bound: {decisions:?}"
     );
 }
 
@@ -6517,10 +6687,21 @@ fn a_base_exhibited_failure_settles_as_base_degradation() {
             break;
         }
     }
+    let e = execution(&rig.store, &rig.execution_id);
     assert_eq!(
-        execution(&rig.store, &rig.execution_id).state,
+        e.state,
         ExecutionState::Paused,
         "the bound failure settles the lane to the repair hold"
+    );
+    assert!(
+        e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "every failure pre-existing on base is not a defect the produced \
+         change owns — the hold stays an operator decision (#713): {e:?}"
+    );
+    assert_eq!(
+        e.next_role, None,
+        "no continuation is armed for an operator-decision hold: {e:?}"
     );
     let decisions = rig
         .store
