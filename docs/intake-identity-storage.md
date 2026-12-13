@@ -152,14 +152,15 @@ A previously finished source is not special-cased. After safe terminal release t
 
 ## Capacity deferral is not rejection
 
-`capacity_deferred` records that admission was refused for capacity **before any command decision existed**. Two cases produce it:
+`capacity_deferred` records that admission was refused transiently — the refusal names a condition that may clear, and **no command decision was persisted**. Three cases produce it:
 
 1. Preflight: the pending-queue position count under the active settings revision was zero, so no submit was attempted for this or later candidates in the batch.
 2. Mid-batch: the authoritative submit transaction found the queue full. The unattempted remainder is marked deferred.
+3. Mid-batch: the submit transaction answered a decision marked `transient` — a refusal derived from a condition rather than the proposal's facts, such as an `ineligible` produced by a live issue-claim conflict. Only that candidate is marked deferred; the remainder still admits.
 
-A deferred candidate has `command_id`/`work_id`/`committed_seq` all NULL and — critically — **no saved decision under its replay key**. This is what makes deferral recoverable: a later run re-proposes the same semantic proposal, the replay lookup finds nothing, and the submit is decided fresh against then-current capacity. If capacity refusal were persisted as a `Rejected` decision, every future identical proposal would replay that refusal forever.
+A deferred candidate has `command_id`/`work_id`/`committed_seq` all NULL and — critically — **no saved decision under its replay key**. This is what makes deferral recoverable: a later run re-proposes the same semantic proposal, the replay lookup finds nothing, and the submit is decided fresh against then-current conditions. If a transient refusal were persisted as a `Rejected` decision, every future identical proposal would replay that refusal forever — a live claim that released a minute later would still suppress the proposal permanently.
 
-`rejected` is the opposite: a durable, final decision recorded in the command ledger and linked on the candidate. Ordinary rejections (source overlap, ineligible, invalid request, unsupported capability) are final for that proposal identity — replaying them returns the same rejection, which is correct because the refusal was about facts, not transient capacity.
+`rejected` is the opposite: a durable, final decision recorded in the command ledger and linked on the candidate. Persisted rejections — invalid request, unsupported capability, or an `ineligible` about the proposal's own facts — are final for that proposal identity; replaying them returns the same rejection, which is correct because the refusal was about facts, not conditions. The exception is a condition-derived refusal: capacity exhaustion and a live issue-claim conflict mark the decision `transient`, it is never saved, and on an intake candidate it lands as `capacity_deferred` rather than `rejected`.
 
 The pending-queue limit itself, its atomic enforcement inside submit, and the preflight view are #213's scope; this document fixes only the record semantics that make deferral distinguishable from rejection. As implemented, the submit transaction answers a full queue with `CapacityExhausted` and persists no decision under the caller's key — the refusal is transient, so the replay lookup finds nothing and the next identical proposal is decided fresh against then-current capacity, for manual and selector submits alike.
 

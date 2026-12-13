@@ -632,8 +632,36 @@ impl IntakeDriver {
     /// the process. `join` itself has no timeout; what bounds the
     /// wait is the invocation's own work — the selector exchange is
     /// capped by the configured adapter timeout (≤ 300 s by profile
-    /// validation) and admission is a bounded loop of store writes.
-    pub fn finish(&mut self) {
+    /// validation) and admission is a bounded loop of store writes. A
+    /// thread that already outlived its declared bound has broken
+    /// that premise — it may never finish, so it detaches exactly
+    /// like a tick-classified stall instead of being joined.
+    pub fn finish(&mut self, now_unix_seconds: i64) {
+        let finished = self.invocation.as_ref().is_some_and(|h| h.is_finished());
+        if !finished
+            && self
+                .invocation_bound_unix_seconds
+                .is_some_and(|bound| now_unix_seconds > bound)
+        {
+            // A still-running invocation past its bound is a stall
+            // even if no tick classified it — joining it here would
+            // hang every bounded exit path (#326). It moves to the
+            // stalled list; the drain below detaches it.
+            let handle = self.invocation.take().expect("checked is_some");
+            self.invocation_bound_unix_seconds = None;
+            eprintln!(
+                "taisan: intake invocation stalled: exceeded its bound \
+                 without completing — detaching it instead of joining \
+                 so shutdown stays bounded; its run and lease are \
+                 reconciled once the thread provably ends, or after \
+                 the owner process is gone via `taisan intake-release`"
+            );
+            if let Some(owner) = self.invocation_owner.take() {
+                self.stalled_invocations.push((handle, owner));
+            } else {
+                drop(handle);
+            }
+        }
         if let Some(handle) = self.invocation.take() {
             match handle.join() {
                 Ok(outcome) => {
@@ -887,7 +915,7 @@ mod tests {
         // One settings tick reaps the thread, reconciles its run and
         // lease, then finds intake due and spawns a fresh invocation.
         driver.maybe_tick(&store, TICK_NOW);
-        driver.finish();
+        driver.finish(TICK_NOW);
 
         let orphan = store
             .transact_deferred(|tx| tx.intake_run("intake-orphan-ended"))
@@ -1251,7 +1279,7 @@ pending_queue_limit = {limit}
             driver.invocation.is_some(),
             "the stalled marker no longer suppresses the scheduled due"
         );
-        driver.finish();
+        driver.finish(TICK_NOW);
 
         let stalled = store
             .transact_deferred(|tx| tx.intake_run("intake-stalled"))
@@ -1301,7 +1329,7 @@ pending_queue_limit = {limit}
             driver.invocation.is_some(),
             "a lease without a begin marker does not suppress the due decision"
         );
-        driver.finish();
+        driver.finish(TICK_NOW);
 
         // Single-flight holds: no run was minted beside the held
         // lease, and the lease row itself is untouched.
@@ -1459,12 +1487,40 @@ pending_queue_limit = {limit}
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            driver.finish();
+            driver.finish(TICK_NOW);
             let _ = done_tx.send(());
         });
         assert!(
             done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "finish() blocked on a stalled invocation that never finishes"
+        );
+    }
+
+    /// Stall classification normally happens on a settings tick — but
+    /// an invocation that crossed its bound without any tick running
+    /// `invocation_alive` sits in `self.invocation`, unclassified. A
+    /// hung thread in that shape must not hang `finish()` either: the
+    /// bound is consulted before joining (#326).
+    #[test]
+    fn finish_detaches_an_unclassified_invocation_past_its_bound() {
+        let dir = root("stall-finish-bound");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(600));
+            unreachable!("the test never waits this long")
+        }));
+        driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW - 1);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            driver.finish(TICK_NOW);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "finish() blocked on a never-finishing invocation past its bound"
         );
     }
 }
