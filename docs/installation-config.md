@@ -47,13 +47,12 @@ endpoint = "https://api.github.com"   # endpoint is transport detail; source-bou
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"                     # adapter-resolved stable repository id
-display = "team/tool"                 # display metadata only, never an equality key
+id = "team/tool"                      # github backend binds the owner/name slug — never the numeric id
+display = "tool"                      # display metadata only, never an equality key
 use = "publication"                   # publication target
 
 [[hosts.h1.repositories]]
-id = "5566778899"
-display = "org/reference-docs"
+id = "org/reference-docs"
 use = "source"                        # allowlisted read-only source
 
 [roles.publication]
@@ -106,7 +105,7 @@ discussion  = ["comment_read", "comment_write"]
 [retention]  # keys defined by retention-policy.md
 
 [reconcile]                            # optional: review coverage reconciler bounds (review-arming.md §6)
-# repositories = ["0123456789"]        # absent = managed set (bound repo + selector allowlist); [] scans nothing
+# repositories = ["team/tool"]        # absent = managed set (bound repo + selector allowlist); [] scans nothing
 max_repositories_per_tick = 4          # repositories serviced per pass; the tail waits
 max_pulls_per_repository = 16          # open PRs serviced per repository per pass
                                        # (the D7 Work-wide arm bound is review_arm.max_arms_per_change; past it emits record dropped{bound} + Attention)
@@ -114,8 +113,8 @@ max_pulls_per_repository = 16          # open PRs serviced per repository per pa
 [selector]                             # optional: its presence selects alternate admission
 adapter = "issue-scan"                 # selector adapter identity stamped on proposals
 policy_revision = 3                    # revision of the policy document, part of proposal identity
-allowlist = ["0123456789"]             # repository ids the selector may propose from
-excluded = ["0123456789:137"]          # repo:number issues never selected (matched by opaque IssueId or display number)
+allowlist = ["team/tool"]             # repository ids the selector may propose from
+excluded = ["team/tool:137"]          # repo:number issues never selected (matched by opaque IssueId or display number)
 max_proposals = 10                     # bound on proposals per selector run
 task_constraints = []                  # carried into every proposal's task input
 verification_argv = []                 # carried into every proposal's task input
@@ -143,6 +142,7 @@ Validation rules:
 - Every `credential_ref` must parse as a known provider (`env:`, `file:`, `command:`); file providers require an absolute path. Validation checks the reference's shape, never its value.
 - Role actors resolve against the declared host; an actor on a different host than its role declares is a load error. Two roles may share an actor only when policy permits; the recommended configuration keeps `review` on a distinct identity.
 - `use = "source"` repositories grant read authority for admission sources only — never publication. `use = "publication"` implies source reads too.
+- A `github`-adapter host binds the `owner/name` slug form as its repository id — the adapter's API calls and the packaged selector's `gh` backend both address repositories by slug, so any other spelling (the numeric repository id the API also reports) is a repository the backend can never reach. `init` refuses a non-slug id rather than emitting it, and `check` reports `identity.repository_id_form` for one at stage 2 (#468). Hosts on other adapters keep their own opaque-id grammars.
 - The packaged `public-issue-selector` `gh` backend serves only repositories whose host instance was declared with `--github-endpoint` (the matching `[hosts.*].endpoint` value); a request scoped to any other host fails closed instead of being silently served from github.com.
 - Required-capability names are validated against the closed `HostCapability` set; an unknown capability name fails loading, not a silent no-op. Capability names come from the contract's capability set (`ready`, `thread_resolve`, ...), which deliberately differs from operation names (`mark_ready`, `resolve_thread`) — a capability selects an effect class, an operation names a concrete host action.
 - `recovery.transport.backoff_seconds` is the per-attempt wait schedule between transient-failure retries. `recovery.transport.backoff_jitter_ratio` (default `0.0`, range `0.0`–`1.0`) applies symmetric jitter: each scheduled wait is scaled by a per-attempt random factor in `1 ± ratio`. A `recovery.transport.max_retries` beyond the schedule length repeats the final element; a shorter retry count truncates the schedule. A `0` schedule entry is a valid immediate retry; `0` is still never silently "unlimited" for limit keys.
@@ -318,12 +318,12 @@ Outcomes are typed: a required operation that is `unsupported` refuses admission
 
 Two boundaries, both auditable and non-destructive.
 
-**`init`** scaffolds `config.toml` only from observed evidence: it may discover adapter-reported identities (host instance, repository stable id, actor slug) through explicit user-supplied pointers, but never fabricates identities, permissions, or capabilities. It writes only installation-owned files via the existing atomic publish, and never mutates shared user configuration (`~/.gitconfig`, shell rc files, external tools' state). A partial init leaves either no config or a complete one.
+**`init`** scaffolds `config.toml` only from observed evidence: it may discover adapter-reported identities (host instance, repository stable id, actor slug) through explicit user-supplied pointers, but never fabricates identities, permissions, or capabilities. A `github` host's repository id is the `owner/name` slug; `init` refuses any other form. It writes only installation-owned files via the existing atomic publish, and never mutates shared user configuration (`~/.gitconfig`, shell rc files, external tools' state). A partial init leaves either no config or a complete one.
 
 **`check`** runs an ordered read-only fail-closed preflight. Each stage names its failure and stops the sequence:
 
 1. Parse `config.toml` (schema_version, unknown keys, structural validity)
-2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness
+2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness, and repository-id form (a `github` host binds the `owner/name` slug)
 3. Credential references: provider shape valid, slots resolvable in *existence* (env present, file readable with `0600`, command exits zero) — values are never echoed
 4. Paths: state/workspace/bodies/handoff roots exist or are creatable, writable, correctly nested; a v2 profile additionally requires the absolute provider-config path and every verification toolchain/cache path to be present and readable
 5. Worker runtime: `worker.argv` resolves deterministically, `runtime_version` constraint matches the observed binary, and a v2 profile's runtime credential reference resolves in existence without echoing its value

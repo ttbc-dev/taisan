@@ -25,13 +25,12 @@ endpoint = "https://api.github.com"   # stable endpoint identity, not a display 
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"                     # adapter-resolved stable repository id
-display = "team/tool"                 # display metadata only, never an equality key
+id = "team/tool"                      # github backend binds the owner/name slug — never the numeric id
+display = "tool"                      # display metadata only, never an equality key
 use = "publication"                   # publication target
 
 [[hosts.h1.repositories]]
-id = "5566778899"
-display = "org/reference-docs"
+id = "org/reference-docs"
 use = "source"                        # allowlisted read-only source
 
 [roles.publication]
@@ -82,7 +81,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [roles.publication]
@@ -151,7 +150,7 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         profile.publication_targets(),
         vec![(
             "https://api.github.com".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )]
     );
     assert!(
@@ -561,7 +560,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "source"
 
 [roles.publication]
@@ -595,7 +594,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [hosts.h1-clone]
@@ -604,7 +603,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1-clone.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [roles.publication]
@@ -617,7 +616,7 @@ credential_ref = "env:TAISAN_TOKEN"
         profile.publication_targets(),
         vec![(
             "https://api.github.com".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )],
         "one endpoint names one host instance, so the target collapses"
     );
@@ -633,7 +632,7 @@ credential_ref = "env:TAISAN_TOKEN"
         profile.publication_targets(),
         vec![(
             "https://api.github.org".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )],
         "a changed endpoint must yield a changed host identity"
     );
@@ -643,7 +642,7 @@ credential_ref = "env:TAISAN_TOKEN"
     // target — the table alias is never a fallback identity.
     let unvalidated: workloop_config::profile::Profile = toml::from_str(
         "schema_version = 1\n\n[hosts.h1]\nadapter = \"github\"\ncontract_version = 1\n\n\
-         [[hosts.h1.repositories]]\nid = \"0123456789\"\nuse = \"publication\"\n",
+         [[hosts.h1.repositories]]\nid = \"team/tool\"\nuse = \"publication\"\n",
     )
     .expect("a Profile without an endpoint deserializes; only parse_profile validates");
     assert!(
@@ -809,7 +808,7 @@ fn host_bindings_allowlist_and_capacity_are_validated() {
     assert!(err.contains("adapter"), "expected the key: {err}");
 
     // A repository without its stable id is refused.
-    let text = base_profile().replace("id = \"0123456789\"\n", "");
+    let text = base_profile().replace("id = \"team/tool\"\n", "");
     let err = parse_profile(&text).unwrap_err();
     assert!(err.contains("repositories[0]"), "expected the index: {err}");
 

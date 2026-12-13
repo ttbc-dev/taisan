@@ -673,6 +673,32 @@ fn stage_identity_tuples(profile: &Profile) -> Vec<Diagnostic> {
             ));
         }
     }
+    // A github host binds the `owner/name` slug form only — the
+    // adapter and the packaged selector's gh backend both address
+    // repositories by slug, so any other spelling (the numeric id the
+    // host's API also reports) is a repository the bound backend can
+    // never reach (#468). Hosts on other adapters keep their own
+    // grammars.
+    for (host_name, host) in &profile.hosts {
+        if host.adapter.as_deref() != Some("github") {
+            continue;
+        }
+        for repository in &host.repositories {
+            let Some(id) = repository.id.as_deref() else {
+                continue;
+            };
+            if !is_github_repository_slug(id) {
+                diagnostics.push(Diagnostic::new(
+                    "identity.repository_id_form",
+                    format!("hosts.{host_name}.repositories"),
+                    format!(
+                        "repository id '{id}' is not a GitHub owner/name slug — the github \
+                         backend cannot address it"
+                    ),
+                ));
+            }
+        }
+    }
     diagnostics
 }
 
@@ -2009,6 +2035,23 @@ fn documented_required_capabilities() -> BTreeMap<&'static str, Vec<&'static str
     required
 }
 
+/// The github backend's repository-id grammar: the `owner/name` slug —
+/// exactly two `/`-separated nonempty segments of ASCII alphanumerics
+/// plus `-`, `_`, `.`. The github adapter's transport enforces the same
+/// rule at the call boundary; the config side validates it earlier so
+/// a github-backend installation can never scaffold — or pass `check`
+/// with — a repository id the backend cannot address (#468). Other
+/// adapters keep their own opaque-id grammars.
+fn is_github_repository_slug(id: &str) -> bool {
+    id.split('/').count() == 2
+        && id.split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+}
+
 /// Validate the spec against itself before anything is rendered —
 /// every failure names the offending role/host and `init` publishes
 /// nothing (a partial init leaves either no config or a complete one).
@@ -2041,6 +2084,13 @@ fn validate_spec(spec: &InitSpec) -> Result<(), String> {
                 return Err(format!(
                     "init: hosts.{}.repositories (id {}): unknown use '{}' — expected publication or source",
                     host.name, repository.id, repository.use_
+                ));
+            }
+            if host.adapter == "github" && !is_github_repository_slug(&repository.id) {
+                return Err(format!(
+                    "init: hosts.{}.repositories (id {}): the github adapter binds the owner/name \
+                     slug — init never emits another repository-id form",
+                    host.name, repository.id
                 ));
             }
         }

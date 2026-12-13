@@ -814,7 +814,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "acme/tool"
 use = "publication"
 
 [roles.publication]
@@ -850,7 +850,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "acme/tool"
 use = "publication"
 
 [roles.publication]

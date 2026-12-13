@@ -72,9 +72,12 @@ taisan check --probe
 ```
 
 `init` scaffolds the profile from observed evidence — it never
-fabricates identity and never rewrites an existing config. `check` is
+fabricates identity and never rewrites an existing config. On a
+`github` host the repository id is the `owner/name` slug (never the
+numeric repository id); `init` refuses any other form. `check` is
 the ordered offline preflight: exit 0 when every stage passes, exit 3
-at the first failing stage. `check --probe` is opt-in and fails closed
+at the first failing stage — including a profile carrying a non-slug
+github repository id. `check --probe` is opt-in and fails closed
 with `capability.unknown` (exit 3) while no probe backend is wired — a
 refusal, never a fabricated pass. Setup commands are not replayable
 mutations: their envelopes carry `command: null`, and they queue

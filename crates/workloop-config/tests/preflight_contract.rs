@@ -21,8 +21,9 @@ use workloop_core::ports::{
 };
 
 const ENDPOINT: &str = "https://***.github.com";
-const PUBLICATION_REPO: &str = "0123456789";
-const SOURCE_REPO: &str = "5566778899";
+// The github backend binds the `owner/name` slug form only (#468).
+const PUBLICATION_REPO: &str = "team/tool";
+const SOURCE_REPO: &str = "org/reference-docs";
 const PUBLISHER: &str = "taisan-publisher";
 const REVIEWER: &str = "taisan-reviewer";
 const TOKEN: &str = "seeded-secret-value";
@@ -48,7 +49,7 @@ fn spec(dir: &Path, observed_unix_seconds: i64) -> InitSpec {
             repositories: vec![
                 InitRepository {
                     id: PUBLICATION_REPO.into(),
-                    display: Some("team/tool".into()),
+                    display: Some("tool".into()),
                     use_: "publication".into(),
                 },
                 InitRepository {
@@ -820,6 +821,97 @@ fn init_without_observed_identity_publishes_nothing() {
         );
         assert!(!config.exists(), "{name}: nothing was published");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #468: a github-backend installation binds the `owner/name` slug
+/// form only — `init` refuses any other repository-id form rather
+/// than scaffold a binding the backend cannot address, and `check`
+/// fails a profile carrying one with a typed diagnostic at the
+/// identity stage.
+#[test]
+fn github_repositories_bind_the_owner_name_slug() {
+    let dir = temp_root("github-slug");
+    review_token(&dir);
+    let config = dir.join("config.toml");
+    let state = dir.join("state");
+
+    // init emits the slug form …
+    init(&config, &spec(&dir, 1_763_000_000)).expect("slug spec inits");
+    let landed = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        landed.contains(&format!("id = \"{PUBLICATION_REPO}\"")),
+        "the emitted repository id is the slug: {landed}"
+    );
+    let _ = std::fs::remove_file(&config);
+
+    // … and refuses a numeric repository id instead of emitting it.
+    let mut numeric = spec(&dir, 1_763_000_000);
+    numeric.hosts[0].repositories[0].id = "0123456789".into();
+    for observation in &mut numeric.observations {
+        observation.repository = "0123456789".into();
+    }
+    let error = init(&config, &numeric).unwrap_err();
+    assert!(error.contains("owner/name"), "names the grammar: {error}");
+    assert!(!config.exists(), "nothing published");
+
+    // A profile carrying a numeric id (hand-written, or scaffolded
+    // before this rule) fails check at the identity stage with the
+    // typed diagnostic — the binding is coherent but unreachable.
+    std::fs::write(
+        &config,
+        format!(
+            r#"schema_version = 1
+
+[hosts.h1]
+adapter = "github"
+endpoint = "{ENDPOINT}"
+contract_version = 1
+
+[[hosts.h1.repositories]]
+id = "0123456789"
+use = "publication"
+
+[roles.publication]
+host = "h1"
+actor = "{PUBLISHER}"
+credential_ref = "env:{TOKEN_ENV}"
+
+[identity_evidence.publication]
+login = "{PUBLISHER}"
+host_instance = "{ENDPOINT}"
+repository = "0123456789"
+observed_unix_seconds = 1763000000
+"#
+        ),
+    )
+    .unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    assert_stage(&report, CheckStage::IdentityTuples, StageStatus::Fail);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.repository_id_form"),
+        "the non-slug id is named: {diagnostics:?}"
+    );
+
+    // The same profile on the slug form passes the stage.
+    let slugged = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("0123456789", PUBLICATION_REPO);
+    std::fs::write(&config, slugged).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert_stage(&report, CheckStage::IdentityTuples, StageStatus::Pass);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -55,7 +55,7 @@ $ export TAISAN_TEST_TOKEN=walkthrough-credential-value
 ```
 
 ```text
-$ taisan init --endpoint https://github.com --repo 0123456789:publication --role publication:taisan-publisher:env:TAISAN_TEST_TOKEN --observe publication:taisan-publisher@https://github.com/0123456789 --egress crates.io
+$ taisan init --endpoint https://github.com --repo acme/tool:publication --role publication:taisan-publisher:env:TAISAN_TEST_TOKEN --observe publication:taisan-publisher@https://github.com/acme/tool --egress crates.io
 {
   "schema_version": "1",
   "status": "accepted",
@@ -308,7 +308,7 @@ installation record and store are created implicitly on first use —
 nothing existed in `$CLEAN` before this command:
 
 ```text
-$ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T100046Z-5de1a607/target/u74-capture/clean/workloop.db submit --intent "Clean-install end-to-end invocation of the shipped skill" --constraint "Do not change the JSON envelope contract" --verification "cargo test --workspace" --issue 0123456789:42 --issue-revision 2026-11-15T10:36:12Z --issue-digest 6f1c9f94a1f9f0d42a97b21b81b1e47f08d68635673b26d852929e2b04b7d8c1 --idempotency-key clean-install-1
+$ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T100046Z-5de1a607/target/u74-capture/clean/workloop.db submit --intent "Clean-install end-to-end invocation of the shipped skill" --constraint "Do not change the JSON envelope contract" --verification "cargo test --workspace" --issue acme/tool:42 --issue-revision 2026-11-15T10:36:12Z --issue-digest 6f1c9f94a1f9f0d42a97b21b81b1e47f08d68635673b26d852929e2b04b7d8c1 --idempotency-key clean-install-1
 {
   "schema_version": "1",
   "status": "accepted",

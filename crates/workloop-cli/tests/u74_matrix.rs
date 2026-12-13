@@ -606,14 +606,14 @@ fn scenario_setup(row: &str, root: &Path, path: Path_, md: &str) -> Output {
     if row == "init" {
         let init_subs = [
             ("<ENDPOINT>", "https://github.com"),
-            ("<REPO_ID:USE>", "0123456789:publication"),
+            ("<REPO_ID:USE>", "acme/tool:publication"),
             (
                 "<ROLE:ACTOR:CREDENTIAL_REF>",
                 "publication:matrix-publisher:env:TAISAN_TEST_TOKEN",
             ),
             (
                 "<ROLE:LOGIN@HOST/REPO>",
-                "publication:matrix-publisher@https://github.com/0123456789",
+                "publication:matrix-publisher@https://github.com/acme/tool",
             ),
             ("<EGRESS_HOST>", "crates.io"),
         ];
@@ -629,11 +629,11 @@ fn scenario_setup(row: &str, root: &Path, path: Path_, md: &str) -> Output {
                 "--endpoint".to_string(),
                 "https://github.com".to_string(),
                 "--repo".to_string(),
-                "0123456789:publication".to_string(),
+                "acme/tool:publication".to_string(),
                 "--role".to_string(),
                 "publication:matrix-publisher:env:TAISAN_TEST_TOKEN".to_string(),
                 "--observe".to_string(),
-                "publication:matrix-publisher@https://github.com/0123456789".to_string(),
+                "publication:matrix-publisher@https://github.com/acme/tool".to_string(),
                 "--egress".to_string(),
                 "crates.io".to_string(),
             ],
@@ -648,11 +648,11 @@ fn scenario_setup(row: &str, root: &Path, path: Path_, md: &str) -> Output {
         "--endpoint".to_string(),
         "https://github.com".to_string(),
         "--repo".to_string(),
-        "0123456789:publication".to_string(),
+        "acme/tool:publication".to_string(),
         "--role".to_string(),
         "publication:matrix-publisher:env:TAISAN_TEST_TOKEN".to_string(),
         "--observe".to_string(),
-        "publication:matrix-publisher@https://github.com/0123456789".to_string(),
+        "publication:matrix-publisher@https://github.com/acme/tool".to_string(),
         "--egress".to_string(),
         "crates.io".to_string(),
     ];
