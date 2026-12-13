@@ -463,6 +463,77 @@ fn init_refuses_existing_configs_and_fabrication_and_bad_shapes() {
     let _ = std::fs::remove_dir_all(&unobserved.root);
 }
 
+/// A path-bearing host instance — a GitHub Enterprise endpoint like
+/// `https://ghe.example/api/v3`, a spelling `canonical_host_instance`
+/// explicitly supports — is expressible in `--observe`: the declared
+/// endpoint and repository set disambiguate the host/repo separator
+/// that a first-`/` split would mis-assign.
+#[test]
+fn observe_accepts_a_path_bearing_host_instance() {
+    let ghe = install("ghe-path");
+    let output = run(
+        &ghe,
+        &[
+            "init".into(),
+            "--endpoint".into(),
+            "https://ghe.example/api/v3".into(),
+            "--repo".into(),
+            "acme/tool:publication".into(),
+            "--role".into(),
+            "publication:taisan-publisher:env:TAISAN_TEST_TOKEN".into(),
+            "--observe".into(),
+            "publication:taisan-publisher@https://ghe.example/api/v3/acme/tool".into(),
+            "--egress".into(),
+            "crates.io".into(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "init accepts the path-bearing observation: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let profile = std::fs::read_to_string(&ghe.config).unwrap();
+    assert!(
+        profile.contains("repository = \"acme/tool\""),
+        "the observed repository is the slug, not the mis-split path tail: {profile}"
+    );
+    assert!(
+        profile.contains("host_instance = \"ghe.example\""),
+        "the host instance persists in canonical form: {profile}"
+    );
+
+    // An undeclared repository under the same path-bearing endpoint is
+    // still refused — the disambiguation never widens acceptance.
+    let refused = install("ghe-path-refused");
+    let output = run(
+        &refused,
+        &[
+            "init".into(),
+            "--endpoint".into(),
+            "https://ghe.example/api/v3".into(),
+            "--repo".into(),
+            "acme/tool:publication".into(),
+            "--role".into(),
+            "publication:taisan-publisher:env:TAISAN_TEST_TOKEN".into(),
+            "--observe".into(),
+            "publication:taisan-publisher@https://ghe.example/api/v3/ghost/tool".into(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let env = envelope(&output);
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not declared"),
+        "{env}"
+    );
+    assert!(!refused.config.exists(), "nothing published");
+
+    let _ = std::fs::remove_dir_all(&ghe.root);
+    let _ = std::fs::remove_dir_all(&refused.root);
+}
+
 /// #468: a github-backend installation binds the `owner/name` slug —
 /// `init` refuses a numeric repository id, and `check` fails a
 /// profile carrying one with the typed `identity.repository_id_form`

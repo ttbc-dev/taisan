@@ -24,7 +24,7 @@ use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
-    RepositoryRef, SourceSnapshot,
+    RepositoryRef, SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
 use workloop_core::store::Store;
@@ -2029,19 +2029,36 @@ fn parse_init_role(spec: &str) -> Result<InitRole, String> {
 }
 
 /// `<role>:<login>@<host-instance>/<repository-id>` — the observed
-/// identity pointers an operator read from the adapter. The
-/// repository id may itself contain `/` (the github backend binds the
-/// `owner/name` slug), so the separator is the first `/` that does not
-/// close a `scheme://` prefix on the host-instance spelling.
-fn parse_init_observe(spec: &str) -> Result<InitObservation, String> {
+/// identity pointers an operator read from the adapter. Both sides of
+/// the separator may contain `/` (a path-bearing endpoint such as
+/// `https://ghe.example/api/v3`; the github backend's `owner/name`
+/// slug), so the boundary is the first `/` after an optional
+/// `scheme://` prefix whose left side canonicalizes to the declared
+/// endpoint and whose right side is a declared repository id. When no
+/// boundary is consistent the first-`/` split stands, so a genuinely
+/// mismatched observation still reaches the typed domain refusal.
+fn parse_init_observe(
+    spec: &str,
+    endpoint: &str,
+    repositories: &[InitRepository],
+) -> Result<InitObservation, String> {
     let error =
         || format!("--observe '{spec}': expected <role>:<login>@<host-instance>/<repository-id>");
     let (role, rest) = spec.split_once(':').ok_or_else(error)?;
     let (login, context) = rest.rsplit_once('@').ok_or_else(error)?;
-    let boundary = match context.find("://") {
-        Some(i) => context[i + 3..].find('/').map(|j| i + 3 + j),
-        None => context.find('/'),
-    };
+    let start = context.find("://").map(|i| i + 3).unwrap_or(0);
+    let declared_host = canonical_host_instance(endpoint);
+    let consistent = context
+        .match_indices('/')
+        .map(|(i, _)| i)
+        .filter(|i| *i >= start)
+        .find(|i| {
+            canonical_host_instance(&context[..*i]) == declared_host
+                && repositories
+                    .iter()
+                    .any(|repository| repository.id == context[*i + 1..])
+        });
+    let boundary = consistent.or_else(|| context[start..].find('/').map(|j| start + j));
     let (host_instance, repository) = boundary
         .map(|i| (&context[..i], &context[i + 1..]))
         .ok_or_else(error)?;
@@ -2176,7 +2193,7 @@ fn run_init(cli: &Cli, args: InitArgs) -> i32 {
     let observations = match args
         .observe
         .iter()
-        .map(|spec| parse_init_observe(spec))
+        .map(|spec| parse_init_observe(spec, &args.endpoint, &repositories))
         .collect::<Result<Vec<_>, String>>()
     {
         Ok(observations) => observations,
@@ -3046,5 +3063,68 @@ mod tests {
         };
         assert_eq!(work.as_deref(), Some("w-1"));
         assert_eq!(expected_version, Some(3));
+    }
+
+    /// The `--observe` separator is ambiguous when both sides may carry
+    /// `/` — a path-bearing endpoint (`https://ghe.example/api/v3`, a
+    /// spelling `canonical_host_instance` supports) on the left and the
+    /// `owner/name` slug on the right. The declared endpoint and
+    /// repository set pick the one consistent boundary; a mismatch
+    /// keeps the shape split so validation still names the domain
+    /// refusal.
+    #[test]
+    fn init_observe_splits_at_the_declared_boundary() {
+        let repositories = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| InitRepository {
+                    id: id.to_string(),
+                    display: None,
+                    use_: "publication".into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ghe = repositories(&["acme/tool"]);
+
+        // A path-bearing endpoint spelled with its scheme.
+        let observed = parse_init_observe(
+            "publication:me@https://ghe.example/api/v3/acme/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("the declared boundary splits");
+        assert_eq!(observed.host_instance, "https://ghe.example/api/v3");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // The same observation without a scheme.
+        let observed = parse_init_observe(
+            "publication:me@ghe.example/api/v3/acme/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("scheme-free spelling splits the same way");
+        assert_eq!(observed.host_instance, "ghe.example/api/v3");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // The plain github.com shape is unchanged.
+        let observed = parse_init_observe(
+            "publication:me@api.github.com/acme/tool",
+            "https://api.github.com",
+            &ghe,
+        )
+        .expect("github.com splits at the host boundary");
+        assert_eq!(observed.host_instance, "api.github.com");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // An undeclared repository against a path-bearing endpoint
+        // keeps the shape split: validation, not the parser, reports
+        // `ghost/tool` as not declared.
+        let observed = parse_init_observe(
+            "publication:me@https://ghe.example/api/v3/ghost/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("shape still parses for the typed refusal");
+        assert_eq!(observed.host_instance, "https://ghe.example");
+        assert_eq!(observed.repository, "api/v3/ghost/tool");
     }
 }
