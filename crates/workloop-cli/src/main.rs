@@ -212,6 +212,20 @@ enum Commands {
         #[arg(long)]
         execution: String,
     },
+    /// Extend a Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709). Consumed usage stays cumulative; the widened bound lets
+    /// a later `retry` dispatch instead of instantly re-failing.
+    ExtendBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Seconds added to the recorded limit; must be positive.
+        #[arg(long)]
+        seconds: u64,
+        /// The human justification recorded with the decision.
+        #[arg(long)]
+        rationale: String,
+    },
     Cancel {
         #[command(flatten)]
         target: WorkTarget,
@@ -872,6 +886,16 @@ fn run(cli: Cli) -> i32 {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
+        })),
+        Commands::ExtendBudget {
+            target,
+            seconds,
+            rationale,
+        } => mutation(request(CommandBody::ExtendBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_seconds: seconds,
+            rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),

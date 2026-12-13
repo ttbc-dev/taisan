@@ -913,6 +913,19 @@ fn decide(
             execution_id,
             now_unix_seconds,
         ),
+        CommandBody::ExtendBudget {
+            work_id,
+            expected_work_version,
+            additional_seconds,
+            rationale,
+        } => decide_extend_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_seconds,
+            rationale,
+        ),
         CommandBody::Cancel {
             work_id,
             expected_work_version,
@@ -2681,6 +2694,117 @@ fn decide_cancel(
             Ok(accept(vec![], work.version))
         }
     }
+}
+
+/// The recorded operator answer to an `automatic_time_exhausted` halt
+/// (#709): extend the Work's recorded `automatic_time_limit_seconds` by an
+/// explicitly authorized amount. Consumed `automatic_seconds_used` is
+/// preserved — the decision writes the policy field and the recovery
+/// ledger, never the usage counters (halt-recovery-policy.md §8 names
+/// this "the existing explicitly-authorized Work-policy-change path"). A
+/// Work need not be exhausted to extend; the ceiling comparison reads
+/// the recorded policy, so the widened bound applies everywhere the next
+/// gate evaluates.
+fn decide_extend_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_seconds: u64,
+    rationale: &str,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_seconds == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a positive additional_seconds".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.automatic_time_limit_seconds;
+    let Some(new_limit) = previous_limit.checked_add(additional_seconds) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget overflows automatic_time_limit_seconds".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.automatic_time_limit_seconds = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    // The usage snapshot rides the decision row for audit; nothing in it
+    // is touched — consumed automatic time stays cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "automatic_time_limit_seconds {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::AutomaticTimeLimitExtended {
+                previous_seconds: previous_limit,
+                new_seconds: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
 }
 
 fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<String>, StoreError> {

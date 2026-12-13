@@ -140,6 +140,10 @@ taisan resume --work <WORK_ID> --expected-version <N> --execution <EXECUTION_ID>
 ```
 
 ```
+taisan extend-budget --work <WORK_ID> --expected-version <N> --seconds <SECONDS> --rationale <TEXT> --idempotency-key <KEY>
+```
+
+```
 taisan cancel --work <WORK_ID> --expected-version <N> --idempotency-key <KEY>
 ```
 
@@ -149,7 +153,11 @@ taisan acknowledge --work <WORK_ID> --expected-version <N> --attention <ATTENTIO
 
 Use the observed version and target identities from the Queries above.
 `retry` creates a new Execution after confirmed failure; `resume`
-continues a paused one; `cancel` is an intervention, not writer-safety
+continues a paused one; `extend-budget` adds `--seconds` to the Work's
+recorded `automatic_time_limit_seconds` — the recorded operator answer
+to an `automatic_time_exhausted` halt, after which `retry` mints an
+Execution that can dispatch instead of instantly re-failing the
+unchanged ceiling; `cancel` is an intervention, not writer-safety
 proof: a queued or paused Execution is cancelled immediately, while a
 live one settles through the uncertain-stop path until writer safety is
 established — cancellation is never stop proof. `acknowledge` applies

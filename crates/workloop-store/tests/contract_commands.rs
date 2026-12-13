@@ -4735,6 +4735,10 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
@@ -4915,7 +4919,15 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(release_request("mx-release-judgment", &work_id, 3, "h1"));
         cases.push(("release_judgment", store, original, mutant));
     }
-    assert_eq!(cases.len(), 9, "one case per CommandBody kind");
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_budget("mx-extend", &work_id, 1, 3600, "reason"));
+        cases.push(("extend_budget", store, original, mutant));
+    }
+    assert_eq!(cases.len(), 10, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -15291,4 +15303,391 @@ fn a_degraded_baseline_attributes_nothing() {
         split.degraded.as_deref(),
         Some("verification.base_unresolvable: ...")
     );
+}
+
+// ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
+
+fn extend_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    seconds: u64,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_seconds: seconds,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn retry_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            expected_execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Seed usage so the work-wide ceiling reads as exceeded by `over`
+/// seconds at NOW — the fixture equivalent of elapsed automatic time.
+/// Returns the Work's recorded `automatic_time_limit_seconds`.
+fn exhaust_automatic_time(store: &SqliteStore, work_id: &WorkId, over: i64) -> u64 {
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - over);
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    limit
+}
+
+/// #709: the recorded extension is the operator answer that makes an
+/// exhausted Work's retry runnable — the successor clears the same
+/// work-wide gate the exhausted ceiling tripped.
+#[test]
+fn an_extended_automatic_time_limit_lets_the_retried_execution_dispatch() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xb1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+
+    // The recorded ceiling settles the queued Execution terminal.
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xb2",
+            &work_id,
+            work_version(&store, &work_id),
+            3600,
+            "operator reviewed the halt; the fix needs more lane time",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let (_, e2) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config(),
+            &retry_execution("xb3", &work_id, work_version(&store, &work_id), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The minted successor is not instantly re-failed: the sweep leaves
+    // it queued under the widened bound and the admission seam admits it.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e2).state,
+        ExecutionState::Queued,
+        "the extension must hold at the sweep's ceiling check"
+    );
+    let admitted = store
+        .transact(|tx| dispatch_once(tx, &config(), NOW))
+        .unwrap();
+    assert!(
+        admitted.contains(&e2),
+        "the retried Execution is dispatchable: {admitted:?}"
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Ready);
+}
+
+/// #709: without a recorded extension the ceiling stays answerable —
+/// the retried successor re-fails the same work-wide bound.
+#[test]
+fn an_unextended_automatic_time_limit_refails_the_retried_execution() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xu1"), NOW).unwrap());
+    exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // Retry mints a successor, but the unchanged ceiling settles it at
+    // the first gate evaluation — exhaustion is never silently absorbed.
+    let (_, e2) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config(),
+            &retry_execution("xu2", &work_id, work_version(&store, &work_id), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e2);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+}
+
+/// #709: the extension decision names actor, old and new limits, and
+/// rationale — recorded under the Work's recovery ledger — while the
+/// consumed usage counters stay byte-identical.
+#[test]
+fn extend_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xr1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xr2", &work_id, 1, 3600, "fix needs more lane time"),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_id: accepted_work,
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(accepted_work, &Some(work_id.clone()));
+            assert_eq!(*work_version, Some(2));
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 3600);
+
+    // Consumed automatic time is cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = decisions
+        .iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(row.execution_id.is_none());
+    assert!(
+        row.detail.contains(&format!("{limit} -> {}", limit + 3600)),
+        "old and new limits named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "the actor is named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("fix needs more lane time"),
+        "the rationale is recorded: {}",
+        row.detail
+    );
+    assert_eq!(
+        row.usage_after, usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xp1"), NOW).unwrap());
+    let request = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    if let CommandBody::ExtendBudget {
+        additional_seconds, ..
+    } = &mut other.body
+    {
+        *additional_seconds = 7200;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #709: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, and a missing
+/// rationale are recorded refusals, never silent writes.
+#[test]
+fn extend_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xe1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_budget("xe-unknown", &WorkId("w-missing".into()), 1, 3600, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-stale", &work_id, 99, 3600, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_budget("xe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-over", &work_id, 1, u64::MAX - limit + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-empty", &work_id, 1, 3600, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-blank", &work_id, 1, 3600, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: the command is not gated on exhaustion — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xf1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xf2", &work_id, 1, 600, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 600);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
 }

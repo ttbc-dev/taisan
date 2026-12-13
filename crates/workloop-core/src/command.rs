@@ -74,6 +74,21 @@ pub enum CommandBody {
         expected_work_version: WorkVersion,
         execution_id: ExecutionId,
     },
+    /// Extend the Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709; recovery-policy.md "Configuration changes for accepted
+    /// Work"; halt-recovery-policy.md §8). `additional_seconds` adds to
+    /// the recorded limit so the decision never needs to restate a
+    /// counter the operator cannot read off the ledger; it must be
+    /// positive and the sum must fit `u64`. `rationale` is the human
+    /// justification recorded with the decision. Consumed
+    /// `automatic_seconds_used` is preserved untouched.
+    ExtendBudget {
+        work_id: WorkId,
+        expected_work_version: WorkVersion,
+        additional_seconds: u64,
+        rationale: String,
+    },
     Cancel {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -111,6 +126,7 @@ impl CommandBody {
             | Self::ReleaseResources { .. } => None,
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
+            | Self::ExtendBudget { work_id, .. }
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
@@ -130,6 +146,10 @@ impl CommandBody {
                 ..
             }
             | Self::Resume {
+                expected_work_version,
+                ..
+            }
+            | Self::ExtendBudget {
                 expected_work_version,
                 ..
             }
@@ -219,11 +239,25 @@ pub enum RejectionCode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandEffect {
-    WorkCreated { execution_id: ExecutionId },
-    ExecutionCreated { execution_id: ExecutionId },
-    ResourcesClaimed { expires_at: Option<i64> },
+    WorkCreated {
+        execution_id: ExecutionId,
+    },
+    ExecutionCreated {
+        execution_id: ExecutionId,
+    },
+    ResourcesClaimed {
+        expires_at: Option<i64>,
+    },
     ResourcesReleased,
     StateChanged,
+    /// The Work's recorded `automatic_time_limit_seconds` was extended by
+    /// an operator decision — names the previous and new values so the
+    /// answer is self-describing (halt-recovery-policy.md §8: a policy
+    /// change names old and new values).
+    AutomaticTimeLimitExtended {
+        previous_seconds: u64,
+        new_seconds: u64,
+    },
 }
 
 /// The durable, auditable result of a Command — replayed for a duplicate key.
