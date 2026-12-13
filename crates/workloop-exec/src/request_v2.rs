@@ -318,6 +318,7 @@ fn adopted_predecessor(
         work_id: work.id.clone(),
         produced: target.head.object.clone(),
         base: binding.base.object.clone(),
+        verification_placement: None,
         manifest_digest: String::new(),
         recorded_seq: 0,
     }))

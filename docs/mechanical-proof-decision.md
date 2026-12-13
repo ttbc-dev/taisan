@@ -100,7 +100,7 @@ each named requirement that carries no `Pass`/`Fail`:
 | Local `Inconclusive` row with the recomputed refused-enforcement digest | **Unavailable** — enforcement refused; toolchain/egress repair owed |
 | Local `Inconclusive` row under a real resolved environment | **Unproven** — the command concluded inconclusively |
 | Requirement index absent from `spec.verification_argv`, or the slot's argv is empty | **Unsupported** — no verification path can ever satisfy it |
-| The assessed artifact is an adopted-head row (`adopted:`) | **Unsupported** — no verification machinery writes to adopted artifacts (D-2) |
+| The assessed artifact is an adopted-head row (`adopted:`) | **Classified like a handoff** (#664 supersedes D-2): the supervisor's adopted sweep establishes custody, pins placement on the provenance row, and writes results/runs keyed on the adopted artifact id — every row above applies unchanged |
 
 An unresolved *item* is **Pending** when any named requirement is Pending;
 otherwise it carries the **highest-precedence** unresolved class, never
@@ -133,14 +133,22 @@ failed model pass.
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
 | Lane disabled | No lane work at all | Unchanged |
 
-**Adopted works (D-2).** `adopt` refuses at admission when
-`lanes.invariant_check` is on and the configured set carries any
-`proof`-bound item — adopted artifacts receive no verification runs, so
-such a Work can never satisfy proof (`RejectionCode::UnsupportedCapability`).
-An adopted Work already approved under such a set settles
-`invariant_verification_unsupported` on first gate evaluation; no
-`InvariantCheck` is ever minted for it. Semantic-only adopted Works are
-unchanged.
+**Adopted works (#664 — D-2 lifted).** An adopted Work whose approved
+spec carries `proof`-bound items admits and verifies exactly like a
+lane-produced head: the adopted provenance row (`adopted/<work>/<head>`)
+is a verification subject with its own durable placement pin, the
+supervisor sweep establishes custody by fetching the head (and the
+fork point the baseline measures) from the configured source mirror
+into the handoff repository under the durable artifact ref, and the
+shared verify loop — local runner or remote drive — records evidence
+keyed on the adopted artifact id. Custody the mirror cannot provide is
+never silent: a pre-pin mint failure records the executor-free
+operational marker per unsettled requirement, while a pinned row's
+runner records the marker it owns (local `operational`, remote
+`artifact_unavailable` bound to the pinned executor) — repair-owed
+unavailability, never pending-forever. A live verification run on a
+superseded adopted head keeps being driven to its acknowledge; the
+assessed subject is always the current head's row.
 
 Boundaries this inherits, unchanged: `INVARIANT_RECHECK_LIMIT`,
 `unjudged_conclusive_evidence` re-mint (#469), `invariant_unproven`
@@ -182,11 +190,12 @@ fences.
   re-eval on restart/replay re-derives the same fact or skips minting —
   no duplicate settlement, no stale-fact authority (the completion read
   re-derives mechanically; the fact is the audit record).
-- Adopted works carry no verification runs (D-2): an adopted artifact
-  under a proof-bound set is *unsupported* — refused at `adopt`
-  admission for new Works, settled `invariant_verification_unsupported`
-  for already-approved Works. Independent adopted-head verification is
-  a tracked follow-up, not a silent semantic fallback.
+- Adopted works carry verification runs keyed on the adopted artifact
+  id (#664): a proof-bound adopted head admits and verifies like a
+  lane work, the sweep owns minting, custody, pinning, and the local
+  or remote drive. Results bind `argv` and the adopted head's produced
+  commit exactly; a head change mints a new artifact id so evidence
+  never transfers across heads.
 
 ## 6. Precedence when conditions coincide
 
@@ -234,7 +243,7 @@ variance property.
 | T23 | Terminal-finality guard: identical re-delivery idempotent; non-terminal never overwrites terminal; conflicting terminal → **`Contested`** — conflict-marker `Inconclusive` naming both verdicts supersedes the slot, sticky under the same binding (§8f supersedes the Stage B `ConstraintConflict` surface) | `terminal_verification_evidence_is_final` (all guard arms) + `independent_review_conflicting_remote_terminal_is_not_silently_ignored` (remote path) | workloop-exec |
 | T24 | Marker-environment `Pass` carries no authority (D-7) | `a_pass_under_a_bound_marker_environment_proves_nothing` | workloop-core |
 | T25 | Bound evidence ordering: request `verification_evidence` keeps bound-proving rows first under `max_verification_commands` (D-8) | `invariant_check_evidence_prefers_bound_requirement_rows` | exec request tests |
-| T26 | `adopt` + proof-bound set refused at admission; already-adopted settles `invariant_verification_unsupported`; semantic-only adopt unchanged (D-2) | `adopt_with_proof_bound_set_is_refused` + lane test | core/exec tests |
+| T26 | Adopted work + proof-bound set admits; the sweep mints the provenance row, establishes custody, pins placement, and records Pass/Fail evidence the gate classifies like a lane artifact; custody failure records the typed operational/deferred marker; a head change re-verifies the new artifact id; live runs on a superseded head still acknowledge (#664) | `adopted_head_verifies_like_a_lane_artifact` + custody/placement/restart/head-change tests | core/exec tests |
 | T27 | `invariant_set_proof_items` capability: dispatch refuses an undeclared worker; ref adapter + contract worker declare it | `an_invariant_check_requiring_proof_items_refuses_an_undeclared_worker` | exec request tests |
 | T28 | Newest-writer basis (§8a): a newer `Done` writer with `Present` facts + in-flight handoff holds completion — no `succeeded` on the older artifact | `independent_review_done_fix_with_present_artifact_waits_for_ack` (P01) | exec request tests |
 | T29 | Envelope coverage (§8b): `success` with missing/duplicate/unknown/machine-owned claims never mints a publish intent; coverage-invalid reports still bind `complete:false` assessments | `independent_review_pending_mixed_checks_coverage_before_push` (P02) + `an_invariant_check_with_*` coverage tests | exec request tests |
@@ -268,7 +277,7 @@ durable.
 | Artifact facts present without an acknowledged row, and the writer's produce flows through the handoff pipeline (remote-bound request or v2 dispatch) | **Pending** — the produced revision is recorded but not yet durable | Same hold | Same prohibitions |
 | Artifact facts present without an acknowledged row under a **v1 dispatch** (no `worker_request_body`, not remote-bound) | **The facts are the durable produce** — a v1 file-only execution has no handoff/ACK to wait for; the writer is `Absent` for basis purposes (its produce binds no produced commit) | Completion judges the recorded facts (§8k) | Holding completion or the lane for a row the pipeline never mints |
 | `Done` with no produce evidence (empty produce / unfulfillable) | The next older durable artifact — the successor produced nothing to supersede it | Existing requeue/refusal paths own the empty outcome | Treating the empty writer as a newer artifact |
-| No producing writer (adopted Work) | The adopted-head artifact (#382) | Unchanged adopted arm | — |
+| No producing writer (adopted Work) | The adopted-head artifact (#382) | Unchanged adopted arm — the provenance row is itself a verification subject under the sweep (#664) | — |
 
 **Evidence basis.** The handoff row state (`Acknowledged` +
 `produced` + `manifest_digest`) is the durability proof — the same
@@ -373,8 +382,7 @@ in declared order wins a tie) — a repairable sibling is never hidden
 behind another item's `Unproven`.
 
 A requirement that resolves to no declared `verification_argv[N]`
-slot, or runs on an adopted-head artifact, is `Unsupported` — never
-reached by the proven-slot exclusion.
+slot is `Unsupported` — never reached by the proven-slot exclusion.
 
 **Verification.** P03
 (`independent_review_passing_sibling_does_not_hide_unavailable_requirement`):

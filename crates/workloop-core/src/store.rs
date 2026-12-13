@@ -252,6 +252,17 @@ pub enum Effect {
     InsertAdoptedArtifact {
         artifact: AdoptedArtifact,
     },
+    /// Write-once verification-placement pin on an adopted-head
+    /// provenance row (#664) — the same contract the handoff row's
+    /// `verification_placement` carries: bound once by the first
+    /// verification pass, never repointed. `expected_seq` is the
+    /// `recorded_seq` the writer read; a concurrently pinned or
+    /// advanced row is a `ConstraintConflict`, never a silent
+    /// overwrite.
+    UpdateAdoptedArtifactPlacement {
+        artifact: AdoptedArtifact,
+        expected_seq: EventSequence,
+    },
     /// Immutable result of one declared verification argv run against
     /// the handed-off commit. Unique per `(artifact_id, requirement)`.
     InsertVerificationResult {

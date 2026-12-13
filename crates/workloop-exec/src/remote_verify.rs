@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use workloop_core::domain::{ArtifactHandoff, VerificationOutcome, VerificationResult};
+use workloop_core::domain::{VerificationOutcome, VerificationResult};
 use workloop_core::executor::{
     CollectionEntry, ExecutorBindingFields, ExecutorChunkV1, ExecutorHelloReplyV1, ExecutorLimits,
     ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_COMMAND_BYTES,
@@ -66,7 +66,8 @@ use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::worker_v2::WorkerRequestV2;
 
 use crate::handoff::{
-    self, HandoffError, HandoffLayout, HandoffSeed, artifact_ref, placement_bound_marker,
+    self, HandoffError, HandoffLayout, VerifySpec, VerifySubject, artifact_ref,
+    placement_bound_marker,
 };
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use crate::remote_reconcile::{
@@ -297,15 +298,15 @@ pub fn drive(
     store: &impl Store,
     layout: &HandoffLayout,
     remote: &RemoteVerifyDrive,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     recorded: &HashMap<String, VerificationResult>,
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
-    let Some(produced) = handoff.produced.clone() else {
+    let Some(produced) = subject.produced().map(str::to_string) else {
         return Ok(());
     };
-    let argv_set = &seed.verification_argv;
+    let argv_set = &spec.verification_argv;
     // An empty declared set settles nothing — no requirement exists
     // to refuse. A non-empty declaration the wire schema can never
     // validate (an argv over the element bound, an element over the
@@ -316,7 +317,7 @@ pub fn drive(
     if argv_set.is_empty() {
         return Ok(());
     }
-    // The drive answers to the executor the handoff row pinned —
+    // The drive answers to the executor the subject row pinned —
     // never the live configuration. A config reload naming a
     // different endpoint leaves every run pending: the live-run check
     // below already refuses resumption, and the same pin gates the
@@ -324,17 +325,17 @@ pub fn drive(
     // endpoint (and terminated markers keep naming the pinned one).
     // The mismatch is a typed deferral, not a silent pass (#602
     // Stage C, M05): the gate reads repair-owed unavailability.
-    if handoff.verification_placement.as_ref().is_some_and(|pin| {
+    if subject.placement().is_some_and(|pin| {
         pin.target != PlacementTarget::Remote || pin.executor != remote.endpoint.endpoint_id
     }) {
         return record_deferral(
             store,
-            handoff,
+            subject,
             argv_set,
             &produced,
             recorded,
             "pin_mismatch",
-            "the handoff's recorded verification placement names a \
+            "the subject's recorded verification placement names a \
              different executor than the configured verification drive",
         );
     }
@@ -358,7 +359,7 @@ pub fn drive(
         })
         .collect();
     let mut attempts =
-        store.transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))?;
+        store.transact(|tx| tx.verification_runs_for_artifact(subject.artifact_id()))?;
     attempts.sort_by_key(|r| r.updated_seq);
     let live = attempts.last().filter(|r| !r.is_terminal()).cloned();
 
@@ -370,7 +371,7 @@ pub fn drive(
     {
         return record_deferral(
             store,
-            handoff,
+            subject,
             argv_set,
             &produced,
             recorded,
@@ -408,7 +409,7 @@ pub fn drive(
         // yields an empty set: a task declaring writable paths
         // re-derives the same refusal (deferring the mint one pass),
         // a declaration-free task is unaffected.
-        let capabilities = if seed.verification_writable_paths.is_empty() {
+        let capabilities = if spec.verification_writable_paths.is_empty() {
             Vec::new()
         } else {
             match remote
@@ -424,8 +425,8 @@ pub fn drive(
                 store,
                 remote,
                 layout,
-                handoff,
-                seed,
+                subject,
+                spec,
                 argv_set,
                 &produced,
                 attempts.len(),
@@ -443,13 +444,13 @@ pub fn drive(
     // problem the next pass cannot repair by itself — typed deferral,
     // not a silent pass-fault (#602 Stage C, M05).
     if live.is_none() {
-        let reference = artifact_ref(&handoff.artifact_id);
+        let reference = artifact_ref(subject.artifact_id());
         match handoff::git(&layout.repository, &["rev-parse", "--verify", &reference]) {
             Ok(resolved) if resolved == produced => {}
             Ok(resolved) => {
                 return record_deferral(
                     store,
-                    handoff,
+                    subject,
                     argv_set,
                     &produced,
                     recorded,
@@ -460,7 +461,7 @@ pub fn drive(
             Err(e) => {
                 return record_deferral(
                     store,
-                    handoff,
+                    subject,
                     argv_set,
                     &produced,
                     recorded,
@@ -488,7 +489,7 @@ pub fn drive(
             // the deferral marker is its only safe outcome.
             return record_deferral(
                 store,
-                handoff,
+                subject,
                 argv_set,
                 &produced,
                 recorded,
@@ -513,7 +514,7 @@ pub fn drive(
             record_terminal_inconclusive(
                 store,
                 remote,
-                handoff,
+                subject,
                 argv_set,
                 &produced,
                 recorded,
@@ -526,8 +527,8 @@ pub fn drive(
                 store,
                 remote,
                 layout,
-                handoff,
-                seed,
+                subject,
+                spec,
                 argv_set,
                 &produced,
                 attempts.len(),
@@ -543,8 +544,8 @@ pub fn drive(
             store,
             remote,
             layout,
-            handoff,
-            seed,
+            subject,
+            spec,
             argv_set,
             &produced,
             attempts.len(),
@@ -564,7 +565,7 @@ pub fn drive(
         record_terminal_inconclusive(
             store,
             remote,
-            handoff,
+            subject,
             argv_set,
             &produced,
             recorded,
@@ -578,8 +579,8 @@ pub fn drive(
         remote,
         transport.as_mut(),
         layout,
-        handoff,
-        seed,
+        subject,
+        spec,
         &mut run,
         recorded,
         now_unix_seconds,
@@ -606,8 +607,8 @@ fn attempt_material(
     store: &impl Store,
     remote: &RemoteVerifyDrive,
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     argv_set: &[Vec<String>],
     produced: &str,
     attempt: usize,
@@ -615,13 +616,13 @@ fn attempt_material(
     now_unix_seconds: i64,
 ) -> Result<AttemptMaterial, HandoffError> {
     let verification_id = if attempt == 0 {
-        format!("verify/{}", handoff.artifact_id)
+        format!("verify/{}", subject.artifact_id())
     } else {
-        format!("verify/{}/{attempt}", handoff.artifact_id)
+        format!("verify/{}/{attempt}", subject.artifact_id())
     };
     let (timeout, output_cap) =
-        handoff::verification_bounds(store, &handoff.artifact_id, now_unix_seconds)?;
-    let (wire_deadline, repository) = request_anchor(store, handoff)?;
+        handoff::verification_bounds(store, subject.artifact_id(), now_unix_seconds)?;
+    let (wire_deadline, repository) = request_anchor(store, subject)?;
     // The run's absolute deadline: the wire request's own deadline
     // when the body carries one, else the per-command bounds summed
     // with the staging margin — each attempt binds its own budget
@@ -634,8 +635,8 @@ fn attempt_material(
     let material = build_material(
         remote,
         layout,
-        handoff,
-        seed,
+        subject,
+        spec,
         argv_set,
         produced,
         &verification_id,
@@ -651,7 +652,7 @@ fn attempt_material(
     // gained capability re-drives under a fresh identity.
     let material = match material {
         Material::Ready(m)
-            if !seed.verification_writable_paths.is_empty()
+            if !spec.verification_writable_paths.is_empty()
                 && !capabilities
                     .iter()
                     .any(|c| c == VERIFY_WRITABLE_PATHS_CAPABILITY) =>
@@ -679,8 +680,8 @@ fn mint_run(
     store: &impl Store,
     remote: &RemoteVerifyDrive,
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     argv_set: &[Vec<String>],
     produced: &str,
     attempt: usize,
@@ -691,8 +692,8 @@ fn mint_run(
         store,
         remote,
         layout,
-        handoff,
-        seed,
+        subject,
+        spec,
         argv_set,
         produced,
         attempt,
@@ -734,7 +735,7 @@ fn mint_run(
     };
     let mut run = VerificationRunRecord {
         verification_id,
-        artifact_id: handoff.artifact_id.clone(),
+        artifact_id: subject.artifact_id().to_string(),
         endpoint_id: remote.endpoint.endpoint_id.clone(),
         bound_incarnation_id: transport.session_incarnation().to_string(),
         endpoint_identity_digest: remote.endpoint.expected_identity_digest.clone(),
@@ -782,15 +783,15 @@ fn mint_run(
 }
 
 /// The task + launch config + staged items one attempt mints —
-/// deterministic for one (verification identity, handoff, seed,
+/// deterministic for one (verification identity, subject, spec,
 /// bounds, deadline) tuple so a resumed `bound` run rebuilds the
 /// byte-identical payload.
 #[allow(clippy::too_many_arguments)]
 fn build_material(
     remote: &RemoteVerifyDrive,
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     argv_set: &[Vec<String>],
     produced: &str,
     verification_id: &str,
@@ -799,19 +800,19 @@ fn build_material(
     deadline_unix_seconds: i64,
     limits: &ExecutorLimits,
 ) -> Result<Material, HandoffError> {
-    let egress_hosts = declared_egress(seed);
+    let egress_hosts = declared_egress(spec);
     let task = VerifyTaskV1 {
         format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
         verification_id: verification_id.to_string(),
-        artifact_id: handoff.artifact_id.clone(),
+        artifact_id: subject.artifact_id().to_string(),
         repository,
-        base_commit: handoff.base.clone(),
+        base_commit: subject.base().to_string(),
         produced_commit: produced.to_string(),
         argv: argv_set.to_vec(),
         environment: VerifyTaskEnvironment {
             profile_id: remote.profile_id.to_string(),
             egress_hosts,
-            writable_paths: seed.verification_writable_paths.clone(),
+            writable_paths: spec.verification_writable_paths.clone(),
         },
         bounds: VerifyBounds {
             per_command_timeout_ms: bounds.0.as_millis() as u64,
@@ -827,7 +828,7 @@ fn build_material(
         // capability the honest descriptor never requires.
         "workspace_grant": "writable",
         "workspace_git": true,
-        "work_id": handoff.work_id.0,
+        "work_id": subject.work_id().0.as_str(),
         "deadline_unix_seconds": deadline_unix_seconds,
         "stop_grace_ms": VERIFY_STOP_GRACE_MS,
         "limits": {
@@ -836,7 +837,7 @@ fn build_material(
             "max_item_count": limits.max_item_count,
             "operation_timeout_ms": limits.operation_timeout_ms,
         },
-        "required_capabilities": if seed.verification_writable_paths.is_empty() {
+        "required_capabilities": if spec.verification_writable_paths.is_empty() {
             serde_json::json!(["artifact_verification"])
         } else {
             // A declared writable-path grant is negotiated, never
@@ -888,7 +889,7 @@ fn build_material(
     // staged file before a single byte is read: an input no
     // staging path can ever carry refuses deterministically rather
     // than reading unbounded bytes.
-    let bundle_path = stage_source_bundle(layout, handoff, produced, verification_id)?;
+    let bundle_path = stage_source_bundle(layout, subject, produced, verification_id)?;
     let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
     let total = task_bytes.len() as u64 + bundle_bytes;
     if total > limits.max_input_bytes {
@@ -925,8 +926,8 @@ fn build_material(
 /// The normalized egress host set the task declares — lowercased and
 /// deduplicated, the same set `record_evidence` re-binds the reported
 /// environment against.
-fn declared_egress(seed: &HandoffSeed) -> Vec<String> {
-    seed.verification_egress_hosts
+fn declared_egress(spec: &VerifySpec) -> Vec<String> {
+    spec.verification_egress_hosts
         .iter()
         .map(|h| h.to_lowercase())
         .collect::<BTreeSet<_>>()
@@ -937,16 +938,36 @@ fn declared_egress(seed: &HandoffSeed) -> Vec<String> {
 /// The v2 request body's wire deadline and repository identity — the
 /// same immutable anchors `verification_bounds` reads. A v1 artifact
 /// carries neither: the deadline is unbounded and the repository
-/// identity is the local artifact store's own.
+/// identity is the local artifact store's own. An adopted-head
+/// subject (#664) carries no request body either — its deadline is
+/// unbounded the same way, but the repository identity is the Work's
+/// recorded binding, the repository the adopted head lives in.
 fn request_anchor(
     store: &impl Store,
-    handoff: &ArtifactHandoff,
+    subject: &VerifySubject,
 ) -> Result<(Option<i64>, HandoffRepository), HandoffError> {
     let local = HandoffRepository {
         host: "local".into(),
-        repository: handoff.artifact_id.clone(),
+        repository: subject.artifact_id().to_string(),
     };
-    let body = store.transact(|tx| tx.worker_request_body(&handoff.request_id))?;
+    let Some(request_id) = subject.request_id() else {
+        let work = store
+            .transact(|tx| tx.work(subject.work_id()))?
+            .ok_or_else(|| StoreError::Internal {
+                detail: format!(
+                    "adopted subject {} names a missing work",
+                    subject.artifact_id()
+                ),
+            })?;
+        return Ok((
+            None,
+            HandoffRepository {
+                host: work.binding.repository.host.to_string(),
+                repository: work.binding.repository.repository.to_string(),
+            },
+        ));
+    };
+    let body = store.transact(|tx| tx.worker_request_body(request_id))?;
     let Some(body) = body else {
         return Ok((None, local));
     };
@@ -969,11 +990,11 @@ fn request_anchor(
 /// caller bounds and reads the file itself.
 fn stage_source_bundle(
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
+    subject: &VerifySubject,
     produced: &str,
     verification_id: &str,
 ) -> Result<PathBuf, HandoffError> {
-    let reference = artifact_ref(&handoff.artifact_id);
+    let reference = artifact_ref(subject.artifact_id());
     let resolved = handoff::git(&layout.repository, &["rev-parse", "--verify", &reference])?;
     if resolved != produced {
         return Err(HandoffError::Transport(format!(
@@ -1064,16 +1085,15 @@ fn persist_run(
 #[allow(clippy::too_many_arguments)]
 pub fn record_deferral(
     store: &impl Store,
-    handoff: &ArtifactHandoff,
+    subject: &VerifySubject,
     argv_set: &[Vec<String>],
     produced: &str,
     recorded: &HashMap<String, VerificationResult>,
     class: &str,
     note: &str,
 ) -> Result<(), HandoffError> {
-    let executor = handoff
-        .verification_placement
-        .as_ref()
+    let executor = subject
+        .placement()
         .map(|p| p.executor.as_str())
         .unwrap_or_default();
     let marker = workloop_core::domain::deferred_bound_marker(class, executor);
@@ -1100,7 +1120,7 @@ pub fn record_deferral(
         }
         let result = VerificationResult {
             id: String::new(),
-            artifact_id: handoff.artifact_id.clone(),
+            artifact_id: subject.artifact_id().to_string(),
             requirement,
             argv: argv.clone(),
             produced: produced.to_string(),
@@ -1175,15 +1195,15 @@ fn drive_run(
     remote: &RemoteVerifyDrive,
     transport: &mut dyn RemoteTransport,
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     run: &mut VerificationRunRecord,
     recorded: &HashMap<String, VerificationResult>,
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
     let mut detail = RunDetail::decode(run.detail.as_deref());
     let fields = fields_for(run, &remote.endpoint, &detail.sealed_limits());
-    let produced = handoff.produced.clone().unwrap_or_default();
+    let produced = subject.produced().unwrap_or_default().to_string();
     // At most this many stage advances per pass — a fresh observe
     // mint per pass keeps a long verifier's polling bounded.
     for _ in 0..16 {
@@ -1198,8 +1218,8 @@ fn drive_run(
                     remote,
                     run,
                     &mut detail,
-                    handoff,
-                    &seed.verification_argv,
+                    subject,
+                    &spec.verification_argv,
                     recorded,
                     "verification deadline elapsed before the remote run started",
                 );
@@ -1209,13 +1229,13 @@ fn drive_run(
                 // sealed bounds and limits live in the run's detail
                 // and the sealed deadline on the row, so a resumed
                 // prepare is the same payload a crash interrupted.
-                let (_, repository) = request_anchor(store, handoff)?;
+                let (_, repository) = request_anchor(store, subject)?;
                 let material = build_material(
                     remote,
                     layout,
-                    handoff,
-                    seed,
-                    &seed.verification_argv,
+                    subject,
+                    spec,
+                    &spec.verification_argv,
                     &produced,
                     &run.verification_id,
                     repository,
@@ -1231,8 +1251,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             &reason,
                         );
@@ -1316,8 +1336,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             "staged input exceeds the inline prepare bound and the endpoint does not declare chunked_prepare",
                         );
@@ -1342,8 +1362,8 @@ fn drive_run(
                                 remote,
                                 run,
                                 &mut detail,
-                                handoff,
-                                &seed.verification_argv,
+                                subject,
+                                &spec.verification_argv,
                                 recorded,
                                 &reason,
                             );
@@ -1380,8 +1400,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
                         );
@@ -1408,8 +1428,8 @@ fn drive_run(
                     // frees.
                     return record_deferral(
                         store,
-                        handoff,
-                        &seed.verification_argv,
+                        subject,
+                        &spec.verification_argv,
                         &produced,
                         recorded,
                         "slot_busy",
@@ -1466,8 +1486,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
                         );
@@ -1523,8 +1543,8 @@ fn drive_run(
                         remote,
                         run,
                         &mut detail,
-                        handoff,
-                        &seed.verification_argv,
+                        subject,
+                        &spec.verification_argv,
                         recorded,
                         "verification deadline elapsed with the collection still outstanding",
                     );
@@ -1566,8 +1586,8 @@ fn drive_run(
                                 remote,
                                 run,
                                 &mut detail,
-                                handoff,
-                                &seed.verification_argv,
+                                subject,
+                                &spec.verification_argv,
                                 recorded,
                                 &reason,
                             );
@@ -1585,8 +1605,8 @@ fn drive_run(
                                     remote,
                                     run,
                                     &mut detail,
-                                    handoff,
-                                    &seed.verification_argv,
+                                    subject,
+                                    &spec.verification_argv,
                                     recorded,
                                     "collected set lacks verification.json",
                                 );
@@ -1635,8 +1655,8 @@ fn drive_run(
                                         remote,
                                         run,
                                         &mut detail,
-                                        handoff,
-                                        &seed.verification_argv,
+                                        subject,
+                                        &spec.verification_argv,
                                         recorded,
                                         &reason,
                                     );
@@ -1649,8 +1669,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
                         );
@@ -1661,8 +1681,8 @@ fn drive_run(
                             remote,
                             run,
                             &mut detail,
-                            handoff,
-                            &seed.verification_argv,
+                            subject,
+                            &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
                         );
@@ -1684,9 +1704,9 @@ fn drive_run(
                     remote,
                     run,
                     &mut detail,
-                    handoff,
-                    seed,
-                    &seed.verification_argv,
+                    subject,
+                    spec,
+                    &spec.verification_argv,
                     recorded,
                 )?;
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
@@ -1719,8 +1739,8 @@ fn drive_run(
                                 remote,
                                 run,
                                 &mut detail,
-                                handoff,
-                                &seed.verification_argv,
+                                subject,
+                                &spec.verification_argv,
                                 recorded,
                                 &reason,
                             );
@@ -2419,8 +2439,8 @@ fn record_evidence(
     remote: &RemoteVerifyDrive,
     run: &mut VerificationRunRecord,
     detail: &mut RunDetail,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     argv_set: &[Vec<String>],
     recorded: &HashMap<String, VerificationResult>,
 ) -> Result<EvidenceRead, HandoffError> {
@@ -2446,9 +2466,9 @@ fn record_evidence(
             });
         }
     };
-    let produced = handoff.produced.clone().unwrap_or_default();
-    let (_, repository) = request_anchor(store, handoff)?;
-    let egress_hosts = declared_egress(seed);
+    let produced = subject.produced().unwrap_or_default().to_string();
+    let (_, repository) = request_anchor(store, subject)?;
+    let egress_hosts = declared_egress(spec);
     // The whole-task binding: identity, artifact, produced commit,
     // the exact repository, the sealed command set, and the declared
     // environment — profile id, the enforced egress set, and an
@@ -2466,7 +2486,7 @@ fn record_evidence(
         // #672: the reported writable set must equal the declaration
         // the sealed task carried — a drifted or forged environment
         // binds nothing.
-        || parsed.environment.writable_paths != seed.verification_writable_paths
+        || parsed.environment.writable_paths != spec.verification_writable_paths
         || !matches!(
             parsed.environment.enforcement.as_str(),
             "contained" | "hygiene"
@@ -2596,7 +2616,7 @@ fn terminal_refused(
     remote: &RemoteVerifyDrive,
     run: &mut VerificationRunRecord,
     detail: &mut RunDetail,
-    handoff: &ArtifactHandoff,
+    subject: &VerifySubject,
     argv_set: &[Vec<String>],
     recorded: &HashMap<String, VerificationResult>,
     reason: &str,
@@ -2607,9 +2627,9 @@ fn terminal_refused(
     record_terminal_inconclusive(
         store,
         remote,
-        handoff,
+        subject,
         argv_set,
-        &handoff.produced.clone().unwrap_or_default(),
+        subject.produced().unwrap_or_default(),
         recorded,
         reason,
     )
@@ -2622,7 +2642,7 @@ fn terminal_refused(
 fn record_terminal_inconclusive(
     store: &impl Store,
     remote: &RemoteVerifyDrive,
-    handoff: &ArtifactHandoff,
+    subject: &VerifySubject,
     argv_set: &[Vec<String>],
     produced: &str,
     recorded: &HashMap<String, VerificationResult>,
@@ -2655,7 +2675,7 @@ fn record_terminal_inconclusive(
         }
         let result = VerificationResult {
             id: String::new(),
-            artifact_id: handoff.artifact_id.clone(),
+            artifact_id: subject.artifact_id().to_string(),
             requirement,
             argv: argv.clone(),
             produced: produced.to_string(),

@@ -74,6 +74,18 @@ adopted head receives fresh verification and assessment like any produced
 commit. Objects the source mirror cannot supply leave the request pending
 as a typed fault — they never degrade to an unverified dispatch.
 
+The same row is the adopted head's verification subject (#664): the
+provenance row mints before the verification pass needs it — the
+supervisor's adopted sweep mints it itself when no dispatch has consumed
+the head yet — and carries the Work's durable verification-placement pin.
+The sweep fetches the head and the fork-point base from the configured
+source mirror into the handoff repository under the durable artifact ref,
+then runs the spec-declared `verification_argv` under the shared local or
+remote machinery, recording results and runs keyed on the adopted artifact
+id. Custody the mirror cannot supply records the typed repair-owed marker
+the runner owns — never a silent pending — and a head change mints a new
+artifact id so recorded evidence never transfers across heads.
+
 ## Admission refusals
 
 Every refusal is a typed rejection with evidence, durably recorded under

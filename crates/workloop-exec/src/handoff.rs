@@ -142,6 +142,20 @@ impl HandoffLayout {
             .join(&handoff.invocation_id.0)
     }
 
+    /// The verify-worktree scratch root a subject's commands stage
+    /// under (#664): the producing Execution's out dir for a handoff,
+    /// a dedicated adopted-head area for an adopted subject — which
+    /// names no Invocation and must never share another's.
+    fn out_dir_for(&self, subject: &VerifySubject) -> PathBuf {
+        match subject {
+            VerifySubject::Handoff(handoff) => self.out_dir_of(handoff),
+            VerifySubject::Adopted(artifact) => self
+                .out_root
+                .join("adopted-verification")
+                .join(crate::isolation::sanitize_key(&artifact.artifact_id)),
+        }
+    }
+
     /// The verification placement this layout currently resolves. It is
     /// copied onto a new handoff row and never consulted again for that
     /// artifact — the durable pin decides every later run (#506).
@@ -396,38 +410,52 @@ pub fn drive(
         }
         return Err(e);
     }
-    if handoff.state == HandoffState::Acknowledged
-        && let Err(e) =
-            run_verifications(store, layout, &mut handoff, seed, credential_source, clock)
-    {
-        // Binding a pre-pin row and recording a verification result
-        // both write with the same compare-and-set as `advance`. A
-        // concurrent supervisor winning that write is retryable:
-        // the sweep re-reads the row next pass instead of aborting
-        // this one.
-        if matches!(
-            e,
-            HandoffError::Store(StoreError::ConstraintConflict { .. })
-        ) {
-            return Ok(handoff);
+    if handoff.state == HandoffState::Acknowledged {
+        let mut subject = VerifySubject::Handoff(handoff.clone());
+        let spec = VerifySpec::from(seed);
+        if let Err(e) =
+            run_verifications(store, layout, &mut subject, &spec, credential_source, clock)
+        {
+            // Binding a pre-pin row and recording a verification
+            // result both write with the same compare-and-set as
+            // `advance`. A concurrent supervisor winning that write
+            // is retryable: the sweep re-reads the row next pass
+            // instead of aborting this one.
+            if matches!(
+                e,
+                HandoffError::Store(StoreError::ConstraintConflict { .. })
+            ) {
+                // A lost pin compare-and-set still carries the
+                // would-be pin on the returned copy: the next pass
+                // re-reads the winner's row and binds it then.
+                if let VerifySubject::Handoff(driven) = subject {
+                    handoff.verification_placement = driven.verification_placement;
+                }
+                return Ok(handoff);
+            }
+            return Err(e);
         }
-        return Err(e);
+        // A pre-pin row bound inside the pass lands on the subject's
+        // copy — reflect it so the caller's row reads what persisted.
+        if let VerifySubject::Handoff(driven) = subject {
+            handoff.verification_placement = driven.verification_placement;
+        }
     }
     Ok(handoff)
 }
 
-/// Resolve the handoff row's pinned verification placement, binding a
+/// Resolve the subject row's pinned verification placement, binding a
 /// pre-pin row exactly once. A row that already carries remote-pending
 /// markers must resolve to the same remote placement and executor — a
 /// changed config is refused rather than reinterpret the recorded
 /// marker under a new placement (and never silently run local).
 fn resolve_verification_placement(
     store: &impl Store,
-    handoff: &mut ArtifactHandoff,
+    subject: &mut VerifySubject,
     layout: &HandoffLayout,
     recorded: &std::collections::HashMap<String, VerificationResult>,
 ) -> Result<VerificationPlacement, HandoffError> {
-    let resolved = match &handoff.verification_placement {
+    let resolved = match subject.placement() {
         Some(pinned) => pinned.clone(),
         None => layout.pin_verification_placement()?,
     };
@@ -459,13 +487,15 @@ fn resolve_verification_placement(
         if pending.iter().any(|r| !matches_pin(r)) {
             return Err(HandoffError::PlacementConflict(format!(
                 "verification placement changed for artifact {}: recorded remote-pending markers do not match the {:?} placement (executor '{}')",
-                handoff.artifact_id, resolved.target, resolved.executor
+                subject.artifact_id(),
+                resolved.target,
+                resolved.executor
             )));
         }
     }
-    if handoff.verification_placement.is_none() {
-        handoff.verification_placement = Some(resolved.clone());
-        persist_pin(store, handoff)?;
+    if subject.placement().is_none() {
+        subject.set_placement(resolved.clone());
+        persist_subject_pin(store, subject)?;
     }
     Ok(resolved)
 }
@@ -505,6 +535,26 @@ fn persist_pin(store: &impl Store, handoff: &mut ArtifactHandoff) -> Result<(), 
     })
 }
 
+/// The pin's write path for the subject kind (#664): a handoff row
+/// CASes through `UpsertHandoff` as always; an adopted provenance row
+/// CASes through `UpdateAdoptedArtifactPlacement`, whose apply gate
+/// holds both halves of `persist_pin`'s contract — still-unpinned and
+/// the read seq — inside one write.
+fn persist_subject_pin(store: &impl Store, subject: &mut VerifySubject) -> Result<(), StoreError> {
+    match subject {
+        VerifySubject::Handoff(handoff) => persist_pin(store, handoff),
+        VerifySubject::Adopted(artifact) => {
+            let expected_seq = artifact.recorded_seq;
+            store.transact(|tx| {
+                tx.apply(&Effect::UpdateAdoptedArtifactPlacement {
+                    artifact: artifact.clone(),
+                    expected_seq,
+                })
+            })
+        }
+    }
+}
+
 /// The run loop's settled test: a recorded terminal (or contested)
 /// row under this exact argv and produced commit — anything else
 /// owes a run.
@@ -539,19 +589,21 @@ fn pin_verify_env(
     })
 }
 
-/// Each declared verification argv runs once per artifact on the exact
+/// Each declared verification argv runs once per subject on the exact
 /// produced commit. Recorded terminal results are final, so a crash
 /// between runs resumes without duplicating evidence; an inconclusive
-/// run is retried; an empty argv has nothing to spawn.
-fn run_verifications(
+/// run is retried; an empty argv has nothing to spawn. The subject is
+/// an acknowledged handoff or an adopted-head provenance row (#664) —
+/// the loop, markers, and bounds read identically over either.
+pub(crate) fn run_verifications(
     store: &impl Store,
     layout: &HandoffLayout,
-    handoff: &mut ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &mut VerifySubject,
+    spec: &VerifySpec,
     credential_source: &CredentialMaskSource,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<(), HandoffError> {
-    if seed.verification_argv.is_empty() {
+    if spec.verification_argv.is_empty() {
         return Ok(());
     }
     // Recorded terminal results are final *for the same argv and
@@ -561,16 +613,16 @@ fn run_verifications(
     // `Inconclusive` is retried — an inconclusive run (spawn, worktree,
     // or timeout failure) never satisfies or exhausts a requirement.
     let recorded: std::collections::HashMap<String, VerificationResult> = store
-        .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+        .transact(|tx| tx.verification_results(subject.artifact_id()))?
         .into_iter()
         .map(|r| (r.requirement.clone(), r))
         .collect();
-    // The placement is the one pinned on the handoff row, never the live
+    // The placement is the one pinned on the subject row, never the live
     // layout (#506): a config reload after the row exists cannot flip a
     // pending run or retarget its executor. A pre-pin row is bound once
     // here — and refused outright when it already carries remote-pending
     // markers under a different placement.
-    let placement = resolve_verification_placement(store, handoff, layout, &recorded)?;
+    let placement = resolve_verification_placement(store, subject, layout, &recorded)?;
     // The separate verification placement (#379): remote-placed
     // verification never runs the local runner — the one remote
     // executor is owed the run, and local verification under a remote
@@ -584,8 +636,8 @@ fn run_verifications(
     if placement.target == PlacementTarget::Remote {
         let executor = placement.executor.as_str();
         let marker = placement_bound_marker(executor);
-        let produced = handoff.produced.clone().unwrap_or_default();
-        for (i, argv) in seed.verification_argv.iter().enumerate() {
+        let produced = subject.produced().unwrap_or_default().to_string();
+        for (i, argv) in spec.verification_argv.iter().enumerate() {
             if argv.is_empty() {
                 continue;
             }
@@ -617,7 +669,7 @@ fn run_verifications(
             }
             let result = VerificationResult {
                 id: String::new(),
-                artifact_id: handoff.artifact_id.clone(),
+                artifact_id: subject.artifact_id().to_string(),
                 requirement,
                 argv: argv.clone(),
                 produced: produced.clone(),
@@ -642,25 +694,25 @@ fn run_verifications(
         // just wrote, not the pre-marker snapshot.
         if let Some(remote) = &layout.remote_verify {
             let recorded: std::collections::HashMap<String, VerificationResult> = store
-                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .transact(|tx| tx.verification_results(subject.artifact_id()))?
                 .into_iter()
                 .map(|r| (r.requirement.clone(), r))
                 .collect();
-            crate::remote_verify::drive(store, layout, remote, handoff, seed, &recorded, clock())?;
+            crate::remote_verify::drive(store, layout, remote, subject, spec, &recorded, clock())?;
         } else {
             // Remote placement without a wired drive is a typed
             // deferral, not a silent wait (#602 Stage C, M05): the
             // gate reads configuration repair, not pending-forever.
             let recorded: std::collections::HashMap<String, VerificationResult> = store
-                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .transact(|tx| tx.verification_results(subject.artifact_id()))?
                 .into_iter()
                 .map(|r| (r.requirement.clone(), r))
                 .collect();
             crate::remote_verify::record_deferral(
                 store,
-                handoff,
-                &seed.verification_argv,
-                &handoff.produced.clone().unwrap_or_default(),
+                subject,
+                &spec.verification_argv,
+                subject.produced().unwrap_or_default(),
                 &recorded,
                 "drive_unwired",
                 "verification is remote-placed but no remote \
@@ -669,7 +721,7 @@ fn run_verifications(
         }
         return Ok(());
     }
-    let scratch = layout.out_dir_of(handoff);
+    let scratch = layout.out_dir_for(subject);
     // #693: the environment each slot's newest result ran under is
     // pinned per requirement — the settle-side split joins on it, so
     // only a baseline measured under the same environment key may
@@ -685,7 +737,7 @@ fn run_verifications(
     // result joined to its own environment: the re-run slot re-pins
     // while the settled sibling keeps the key its result ran under.
     let enforcement =
-        prepare_enforcement(layout, &seed.verification_egress_hosts, credential_source);
+        prepare_enforcement(layout, &spec.verification_egress_hosts, credential_source);
     // The pin keys on the environment the results actually ran under
     // — the mounts resolved on the *produced* tree, the same tree
     // `verify` resolves them against. A mount declaration the
@@ -696,13 +748,13 @@ fn run_verifications(
         match &enforcement {
             Ok(Enforcement::Contained(ctx)) => verify_mounts::check_writable_paths(
                 &layout.repository,
-                handoff.produced.as_deref().unwrap_or_default(),
-                &seed.verification_writable_paths,
+                subject.produced().unwrap_or_default(),
+                &spec.verification_writable_paths,
             )
             .and_then(|rels| {
                 verify_mounts::resolve_dependency_mounts(
                     &layout.repository,
-                    handoff.produced.as_deref().unwrap_or_default(),
+                    subject.produced().unwrap_or_default(),
                     &ctx.dependency_mounts,
                     &rels,
                 )
@@ -712,14 +764,14 @@ fn run_verifications(
             _ => Some((Vec::new(), Vec::new())),
         };
     let pin_environment_key = pin_env_material.as_ref().map(|(_, dep_mounts)| {
-        baseline_environment_key(&enforcement, &seed.verification_writable_paths, dep_mounts)
+        baseline_environment_key(&enforcement, &spec.verification_writable_paths, dep_mounts)
     });
     let pinned: std::collections::BTreeSet<String> = store
-        .transact(|tx| tx.artifact_verify_envs(&handoff.artifact_id))?
+        .transact(|tx| tx.artifact_verify_envs(subject.artifact_id()))?
         .into_iter()
         .map(|p| p.requirement)
         .collect();
-    for (i, argv) in seed.verification_argv.iter().enumerate() {
+    for (i, argv) in spec.verification_argv.iter().enumerate() {
         if argv.is_empty() {
             continue;
         }
@@ -737,7 +789,7 @@ fn run_verifications(
         let Some(result) = recorded.get(&requirement) else {
             continue;
         };
-        if !requirement_settled(result, argv, handoff.produced.as_deref()) {
+        if !requirement_settled(result, argv, subject.produced()) {
             continue;
         }
         // Pin only a result whose recorded digest proves it ran
@@ -749,14 +801,14 @@ fn run_verifications(
         let proven = match env {
             Enforcement::Hygiene => workloop_core::domain::hygiene_verification_env_digest(
                 argv,
-                handoff.produced.as_deref().unwrap_or_default(),
-                &artifact_ref(&handoff.artifact_id),
+                subject.produced().unwrap_or_default(),
+                &artifact_ref(subject.artifact_id()),
             ),
             Enforcement::Contained(ctx) => {
                 workloop_core::domain::contained_verification_env_digest(
                     argv,
-                    handoff.produced.as_deref().unwrap_or_default(),
-                    &artifact_ref(&handoff.artifact_id),
+                    subject.produced().unwrap_or_default(),
+                    &artifact_ref(subject.artifact_id()),
                     &ctx.identity,
                     writable_rels,
                     &dep_mounts_json(dep_mounts),
@@ -764,10 +816,10 @@ fn run_verifications(
             }
         };
         if result.environment_digest == proven {
-            pin_verify_env(store, &handoff.artifact_id, &requirement, key)?;
+            pin_verify_env(store, subject.artifact_id(), &requirement, key)?;
         }
     }
-    for (i, argv) in seed.verification_argv.iter().enumerate() {
+    for (i, argv) in spec.verification_argv.iter().enumerate() {
         if argv.is_empty() {
             continue;
         }
@@ -777,7 +829,7 @@ fn run_verifications(
         // into an overwrite loop (#602 Stage C, M11).
         if recorded
             .get(&requirement)
-            .is_some_and(|r| requirement_settled(r, argv, handoff.produced.as_deref()))
+            .is_some_and(|r| requirement_settled(r, argv, subject.produced()))
         {
             continue;
         }
@@ -786,17 +838,17 @@ fn run_verifications(
         // crash-between-result-and-pin window — a slot left pinned
         // but unresulted is unsettled and re-runs next drive.
         if let Some(key) = pin_environment_key.as_deref() {
-            pin_verify_env(store, &handoff.artifact_id, &requirement, key)?;
+            pin_verify_env(store, subject.artifact_id(), &requirement, key)?;
         }
         verify(
             store,
             layout,
-            &handoff.artifact_id,
+            subject.artifact_id(),
             &requirement,
             argv,
             &scratch,
-            &seed.verification_egress_hosts,
-            &seed.verification_writable_paths,
+            &spec.verification_egress_hosts,
+            &spec.verification_writable_paths,
             credential_source,
             clock,
         )?;
@@ -808,7 +860,7 @@ fn run_verifications(
     // Execution deadline and must never starve the work's own
     // terminal results — a tight remaining budget degrades the
     // baseline, never the verify.
-    ensure_verification_baseline(store, layout, handoff, seed, &scratch, &enforcement, clock)?;
+    ensure_verification_baseline(store, layout, subject, spec, &scratch, &enforcement, clock)?;
     Ok(())
 }
 
@@ -883,19 +935,19 @@ fn dep_mounts_json(
 fn ensure_verification_baseline(
     store: &impl Store,
     layout: &HandoffLayout,
-    handoff: &ArtifactHandoff,
-    seed: &HandoffSeed,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
     scratch: &Path,
     enforcement: &Result<Enforcement, String>,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<(), HandoffError> {
-    // Baselines key on the recorded fork point; a handoff with none,
+    // Baselines key on the recorded fork point; a subject with none,
     // or a spec declaring nothing runnable, owes none.
-    if handoff.base.is_empty() || seed.verification_argv.iter().all(|argv| argv.is_empty()) {
+    if subject.base().is_empty() || spec.verification_argv.iter().all(|argv| argv.is_empty()) {
         return Ok(());
     }
     let command_set_digest =
-        match workloop_core::executor::verify_command_set_digest(&seed.verification_argv) {
+        match workloop_core::executor::verify_command_set_digest(&spec.verification_argv) {
             Ok(digest) => digest,
             Err(e) => {
                 return Err(HandoffError::Transport(format!("command-set digest: {e}")));
@@ -912,7 +964,7 @@ fn ensure_verification_baseline(
     let mut dep_mounts = Vec::new();
     match enforcement {
         Err(reason) => degraded = Some(reason.clone()),
-        Ok(Enforcement::Hygiene) if !seed.verification_writable_paths.is_empty() => {
+        Ok(Enforcement::Hygiene) if !spec.verification_writable_paths.is_empty() => {
             degraded = Some(
                 "verification.writable_paths_uncontained: the spec declares writable \
                  output areas but the installation configures no verification containment — \
@@ -923,13 +975,13 @@ fn ensure_verification_baseline(
         Ok(Enforcement::Contained(ctx)) => {
             match verify_mounts::check_writable_paths(
                 &layout.repository,
-                &handoff.base,
-                &seed.verification_writable_paths,
+                subject.base(),
+                &spec.verification_writable_paths,
             )
             .and_then(|rels| {
                 verify_mounts::resolve_dependency_mounts(
                     &layout.repository,
-                    &handoff.base,
+                    subject.base(),
                     &ctx.dependency_mounts,
                     &rels,
                 )
@@ -952,24 +1004,20 @@ fn ensure_verification_baseline(
     // measured under a changed dependency subtree can never classify
     // the artifact's failures.
     let environment_key =
-        baseline_environment_key(enforcement, &seed.verification_writable_paths, &dep_mounts);
+        baseline_environment_key(enforcement, &spec.verification_writable_paths, &dep_mounts);
     // The baseline keys on the repository the work's binding names —
     // the same `HostInstanceId/RepositoryId` display the settle-side
-    // classifier reads.
+    // classifier reads. An adopted-head subject resolves the Work
+    // directly: it carries no producing execution to hop through.
     let (repository, matching) = store.transact(|tx| {
-        let execution =
-            tx.execution(&handoff.execution_id)?
-                .ok_or_else(|| StoreError::Internal {
-                    detail: format!("handoff {} names a missing execution", handoff.artifact_id),
-                })?;
         let work = tx
-            .work(&execution.work_id)?
+            .work(subject.work_id())?
             .ok_or_else(|| StoreError::Internal {
-                detail: format!("handoff {} names a missing work", handoff.artifact_id),
+                detail: format!("subject {} names a missing work", subject.artifact_id()),
             })?;
         let repository = work.binding.repository.to_string();
         let matching: Vec<VerificationBaseline> = tx
-            .verification_baselines(&repository, &handoff.base)?
+            .verification_baselines(&repository, subject.base())?
             .into_iter()
             .filter(|b| b.command_set_digest == command_set_digest)
             .collect();
@@ -993,7 +1041,7 @@ fn ensure_verification_baseline(
     if degraded.is_none()
         && git(
             &layout.repository,
-            &["rev-parse", "--verify", &handoff.base],
+            &["rev-parse", "--verify", subject.base()],
         )
         .is_err()
     {
@@ -1003,7 +1051,7 @@ fn ensure_verification_baseline(
                 .to_string(),
         );
     }
-    let runnable = seed
+    let runnable = spec
         .verification_argv
         .iter()
         .filter(|argv| !argv.is_empty())
@@ -1020,7 +1068,7 @@ fn ensure_verification_baseline(
         // spending, so the measurement alone defers to the drive
         // that settles the last declared slot — an already-spent
         // deadline degrades honestly rather than silently absent.
-        let (timeout, _) = verification_bounds(store, &handoff.artifact_id, clock())?;
+        let (timeout, _) = verification_bounds(store, subject.artifact_id(), clock())?;
         if timeout.is_zero() {
             degraded = Some(format!(
                 "verification.baseline_deadline: the Execution deadline was \
@@ -1028,15 +1076,15 @@ fn ensure_verification_baseline(
             ));
         } else {
             let recorded: std::collections::HashMap<String, VerificationResult> = store
-                .transact(|tx| tx.verification_results(&handoff.artifact_id))?
+                .transact(|tx| tx.verification_results(subject.artifact_id()))?
                 .into_iter()
                 .map(|r| (r.requirement.clone(), r))
                 .collect();
-            let all_settled = seed.verification_argv.iter().enumerate().all(|(i, argv)| {
+            let all_settled = spec.verification_argv.iter().enumerate().all(|(i, argv)| {
                 argv.is_empty()
                     || recorded
                         .get(&format!("verification_argv[{i}]"))
-                        .is_some_and(|r| requirement_settled(r, argv, handoff.produced.as_deref()))
+                        .is_some_and(|r| requirement_settled(r, argv, subject.produced()))
             });
             if !all_settled {
                 return Ok(());
@@ -1047,7 +1095,7 @@ fn ensure_verification_baseline(
         let enforcement = enforcement
             .as_ref()
             .expect("baseline runs only under resolved enforcement");
-        for (i, argv) in seed.verification_argv.iter().enumerate() {
+        for (i, argv) in spec.verification_argv.iter().enumerate() {
             if argv.is_empty() {
                 continue;
             }
@@ -1057,7 +1105,7 @@ fn ensure_verification_baseline(
             // spent mid-set degrades the row — a partial failure list
             // recorded as conclusive would classify base failures the
             // unrun slots might carry as `introduced_by_change`.
-            let (timeout, output_cap) = verification_bounds(store, &handoff.artifact_id, clock())?;
+            let (timeout, output_cap) = verification_bounds(store, subject.artifact_id(), clock())?;
             if timeout.is_zero() {
                 degraded = Some(format!(
                     "verification.baseline_deadline: the Execution deadline was \
@@ -1065,12 +1113,12 @@ fn ensure_verification_baseline(
                 ));
                 break;
             }
-            let tag = format!("baseline-{}-{i}", handoff.artifact_id.replace('/', "-"));
+            let tag = format!("baseline-{}-{i}", subject.artifact_id().replace('/', "-"));
             let (outcome, _output, operational) = execute_verification_command(
                 layout,
                 enforcement,
                 argv,
-                &handoff.base,
+                subject.base(),
                 scratch,
                 &tag,
                 &writable_rels,
@@ -1106,7 +1154,7 @@ fn ensure_verification_baseline(
             let baseline = VerificationBaseline {
                 id: tx.alloc_id("verify-baseline")?,
                 repository,
-                base: handoff.base.clone(),
+                base: subject.base().to_string(),
                 environment_key: environment_key.to_string(),
                 command_set_digest,
                 known_base_failures,
@@ -1166,6 +1214,108 @@ pub struct HandoffSeed {
     /// durable request's `required_capabilities`, a v1 dispatch reads
     /// the spec directly. Empty means the recorded read-only plan.
     pub verification_writable_paths: Vec<String>,
+}
+
+/// The spec-declared verification inputs one subject's drive binds:
+/// the producing request's immutable declaration for a handed-off
+/// artifact, or the adopted Work's approved-spec payload for an
+/// adopted-head subject (#664). `verification_egress_hosts` is empty
+/// for an adopted subject — it carries no request body's
+/// `required_capabilities`, so the honest declaration is none.
+#[derive(Debug, Clone, Default)]
+pub struct VerifySpec {
+    /// `verification_argv` entries declared for the artifact.
+    pub verification_argv: Vec<Vec<String>>,
+    /// The Work-declared half of the §14.5 effective egress set.
+    pub verification_egress_hosts: Vec<String>,
+    /// The spec's declared writable output areas (#672) — empty means
+    /// the recorded read-only plan.
+    pub verification_writable_paths: Vec<String>,
+}
+
+impl From<&HandoffSeed> for VerifySpec {
+    fn from(seed: &HandoffSeed) -> Self {
+        Self {
+            verification_argv: seed.verification_argv.clone(),
+            verification_egress_hosts: seed.verification_egress_hosts.clone(),
+            verification_writable_paths: seed.verification_writable_paths.clone(),
+        }
+    }
+}
+
+/// The durable subject a verification pass drives (#664): an
+/// acknowledged artifact handoff, or an adopted-head provenance row.
+/// Both name the artifact identity, the produced commit, the owning
+/// Work, and the recorded fork point; they differ in the pin's write
+/// path (`UpsertHandoff` vs `UpdateAdoptedArtifactPlacement`) and in
+/// the ambient anchors — a handoff carries a request id whose durable
+/// body binds the §14.5 profile, deadline, and repository, while an
+/// adopted subject carries none and takes the recorded defaults and
+/// the Work's bound repository.
+#[derive(Debug, Clone)]
+pub enum VerifySubject {
+    Handoff(ArtifactHandoff),
+    Adopted(AdoptedArtifact),
+}
+
+impl VerifySubject {
+    pub fn artifact_id(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.artifact_id,
+            Self::Adopted(a) => &a.artifact_id,
+        }
+    }
+
+    /// The produced commit verification runs against. `None` only on
+    /// a handoff row that never acknowledged a produced commit — an
+    /// adopted row always names its head.
+    pub fn produced(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => h.produced.as_deref(),
+            Self::Adopted(a) => Some(&a.produced),
+        }
+    }
+
+    /// The recorded fork point the #693 baseline measures — empty
+    /// means the subject records none and owes no baseline.
+    pub fn base(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.base,
+            Self::Adopted(a) => &a.base,
+        }
+    }
+
+    pub fn work_id(&self) -> &WorkId {
+        match self {
+            Self::Handoff(h) => &h.work_id,
+            Self::Adopted(a) => &a.work_id,
+        }
+    }
+
+    /// The producing request's durable id. `None` on an adopted
+    /// subject: `verification_bounds`/`request_anchor` then take the
+    /// recorded defaults and the Work's bound repository.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => Some(&h.request_id),
+            Self::Adopted(_) => None,
+        }
+    }
+
+    /// The recorded verification-placement pin — `None` pre-pin.
+    pub fn placement(&self) -> Option<&VerificationPlacement> {
+        match self {
+            Self::Handoff(h) => h.verification_placement.as_ref(),
+            Self::Adopted(a) => a.verification_placement.as_ref(),
+        }
+    }
+
+    fn set_placement(&mut self, placement: VerificationPlacement) {
+        match self {
+            Self::Handoff(h) => h.verification_placement = Some(placement),
+            Self::Adopted(a) => a.verification_placement = Some(placement),
+        }
+    }
 }
 
 /// Advance `handoff` by at least one stage, recovering whatever partial
@@ -2227,19 +2377,30 @@ pub fn verify_with_timeout(
     writable_paths: &[String],
     credential_source: &CredentialMaskSource,
 ) -> Result<VerificationResult, HandoffError> {
-    let handoff = store
-        .transact(|tx| tx.artifact_handoff(artifact_id))?
-        .ok_or_else(|| HandoffError::Transport("no handoff row".into()))?;
-    if handoff.state != HandoffState::Acknowledged {
-        return Err(HandoffError::Transport(format!(
-            "handoff {artifact_id} not acknowledged ({:?})",
-            handoff.state
-        )));
-    }
-    let produced = handoff
-        .produced
-        .clone()
-        .ok_or_else(|| HandoffError::Transport("acknowledged without produced".into()))?;
+    // The durable subject decides the produced commit: an
+    // acknowledged handoff row, or an adopted-head provenance row
+    // (#664) whose `produced` is the adopted head itself. Anything
+    // else is not a verification subject.
+    let produced = store
+        .transact(|tx| -> Result<Result<String, String>, StoreError> {
+            match tx.artifact_handoff(artifact_id)? {
+                Some(handoff) => Ok(if handoff.state != HandoffState::Acknowledged {
+                    Err(format!(
+                        "handoff {artifact_id} not acknowledged ({:?})",
+                        handoff.state
+                    ))
+                } else {
+                    handoff
+                        .produced
+                        .ok_or_else(|| "acknowledged without produced".to_string())
+                }),
+                None => Ok(tx
+                    .adopted_artifact(artifact_id)?
+                    .map(|a| a.produced)
+                    .ok_or_else(|| "no verification subject".to_string())),
+            }
+        })?
+        .map_err(HandoffError::Transport)?;
     let reference = artifact_ref(artifact_id);
     // An unresolvable or moved produced ref is a custody problem, not
     // a concluded run — record the typed operational marker so the
@@ -2665,11 +2826,66 @@ fn execute_verification_command(
     (result, output, operational)
 }
 
+/// Establish verification custody over an adopted head (#664): the
+/// durable artifact ref every verification path resolves must name
+/// the recorded produced commit inside the handoff repository. The
+/// head — and the fork point the #693 baseline measures — is fetched
+/// by object id from the operator-configured source mirror, the same
+/// upload-pack allowance the workspace's `SourceObject` gate relies
+/// on. A ref already naming the head is a no-op; custody the mirror
+/// cannot provide is a transport error to the caller, never a partial
+/// ref or a silently missing object.
+pub fn ensure_adopted_custody(
+    layout: &HandoffLayout,
+    source: &Path,
+    artifact_id: &str,
+    produced: &str,
+    base: &str,
+) -> Result<(), HandoffError> {
+    let reference = artifact_ref(artifact_id);
+    if git(&layout.repository, &["rev-parse", "--verify", &reference])
+        .is_ok_and(|resolved| resolved == produced)
+        && (base.is_empty()
+            || git(&layout.repository, &["cat-file", "-t", base]).is_ok_and(|t| t == "commit"))
+    {
+        return Ok(());
+    }
+    // One fetch writes the artifact ref and lands the fork point's
+    // object closure alongside — the baseline's base tree is custody
+    // too.
+    let src = source.to_string_lossy().into_owned();
+    let mut args = vec![
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        "--no-write-fetch-head".to_string(),
+        "--".to_string(),
+        src,
+        format!("+{produced}:{reference}"),
+    ];
+    if !base.is_empty() {
+        args.push(format!("+{base}"));
+    }
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    git(&layout.repository, &argv)?;
+    let resolved = git(&layout.repository, &["rev-parse", "--verify", &reference])?;
+    if resolved != produced {
+        return Err(HandoffError::Transport(format!(
+            "ref {reference} resolves {resolved}, not {produced}"
+        )));
+    }
+    if !base.is_empty() && git(&layout.repository, &["cat-file", "-t", base]).is_err() {
+        return Err(HandoffError::Transport(format!(
+            "adopted fork point {base} not imported with {produced}"
+        )));
+    }
+    Ok(())
+}
+
 /// Record one typed operational-failure row (#602 Stage C, M05/M06):
 /// the machinery could not run the command — custody, spawn, or
 /// containment — so the row carries the operational bound marker and
 /// the gate reads repair-owed unavailability, never honest unproven.
-fn record_operational(
+pub(crate) fn record_operational(
     store: &impl Store,
     artifact_id: &str,
     requirement: &str,

@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `27` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `26`
+//! `PRAGMA user_version` is the format gate: `28` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `27`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -93,8 +93,14 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (#693).
 /// `27` widens `review_coverage.class` for the `declined` coverage
 /// class (`docs/review-arming.md` §6, #694).
+/// `28` widens the verification subjects to adopted heads (#664):
+/// `verification_results` and `verification_runs` lose their
+/// `REFERENCES artifact_handoffs` clauses (the write path enforces
+/// the handoff-or-adopted union), and `adopted_artifacts` gains the
+/// `verification_placement` pin column the handoff row already
+/// carried.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 27;
+pub(crate) const FORMAT_VERSION: i64 = 28;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -243,6 +249,12 @@ const V26_ADDED_TABLES: &[&str] = &["artifact_verify_envs", "verification_baseli
 /// renaming the table aside before `SCHEMA` recreates it and copying
 /// the rows back, the same reshape `review_arms` took at v25.
 const V27_ADDED_TABLES: &[&str] = &[];
+/// The v27 → v28 migration adds no tables — it reshapes
+/// `verification_results` and `verification_runs` to drop the
+/// `artifact_handoffs` reference so adopted-head rows are lawful
+/// verification subjects (#664), and adds the
+/// `adopted_artifacts.verification_placement` column by guarded ALTER.
+const V28_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -546,6 +558,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -568,6 +581,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -589,6 +603,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -609,6 +624,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -628,6 +644,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -646,6 +663,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -663,6 +681,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -684,6 +703,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -705,6 +725,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -724,6 +745,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -740,6 +762,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -757,6 +780,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -770,6 +794,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -782,6 +807,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -793,20 +819,33 @@ impl SqliteStore {
                         !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
                 // A v25 file lacks only v26's baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V26_ADDED_TABLES.contains(t) && !V27_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 27 {
                 // A v26 file is complete — v27 reshapes
                 // `review_coverage` in place, no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V27_ADDED_TABLES.contains(t))
+                    .filter(|t| !V27_ADDED_TABLES.contains(t) && !V28_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v27 file is complete — v28 reshapes
+                // `verification_results` and `verification_runs` in
+                // place and alters `adopted_artifacts`, no new table.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V28_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -868,6 +907,46 @@ impl SqliteStore {
             if has_narrow_coverage {
                 tx.execute_batch("ALTER TABLE review_coverage RENAME TO review_coverage_v26")
                     .map_err(internal)?;
+            }
+            // The pre-v28 verification tables carry `REFERENCES
+            // artifact_handoffs(artifact_id)` — a clause an adopted-head
+            // subject can never satisfy (#664). SQLite cannot drop a
+            // foreign key in place: a table stamped with the clause
+            // moves aside before SCHEMA recreates the current shape;
+            // the rows copy back below. The run table's index name
+            // follows the renamed table, so it is dropped here — the
+            // SCHEMA `CREATE INDEX IF NOT EXISTS` recreates it on the
+            // new table instead of no-opping on the old one.
+            let has_fenced_results: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='verification_results' \
+                     AND sql LIKE '%REFERENCES artifact_handoffs%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_fenced_results {
+                tx.execute_batch(
+                    "ALTER TABLE verification_results RENAME TO verification_results_v27",
+                )
+                .map_err(internal)?;
+            }
+            let has_fenced_runs: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='verification_runs' \
+                     AND sql LIKE '%REFERENCES artifact_handoffs%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_fenced_runs {
+                tx.execute_batch(
+                    "ALTER TABLE verification_runs RENAME TO verification_runs_v27; \
+                     DROP INDEX IF EXISTS verification_runs_artifact",
+                )
+                .map_err(internal)?;
             }
             tx.execute_batch("DROP TABLE IF EXISTS review_arm_events")
                 .map_err(internal)?;
@@ -1024,6 +1103,20 @@ impl SqliteStore {
                 tx.execute_batch(
                     "ALTER TABLE works ADD COLUMN provenance TEXT NOT NULL DEFAULT 'lane' \
                      CHECK (provenance IN ('lane','adopted'))",
+                )
+                .map_err(internal)?;
+            }
+            let has_adopted_verification_placement: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('adopted_artifacts') \
+                     WHERE name='verification_placement')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_adopted_verification_placement {
+                tx.execute_batch(
+                    "ALTER TABLE adopted_artifacts ADD COLUMN verification_placement TEXT",
                 )
                 .map_err(internal)?;
             }
@@ -1200,6 +1293,60 @@ impl SqliteStore {
                      decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
                      FROM review_coverage_v26; \
                      DROP TABLE review_coverage_v26",
+                )
+                .map_err(internal)?;
+            }
+            // v27 → v28 verification-subject carryover (#664): port
+            // the rows the `REFERENCES artifact_handoffs` tables held
+            // into the reshaped tables (renamed aside before SCHEMA
+            // ran). OR IGNORE keeps a crash mid-copy restartable —
+            // a partial port leaves both tables and the stamp unset,
+            // so the rerun re-copies.
+            let has_results_v27: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='verification_results_v27')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_results_v27 {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO verification_results \
+                     (id, artifact_id, requirement, argv, produced, \
+                     environment_digest, result, output, recorded_seq) \
+                     SELECT id, artifact_id, requirement, argv, produced, \
+                     environment_digest, result, output, recorded_seq \
+                     FROM verification_results_v27; \
+                     DROP TABLE verification_results_v27",
+                )
+                .map_err(internal)?;
+            }
+            let has_runs_v27: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='verification_runs_v27')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_runs_v27 {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO verification_runs \
+                     (verification_id, artifact_id, endpoint_id, \
+                     bound_incarnation_id, endpoint_identity_digest, \
+                     protocol_version, capabilities_digest, \
+                     launch_config_digest, request_digest, \
+                     deadline_unix_seconds, phase, stop_intent, \
+                     collection_body, collection_digest, detail, updated_seq) \
+                     SELECT verification_id, artifact_id, endpoint_id, \
+                     bound_incarnation_id, endpoint_identity_digest, \
+                     protocol_version, capabilities_digest, \
+                     launch_config_digest, request_digest, \
+                     deadline_unix_seconds, phase, stop_intent, \
+                     collection_body, collection_digest, detail, updated_seq \
+                     FROM verification_runs_v27; \
+                     DROP TABLE verification_runs_v27",
                 )
                 .map_err(internal)?;
             }
@@ -2095,8 +2242,8 @@ fn work_from_row(row: &rusqlite::Row<'_>) -> Result<Work, rusqlite::Error> {
 const WORK_COLS: &str = "id, version, binding, spec, approved_spec, source_gate, policy, \
     created_seq, provenance, change_binding";
 
-const ADOPTED_ARTIFACT_COLS: &str =
-    "artifact_id, work_id, produced, base, manifest_digest, recorded_seq";
+const ADOPTED_ARTIFACT_COLS: &str = "artifact_id, work_id, produced, base, manifest_digest, \
+     verification_placement, recorded_seq";
 
 fn adopted_artifact_from_row(row: &rusqlite::Row<'_>) -> Result<AdoptedArtifact, rusqlite::Error> {
     Ok(AdoptedArtifact {
@@ -2105,7 +2252,8 @@ fn adopted_artifact_from_row(row: &rusqlite::Row<'_>) -> Result<AdoptedArtifact,
         produced: row.get(2)?,
         base: row.get(3)?,
         manifest_digest: row.get(4)?,
-        recorded_seq: row.get(5)?,
+        verification_placement: opt_de_row(row.get::<_, Option<String>>(5)?)?,
+        recorded_seq: row.get(6)?,
     })
 }
 
@@ -4604,17 +4752,80 @@ impl TxView for Tx<'_> {
                         self.exec(
                             "INSERT INTO adopted_artifacts \
                              (artifact_id, work_id, produced, base, manifest_digest, \
-                              recorded_seq) \
-                             VALUES (?1,?2,?3,?4,?5,?6)",
+                              verification_placement, recorded_seq) \
+                             VALUES (?1,?2,?3,?4,?5,?6,?7)",
                             params![
                                 artifact.artifact_id,
                                 artifact.work_id.0,
                                 artifact.produced,
                                 artifact.base,
                                 artifact.manifest_digest,
+                                artifact
+                                    .verification_placement
+                                    .as_ref()
+                                    .map(serde_json::to_string)
+                                    .transpose()
+                                    .map_err(|e| internal(Box::new(e)))?,
                                 artifact.recorded_seq,
                             ],
                         )?;
+                    }
+                }
+            }
+            Effect::UpdateAdoptedArtifactPlacement {
+                artifact,
+                expected_seq,
+            } => {
+                // The pin is write-once (#664): a row already pinned —
+                // to this or any placement — is a conflict the caller's
+                // next pass resolves by re-reading the recorded pin,
+                // never an overwrite.
+                let existing: Option<(Option<String>, EventSequence)> = self.query_opt(
+                    "SELECT verification_placement, recorded_seq \
+                         FROM adopted_artifacts WHERE artifact_id=?1",
+                    params![artifact.artifact_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                match existing {
+                    Some((pin, seq)) if pin.is_none() && seq == *expected_seq => {
+                        self.exec(
+                            "UPDATE adopted_artifacts SET verification_placement=?1 \
+                             WHERE artifact_id=?2",
+                            params![
+                                artifact
+                                    .verification_placement
+                                    .as_ref()
+                                    .map(serde_json::to_string)
+                                    .transpose()
+                                    .map_err(|e| internal(Box::new(e)))?,
+                                artifact.artifact_id
+                            ],
+                        )?;
+                    }
+                    Some((pin, _)) if pin.is_some() => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "adopted artifact {} is already placement-pinned",
+                                artifact.artifact_id
+                            ),
+                        });
+                    }
+                    Some(..) => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "adopted artifact {} advanced concurrently",
+                                artifact.artifact_id
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "adopted artifact {} was believed recorded at \
+                                 seq {} but is absent",
+                                artifact.artifact_id, expected_seq
+                            ),
+                        });
                     }
                 }
             }
@@ -5063,15 +5274,22 @@ impl TxView for Tx<'_> {
                 }
             }
             Effect::UpsertVerificationRun { run, expected_seq } => {
+                // The durable verification subject: a handed-off row,
+                // or an adopted-head provenance row (#664). A run
+                // naming anything else is a conflict — the ledger
+                // never records a drive against a subject that does
+                // not exist.
                 let bound: Option<i64> = self.query_opt(
-                    "SELECT 1 FROM artifact_handoffs WHERE artifact_id=?1",
+                    "SELECT 1 FROM artifact_handoffs WHERE artifact_id=?1 \
+                     UNION SELECT 1 FROM adopted_artifacts WHERE artifact_id=?1",
                     params![run.artifact_id],
                     |row| row.get(0),
                 )?;
                 if bound.is_none() {
                     return Err(StoreError::ConstraintConflict {
                         detail: format!(
-                            "verification run {} names un-handed-off artifact {}",
+                            "verification run {} names artifact {} with no \
+                             handoff or adopted row",
                             run.verification_id, run.artifact_id
                         ),
                     });
@@ -6196,6 +6414,41 @@ impl TxView for Tx<'_> {
                 }
             }
             Effect::InsertVerificationResult { result } => {
+                // The pre-v28 foreign key guaranteed the subject was a
+                // handoff row; since #664 the union is handoff row,
+                // adopted-artifact row, or a well-formed
+                // `adopted/<work>/<head>` identity naming a live Work —
+                // the last lets a custody deferral be recorded before
+                // the provenance row's own mint (which can fault on a
+                // missing source mirror). Anything else is a conflict:
+                // evidence never lands on a subject that cannot exist.
+                let bound: Option<i64> = self.query_opt(
+                    "SELECT 1 FROM artifact_handoffs WHERE artifact_id=?1 \
+                     UNION SELECT 1 FROM adopted_artifacts WHERE artifact_id=?1",
+                    params![result.artifact_id],
+                    |row| row.get(0),
+                )?;
+                let bound = bound.is_some() || {
+                    match adopted_artifact_work_id(&result.artifact_id) {
+                        Some(work_id) => self
+                            .query_opt(
+                                "SELECT 1 FROM works WHERE id=?1",
+                                params![work_id],
+                                |row| row.get::<_, i64>(0),
+                            )?
+                            .is_some(),
+                        None => false,
+                    }
+                };
+                if !bound {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "verification result for {} names artifact {} with no \
+                             handoff or adopted row",
+                            result.id, result.artifact_id
+                        ),
+                    });
+                }
                 // One row per (artifact, requirement): a retried
                 // inconclusive run replaces its previous record so the
                 // latest result is the evidence of record.

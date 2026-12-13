@@ -10276,7 +10276,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -10341,7 +10341,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10393,9 +10393,162 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     drop(store);
+    // Re-opening after the upgrade is a no-op, not a second migration.
+    let _ = SqliteStore::open(&db, 1).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression (#664): a v27 store fences `verification_results` and
+/// `verification_runs` behind `REFERENCES artifact_handoffs(artifact_id)`
+/// — a clause an adopted-head subject can never satisfy — and
+/// `adopted_artifacts` lacks the placement column. Opening it rebuilds
+/// the fenced tables without the clause (recorded rows carry over) and
+/// adds the adopted pin column, so a verification result keyed on an
+/// `adopted/<work>/<head>` id naming a live Work admits.
+#[test]
+fn a_v27_store_admits_adopted_verification_subjects() {
+    let root = temp_root("upgrade-v27-verify");
+    let db = root.join("store.db");
+    let work_id = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("k-upgrade-v27"), NOW).unwrap(),
+        );
+        work_id
+    };
+    // Reshape into a faithful v27 file: fenced verification tables,
+    // a pin-less adopted provenance table, stamp 27. The raw
+    // connection carries no FK enforcement, so the preserved rows
+    // below can name a handoff id the fixture never minted — the
+    // migration's own copy is what this contract checks.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF; \
+             ALTER TABLE verification_results RENAME TO verification_results_new; \
+             CREATE TABLE verification_results ( \
+                 id TEXT PRIMARY KEY, \
+                 artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id), \
+                 requirement TEXT NOT NULL, \
+                 argv TEXT NOT NULL, \
+                 produced TEXT NOT NULL, \
+                 environment_digest TEXT NOT NULL, \
+                 result TEXT NOT NULL, \
+                 output TEXT NOT NULL, \
+                 recorded_seq INTEGER NOT NULL, \
+                 UNIQUE (artifact_id, requirement)); \
+             INSERT INTO verification_results (id, artifact_id, requirement, \
+                 argv, produced, environment_digest, result, output, recorded_seq) \
+                 VALUES ('vr-v27', 'artifact-v27', 'verification_argv[0]', \
+                 '[\"true\"]', 'aaaa', 'env-1', 'pass', 'ok', 7); \
+             DROP TABLE verification_results_new; \
+             ALTER TABLE verification_runs RENAME TO verification_runs_new; \
+             CREATE TABLE verification_runs ( \
+                 verification_id TEXT PRIMARY KEY, \
+                 artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id), \
+                 endpoint_id TEXT NOT NULL, \
+                 bound_incarnation_id TEXT NOT NULL, \
+                 endpoint_identity_digest TEXT NOT NULL, \
+                 protocol_version TEXT NOT NULL, \
+                 capabilities_digest TEXT NOT NULL, \
+                 launch_config_digest TEXT NOT NULL, \
+                 request_digest TEXT NOT NULL, \
+                 deadline_unix_seconds INTEGER NOT NULL, \
+                 phase TEXT NOT NULL CHECK (phase IN \
+                     ('bound', 'prepared', 'started', 'stopping', 'collected', \
+                      'acknowledged', 'refused', 'lost')), \
+                 stop_intent INTEGER NOT NULL DEFAULT 0, \
+                 collection_body BLOB, \
+                 collection_digest TEXT, \
+                 detail TEXT, \
+                 updated_seq INTEGER NOT NULL); \
+             INSERT INTO verification_runs (verification_id, artifact_id, \
+                 endpoint_id, bound_incarnation_id, endpoint_identity_digest, \
+                 protocol_version, capabilities_digest, launch_config_digest, \
+                 request_digest, deadline_unix_seconds, phase, stop_intent, \
+                 collection_body, collection_digest, detail, updated_seq) \
+                 VALUES ('ver-v27', 'artifact-v27', 'ep-1', 'inc-1', 'd1', 'pv1', \
+                 'd2', 'd3', 'd4', 1700000000, 'acknowledged', 0, NULL, NULL, \
+                 NULL, 9); \
+             DROP TABLE verification_runs_new; \
+             DROP INDEX IF EXISTS verification_runs_artifact; \
+             ALTER TABLE adopted_artifacts DROP COLUMN verification_placement; \
+             PRAGMA user_version=27;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v27 store upgrades in place");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 28, "the upgrade lands on the current format");
+        let fenced: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
+                 AND name='verification_results' \
+                 AND sql LIKE '%REFERENCES artifact_handoffs%')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !fenced,
+            "the rebuilt results table drops the handoffs fence"
+        );
+        let has_pin: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('adopted_artifacts') \
+                 WHERE name='verification_placement')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_pin, "the v28 migration adds the adopted placement pin");
+    }
+    // The v27 rows carry over to the rebuilt tables.
+    let results = store
+        .transact(|tx| tx.verification_results("artifact-v27"))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, "vr-v27");
+    let runs = store
+        .transact(|tx| tx.verification_runs_for_artifact("artifact-v27"))
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].verification_id, "ver-v27");
+    // An adopted-id result naming a live Work is admitted — the whole
+    // point of dropping the FK (#664).
+    let artifact_id = format!("adopted/{}/{}", work_id.0, "f".repeat(40));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-adopted".into(),
+                    artifact_id: artifact_id.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: vec!["true".into()],
+                    produced: "f".repeat(40),
+                    environment_digest: "env-1".into(),
+                    result: VerificationOutcome::Pass,
+                    output: "ok".into(),
+                    recorded_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&artifact_id))
+            .unwrap()
+            .len(),
+        1,
+        "the adopted artifact id is a valid verification subject"
+    );
     // Re-opening after the upgrade is a no-op, not a second migration.
     let _ = SqliteStore::open(&db, 1).unwrap();
     let _ = std::fs::remove_dir_all(&root);
@@ -10493,7 +10646,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -10553,7 +10706,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 27, "the upgrade lands on the current format");
+    assert_eq!(version, 28, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -14633,7 +14786,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
