@@ -7668,10 +7668,13 @@ fn mechanical_lane_settle(
         // the pause authorizes its own continuation instead of holding
         // for an operator Command. The already-scheduled `requeue`
         // intent fires on the next recovery pass and admits a `fix`
-        // invocation whose `prepublication` origin carries the stored
-        // verify output verbatim; the Work-wide
-        // `recovery.max_fix_invocations` bound re-pauses on
-        // `operator_decision` when the account is spent. Every other
+        // invocation — its origin is `review` when the current target's
+        // latest sealed round carries a judgment with Fix dispositions,
+        // else `prepublication` carrying the stored verify output
+        // verbatim. The Work-wide `recovery.max_fix_invocations` bound
+        // re-pauses on `operator_decision` when the account is spent
+        // (the equivalent-failure streak tracks required-check
+        // observations only, never VerificationResult rows). Every other
         // class keeps the operator hold: an all-pre-existing failure
         // (`invariant_base_degradation` — the change is not the
         // defect), and an adopted-head artifact — no producing writer
@@ -10832,6 +10835,24 @@ fn fire_requeue_intent(
         // An explicit human hold: automatic recovery must not
         // release it, only an operator Command may.
         return Ok(FireOutcome::Held("operator_hold".into()));
+    }
+    // A conflict escalation recorded on the decision ledger while this
+    // Execution was already held is the same human-decision class —
+    // `escalate_conflict` never overwrites a held pause, so the hold
+    // lives on the ledger rather than in `repair_prerequisites`. The
+    // scoping mirrors the Attention derivation: only a decision
+    // recorded after the current queueing (`enqueued_seq`) describes
+    // the hold the operator still owes. Firing past it would mint a
+    // fix carrying no conflict context and re-stamp `enqueued_seq`,
+    // masking the escalation for the rest of its lifetime — an
+    // identical conflict episode dedupes at ingest, so it could never
+    // re-arm (#713).
+    if tx.recovery_decisions(&intent.work_id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "conflict_unresolvable"
+            && d.seq > execution.enqueued_seq
+    }) {
+        return Ok(FireOutcome::Held("conflict_escalated".into()));
     }
     let Some(work) = tx.work(&intent.work_id)? else {
         retire_intent(tx, intent, "work_missing")?;
