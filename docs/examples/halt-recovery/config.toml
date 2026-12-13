@@ -95,9 +95,9 @@ backoff_jitter_ratio = 0.0
 # Per-class automation opt-in (docs/halt-recovery-policy.md §4).
 # Assisted-apply widens the ceiling of *matched* recovery cases only —
 # an episode matching no case stays propose-only under any opt-in.
-# Human-gated classes (resource_auth, approval_spec,
-# unknown_writer_effect) have no spelling here — naming one is a load
-# error.
+# Mechanical dispositions need no opt-in. Human-gated classes
+# (resource_auth, approval_spec, unknown_writer_effect) have no
+# spelling here — naming one is a load error.
 [recovery.automation]
 # stale_markers = "assisted-apply"    # H1 — opt-in when confident
 # review_fix    = "propose-only"      # H2 — default, shown for clarity

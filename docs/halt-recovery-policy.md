@@ -68,10 +68,12 @@ read-only input into that owner, never a second control plane.
   same process-identity discipline as other managed processes; it is
   not a Worker Invocation and holds none of a Worker's capabilities.
 - **Proposal** — a typed recovery action drawn from the closed set in
-  §5, identified by `(episode_id, case_id, action, action_ordinal)`.
-  A proposal names an existing authoritative surface, its recorded
-  bindings, and the preconditions Core must revalidate before it may
-  apply. Free prose, arbitrary argv, and out-of-set operations are
+  §5, identified by `(episode_id, case_id, action, action_ordinal)`
+  and bound in provenance to the `case_revision` and effective
+  recovery policy under which it was produced. A proposal names an
+  existing authoritative surface, its recorded bindings, and the
+  preconditions Core must revalidate before it may apply. Free
+  prose, arbitrary argv, and out-of-set operations are
   contract-invalid output, not proposals.
 - **Application** — Core minting the proposed Command or durable
   record under the proposal-derived idempotency identity after live
@@ -157,13 +159,13 @@ the recovery loop. Each entry declares:
 - An exclusion always wins over a match: a single `exclude` predicate
   holding vetoes the case regardless of how many `match` predicates
   hold.
-- **Ambiguity is conservative.** If more than one case matches, the
-  episode is handled at the most restrictive `max_tier` among the
-  matches, and only actions allowed by *every* matching case are
-  candidates. If the matching cases' allowed-action sets are
-  disjoint, or the cases disagree about whether the condition is
-  recoverable, the episode is treated as unmatched for automation
-  purposes — recorded, escalated, never auto-applied.
+- **Ambiguity is conservative.** Exactly one eligible matching case
+  may authorize automatic application. If more than one case
+  matches, the episode is ambiguous: it authorizes no automatic
+  application at any tier, every matching case id and revision is
+  recorded, and the episode escalates through Attention with the
+  matching evidence. Class-level opt-in never resolves ambiguity,
+  and no priority ordering or policy composition picks a winner.
 - **Unmatched is safe.** An episode matching no case is propose-only
   when diagnosis is enabled (a resolver may still record typed
   proposals for a human), and escalates otherwise. Class-level opt-in
@@ -274,10 +276,14 @@ Automatic recovery composes from explicit configuration only:
   any opt-in.
 - `operator_hold` releases only by an explicit recorded release;
   holds survive restart and are never cleared by automation.
-- Disabling stops new diagnosis and new applications and drains
-  in-flight ones through the existing command/reconcile path — it
-  never abandons a live writer or resolver invocation, retires
-  recorded intents silently, or erases episode evidence (#396).
+- Disabling diagnosis stops new resolver invocations and new
+  diagnosis-derived applications — deterministic mechanical
+  dispositions are unaffected — and drains or safely reconciles
+  already-issued requests through the existing command/reconcile
+  path: it never abandons a live writer or resolver invocation,
+  retires recorded intents silently, erases episode evidence, or
+  suspends the mandatory supervision, stopping, and
+  effect-reconciliation legs (#396).
 - Human-gated tiers have no opt-in spelling: a configuration claiming
   one is a load error, not a quiet widening of authority.
 
@@ -302,6 +308,21 @@ best-effort translation.
 | `cancel` | `Cancel` | Propose-only | Never auto-applied; recorded for human decision with the episode evidence |
 | `release_resources` | `ReleaseResources` | Propose-only | Never auto-applied; an operator force-release carries its own recorded override — diagnosis cannot authorize it |
 | `escalate` | Attention record | Always available | None — the terminal disposition of anything unresolved |
+
+Proposals are bound to the authority that produced them. A proposal
+records the `case_revision` and the effective recovery-policy digest
+in force at production, and deduplication extends the
+`(basis_digest, case_id, action)` key with that authority binding
+(§8). At apply time the proposal is validated against the currently
+authoritative case and policy: a proposal produced under a
+superseded case revision or policy is stale — recorded with its
+provenance, never applied — and any further automatic application
+requires a fresh evaluation. Proposals produced under removed or
+superseded cases remain durable audit history. A case-revision or
+policy change never resets consumed attempts or cumulative budgets,
+never resurrects a consumed or retired intent, never re-authorizes
+an already accepted command, and never lets a fresh command
+identity bypass reconciliation of an unresolved prior effect.
 
 A Mechanical case may additionally name an existing Core-owned
 recorded transition in its `actions` — marker release (#326), the
@@ -466,12 +487,29 @@ Rules:
   is not proof of no spend and never authorizes another paid
   invocation. The episode holds; the case drops to its non-automatic
   floor; a bounded revisit reconciles.
+- **Three dimensions, settled independently.** Process lifecycle and
+  ownership, report availability and collection, and usage
+  accounting are tracked separately; no single administrative state
+  collapses them. An invocation whose process liveness is unknown
+  keeps its `diagnosis.max_concurrent_invocations` reservation — it
+  counts as a live resolver process until liveness is settled, and a
+  deadline or revisit exhaustion never releases that reservation.
 - **Replacement permission.** A new request for the same basis mints
-  only when the prior request reached a settled terminal state —
-  `not_started` proven, `exited`/`report_collected` with its report
-  persisted, or `unknown` abandoned at a recorded bound with the
-  evidence named — and an attempt remains. `unknown` alone never
-  suffices.
+  only on authoritative evidence that the prior invocation's process
+  never started (`not_started` proven), has stopped (a recorded
+  stop/fence proof or terminal exit state), or is effectively fenced
+  from further execution — and an attempt remains. A proven-stopped
+  invocation whose report is unavailable may be replaced within the
+  existing attempt, usage, and policy bounds. `unknown` never
+  suffices: deadline or revisit exhaustion escalates the episode
+  instead of authorizing a replacement, and no administrative state
+  transition converts unresolved process ownership into proven
+  termination.
+- **Late reports.** A report arriving after escalation or a
+  replacement mint stays content-addressed to its original request;
+  it is recorded as evidence and never silently authorizes an action
+  on a stale basis — any application still requires live
+  revalidation (§8).
 - **Idempotent collection.** The report is content-addressed to its
   request id; replayed collection returns the recorded body — one
   report per request, byte-identical.
@@ -567,16 +605,21 @@ follow:
 
 ### Backoff, deduplication, and the loop guard
 
-- Transient diagnosis failures (resolver crash, provider error,
-  deadline) consume `diagnosis.episode.max_attempts` on the schedule
+- Transient diagnosis failures (resolver crash, provider error)
+  consume `diagnosis.episode.max_attempts` on the schedule
   `diagnosis.backoff_seconds` (default `[60, 300]`, jittered under
   `recovery.transport.backoff_jitter_ratio` semantics). A
   non-retryable resolver failure parks the episode and escalates — it
-  does not re-classify the halt.
+  does not re-classify the halt. A deadline expiry whose process
+  liveness is unproven is not a transient retry: it escalates under
+  §7's replacement rule.
 - Dedup runs before spend, in both directions: identical basis digest
-  → replay the recorded report; identical `(basis_digest, case_id,
-  action)` proposal → suppressed with a recorded reason, never
-  re-spent or re-applied.
+  → replay the recorded report; identical proposal under the same
+  `(basis_digest, case_id, action)` plus its `case_revision` and
+  effective-policy binding (§5) → suppressed with a recorded reason,
+  never re-spent or re-applied. A replayed diagnosis request returns
+  the recorded report under its basis digest, but its proposals
+  still validate against the now-authoritative policy at apply.
 - **Repeated-verdict loop guard**: an episode whose applied actions
   re-produce the same halt basis — or a Work whose successive
   episodes carry identical verdicts — increments a durable equivalent
@@ -623,14 +666,17 @@ The publish criterion for automatic recovery is a checklist, not a
 verdict. An episode's automatic path — mechanical or assisted-apply —
 may act only when **all** hold at apply time:
 
-- A §3 case matches — every `match` predicate holds, no `exclude`
-  predicate holds, and no ambiguity veto applies; class opt-in alone
-  never substitutes for a match.
+- Exactly one §3 case matches — every `match` predicate holds, no
+  `exclude` predicate holds; class opt-in alone never substitutes
+  for a match.
 - The effective tier of the matched `(case, action)` is Mechanical,
   or Assisted-apply with the halt class opted in; the action is a
   §5 member under its ceiling.
 - The episode snapshot passed the answerability check (#392) and its
   basis still matches live state under revalidation.
+- The proposal was produced under the currently authoritative
+  `case_revision` and effective policy — a proposal minted under
+  superseded authority is stale and never applied (§5).
 - No `operator_hold` covers the Work and no `human_authority_gate`
   precondition is unresolved.
 - The action's own preconditions pass: Work version, exact head where
@@ -654,7 +700,8 @@ Escalation is mandatory — never a fallback to automation — when
   snapshot is unanswerable, the resolver report is
   invalid/inconclusive/absent, or the proposal is out-of-set.
 - The loop guard, revisit bound, or any cumulative bound is spent;
-  the class is not opted in; an `operator_hold` stands.
+  an assisted application is proposed for a class that is not opted
+  in; an `operator_hold` stands.
 
 A correct escalation names the class, the episode, the evidence, and
 the concrete question — "unknown host effect on `push_ref` after stop
@@ -697,7 +744,7 @@ automatic_time_limit_seconds = 14400
 
 # Per-class opt-in. Assisted-apply widens matched-case ceilings only;
 # absent classes are propose-only; human-gated classes have no
-# spelling here.
+# spelling here. Mechanical dispositions need no opt-in.
 [recovery.automation]
 # stale_markers = "assisted-apply"    # H1 — opt-in example
 # review_fix        = "propose-only"  # H2 — default, shown for clarity
@@ -753,22 +800,46 @@ results:
   case.
 - **Case matching**: unmatched conditions never gain automatic
   application under any class opt-in; an exclusion predicate vetoes a
-  match; ambiguous or conflicting matches are treated as unmatched;
-  a case added to the registry at `Propose-only` cannot auto-apply.
+  match; more than one matching case is ambiguous — treated as
+  unmatched, all matching ids and revisions recorded, escalated
+  through Attention; a case added to the registry at `Propose-only`
+  cannot auto-apply.
 - Deterministic fixture proves the tier ceilings: mechanical
-  dispositions fire with no resolver configured; assisted-apply never
-  applies an unopted class; human-gated members refuse at config load
-  when spelled; `retry` is never auto-applied.
+  dispositions fire with no resolver configured and no class opt-in;
+  assisted-apply never applies an unopted class; human-gated members
+  refuse at config load when spelled; `retry` is never auto-applied;
+  disabling diagnosis drains or reconciles issued requests without
+  discarding ownership or evidence and never suspends supervision,
+  stopping, or effect reconciliation.
 - Proposal conformance: each §5 member against staged live-state
   changes — moved head, new finding growth, hold added post-diagnosis,
   budget consumed between diagnosis and apply — refuses or
   re-episodes, never applies on the stale basis. `requeue` reuses the
   F12/F15 eligibility path byte-for-byte.
+- **Proposal authority binding**: a proposal minted under a
+  superseded `case_revision` refuses application at revalidation;
+  policy tightening between production and apply leaves the proposal
+  stale, requiring fresh evaluation; a removed case's recorded
+  proposals stay auditable and never apply; a policy or revision
+  change never resets consumed attempts or budgets, never resurrects
+  a consumed or retired intent, never re-authorizes an accepted
+  command, and never lets a fresh command identity bypass
+  unresolved-effect reconciliation; replay after a policy change
+  returns the recorded report under its basis digest while proposals
+  still validate against the now-authoritative policy.
 - **Diagnosis crash matrix**: crash before launch (`prepared`
   request reconciles, no silent re-mint), crash after launch (result
   `unknown`, no paid re-invocation while unresolved), crash after
   report production (idempotent collection replays), crash before
   durable collection (reconcile, never mint a duplicate).
+- **Replacement discipline**: unknown process liveness after the
+  deadline keeps its concurrency reservation and authorizes no
+  replacement — the episode escalates; a proven-stopped invocation
+  with a missing report may be replaced only when otherwise eligible
+  under the attempt, usage, and policy bounds; unknown usage under a
+  required token/cost ceiling refuses the replacement; a late report
+  retains its request provenance and never authorizes a stale
+  application.
 - **Non-blocking**: a slow or stalled resolver invocation does not
   reduce ordinary dispatch below its eligible floor — under maximal
   maintenance backlog and diagnosis-capacity saturation.
@@ -789,8 +860,8 @@ results:
 
 ## 12. Decisions resolved in owner review; open decisions
 
-Resolved by the owner's bounded design review of the first draft —
-recorded here so the normative surface is complete in one document:
+Resolved by the owner's bounded design reviews — recorded here so the
+normative surface is complete in one document:
 
 - **Recovery cases** (§3) are the unit of automatic authority; halt
   classes classify only. The registry is compact, Core-owned, and
@@ -810,6 +881,23 @@ recorded here so the normative surface is complete in one document:
   bounded — off the tick-critical path, with the crash windows and
   conservative accounting of §7, and never exactly-once-spend
   claimed.
+- **Diagnosis replacement** (§7): unknown process liveness retains
+  its concurrency reservation; deadline or revisit exhaustion
+  escalates, never authorizes a replacement; replacement requires
+  authoritative never-started/stopped/fenced evidence; a
+  proven-stopped invocation with a missing report may be replaced
+  within bounds.
+- **Ambiguous matches** (§3): exactly one case may authorize
+  automatic application; multiple matches are ambiguous — recorded
+  and escalated, never tier- or action-composed.
+- **Opt-in scope** (§4/§9): mechanical dispositions need no opt-in;
+  opt-in gates assisted application only; disabling diagnosis never
+  suspends mechanical recovery, supervision, stopping, or effect
+  reconciliation.
+- **Proposal authority binding** (§5/§8): proposals bind the
+  producing `case_revision` and effective policy; stale proposals
+  are recorded, never applied; authority changes never refund or
+  resurrect consumed state.
 
 Still open for the owner — none blocks downstream implementation:
 
