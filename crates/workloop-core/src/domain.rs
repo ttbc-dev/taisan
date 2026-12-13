@@ -665,6 +665,10 @@ pub enum RepairPrerequisite {
     /// The pause itself is the human decision; any resume Command
     /// satisfies it.
     OperatorDecision,
+    /// The pause already authorized its own continuation — the
+    /// scheduled `requeue` intent fires without an operator Command;
+    /// a `resume` Command fires it early (#713).
+    AutomaticRequeue,
     /// A new approved spec revision is required; `resume` alone can
     /// never satisfy it.
     SpecReapproval,

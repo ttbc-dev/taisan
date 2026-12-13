@@ -2042,7 +2042,10 @@ fn prerequisites_satisfied(
                     unmet.push(format!("effect {action_id} still unresolved"));
                 }
             }
-            RepairPrerequisite::OperatorDecision => {}
+            // `resume` releases a recorded decision directly — the
+            // operator's own call for an explicit hold, or an early
+            // fire of an already-authorized automatic requeue (#713).
+            RepairPrerequisite::OperatorDecision | RepairPrerequisite::AutomaticRequeue => {}
         }
     }
     let _ = now_unix_seconds;
@@ -4054,6 +4057,29 @@ fn pause_for_repair(
     prerequisites: Vec<RepairPrerequisite>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        classification,
+        detail,
+        prerequisites,
+        None,
+        now_unix_seconds,
+    )
+}
+
+/// `pause_for_repair` plus an optional continuation: `Some(role)`
+/// records the role the pause's authorized requeue admits — the same
+/// `next_role` an arm or a judgment records on the paused row.
+fn pause_for_repair_continuation(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    classification: &str,
+    detail: &str,
+    prerequisites: Vec<RepairPrerequisite>,
+    continuation: Option<InvocationRole>,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();
@@ -4061,6 +4087,9 @@ fn pause_for_repair(
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
             next.paused_since_unix_seconds = Some(now_unix_seconds);
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Queued,
@@ -4078,6 +4107,9 @@ fn pause_for_repair(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: execution.state.clone(),
@@ -4088,6 +4120,9 @@ fn pause_for_repair(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            if let Some(role) = &continuation {
+                next.next_role = Some(role.clone());
+            }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Uncertain,
@@ -7819,14 +7854,82 @@ fn mechanical_lane_settle(
                 "invariant item's bound verification recorded a failure".to_string(),
             ),
         };
-        pause_for_repair(
-            tx,
-            execution,
-            classification,
-            &detail,
-            vec![RepairPrerequisite::OperatorDecision],
-            now_unix_seconds,
-        )?;
+        // #713: a bound verification failure on an artifact this
+        // Execution produced is repairable by the next coding round —
+        // the pause authorizes its own continuation instead of holding
+        // for an operator Command. The already-scheduled `requeue`
+        // intent fires on the next recovery pass and admits a `fix`
+        // invocation — its origin is `review` when the current target's
+        // latest sealed round carries a judgment with Fix dispositions,
+        // else `prepublication` carrying the stored verify output
+        // verbatim. The Work-wide `recovery.max_fix_invocations` bound
+        // re-pauses on `operator_decision` when the account is spent
+        // (the equivalent-failure streak tracks required-check
+        // observations only, never VerificationResult rows). Every other
+        // class keeps the operator hold: an all-pre-existing failure
+        // (`invariant_base_degradation` — the change is not the
+        // defect), and an adopted-head artifact — no producing writer
+        // this Execution owns means nothing was produced to repair
+        // (adopted Works carry no proof-bound items by admission, so
+        // the arm is defensive).
+        if classification == "invariant_violation" && !artifact.adopted {
+            let evidence = negative_result_ids
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            // A conflict-repair Execution reaches this pause with the
+            // episode's `conflict_repair` payload still recorded on
+            // `input.input` — `trigger_conflict_repair` wrote it and no
+            // later transition rewrites the field. The armed Fix
+            // admission promotes that field verbatim
+            // (`admit_queued_role`), so `conflict_origin` would bind
+            // the pre-repair pair the produced commit already moved
+            // past: the mint refuses `head_stale`, the refusal re-arms
+            // `Fix`, and every resume re-issues the identical refusal.
+            // The authorized continuation repairs the verification
+            // failure, not the conflict — restore the spec-shaped
+            // input the payload displaced so the mint binds the failed
+            // evidence instead. The cleared row also stops witnessing
+            // the episode for `conflict_episode_already_recorded`: a
+            // re-delivered identical episode re-triggers
+            // `trigger_conflict_repair` with a fresh pair rather than
+            // deduping on this Execution — the episode was already
+            // repaired, so re-repairing a still-conflicted pair is the
+            // correct response to a fresh report.
+            let mut execution = execution.clone();
+            if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("conflict_repair")
+            {
+                execution.input.input = serde_json::json!({
+                    "intent": spec.payload.intent,
+                    "constraints": spec.payload.constraints,
+                    "verification_argv": spec.payload.verification_argv,
+                });
+            }
+            pause_for_repair_continuation(
+                tx,
+                &execution,
+                classification,
+                &format!(
+                    "{detail} — automatic fix requeue authorized: artifact \
+                     {}, failed verification results [{evidence}]; bound \
+                     recovery.max_fix_invocations",
+                    artifact.artifact_id,
+                ),
+                vec![RepairPrerequisite::AutomaticRequeue],
+                Some(InvocationRole::Fix),
+                now_unix_seconds,
+            )?;
+        } else {
+            pause_for_repair(
+                tx,
+                execution,
+                classification,
+                &detail,
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )?;
+        }
         if let Some(current) = tx.execution(&execution.id)?
             && current.state == ExecutionState::Stopping
         {
@@ -11013,7 +11116,12 @@ fn fire_requeue_intent(
     }
     // Equivalent-failure suppression: the Work's failure budget is
     // spent, so the automatic requeue is refused and recorded as
-    // suppressed — never consumed, never silently held.
+    // suppressed — never consumed, never silently held. A suppressed
+    // `automatic_requeue` pause keeps its operator-facing surfacing
+    // (`paused_judgment` Attention, `human_wait` billing): an
+    // exhausted automatic account IS a human-decision hold — the
+    // pause's authorization cannot spend a budget that is gone, and
+    // only an operator `resume` releases it.
     if let Some(usage) = tx.work_usage(&intent.work_id)?
         && let Some(work) = tx.work(&intent.work_id)?
         && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit
@@ -11042,6 +11150,24 @@ fn fire_requeue_intent(
         // An explicit human hold: automatic recovery must not
         // release it, only an operator Command may.
         return Ok(FireOutcome::Held("operator_hold".into()));
+    }
+    // A conflict escalation recorded on the decision ledger while this
+    // Execution was already held is the same human-decision class —
+    // `escalate_conflict` never overwrites a held pause, so the hold
+    // lives on the ledger rather than in `repair_prerequisites`. The
+    // scoping mirrors the Attention derivation: only a decision
+    // recorded after the current queueing (`enqueued_seq`) describes
+    // the hold the operator still owes. Firing past it would mint a
+    // fix carrying no conflict context and re-stamp `enqueued_seq`,
+    // masking the escalation for the rest of its lifetime — an
+    // identical conflict episode dedupes at ingest, so it could never
+    // re-arm (#713).
+    if tx.recovery_decisions(&intent.work_id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "conflict_unresolvable"
+            && d.seq > execution.enqueued_seq
+    }) {
+        return Ok(FireOutcome::Held("conflict_escalated".into()));
     }
     let Some(work) = tx.work(&intent.work_id)? else {
         retire_intent(tx, intent, "work_missing")?;
