@@ -3828,7 +3828,16 @@ fn unpublished_produced_hold(
                 );
             }
             HostActionStatus::Failed { reason } => {
-                if is_authorization_verdict(reason) {
+                if is_authorization_verdict(reason)
+                    || (is_deterministic_refusal(reason) && !is_staleness_refusal(reason))
+                {
+                    // A terminal verdict — authorization, or any
+                    // deterministic refusal an identical re-issue buys
+                    // again — never re-mints: only an operator's own
+                    // publish or a moved head observation advances the
+                    // lane (#455). A stale-position verdict is not
+                    // terminal here: it mints below, bound to the fresh
+                    // position the refusal recorded.
                     return park(
                         tx,
                         format!(
@@ -4631,7 +4640,9 @@ fn assess(
         ObservationFact::Artifact { state, .. } => {
             assess_artifact(tx, config, &execution, state, now_unix_seconds)
         }
-        ObservationFact::HostActionResult { status, .. } => {
+        ObservationFact::HostActionResult {
+            status, action_id, ..
+        } => {
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
             if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
@@ -4657,6 +4668,37 @@ fn assess(
                             "effect_authorization_denied",
                             "the stage effect was denied or the actor was ineligible; \
                              human action required",
+                            vec![RepairPrerequisite::OperatorDecision],
+                            now_unix_seconds,
+                        )?;
+                    }
+                } else if is_deterministic_refusal(reason) {
+                    // A deterministic non-transport refusal is terminal
+                    // under its own class: it never consumes the
+                    // transport account and owns no backoff — a retry
+                    // intent can only buy the same verdict (#455). A
+                    // stale-position verdict on a `push_ref` is curable
+                    // and needs no pause: the adapter records the
+                    // remote's fresh position before this receipt, and
+                    // the publish pass below re-issues bound to it —
+                    // no other action has a fresh-position re-issue
+                    // path, so its staleness verdict is permanent like
+                    // any other deterministic refusal: an identical
+                    // re-issue buys the same verdict, and the lane
+                    // pauses for an operator decision the way an
+                    // authorization verdict does.
+                    let curable_rebind = is_staleness_refusal(reason)
+                        && tx.action_intents()?.iter().any(|i| {
+                            i.action_id == *action_id
+                                && matches!(i.action, HostAction::PushRef { .. })
+                        });
+                    if !curable_rebind && execution.state == ExecutionState::Waiting {
+                        pause_for_repair(
+                            tx,
+                            &execution,
+                            "effect_refused",
+                            "the stage effect was refused; an identical re-issue \
+                             buys the same verdict — human action required",
                             vec![RepairPrerequisite::OperatorDecision],
                             now_unix_seconds,
                         )?;
@@ -5589,6 +5631,42 @@ fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
 }
 
+/// Whether a failed host-action receipt reports a stale-position
+/// verdict — the lease's own refusal: `stale_head` when the guarded
+/// ref's observed position differs from the recorded one, or a remote
+/// `git push` verdict the adapter reports as `fetch first` /
+/// `non-fast-forward`. Terminal for the intent but never a transport
+/// failure: the adapter records the remote's fresh position before the
+/// receipt, so a re-issue bound to observed truth never buys the same
+/// refusal — and never consumes the transport account.
+fn is_staleness_refusal(reason: &str) -> bool {
+    reason == "stale_head"
+        || (reason.starts_with("git push:")
+            && (reason.contains("fetch first") || reason.contains("non-fast-forward")))
+}
+
+/// Whether a failed host-action receipt reports a deterministic
+/// non-transport refusal — a definite no-effect verdict an identical
+/// re-issue can never change: remote rejections (`git push:`),
+/// transport configuration (`git transport …`), host API verdicts
+/// (`gh api …`), input-validation refusals (`invalid …`,
+/// `repository id …`, `issue id …`, `change request …`), guarded-write
+/// verdicts (`expected head moved`), and stale-position verdicts.
+/// These record under their own class and are terminal for the intent
+/// — never charged to `transport_retries_used` and never given a
+/// backoff: a retry intent can only buy the same refusal (#455).
+fn is_deterministic_refusal(reason: &str) -> bool {
+    is_staleness_refusal(reason)
+        || reason == "expected head moved"
+        || reason.starts_with("git push:")
+        || reason.starts_with("git transport")
+        || reason.starts_with("gh api ")
+        || reason.starts_with("invalid ")
+        || reason.starts_with("repository id ")
+        || reason.starts_with("issue id ")
+        || reason.starts_with("change request ")
+}
+
 /// The durable basis an observed fact commits as material progress —
 /// the recovery-policy progress definition: an accepted artifact, a
 /// required check now passing, or an unknown effect resolved. Log
@@ -5651,7 +5729,9 @@ pub fn material_progress(
 pub fn classify_failure(fact: &ObservationFact) -> Option<FailureClass> {
     match fact {
         ObservationFact::HostActionResult { status, .. } => match status {
-            HostActionStatus::Failed { reason } if !is_authorization_verdict(reason) => {
+            HostActionStatus::Failed { reason }
+                if !is_authorization_verdict(reason) && !is_deterministic_refusal(reason) =>
+            {
                 Some(FailureClass::Transport)
             }
             HostActionStatus::Unknown { .. } => Some(FailureClass::UnknownEffect),
@@ -8326,15 +8406,30 @@ fn maybe_publish(
                     // An authorization/eligibility verdict is terminal:
                     // its receipt already paused for an operator
                     // decision, and a re-issued push would be refused
-                    // the same way.
-                    if is_authorization_verdict(reason) {
+                    // the same way — as is any other deterministic
+                    // non-transport refusal, whose receipt records under
+                    // its own class instead of the transport account
+                    // (#455).
+                    if is_authorization_verdict(reason)
+                        || (is_deterministic_refusal(reason) && !is_staleness_refusal(reason))
+                    {
                         return Ok(());
                     }
-                    let usage = tx
-                        .work_usage(&work.id)?
-                        .unwrap_or_else(|| WorkUsage::new(&work.id));
-                    if usage.transport_retries_used > work.policy.transport_max_retries {
-                        return Ok(());
+                    // A stale-position verdict skips the transport
+                    // account entirely — the refusal's receipt never
+                    // charged it — and re-issues immediately: the
+                    // adapter recorded the remote's fresh position
+                    // before the receipt, so the mint below binds
+                    // observed truth (a deleted head resolves to
+                    // `Absent`), never the stale `At` the refused
+                    // intent carried.
+                    if !is_staleness_refusal(reason) {
+                        let usage = tx
+                            .work_usage(&work.id)?
+                            .unwrap_or_else(|| WorkUsage::new(&work.id));
+                        if usage.transport_retries_used > work.policy.transport_max_retries {
+                            return Ok(());
+                        }
                     }
                 }
                 HostActionStatus::Unsupported { .. } => return Ok(()),
@@ -8379,6 +8474,20 @@ fn maybe_publish(
         // An unsupported open is terminal — its receipt pauses the
         // execution for an operator decision; never re-issue it.
         return Ok(());
+    }
+    if let Some(latest_open) = work_intents
+        .iter()
+        .rfind(|i| matches!(i.action, HostAction::OpenChangeRequest { .. }))
+        && let HostActionStatus::Failed { reason } = &latest_open.status
+    {
+        // Authorization and deterministic refusals are terminal for the
+        // open too: the receipt records under its own class and an
+        // identical re-mint buys the same refusal. Transport failures
+        // own a persisted backoff — the pending-intent gate above
+        // already defers to it — and re-issue here once it fires.
+        if is_authorization_verdict(reason) || is_deterministic_refusal(reason) {
+            return Ok(());
+        }
     }
     record_intent(
         tx,

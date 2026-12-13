@@ -2727,6 +2727,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     terminal = true;
                                 }
                                 Ok(false) => {
+                                    // The reconciliation's fresh read
+                                    // lands before the settle: a
+                                    // receipt-driven re-issue guards on
+                                    // the observed position, never the
+                                    // record's older one (#455).
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(ObservationFact::BranchState {
+                                            repository: intent.repository.clone(),
+                                            branch: branch.clone(),
+                                            state: BranchState::At {
+                                                revision: CommitRevision::new(
+                                                    intent.repository.clone(),
+                                                    head.clone(),
+                                                )
+                                                .map_err(|detail| StoreError::Internal {
+                                                    detail,
+                                                })?,
+                                            },
+                                        }),
+                                        now_unix_seconds,
+                                    )?;
                                     record(
                                         self,
                                         HostActionStatus::Failed {
@@ -2744,6 +2767,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 Err(_) => {}
                             },
                             None => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state: BranchState::Absent,
+                                    }),
+                                    now_unix_seconds,
+                                )?;
                                 record(
                                     self,
                                     HostActionStatus::Failed {
@@ -3487,10 +3520,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Refused { reason }) if reason == "stale_head" => {
-                        // The fresh position is recorded before the
+                    Err(ApiError::Refused { reason }) => {
+                        // The fresh position is recorded before every
                         // refusal receipt — a receipt-driven re-issue
-                        // derives its guard from the observed remote.
+                        // derives its guard from the observed remote,
+                        // never the position the refused intent bound
+                        // (#455).
                         if let Ok(actual) = self.client.read_branch(&intent.repository, branch) {
                             let state = match &actual {
                                 Some(head) => BranchState::At {
@@ -3513,18 +3548,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 now,
                             )?;
                         }
-                        self.ingest(
-                            store,
-                            config,
-                            obs(result(
-                                intent.action_id,
-                                HostActionStatus::Failed { reason },
-                                vec![],
-                            )),
-                            now,
-                        )?;
-                    }
-                    Err(ApiError::Refused { reason }) => {
                         self.ingest(
                             store,
                             config,

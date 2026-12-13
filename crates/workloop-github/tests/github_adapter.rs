@@ -1180,6 +1180,172 @@ fn a_rebased_republish_reconciles_the_displaced_push_not_applied() {
             reason: "reconciled: the branch does not contain the produced revision".into()
         }
     );
+    // The reconcile's fresh read lands before the settle receipt.
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-new"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the fresh read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
+}
+
+/// #455: every refused push records the remote's fresh position before
+/// the refusal receipt — a receipt-driven re-issue derives its
+/// `expected_prior` guard from observed truth, never the position the
+/// refused intent bound.
+#[test]
+fn a_refused_push_records_the_fresh_position_before_the_receipt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "refused-push-fresh-read");
+
+    // The remote holds a leftover head the intent's guard did not see.
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-leftover");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "write_ref",
+        "git push: ! [remote rejected] work/w (protected branch hook declined)",
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed { .. }
+    ));
+
+    // The fresh read lands before the receipt in observation order.
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-leftover"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the fresh read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
+    }
+}
+
+/// #455: an `unknown` push that reconciles to absent records the
+/// `Absent` position before the settle receipt — the receipt-driven
+/// re-issue binds `Absent` as its `expected_prior`, matching remote
+/// truth.
+#[test]
+fn an_absent_reconcile_settle_records_the_position_before_the_receipt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "absent-reconcile-position");
+
+    // The write never landed — the response died before the effect —
+    // and the remote never held the branch.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().fail_next("write_ref");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Unknown { .. }
+    ));
+
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 10)
+        .unwrap();
+    assert_eq!(resolved, vec![push_id.clone()]);
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch is absent".into()
+        }
+    );
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the absent read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
 }
 
 /// #514: an `unknown` open reconciles on the intent's own payload, not
