@@ -54,11 +54,11 @@ fn init_args(install: &Install) -> Vec<String> {
         "--endpoint".into(),
         "https://***.github.com".into(),
         "--repo".into(),
-        "0123456789:publication".into(),
+        "acme/tool:publication".into(),
         "--role".into(),
         "publication:taisan-publisher:env:TAISAN_TEST_TOKEN".into(),
         "--observe".into(),
-        "publication:taisan-publisher@https://***.github.com/0123456789".into(),
+        "publication:taisan-publisher@https://***.github.com/acme/tool".into(),
         "--egress".into(),
         "crates.io".into(),
     ]
@@ -86,6 +86,13 @@ fn init_then_plain_check_round_trip() {
     assert_eq!(env["status"], "accepted");
     assert_eq!(env["result"]["kind"], "init");
     assert!(install.config.exists(), "init published the profile");
+    // #468: a github-backend init emits the owner/name slug — never
+    // the numeric repository id — as the single id spelling.
+    let profile = std::fs::read_to_string(&install.config).unwrap();
+    assert!(
+        profile.contains("id = \"acme/tool\""),
+        "the emitted repository id is the slug: {profile}"
+    );
 
     let output = command(&install, &["check"]).output().expect("taisan runs");
     assert!(
@@ -383,7 +390,7 @@ fn init_refuses_existing_configs_and_fabrication_and_bad_shapes() {
             "--endpoint",
             "https://***.github.com",
             "--repo",
-            "0123456789:publication",
+            "acme/tool:publication",
             "--role",
             "publication:taisan-publisher:env:TAISAN_TEST_TOKEN",
         ],
@@ -422,7 +429,7 @@ fn init_refuses_existing_configs_and_fabrication_and_bad_shapes() {
             "--endpoint",
             "https://***.github.com",
             "--repo",
-            "0123456789:publication",
+            "acme/tool:publication",
             "--observe",
             "publication:login-without-context",
         ],
@@ -454,4 +461,91 @@ fn init_refuses_existing_configs_and_fabrication_and_bad_shapes() {
 
     let _ = std::fs::remove_dir_all(&guarded.root);
     let _ = std::fs::remove_dir_all(&unobserved.root);
+}
+
+/// #468: a github-backend installation binds the `owner/name` slug —
+/// `init` refuses a numeric repository id, and `check` fails a
+/// profile carrying one with the typed `identity.repository_id_form`
+/// diagnostic.
+#[test]
+fn github_repository_id_is_the_owner_name_slug() {
+    let install = install("github-slug");
+
+    // init refuses a numeric repository id — it never emits the form
+    // the backend cannot address.
+    let output = command(
+        &install,
+        &[
+            "init",
+            "--endpoint",
+            "https://***.github.com",
+            "--repo",
+            "0123456789:publication",
+            "--role",
+            "publication:taisan-publisher:env:TAISAN_TEST_TOKEN",
+            "--observe",
+            "publication:taisan-publisher@https://***.github.com/0123456789",
+        ],
+    )
+    .output()
+    .expect("taisan runs");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let env = envelope(&output);
+    assert_eq!(env["status"], "error");
+    assert!(
+        env["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("owner/name"),
+        "{env}"
+    );
+    assert!(!install.config.exists(), "nothing published");
+
+    // A profile carrying the numeric id — hand-written, or scaffolded
+    // before this rule — fails check at the identity stage.
+    std::fs::write(
+        &install.config,
+        r#"schema_version = 1
+
+[hosts.h1]
+adapter = "github"
+endpoint = "https://***.github.com"
+contract_version = 1
+
+[[hosts.h1.repositories]]
+id = "0123456789"
+use = "publication"
+
+[roles.publication]
+host = "h1"
+actor = "taisan-publisher"
+credential_ref = "env:TAISAN_TEST_TOKEN"
+
+[identity_evidence.publication]
+login = "taisan-publisher"
+host_instance = "https://***.github.com"
+repository = "0123456789"
+observed_unix_seconds = 1763000000
+"#,
+    )
+    .unwrap();
+    let output = command(&install, &["check"]).output().expect("taisan runs");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let env = envelope(&output);
+    let stages = env["result"]["stages"].as_array().unwrap();
+    let identity = stages
+        .iter()
+        .find(|stage| stage["stage"] == "identity_tuples")
+        .expect("identity stage reported");
+    assert_eq!(identity["status"], "fail", "{identity}");
+    assert!(
+        identity["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "identity.repository_id_form"),
+        "the non-slug id is named: {identity}"
+    );
+
+    let _ = std::fs::remove_dir_all(&install.root);
 }

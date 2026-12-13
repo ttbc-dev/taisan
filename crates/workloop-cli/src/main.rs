@@ -90,6 +90,8 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         contract_version: u32,
         /// `<repository-id>:<publication|source>`; repeatable, ≥ 1.
+        /// On a github host the id is the `owner/name` slug — never
+        /// the numeric repository id.
         #[arg(long = "repo", value_name = "ID:USE")]
         repo: Vec<String>,
         /// `<role>:<actor>:<credential-ref>`; repeatable, ≥ 1.
@@ -2027,13 +2029,22 @@ fn parse_init_role(spec: &str) -> Result<InitRole, String> {
 }
 
 /// `<role>:<login>@<host-instance>/<repository-id>` — the observed
-/// identity pointers an operator read from the adapter.
+/// identity pointers an operator read from the adapter. The
+/// repository id may itself contain `/` (the github backend binds the
+/// `owner/name` slug), so the separator is the first `/` that does not
+/// close a `scheme://` prefix on the host-instance spelling.
 fn parse_init_observe(spec: &str) -> Result<InitObservation, String> {
     let error =
         || format!("--observe '{spec}': expected <role>:<login>@<host-instance>/<repository-id>");
     let (role, rest) = spec.split_once(':').ok_or_else(error)?;
     let (login, context) = rest.rsplit_once('@').ok_or_else(error)?;
-    let (host_instance, repository) = context.rsplit_once('/').ok_or_else(error)?;
+    let boundary = match context.find("://") {
+        Some(i) => context[i + 3..].find('/').map(|j| i + 3 + j),
+        None => context.find('/'),
+    };
+    let (host_instance, repository) = boundary
+        .map(|i| (&context[..i], &context[i + 1..]))
+        .ok_or_else(error)?;
     if role.is_empty() || login.is_empty() || host_instance.is_empty() || repository.is_empty() {
         return Err(error());
     }

@@ -103,7 +103,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "acme/tool"
 use = "publication"
 
 [roles.publication]
@@ -137,7 +137,7 @@ fn proposal() -> Proposal {
                 // normalizes to the `github.com` host instance — the
                 // identity every intake-bound source carries.
                 HostInstanceId::trusted("github.com"),
-                RepositoryId::trusted("0123456789"),
+                RepositoryId::trusted("acme/tool"),
             ),
             issue: IssueId::trusted("issue-1"),
             display_number: None,
@@ -547,13 +547,13 @@ fn swapping_only_the_profile_selector_selects_the_fixture_adapter() {
         &sources,
         serde_json::to_string(&serde_json::json!({
             "repositories": {
-                "github.com/0123456789": {
+                "github.com/acme/tool": {
                     "pages": [{
                         "issues": [{
                             "issue": {
                                 "repository": {
                                     "host": "github.com",
-                                    "repository": "0123456789",
+                                    "repository": "acme/tool",
                                 },
                                 "issue": "issue-9",
                                 "display_number": 9,
