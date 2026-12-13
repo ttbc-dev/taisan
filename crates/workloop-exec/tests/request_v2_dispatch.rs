@@ -23,6 +23,7 @@ use workloop_core::executor::{
     VerificationRunRecord, collection_digest,
 };
 use workloop_core::identity::*;
+use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
@@ -6625,6 +6626,109 @@ fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
             .iter()
             .any(|d| d.classification == "fix_budget_exhausted"),
         "the recorded decision names the spent bound: {decisions:?}"
+    );
+}
+
+/// #713: an Execution admitted for a conflict repair keeps the
+/// episode's `conflict_repair` payload on `input.input` — nothing
+/// rewrites the field after `trigger_conflict_repair`. When the bound
+/// verification of the repair's produced artifact then fails, the
+/// `automatic_requeue` arm authorizes a verification-repair fix, not
+/// another conflict repair: the recorded pause must drop the stale
+/// payload so the armed Fix admission falls through `conflict_origin`
+/// and binds the stored `Fail` row. Carrying the payload forward would
+/// mint a `conflict` origin against the pre-repair pair, refuse
+/// `head_stale` on the moved produced commit, and — `DispatchRefused`
+/// re-arms `Fix` — re-issue the identical refusal on every resume.
+#[test]
+fn an_auto_requeue_drops_the_stale_conflict_repair_payload() {
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-autoreq-conflict", ic_argv("[]"), true, &cfg, items);
+    // The payload `trigger_conflict_repair` records on the Execution
+    // (work.rs's queued-reenter and successor paths): the source head
+    // is the revision the repair diffed from — not the commit the fix
+    // then produced, so the pair is stale the moment verification
+    // runs against the produced artifact.
+    let conflict_head = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    let conflict_base = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    let episode = ConflictEpisode::new(rig.change.clone(), conflict_head, conflict_base).unwrap();
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.unwrap();
+            let expected_state = e.state.clone();
+            e.input.input = conflict_payload(&episode, &["src/lib.rs".to_string()]);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state,
+            })
+        })
+        .unwrap();
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the pause authorizes its own requeue: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the armed continuation is the bounded fix round: {e:?}"
+    );
+    assert_ne!(
+        e.input.input.get("kind").and_then(|k| k.as_str()),
+        Some("conflict_repair"),
+        "the authorized requeue must not carry the stale conflict payload: {:?}",
+        e.input.input
+    );
+    assert!(
+        e.input.input.get("intent").is_some() && e.input.input.get("verification_argv").is_some(),
+        "the pause restores the spec-shaped input the payload displaced: {:?}",
+        e.input.input
+    );
+    assert!(
+        e.input.input.get("episode_id").is_none(),
+        "the cleared row no longer witnesses the episode for \
+         conflict_episode_already_recorded: {:?}",
+        e.input.input
+    );
+
+    // The fired requeue admits the armed Fix — the minted request
+    // binds the stored `Fail` row under the prepublication origin,
+    // never the stale conflict pair.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "the authorized requeue fired: {scan:?}");
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert_eq!(scan.admitted, vec![rig.execution_id.clone()]);
+    let fix_rid = format!("{}:inv:1", rig.execution_id.0);
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&request_body(&rig.store, &fix_rid).canonical_body).unwrap();
+    let TaskBody::Fix { origin, .. } = &wire.task else {
+        panic!("expected fix task: {:?}", wire.task)
+    };
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("expected prepublication origin, not the stale conflict pair: {origin:?}")
+    };
+    assert_eq!(
+        failed_evidence
+            .iter()
+            .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [("vr-a", "verification")],
+        "the fix binds exactly the stored `Fail` row"
     );
 }
 

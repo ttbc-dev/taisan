@@ -7687,9 +7687,37 @@ fn mechanical_lane_settle(
                 .copied()
                 .collect::<Vec<_>>()
                 .join(", ");
+            // A conflict-repair Execution reaches this pause with the
+            // episode's `conflict_repair` payload still recorded on
+            // `input.input` — `trigger_conflict_repair` wrote it and no
+            // later transition rewrites the field. The armed Fix
+            // admission promotes that field verbatim
+            // (`admit_queued_role`), so `conflict_origin` would bind
+            // the pre-repair pair the produced commit already moved
+            // past: the mint refuses `head_stale`, the refusal re-arms
+            // `Fix`, and every resume re-issues the identical refusal.
+            // The authorized continuation repairs the verification
+            // failure, not the conflict — restore the spec-shaped
+            // input the payload displaced so the mint binds the failed
+            // evidence instead. The cleared row also stops witnessing
+            // the episode for `conflict_episode_already_recorded`: a
+            // re-delivered identical episode re-triggers
+            // `trigger_conflict_repair` with a fresh pair rather than
+            // deduping on this Execution — the episode was already
+            // repaired, so re-repairing a still-conflicted pair is the
+            // correct response to a fresh report.
+            let mut execution = execution.clone();
+            if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("conflict_repair")
+            {
+                execution.input.input = serde_json::json!({
+                    "intent": spec.payload.intent,
+                    "constraints": spec.payload.constraints,
+                    "verification_argv": spec.payload.verification_argv,
+                });
+            }
             pause_for_repair_continuation(
                 tx,
-                execution,
+                &execution,
                 classification,
                 &format!(
                     "{detail} — automatic fix requeue authorized: artifact \
@@ -10806,7 +10834,12 @@ fn fire_requeue_intent(
     }
     // Equivalent-failure suppression: the Work's failure budget is
     // spent, so the automatic requeue is refused and recorded as
-    // suppressed — never consumed, never silently held.
+    // suppressed — never consumed, never silently held. A suppressed
+    // `automatic_requeue` pause keeps its operator-facing surfacing
+    // (`paused_judgment` Attention, `human_wait` billing): an
+    // exhausted automatic account IS a human-decision hold — the
+    // pause's authorization cannot spend a budget that is gone, and
+    // only an operator `resume` releases it.
     if let Some(usage) = tx.work_usage(&intent.work_id)?
         && let Some(work) = tx.work(&intent.work_id)?
         && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit
