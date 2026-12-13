@@ -8,7 +8,8 @@ schema_version = 1
 # surrounding profile sections follow the existing v1 schema.
 #
 # Mechanical dispositions ride the ordinary pass; the read-only
-# resolver is declared but disabled — nothing diagnoses and nothing
+# resolver binding is shown commented and disabled — nothing diagnoses
+# and nothing
 # auto-applies beyond the deterministic tiers until the operator opts
 # in. Every value is an example placeholder.
 

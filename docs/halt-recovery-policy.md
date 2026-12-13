@@ -62,8 +62,11 @@ read-only input into that owner, never a second control plane.
   adapter (#393/#394). It receives an immutable snapshot and returns a
   bounded report: anchored diagnosis, allowlisted typed proposals,
   required preconditions, unresolved questions, and an escalation
-  reason. It holds no store, host, credential, or workflow authority
-  and no self-directed outer retry loop.
+  reason. It holds no store, host, or workflow authority, and Core
+  grants it no credential — whatever provider authentication the
+  adapter needs it resolves through its own configuration, like the
+  selector's source-read authentication, never through inherited
+  environment (§6). It has no self-directed outer retry loop.
 - **Diagnosis invocation** — a durably tracked, supervised resolver
   execution (§6–§7). It runs outside the tick-critical path under the
   same process-identity discipline as other managed processes; it is
@@ -110,7 +113,7 @@ permission.
 | H2 | Review / fix failure | The bounded correction or review lane fails or exhausts its account: equivalent failures, invocation failures, review-round exhaustion | Judge crash terminalizing a review; deterministic credential failure looping as generic failure; thread-resolve permission gap blocking post-push processing (#320 motivation); deterministically-refused reviews burning the round budget (pre-#706, fixed) | `retry`, `resume`, `judge-findings`, `release-judgment`, `cancel`; equivalent-failure suppression and human handoff at `recovery.equivalent_failure_limit` |
 | H3 | Environment / provider error | Worker, runtime, provider, or transport failures distinct from the Work's semantic state | `unavailable`/`provider_unavailable` invocation result at exit 0 terminalizing the invariant lane (#456); non-transport publish refusals consuming the transport budget (#455); adapter errors flattened so non-retryable provider errors reach the retry classifier (#320) | `retry`, `resume`; transient requeue through `recovery_intents` under `recovery.transport.*` bounds |
 | H4 | Resource / auth condition | Capacity, cumulative budget, credential, or permission preconditions unmet | `automatic_time_exhausted` terminal with no in-band answer and `retry` minting instantly-failing executions (#709); absolute `runtime_limit_seconds` killing paused executions awaiting decision (#710); `transport_exhausted` with no release (#455); credential-denial scoped park (#320); intake failing closed on an unusable emitted id (#468) | `resume`/`retry` after recorded operator repair; `release-resources` for external claims; **no** automatic budget extension, reset, or credential renewal |
-| H5 | Missing information | A wait, continuation, or responder input lacks the evidence needed to answer it | `resume` carrying no instruction channel — failure detail never reaches the next writer round as first-class input (#704); detail-only waits neither an auto-judge nor a human can answer; all-suppressed finding waits with no answering path (#331 motivation) | Human judgment then `resume`; #392 snapshot materialization; #704 continuation evidence |
+| H5 | Missing information | A wait, continuation, or responder input lacks the evidence needed to answer it | `resume` carrying no instruction channel — failure detail never reaches the next writer round as first-class input (#704); detail-only waits neither an auto-judge nor a human can answer; finding waits whose answering evidence is missing or unprovable — a *provably* all-suppressed sealed round classifies H2 (the §3 `findings.all_suppressed` case), not H5 (#331 motivation) | Human judgment then `resume`; #392 snapshot materialization; #704 continuation evidence |
 | H6 | Approval / spec change | The approved spec, source intent, or adoption preconditions changed, or a required human decision is outstanding | Source Issue closed mid-flight → hold for explicit decision; spec reapproval resume path (#703); `adopt` refused `unsupported_capability` under proof-bound invariant sets with no per-work override (#688) | Explicit human decision → `resume`, `submit` of a new spec revision, or `cancel`; approval is never manufactured |
 | H7 | Unknown writer or remote effect | Writer liveness/stop is unproven, a host effect's outcome is unknown, or settlement is wedged | Capacity slot wedged in `waiting`/reconciliation with `retry` refused (#566); `collected` run re-sending `acknowledge` forever while the endpoint retains bodies (#667); zero-invocation `stopping` Executions that can never settle (#711); `work/w-N` branch collision across installations (#470) | `cancel` + stop/fencing proof; bounded reconciliation under `recovery.effect_reconcile_seconds` → `effect_unknown` Attention; **never** forced release |
 
@@ -444,7 +447,13 @@ tick, so diagnosis can never run inside a phase's synchronous work:
   outside the tick-critical path**: recorded process identity, stop
   intents, and orphan handling reuse the supervisor's existing
   process-control discipline. It is not a Worker Invocation and
-  carries no Worker capability surface.
+  carries no Worker capability surface. Its environment is built,
+  never inherited — the same `env_clear`-plus-allowlist discipline as
+  the selector's bounded argv exchange, so role `credential_ref`
+  providers, store paths, and Worker authority cannot reach it; the
+  adapter resolves its provider authentication through its own
+  configuration, and snapshot content stays Worker-untrusted input it
+  parses, never instructions it obeys.
 - Later passes observe and collect through the ordinary
   supervision/collection legs: the pass that mints a request does not
   wait for its report.

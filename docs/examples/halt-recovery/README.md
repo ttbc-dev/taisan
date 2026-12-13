@@ -18,9 +18,9 @@ with the policy's recovery and diagnosis configuration surface.
 - `config.toml` — the versioned profile. The `[recovery]` bounds are
   the existing owner-approved defaults; `[recovery.automation]` shows
   the per-class opt-in spelling (it widens *matched* recovery cases
-  only); `[diagnosis]` declares the read-only resolver binding with
-  `enabled = false` and every per-episode and concurrency bound
-  populated — the operator-set `max_tokens`/`max_cost` ceilings are
+  only); `[diagnosis]` shows the read-only resolver binding spelling —
+  commented, so no adapter is configured — with `enabled = false` and
+  every per-episode and concurrency bound populated — the operator-set `max_tokens`/`max_cost` ceilings are
   deliberately left unset while usage is unmeasured.
 
 ## How to read it
