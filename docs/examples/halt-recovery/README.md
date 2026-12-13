@@ -10,7 +10,7 @@ with the policy's recovery and diagnosis configuration surface.
 | What this example establishes | What it does not establish |
 | --- | --- |
 | The intended shape of the `[recovery.automation]` and `[diagnosis]` sections, their defaults, and the per-class opt-in spelling | That any of these keys is loadable today — this is a **target-schema example**: the names are owned by #393/#396 and are not an implemented surface |
-| A profile that needs no model spend: mechanical dispositions plus recorded propose-only output when the operator enables diagnosis | A live resolver run, a live halt recovery, or any host effect |
+| A recovery and diagnosis surface that needs no model spend: mechanical dispositions plus recorded propose-only output when the operator enables diagnosis. Ordinary Work dispatched through the `[worker]` binding is model-backed exactly as in reference-adapters — that spend is ordinary work execution, not recovery | A live resolver run, a live halt recovery, or any host effect |
 | Every automatic path's bound and the escalation surface | That the implementing units have landed — #397 owns acceptance |
 
 ## Files

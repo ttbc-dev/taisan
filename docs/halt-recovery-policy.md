@@ -33,8 +33,9 @@ read-only input into that owner, never a second control plane.
   awaiting judgment, a wedge in the collection or settlement
   lifecycle, an exhausted budget, a refused admission, or a durable
   marker suppressing otherwise eligible work. A halt condition is a
-  state, not an event: the census and the pass phases re-derive it
-  from durable records every pass.
+  state, not an event: the pass's §6 detection legs — sweep, census,
+  and Attention derivation — re-derive it from durable records every
+  pass.
 - **Halt class** — the detection vocabulary of §2 (H1–H7). A class
   groups observed conditions for inventory and detection; **class
   membership alone authorizes nothing**.
@@ -366,11 +367,17 @@ counts toward the loop guard (§8).
 ## 6. One owner, ordering, and asynchronous diagnosis
 
 **The run loop is the only automatic recovery owner.** Concretely:
-halt conditions are detected inside the existing pass — the timed
-sweep (phase 6), the `anomalies` census, and Attention derivation
-(phase 9) — episodes are materialized (#392), dispositions are
-decided, and all deferred work is scheduled through durable
+halt conditions are detected inside the pass — the timed sweep
+(phase 6), the `anomalies` census machinery, and Attention
+derivation (phase 9) — episodes are materialized (#392), dispositions
+are decided, and all deferred work is scheduled through durable
 `recovery_intents` consumed by the recovery-scheduling phase (7).
+The census leg is wiring this policy adds: today the census exists
+only as the operator-invoked `taisan anomalies` Query and no pass
+phase invokes it, so the implementing units run the same bounded,
+report-only detector machinery — the §11 detector sections covering
+every halt class — inside the pass under the per-tick maintenance
+sub-budget, never as a second loop.
 Episode servicing is a maintenance class under #329's per-tick
 sub-budget: diagnosis can be deferred by a busy tick and can never
 starve ready dispatch. There is no second loop, no agent-side
@@ -702,8 +709,13 @@ Escalation is mandatory — never a fallback to automation — when
   effect is unproven (H7, #566/#667/#711); census items classify
   `foreign` or `uncertain` (report-only by construction).
 - No case matches, the match is ambiguous or conflicting, the
-  snapshot is unanswerable, the resolver report is
-  invalid/inconclusive/absent, or the proposal is out-of-set.
+  snapshot is unanswerable, or the proposal is out-of-set.
+- A resolver report the episode's path requires is invalid,
+  inconclusive, or absent. A report is required only where the path
+  reached diagnosis — a purely mechanical disposition never waits on
+  one. Under `diagnosis.enabled = false` a required report cannot
+  exist, so a non-mechanical episode lands here; a matched
+  Mechanical case still resolves on its own predicates.
 - The loop guard, revisit bound, or any cumulative bound is spent;
   an assisted application is proposed for a class that is not opted
   in; an `operator_hold` stands.
