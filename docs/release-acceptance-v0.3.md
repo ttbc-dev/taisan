@@ -278,6 +278,13 @@ v0.3 pre-publication fix targets, and PR #479 merged `5f134b96`
 2026-11-26 — the re-pinned candidate carries the fix (see their
 rows; both issues are closed).
 
+Note (recorded 2026-12-14): under today's milestone titles, milestone
+11 is 'v0.5 — Bounded automatic halt recovery' and milestone 10 is
+'v0.6 — Resource protection and credential continuity'. The 'deferred
+to v0.6 (milestone 11)' labels in this section use the milestone's
+title at the 2026-11-25/26 dispositions; the deferred issues they name
+(#437, #453–#456, #468, #470, #471) sit in milestone 11 — v0.5 today.
+
 | Issue | Disposition | Reason (verified on `119dcb7`; code locators re-walked to `5f134b96`) |
 | --- | --- | --- |
 | #344 — absence proof can stall or conclude falsely | **Fixed** | Closed 2026-11-24 via PR #428 (`d81f064`). Both gaps from the previous record are closed: (a) a bounded count of consecutive unprovable scans now escalates to the distinct `LaunchAbsenceUnprovable` outcome (`observation.rs:107-112`; streak escalation `supervisor.rs:4433-4459`) instead of holding `uncertain` forever — the launch is marked `unknown`, resolution continues, and a later provable answer still settles it (contract test `an_escalated_unprovable_launch_recovers_when_absence_becomes_provable`, `shim_contract.rs:784`); (b) absence now requires the third check — no live unrecorded member of the recorded launch group (`launch_group_clearance`, `supervisor.rs:4360`), so a chdir+argv escapee keeping the group holds absence unproven instead of being abandoned as "absent". Residual tracked separately: #313 (below). |
