@@ -19,8 +19,9 @@ with the policy's recovery and diagnosis configuration surface.
   the existing owner-approved defaults; `[recovery.automation]` shows
   the per-class opt-in spelling (it widens *matched* recovery cases
   only); `[diagnosis]` declares the read-only resolver binding with
-  `enabled = false` and every per-episode, cumulative, and concurrency
-  bound populated.
+  `enabled = false` and every per-episode and concurrency bound
+  populated — the operator-set `max_tokens`/`max_cost` ceilings are
+  deliberately left unset while usage is unmeasured.
 
 ## How to read it
 
@@ -32,10 +33,13 @@ with the policy's recovery and diagnosis configuration surface.
   *matched-case*, allowlisted typed proposals after live
   revalidation — within every bound in §8 of the policy. An episode
   matching no recovery case stays propose-only under any opt-in.
-- The human-gated classes are intentionally absent from the example:
-  they cannot be spelled in configuration.
-- The repository `id` uses the `owner/name` slug — the single
-  repository-identity spelling #468 settles on, matching both the
-  selector backend grammar and the store's installation record. The
-  `check`-side refusal of a numeric id is part of #468's unlanded
-  change — today `check` accepts any opaque id.
+- The all-human-gated classes (resource_auth, approval_spec) are
+  intentionally absent from the example: they cannot be spelled in
+  configuration. `unknown_writer_effect` (H7) has a spelling — shown
+  commented — but it widens only matched assisted-capable cases; its
+  unproven conditions match no case and always escalate.
+- The repository `id` is the adapter-issued stable opaque id the
+  contract requires — a rename updates `display` only, never the
+  reservation key. #468's settled direction replaces this with the
+  single `owner/name` spelling; it is unlanded, so the example spells
+  the current schema.

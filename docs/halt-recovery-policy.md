@@ -284,8 +284,10 @@ Automatic recovery composes from explicit configuration only:
   retires recorded intents silently, erases episode evidence, or
   suspends the mandatory supervision, stopping, and
   effect-reconciliation legs (#396).
-- Human-gated tiers have no opt-in spelling: a configuration claiming
-  one is a load error, not a quiet widening of authority.
+- A class whose conditions are all human-gated has no opt-in
+  spelling: naming one is a load error, not a quiet widening of
+  authority. In a mixed class, opt-in widens only matched-case
+  ceilings — a human-gated case keeps its ceiling at any setting.
 
 ## 5. Typed recovery proposals
 
@@ -465,10 +467,11 @@ authoritative records, minted before any process exists:
   attempt_ordinal, adapter_binding_digest, deadline_unix_seconds,
   state)` — written in the deciding transaction.
 - `diagnosis_invocations(request_id, process_identity?, state,
-  report_digest?, usage)` — the supervised process record, states
-  drawn from the Invocation vocabulary:
-  `prepared | running | unknown | exited | not_started |
-  report_collected`.
+  report_digest?, usage)` — the supervised process record; `state`
+  encodes process lifecycle only, drawn from the Invocation
+  vocabulary: `prepared | running | unknown | exited | not_started`.
+  Report availability is the separate `report_digest` dimension
+  (the three-dimension rule below), never folded into `state`.
 
 Rules:
 
@@ -484,8 +487,10 @@ Rules:
 - **Unknown result.** A launched invocation whose report is absent —
   process lost, exited without a collected body, collection
   interrupted — is `unknown`, not failed. Absence of a stored report
-  is not proof of no spend and never authorizes another paid
-  invocation. The episode holds; the case drops to its non-automatic
+  is not proof of no spend and, while the invocation's process
+  settlement is unresolved, never authorizes another paid
+  invocation — the replacement rule below governs a proven-stopped
+  process. The episode holds; the case drops to its non-automatic
   floor; a bounded revisit reconciles.
 - **Three dimensions, settled independently.** Process lifecycle and
   ownership, report availability and collection, and usage
@@ -743,15 +748,20 @@ no_progress_seconds = 1800
 automatic_time_limit_seconds = 14400
 
 # Per-class opt-in. Assisted-apply widens matched-case ceilings only;
-# absent classes are propose-only; human-gated classes have no
-# spelling here. Mechanical dispositions need no opt-in.
+# absent classes are propose-only. Mechanical dispositions need no
+# opt-in. A class whose conditions are all human-gated has no
+# spelling here — naming one is a load error.
 [recovery.automation]
 # stale_markers = "assisted-apply"    # H1 — opt-in example
 # review_fix        = "propose-only"  # H2 — default, shown for clarity
 # provider_error    = "propose-only"  # H3
 # missing_info      = "propose-only"  # H5
-# resource_auth / approval_spec / unknown_writer_effect are
-# human-gated: naming them here is a load error.
+# unknown_writer_effect = "propose-only"  # H7 — spells like the
+# other classes: its seeded cases are Mechanical and opt-in widens
+# only matched assisted-capable cases; an unproven writer/effect
+# matches no case and always escalates.
+# resource_auth / approval_spec are all-human-gated classes:
+# naming them here is a load error.
 
 [diagnosis]
 enabled = false                     # master switch; false = no resolver invocations,
@@ -806,8 +816,10 @@ results:
   cannot auto-apply.
 - Deterministic fixture proves the tier ceilings: mechanical
   dispositions fire with no resolver configured and no class opt-in;
-  assisted-apply never applies an unopted class; human-gated members
-  refuse at config load when spelled; `retry` is never auto-applied;
+  assisted-apply never applies an unopted class; an all-human-gated
+  class refuses at config load when spelled; a human-gated case in a
+  mixed class keeps its ceiling under any opt-in; `retry` is never
+  auto-applied;
   disabling diagnosis drains or reconciles issued requests without
   discarding ownership or evidence and never suspends supervision,
   stopping, or effect reconciliation.
@@ -898,6 +910,15 @@ normative surface is complete in one document:
   producing `case_revision` and effective policy; stale proposals
   are recorded, never applied; authority changes never refund or
   resurrect consumed state.
+- **Human-gated granularity** (§4/§10): human-gated is a case-level
+  ceiling — a class whose conditions are all human-gated has no
+  opt-in spelling, while a mixed class (H7's seeded Mechanical cases)
+  spells normally and widens only matched-case ceilings.
+- **Invocation record dimensions** (§7): `diagnosis_invocations.state`
+  encodes process lifecycle only; report availability and usage are
+  independent dimensions never folded into one administrative state.
+  A paid replacement is barred while process settlement is
+  unresolved — not barred absolutely.
 
 Still open for the owner — none blocks downstream implementation:
 

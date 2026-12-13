@@ -20,14 +20,13 @@ adapter = "github"
 endpoint = "https://api.github.com"
 contract_version = 1
 
-# Repository id uses the `owner/name` slug — the single repository
-# identity spelling #468 settles on, matching both the selector backend
-# grammar and the store's installation record. The `check`-side refusal
-# of a numeric id is part of #468's unlanded change; today `check`
-# accepts any opaque id, so a numeric value passes validation and fails
-# later at selector intake.
+# Repository id is the adapter-issued stable opaque id the contract
+# requires — a rename updates `display` only, never the reservation
+# key (docs/identity-storage.md). #468's settled direction replaces
+# this with the single `owner/name` spelling; it is unlanded, so the
+# example spells the current schema.
 [[hosts.h1.repositories]]
-id = "owner/reference-repository"
+id = "123456789"
 display = "owner/reference-repository"
 use = "publication"
 
@@ -49,19 +48,19 @@ credential_ref = "env:TAISAN_GH_TOKEN"
 [identity_evidence.publication]
 login = "example-publisher"
 host_instance = "https://api.github.com"
-repository = "owner/reference-repository"
+repository = "123456789"
 observed_unix_seconds = 1700000000
 
 [identity_evidence.review]
 login = "example-reviewer"
 host_instance = "https://api.github.com"
-repository = "owner/reference-repository"
+repository = "123456789"
 observed_unix_seconds = 1700000000
 
 [identity_evidence.discussion]
 login = "example-publisher"
 host_instance = "https://api.github.com"
-repository = "owner/reference-repository"
+repository = "123456789"
 observed_unix_seconds = 1700000000
 
 [worker]
@@ -95,14 +94,17 @@ backoff_jitter_ratio = 0.0
 # Per-class automation opt-in (docs/halt-recovery-policy.md §4).
 # Assisted-apply widens the ceiling of *matched* recovery cases only —
 # an episode matching no case stays propose-only under any opt-in.
-# Mechanical dispositions need no opt-in. Human-gated classes
-# (resource_auth, approval_spec, unknown_writer_effect) have no
-# spelling here — naming one is a load error.
+# Mechanical dispositions need no opt-in. Classes whose conditions are
+# all human-gated (resource_auth, approval_spec) have no spelling
+# here — naming one is a load error.
 [recovery.automation]
 # stale_markers = "assisted-apply"    # H1 — opt-in when confident
 # review_fix    = "propose-only"      # H2 — default, shown for clarity
 # provider_error = "propose-only"     # H3
 # missing_info  = "propose-only"      # H5
+# unknown_writer_effect = "propose-only"  # H7 — its seeded cases are
+# Mechanical; opt-in widens only matched assisted-capable cases, and
+# an unproven writer/effect matches no case and always escalates.
 
 # Read-only halt resolver binding (#393 contract, #394 public
 # reference adapter). Selected by configuration independently of the
