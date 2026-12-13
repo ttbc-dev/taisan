@@ -8976,19 +8976,23 @@ fn an_over_bound_check_report_fails_terminal() {
 /// #653 D5/D6 exhaustion — the recheck bound is per produced
 /// revision: non-positive reports that keep resolving burn the lane
 /// bound and then pause with the classification naming the cause,
-/// never minting checks forever.
+/// never minting checks forever. `unavailable` spends its own bound
+/// instead (#456): `recovery.unavailable_retries` (3) tolerates three
+/// unavailable results before the fourth pauses the lane.
 #[test]
 fn nonpositive_check_reports_exhaust_the_lane_bound() {
-    for (tag, classification, classification_name) in [
+    for (tag, classification, classification_name, rechecks) in [
         (
             "rx-absent",
             ReportClassification::Absent,
             "invariant_check_unsatisfied",
+            2,
         ),
         (
             "rx-unavail",
             ReportClassification::Unavailable,
             "invariant_check_unavailable",
+            3,
         ),
     ] {
         let store = SqliteStore::in_memory(1).unwrap();
@@ -9002,7 +9006,7 @@ fn nonpositive_check_reports_exhaust_the_lane_bound() {
         );
         // Each re-minted check resolves `Done` on a proven exit 0 and
         // reports the same non-positive class under its own request.
-        for seq in 1..=2 {
+        for seq in 1..=rechecks {
             sweep(&store, &config(), NOW).unwrap();
             assert_eq!(
                 read_execution(&store, &e1).state,
@@ -9061,8 +9065,9 @@ fn nonpositive_check_reports_exhaust_the_lane_bound() {
             );
             record_check_report(&store, &e1, &request_id, &check_id, classification.clone());
         }
-        // The bound is spent: two rechecks on one produced revision —
-        // the lane pauses instead of minting a third.
+        // The bound is spent — the lane pauses instead of minting past
+        // it: two rechecks on one produced revision for `absent`, three
+        // consumed unavailable retries Work-wide for `unavailable` (#456).
         let report = sweep(&store, &config(), NOW).unwrap();
         let e = read_execution(&store, &e1);
         assert_eq!(
@@ -9086,6 +9091,244 @@ fn nonpositive_check_reports_exhaust_the_lane_bound() {
             "{tag}: no check past the bound"
         );
     }
+}
+
+/// #456 run 5 — the `unavailable` report is never `checked`: it spends
+/// one unit of the Work-wide `recovery.unavailable_retries` account and
+/// the lane mints a fresh check through the same `waiting → ready`
+/// admission. The re-issued check's `success` then completes the Work
+/// through the ordinary publish → bound-assessment path.
+#[test]
+fn an_unavailable_check_reissues_and_a_success_completes() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) = check_wedge(&store, "uok");
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uok-check",
+        ReportClassification::Unavailable,
+    );
+    // The first unavailable result spends one retry and re-issues.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "an unavailable report re-requests the check inside the account"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    let request_id = pending
+        .iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck)
+        .map(|r| r.request_id.clone())
+        .expect("the re-issued check request is durable");
+    // The re-issued check runs to `Done`+exit0 under the same bound
+    // subject and reports `success` through the ingest path.
+    let check_id = "uok-check-1";
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut check = recorded_check_invocation(&e1, check_id);
+    check.request_id = request_id.clone();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: check },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, check_id),
+            },
+        ],
+    );
+    bind_check_body_on(
+        &store,
+        &w,
+        &e1,
+        &request_id,
+        check_id,
+        "uok-coding/artifact.json",
+        "artifact-digest",
+        &[],
+    );
+    emit_check_report(
+        &store,
+        &w,
+        &e1,
+        &request_id,
+        check_id,
+        ReportClassification::Success,
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the success authorized the publish; completion waits on the bound assessment"
+    );
+    // The publish lands the judged revision as the head; the deferred
+    // bind — check, review, and the positive assessment the check
+    // earned — completes the Work.
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("artifact-digest"),
+        },
+    );
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::Check {
+            change: change(),
+            head: rev("artifact-digest"),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Success,
+        },
+    );
+    emit_work_fact(
+        &store,
+        &w,
+        ObservationFact::Review {
+            target: target("artifact-digest"),
+            source: "rev".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![],
+        },
+    );
+    emit_work_fact(
+        &store,
+        &w,
+        bound_to_check(positive_assessment("artifact-digest"), check_id),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Succeeded,
+        "the re-issued check's success completes the Work"
+    );
+    assert_eq!(e.outcome.unwrap().code.as_deref(), Some("succeeded"));
+}
+
+/// #456 — the unavailable account is policy-configured and stamped at
+/// acceptance: a Work admitted under `recovery.unavailable_retries = 1`
+/// mints exactly one re-issue, and the second unavailable result pauses
+/// the lane naming the exhausted account — never an indefinite
+/// `waiting` park, and a config change can never reset the count.
+#[test]
+fn the_unavailable_retry_account_is_policy_configured() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.policy.unavailable_retries = 1;
+    // `check_wedge` under the tightened policy: the configured bound is
+    // stamped into the Work's frozen `WorkPolicy` at acceptance.
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &cfg, &submit("uacfg"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "uacfg");
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uacfg-check",
+        "uacfg-coding/artifact.json",
+        "artifact-digest",
+        &[],
+    );
+    let mut e = read_execution(&store, &e1);
+    let from = e.state.clone();
+    e.invocations_used = 2;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: from,
+        }],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uacfg-check",
+        ReportClassification::Unavailable,
+    );
+    // used=1 against bound=1: the one configured retry still mints.
+    sweep(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "the configured retry re-issues the check"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    let request_id = pending
+        .iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::InvariantCheck)
+        .map(|r| r.request_id.clone())
+        .expect("the re-issued check request is durable");
+    let check_id = "uacfg-check-1";
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut check = recorded_check_invocation(&e1, check_id);
+    check.request_id = request_id.clone();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation { invocation: check },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, check_id),
+            },
+        ],
+    );
+    bind_check_body_on(
+        &store,
+        &w,
+        &e1,
+        &request_id,
+        check_id,
+        "uacfg-coding/artifact.json",
+        "artifact-digest",
+        &[],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &request_id,
+        check_id,
+        ReportClassification::Unavailable,
+    );
+    // used=2 against bound=1: the account is spent — the lane pauses
+    // for an operator decision naming the cause, not another mint.
+    sweep(&store, &cfg, NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the spent account hands the lane to an operator"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("recovery.unavailable_retries")),
+        "the pause names the exhausted account: {:?}",
+        e.pause_reason
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_check_unavailable"),
+        "exhaustion is named and observable: {decisions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no check past the account"
+    );
 }
 
 /// #653 D3 — a `Done`+exit0 check whose report collection has not
