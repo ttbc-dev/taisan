@@ -109,7 +109,7 @@ permission.
 
 | # | Halt class | Definition | Recorded cases | Current public recovery surface |
 | --- | --- | --- | --- | --- |
-| H1 | Stale evidence / markers | A durable park, wait, deferral, or failure marker recorded against a superseded or resolved condition that continues to suppress selection | Terminal/archived retry-successor counted equivalent-active; stale `last_failure_error` parking ready work; source-gate false `changed` hold on `updated_at` churn (#703, fixed); deferred review arms past revisit (review-arming D4); capability ledger poisoned under scoped passes (#454); intake items consumed without a begin marker (#326) | `resume`, `release-judgment`, `acknowledge`; operator release per #326; `recovery_intents` revisit |
+| H1 | Stale evidence / markers | A durable park, wait, deferral, or failure marker recorded against a superseded or resolved condition that continues to suppress selection | Terminal/archived retry-successor counted equivalent-active; stale `last_failure_error` parking ready work; source-gate false `changed` hold on `updated_at` churn (#703, fixed); deferred review arms past revisit (review-arming D4); capability ledger poisoned under scoped passes (#454); intake items consumed without a begin marker (#326) | `resume`, `release-judgment`; `acknowledge` clears the Attention signal only — never a resolution; operator release per #326; `recovery_intents` revisit |
 | H2 | Review / fix failure | The bounded correction or review lane fails or exhausts its account: equivalent failures, invocation failures, review-round exhaustion | Judge crash terminalizing a review; deterministic credential failure looping as generic failure; thread-resolve permission gap blocking post-push processing (#320 motivation); deterministically-refused reviews burning the round budget (pre-#706, fixed) | `retry`, `resume`, `judge-findings`, `release-judgment`, `cancel`; equivalent-failure suppression and human handoff at `recovery.equivalent_failure_limit` |
 | H3 | Environment / provider error | Worker, runtime, provider, or transport failures distinct from the Work's semantic state | `unavailable`/`provider_unavailable` invocation result at exit 0 terminalizing the invariant lane (#456); non-transport publish refusals consuming the transport budget (#455); adapter errors flattened so non-retryable provider errors reach the retry classifier (#320) | `retry`, `resume`; transient requeue through `recovery_intents` under `recovery.transport.*` bounds |
 | H4 | Resource / auth condition | Capacity, cumulative budget, credential, or permission preconditions unmet | `automatic_time_exhausted` terminal with no in-band answer and `retry` minting instantly-failing executions (#709); absolute `runtime_limit_seconds` killing paused executions awaiting decision (#710); `transport_exhausted` with no release (#455); credential-denial scoped park (#320); intake failing closed on an unusable emitted id (#468) | `resume`/`retry` after recorded operator repair; `release-resources` for external claims; **no** automatic budget extension, reset, or credential renewal |
@@ -719,8 +719,12 @@ Escalation is mandatory — never a fallback to automation — when
   would need expansion (H4, #709/#710/#455); a writer or remote
   effect is unproven (H7, #566/#667/#711); census items classify
   `foreign` or `uncertain` (report-only by construction).
-- No case matches, the match is ambiguous or conflicting, the
-  snapshot is unanswerable, or the proposal is out-of-set.
+- The match is ambiguous or conflicting, the snapshot is
+  unanswerable, or the proposal is out-of-set. No case matches
+  escalates only where the episode cannot stay propose-only — under
+  `diagnosis.enabled` an unmatched episode is propose-only with its
+  proposals recorded for a human (§3, §4); it escalates when
+  diagnosis is disabled.
 - A resolver report the episode's path requires is invalid,
   inconclusive, or absent. A report is required only where the path
   reached diagnosis — a purely mechanical disposition never waits on
@@ -728,8 +732,9 @@ Escalation is mandatory — never a fallback to automation — when
   exist, so a non-mechanical episode lands here; a matched
   Mechanical case still resolves on its own predicates.
 - The loop guard, revisit bound, or any cumulative bound is spent;
-  an assisted application is proposed for a class that is not opted
-  in; an `operator_hold` stands.
+  an `operator_hold` stands. An assisted application proposed for a
+  class that is not opted in stays recorded at the Propose-only tier
+  for a human (§4) — it is not an escalation trigger.
 
 A correct escalation names the class, the episode, the evidence, and
 the concrete question — "unknown host effect on `push_ref` after stop
@@ -810,10 +815,16 @@ max_seconds = 3600
 # max_tokens / max_cost unset: no ceiling claimed while usage is unmeasured.
 ```
 
-Validation follows the existing rules: unknown keys refuse at load,
-`0` is never silently "unlimited", and a malformed `[diagnosis]`
-section — like a malformed `[selector]` — is a bounded config error
-for that path only, never a blocker for manual operation.
+Validation follows the existing rules: `0` is never silently
+"unlimited", unknown keys at other levels refuse at load, and — the
+same carve-out the optional `[selector]` section already holds
+([installation config](installation-config.md)) — the `[diagnosis]`
+section's shape, including unknown keys inside it, is validated when
+the diagnosis path resolves it rather than at load: a malformed
+section is a bounded config error for that path only, never a
+blocker for manual operation. `installation-config.md` gains the
+matching `[diagnosis]` clause when #393/#396 make the section
+loadable.
 
 ## 11. Planned verification
 
