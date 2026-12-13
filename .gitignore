@@ -34,5 +34,9 @@ scripts/smoke-replay/taisan-smoke-replay
 
 # Capture/replay artifacts hold the throwaway SSH private key, endpoint
 # credentials, and raw (unsanitized) GitHub responses — never commit.
+# The root-level entries cover invoking scenario.sh from the repository
+# root instead of inside scripts/smoke-replay.
 scripts/smoke-replay/recording.raw.json
 scripts/smoke-replay/out-*/
+/recording.raw.json
+/out-*/

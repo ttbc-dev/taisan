@@ -124,12 +124,18 @@ replay of the same start identity re-runs admission instead of
 replaying a busy answer — a `prepared` record proves the start effect
 never ran, since start intent commits before spawn. The coordinator
 likewise declines to attach the answer: the start operation stays
-unreceipted, the request stays pending, and each later pass resends
-the recorded command until the slot admits it or some other verdict
-lands. A recorded start receipt is therefore final for that request
-by construction: the durable operation ledger admits exactly one
-`start` command per request, and an answered receipt replays
-byte-for-byte.
+unreceipted, the request stays pending, and — on bound-request
+dispatch — each later pass resends the recorded command until the
+slot admits it or some other verdict lands. A recorded start receipt
+is therefore final for that request by construction: the durable
+operation ledger admits exactly one `start` command per request, and
+an answered receipt replays byte-for-byte. That resend rule belongs
+to bound-request dispatch — the remote-verification drive instead
+re-mints its `start` under a fresh ordinal on each pass
+(`mint_and_issue` in `crates/workloop-exec/src/remote_verify.rs`), so
+a spent `limit_exceeded` attempt is recorded on the run detail
+without ever sealing a verdict, and the pass deadline bounds the
+wait for the slot.
 
 ### 2.2 Two independent pluggability axes
 

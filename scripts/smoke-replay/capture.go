@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,12 +44,15 @@ type capture struct {
 // actor lookup. This fixture uses REST only; GraphQL and every other
 // API surface are refused before they can leave the socket.
 func (c *capture) allowed(target string) bool {
-	path := strings.SplitN(target, "?", 2)[0]
-	if path == "/user" {
+	// Normalize before the prefix test: `..` segments in the raw
+	// RequestURI would pass a textual prefix match while the
+	// upstream server resolves them outside the recorded scope.
+	clean := path.Clean(strings.SplitN(target, "?", 2)[0])
+	if clean == "/user" {
 		return true
 	}
 	repo := "/repos/" + c.repo
-	return path == repo || strings.HasPrefix(path, repo+"/")
+	return clean == repo || strings.HasPrefix(clean, repo+"/")
 }
 
 func (c *capture) ServeHTTP(w http.ResponseWriter, req *http.Request) {

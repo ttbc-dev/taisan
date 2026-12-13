@@ -3231,9 +3231,10 @@ impl ReadView for Tx<'_> {
         // One read for the endpoint's admission set (contract §2.3):
         // the join resolves each binding's recorded placement, and a
         // binding whose placement cannot be resolved — a missing
-        // request row or a null/malformed/executor-less placement —
-        // is a same-endpoint candidate, never an exclusion: the slot
-        // probe fails closed on a writer it cannot attribute.
+        // request row or a null/malformed/executor-less placement or a
+        // non-text `$.executor` — is a same-endpoint candidate, never
+        // an exclusion: the slot probe fails closed on a writer it
+        // cannot attribute.
         let bindings = self.query_all(
             "SELECT b.request_id, b.binding_body, b.binding_digest \
              FROM executor_bindings b \
@@ -3242,6 +3243,7 @@ impl ReadView for Tx<'_> {
                 OR r.placement_binding IS NULL \
                 OR json_valid(r.placement_binding) = 0 \
                 OR json_extract(r.placement_binding, '$.executor') IS NULL \
+                OR json_type(r.placement_binding, '$.executor') <> 'text' \
                 OR json_extract(r.placement_binding, '$.executor') = ?1 \
              ORDER BY b.request_id",
             params![endpoint_id],

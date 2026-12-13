@@ -106,7 +106,11 @@ serves — so the fixture can never assert a captured base the replay
 did not stand up — and `work_branch`/`work_branch_url` literals
 bind `{work_branch}` tokens to the branch the fresh coordinator
 actually submits — which is why no decoy works are needed to replay a
-`work/w-N` recording under a different number.
+`work/w-N` recording under a different number. A `gitref:` bind
+resolves lazily on first use and is cached for the rest of the run:
+the recorded contract is one push per bound ref, so a scenario that
+force-updates the work branch mid-run is outside what the replay can
+express.
 
 Replay needs no credential: the scenario environment binds
 `GH_TOKEN` and `SMOKE_GH_TOKEN` (the coordinator's `env:` credential

@@ -435,6 +435,7 @@ else
     # One write so a kill cannot split the marker bracket: cleanup
     # only range-deletes a block whose end marker exists.
     KEYS=$(ssh-keyscan -T 5 -p "$SSH_PORT" 127.0.0.1 2>/dev/null || true)
+    [ -n "$KEYS" ] || die "ssh-keyscan returned no host keys for 127.0.0.1:$SSH_PORT (is sshd up?)"
     printf '# %s\n%s\n# %s end\n' "$MARK" "$KEYS" "$MARK" >> "$KNOWN_HOSTS"
 fi
 
@@ -679,16 +680,30 @@ if mode == "replay":
         sha = (obj(resp.get("body")).get("object") or {}).get("sha")
         if sha != "{base_head}":
             errors.append(f"base-ref interaction {idx} recorded object.sha {sha} is not bound as {{base_head}}")
-    # The replay must reproduce the whole recorded exchange: every
-    # recorded interaction served at least once — an unserved entry
-    # means the run diverged from what the fixture captured.
-    covered = {x.get("interaction") for x in served}
-    unserved = [i + 1 for i in range(len(rec["interactions"]))
-                if i + 1 not in covered]
+    # The replay must reproduce the whole recorded exchange. Match
+    # picks the newest entry for a (method, target, body) key — poll
+    # counts are wall-clock dependent, so a recorded request is
+    # covered when its key was served; a key never served means the
+    # run diverged from what the fixture captured, while a repeat
+    # shadowed by its own duplicate is the same call seen again.
+    def req_key(entry):
+        rq = entry["request"]
+        body = rq.get("body")
+        norm = (json.dumps(body, sort_keys=True, separators=(",", ":"))
+                if body is not None else "")
+        return (rq["method"], rq["target"], norm)
+
+    keys = [req_key(i) for i in rec["interactions"]]
+    served_keys = set()
+    for x in served:
+        idx = x.get("interaction")
+        if isinstance(idx, int) and 1 <= idx <= len(keys):
+            served_keys.add(keys[idx - 1])
+    unserved = [i + 1 for i in range(len(keys)) if keys[i] not in served_keys]
     report["unserved_interactions"] = unserved
     if unserved:
         errors.append(
-            "recorded interactions never served: "
+            "recorded request keys never served: "
             f"{unserved[:10]}{'…' if len(unserved) > 10 else ''}")
 
 # The fixture itself must carry a check-runs shape that can bind the

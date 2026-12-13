@@ -965,6 +965,52 @@ fn a_busy_endpoint_start_defers_the_dispatch_without_a_refusal() {
     );
 }
 
+/// A `remote_slot_busy` deferral explains a transient stall — once a
+/// later pass lands a terminal refusal and the Execution pauses, the
+/// pause reason is the capacity surface's answer: the deferred
+/// explanation must not linger on the paused execution.
+#[test]
+fn a_refused_dispatch_clears_the_slot_busy_deferral() {
+    let root = tmp_root("busyclear");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, e, _rid) = admit(&store, "busyclear", &cfg);
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Busy("endpoint execution slot is occupied")),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e && d.reason == "remote_slot_busy"),
+        "a busy start records the stall as a Deferral"
+    );
+
+    // The endpoint answers a terminal refusal on the next pass: the
+    // Execution pauses and the deferred busy explanation goes with it.
+    *port.outcome.lock().unwrap() = Scripted::Unavailable("session refused: endpoint unreachable");
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1);
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e),
+        "the terminal refusal retires the slot-busy deferral"
+    );
+}
+
 /// The endpoint-scoped slot probe fails closed on a peer it cannot
 /// attribute: a bound request whose recorded placement cannot resolve
 /// an executor — here a request row written before placement existed,

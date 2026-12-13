@@ -4617,6 +4617,14 @@ fn assess(
                 tx.apply(&Effect::ReleaseSlot {
                     execution_id: execution.id.clone(),
                 })?;
+                // The stall this refusal resolves may itself have been
+                // explained by a `remote_slot_busy` deferral — the pause
+                // reason is the capacity surface's answer now, so the
+                // deferred explanation must not linger on a paused
+                // execution.
+                tx.apply(&Effect::ClearDeferral {
+                    execution_id: execution.id.clone(),
+                })?;
             }
             Ok(())
         }
@@ -11031,6 +11039,7 @@ mod lifecycle_tests {
         let artifact = LaneArtifact {
             artifact_id: "a.json".into(),
             produced: "p".repeat(40),
+            base: String::new(),
             remote_verify: true,
             adopted: false,
         };

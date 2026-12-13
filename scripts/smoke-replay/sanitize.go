@@ -35,13 +35,6 @@ type class struct {
 	fields  []string
 }
 
-func repoScoped(repo, rest string) func(path, _ string) bool {
-	want := "/repos/" + repo + rest
-	return func(path, _ string) bool {
-		return strings.HasPrefix(path, want)
-	}
-}
-
 func exact(target string) func(path, _ string) bool {
 	return func(path, _ string) bool { return path == target }
 }
@@ -178,8 +171,6 @@ var nested = map[string][]string{
 	"permissions": {"push", "pull"},
 	"repository":  {"owner", "name"},
 	"owner":       {"login"},
-	"node":        {"number", "repository"},
-	"data":        {"node"},
 	"errors":      {"message", "type"},
 	"check_runs": {
 		"id", "name", "status", "conclusion", "head_sha", "app",
