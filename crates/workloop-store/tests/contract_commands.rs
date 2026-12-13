@@ -13470,6 +13470,16 @@ fn a_deleted_remote_head_re_mints_against_absent() {
         )
         .unwrap();
     };
+    // The remote once held a head the first mint binds as its guard —
+    // only the later `Absent` record can explain the re-mint's `None`:
+    // without it the re-mint would rebind the observed head.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-leftover"),
+        },
+    });
     emit(ObservationFact::CapabilityReport {
         host: host(),
         capabilities: vec![CapabilityEntry {
@@ -13497,6 +13507,16 @@ fn a_deleted_remote_head_re_mints_against_absent() {
             .unwrap()
     };
     assert_eq!(pushes(&store).len(), 1);
+    match &pushes(&store)[0].action {
+        HostAction::PushRef { expected_prior, .. } => {
+            assert_eq!(
+                expected_prior.as_ref().map(|p| p.object.as_str()),
+                Some("head-leftover"),
+                "the first mint binds the observed head"
+            );
+        }
+        other => panic!("expected push intent: {other:?}"),
+    }
     // The branch the intent guarded on was deleted: the refusal's read
     // records `Absent` before the receipt, so the re-mint expects absence.
     emit(ObservationFact::BranchState {

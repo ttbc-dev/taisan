@@ -16,7 +16,7 @@ use workloop_core::work::{
     HostTemplate, IngestReceipt, WorkloopConfig, admit_queued, handle_command,
 };
 use workloop_github::adapter::{GitHubAdapter, WebhookDelivery, WebhookFact};
-use workloop_github::api::{GitHubApi, PullState};
+use workloop_github::api::{ApiError, GitHubApi, PullState};
 use workloop_github::fixture::FixtureGithub;
 use workloop_github::port::IntegrationPort;
 use workloop_store::sqlite::SqliteStore;
@@ -1276,6 +1276,114 @@ fn a_refused_push_records_the_fresh_position_before_the_receipt() {
         ),
         other => panic!("missing position or receipt observation: {other:?}"),
     }
+}
+
+/// #455 (shadow review on #717): `Failed{stale_head}` claims the
+/// curable verdict only when the fresh position it would rebind to was
+/// recorded. When the post-refusal read is unobservable, minting the
+/// bare receipt lets the receipt-driven re-issue bind the stale guard
+/// it just failed — the identical refusal repeats for free, forever.
+/// The adapter reports the read's own verdict instead: an `unknown`
+/// read keeps the intent outstanding for reconcile (bounded re-reads,
+/// no charge, no doomed re-issue).
+#[test]
+fn a_stale_head_with_an_unobservable_fresh_position_reports_the_reads_verdict() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "stale-head-unobservable-fresh");
+
+    // The remote moved past the bound guard — the write refuses
+    // `stale_head` — and the post-refusal fresh-position read dies:
+    // `fail_after` stages the loss behind the reconcile-before-write
+    // read the attempt performs first.
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-other");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.client_mut().fail_after(
+        "read_branch",
+        1,
+        ApiError::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    match intent_status(&store, &push_id) {
+        HostActionStatus::Unknown { .. } => {}
+        other => panic!(
+            "a stale_head without its fresh record must not mint the curable receipt: {other:?}"
+        ),
+    }
+    assert!(
+        observations(&store, &work_id)
+            .iter()
+            .all(|o| !matches!(o.fact, ObservationFact::BranchState { .. })),
+        "an unobservable remote records no fresh position"
+    );
+}
+
+/// Same failure with a definite read refusal: the receipt keeps the
+/// read's deterministic reason — never the curable `stale_head` token
+/// a free re-issue would loop on.
+#[test]
+fn a_stale_head_with_a_refused_fresh_read_reports_the_reads_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "stale-head-refused-fresh");
+
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-other");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.client_mut().fail_after(
+        "read_branch",
+        1,
+        ApiError::Refused {
+            reason: "gh api repos/local-repo/branches/work/w: HTTP 403".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    match intent_status(&store, &push_id) {
+        HostActionStatus::Failed { ref reason } => {
+            assert_ne!(
+                reason, "stale_head",
+                "the curable token requires its fresh record: {reason}"
+            );
+            assert!(
+                reason.starts_with("gh api "),
+                "the read's own deterministic reason is reported: {reason}"
+            );
+        }
+        other => {
+            panic!("a refused fresh-position read is a definite no-effect failure: {other:?}")
+        }
+    }
+    assert!(
+        observations(&store, &work_id)
+            .iter()
+            .all(|o| !matches!(o.fact, ObservationFact::BranchState { .. })),
+        "an unobservable remote records no fresh position"
+    );
 }
 
 /// #455: an `unknown` push that reconciles to absent records the
