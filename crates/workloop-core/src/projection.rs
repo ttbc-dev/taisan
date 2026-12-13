@@ -900,14 +900,89 @@ pub fn attention(
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<QueryResult<Vec<AttentionView>>, StoreError> {
+    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, &mut 0)? {
+        QueryResult::Found {
+            value,
+            as_of,
+            sources,
+        } => Ok(QueryResult::Found {
+            value: value.views,
+            as_of,
+            sources,
+        }),
+        QueryResult::NotFound => Ok(QueryResult::NotFound),
+        QueryResult::Forbidden => Ok(QueryResult::Forbidden),
+        QueryResult::StoreUnavailable => Ok(QueryResult::StoreUnavailable),
+    }
+}
+
+/// What one bounded Attention pass derived (#721): the Attention
+/// versions plus the scan's coverage record — how many Works were
+/// serviced this pass and which ones the per-pass bound left for
+/// later passes.
+#[derive(Debug, Clone)]
+pub struct AttentionScan {
+    pub views: Vec<AttentionView>,
+    /// Works the pass serviced / Works in the store — equal unless
+    /// the bound cut the window.
+    pub works_scanned: usize,
+    pub works_total: usize,
+    /// Works deferred to a later pass by the per-pass bound.
+    pub deferred: Vec<WorkId>,
+}
+
+/// The bounded Attention derivation the run loop's pass uses (#721):
+/// an unscoped scan services at most `max_works` Works per pass,
+/// rotating least-recently-serviced — `cursor` is the caller-carried
+/// index into the `works()` ordering at which the next window starts,
+/// so the same leading set cannot consume the bound on every pass and
+/// every Work is reached within `ceil(total / max_works)` passes. The
+/// rotation reads `works()`'s `created_seq` order as append-only — a
+/// future Work-deletion path would shift indices under a held cursor.
+/// A scoped scan — and a store that fits the bound — is unaffected;
+/// the unbound dropped-arm scan is global bookkeeping and still runs
+/// on every call.
+pub fn attention_bounded(
+    tx: &dyn ReadView,
+    work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
+    max_works: usize,
+    cursor: &mut usize,
+) -> Result<QueryResult<AttentionScan>, StoreError> {
     let mut out = Vec::new();
     let works: Vec<WorkId> = match work_id {
         Some(w) => vec![w.clone()],
         None => tx.works()?.into_iter().map(|w| w.id).collect(),
     };
-    for w in works {
-        if let Some(e) = current_execution(tx, &w)? {
-            out.extend(derive_attention(tx, &w, &e, now_unix_seconds)?);
+    let works_total = works.len();
+    let (scanned, deferred) = if work_id.is_some() {
+        // A scoped scan is a diagnostic detour: the rotation cursor
+        // tracks unscoped windows only, so it is left untouched.
+        (works, Vec::new())
+    } else if works_total <= max_works {
+        *cursor = 0;
+        (works, Vec::new())
+    } else {
+        let start = *cursor % works_total;
+        let scanned: Vec<WorkId> = works
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(max_works)
+            .cloned()
+            .collect();
+        *cursor = (start + scanned.len()) % works_total;
+        let serviced: std::collections::HashSet<&WorkId> = scanned.iter().collect();
+        let deferred = works
+            .into_iter()
+            .filter(|w| !serviced.contains(w))
+            .collect();
+        (scanned, deferred)
+    };
+    let works_scanned = scanned.len();
+    for w in &scanned {
+        if let Some(e) = current_execution(tx, w)? {
+            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
         }
     }
     // D4's unbound half: a dropped review arm with no live bound Work
@@ -949,7 +1024,12 @@ pub fn attention(
         }
     }
     Ok(QueryResult::Found {
-        value: out,
+        value: AttentionScan {
+            views: out,
+            works_scanned,
+            works_total,
+            deferred,
+        },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
     })

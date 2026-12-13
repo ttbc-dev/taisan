@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use workloop_config::{Installation, LoopConfig, ReconcileSettings, RetentionConfig};
 use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
@@ -63,6 +63,126 @@ pub const PHASES: [&str; 9] = [
 pub const OUTBOX_ITEMS_PER_TICK: usize = 8;
 pub const RECOVERY_ITEMS_PER_TICK: usize = 16;
 
+/// Consecutive `tick.deadline` deferrals a gated phase tolerates
+/// before the pass escalates it to a guaranteed slot (#721): on the
+/// next pass it runs regardless of the deadline, inside a fresh
+/// bounded slice measured from the escalation point. The bound keeps
+/// publication- and recovery-critical phases from starving when an
+/// earlier phase's workload outgrows the tick.
+pub const STARVATION_BOUND: u32 = 3;
+
+/// Owner-approved per-pass bound on Attention derivation (#721): an
+/// unscoped pass derives at most this many Works, rotating over the
+/// store's `works()` order so the per-Work derivation cost is bounded
+/// per pass instead of scaling with history — the `works()`
+/// enumeration itself stays O(store) bookkeeping — and every Work is
+/// still covered within `ceil(works / ATTENTION_WORKS_PER_TICK)`
+/// passes.
+pub const ATTENTION_WORKS_PER_TICK: usize = 32;
+
+/// Per-run scheduling state the driver carries across passes (#721):
+/// the consecutive `tick.deadline` deferral streak of each phase and
+/// the Attention scan's rotation cursor — an index into the store's
+/// `works()` order marking where the next bounded window starts.
+/// `Pass` is rebuilt every tick, so this state lives on the run loop
+/// and passes through `Pass` by reference. A process restart re-derives
+/// it from the durable `tick_report` records (`TickSchedule::resumed`),
+/// so the bound and the rotation survive a crash or redeploy instead
+/// of restarting the streaks.
+#[derive(Debug, Default)]
+pub struct TickSchedule {
+    deferrals: [u32; PHASES.len()],
+    attention_cursor: usize,
+}
+
+impl TickSchedule {
+    /// Rebuild the streaks and the rotation from the newest durable
+    /// `tick_report` records (#721). The reports each pass committed
+    /// are the same record the in-memory streak counted: a trailing
+    /// `deferred` continues the streak, a `skipped` phase was never
+    /// consulted so it neither counts nor clears, and any phase that
+    /// ran ends the streak. The rotation re-anchors on the newest
+    /// unscoped pass's own `deferred` remainder — its first entry is
+    /// exactly where the next window should start. A store with no
+    /// reports starts cold, the same place a first-ever run starts.
+    pub fn resumed(store: &SqliteStore) -> Result<Self, StoreError> {
+        let mut schedule = Self::default();
+        let reports = store.recent_events("tick_report", STARVATION_BOUND as usize)?;
+        let mut streak_open = [true; PHASES.len()];
+        for payload in &reports {
+            let Ok(report) = serde_json::from_str::<TickReport>(payload) else {
+                // A report the run itself wrote is always valid JSON;
+                // anything else is not evidence of a streak either way.
+                continue;
+            };
+            for (index, phase) in report.phases.iter().enumerate().take(PHASES.len()) {
+                if !streak_open[index] {
+                    continue;
+                }
+                match phase.status.as_str() {
+                    "deferred" => schedule.deferrals[index] += 1,
+                    "skipped" => {}
+                    _ => streak_open[index] = false,
+                }
+            }
+        }
+        // The cursor is a position, not a streak: only the newest
+        // unscoped report whose attention phase completed says where
+        // the rotation stands. Scoped and aborted passes leave it
+        // where the last completed unscoped pass put it.
+        for payload in &reports {
+            let Ok(report) = serde_json::from_str::<TickReport>(payload) else {
+                continue;
+            };
+            if report.scope.is_some() {
+                continue;
+            }
+            let Some(attention) = report
+                .phases
+                .iter()
+                .find(|p| p.phase == "attention_derivation")
+            else {
+                continue;
+            };
+            if attention.status != "completed" {
+                continue;
+            }
+            if let Some(first) = attention.deferred.first() {
+                let works = store.transact(|tx| tx.works())?;
+                schedule.attention_cursor =
+                    works.iter().position(|w| &w.id.0 == first).unwrap_or(0);
+            }
+            break;
+        }
+        Ok(schedule)
+    }
+
+    /// The deadline a gated phase runs under this pass, or `None` when
+    /// the pass defers it. Inside the tick deadline the phase runs
+    /// under `deadline` and its streak clears. Past the deadline the
+    /// phase defers while its streak is under [`STARVATION_BOUND`];
+    /// once the streak reaches the bound the phase is guaranteed the
+    /// slot and runs under a fresh bounded slice of one tick measured
+    /// from now — its per-item deadline checks then drain up to the
+    /// per-tick item bound instead of reporting an untouched
+    /// remainder. A returned deadline past `deadline` marks the
+    /// escalation. The slices are per phase with no aggregate cap: a
+    /// pass where every gated phase escalates can overrun the deadline
+    /// by up to one slice per starved phase.
+    fn gate(&mut self, index: usize, now: i64, deadline: i64, tick_seconds: i64) -> Option<i64> {
+        if now < deadline {
+            self.deferrals[index] = 0;
+            Some(deadline)
+        } else if self.deferrals[index] >= STARVATION_BOUND {
+            self.deferrals[index] = 0;
+            Some(now + tick_seconds)
+        } else {
+            self.deferrals[index] += 1;
+            None
+        }
+    }
+}
+
 /// Set by the SIGINT/SIGTERM handler, read at every phase boundary.
 /// The handler itself only stores this flag — a pass in progress runs
 /// to its current phase boundary and the driver exits between phases,
@@ -98,19 +218,19 @@ pub fn install_shutdown_handler() -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseReport {
     pub phase: String,
     /// `completed` | `deferred` | `skipped` | `failed`.
     pub status: String,
     pub processed: usize,
     /// Items left for a later pass (tick deadline or pass bound).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
     /// Items deliberately not acted on, with their recorded reason.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -151,11 +271,11 @@ impl PhaseReport {
 
 /// One bounded pass's report — the durable, always-JSON result the loop
 /// leaves behind for every tick.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickReport {
     pub schema_version: String,
     pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     pub started_unix_seconds: i64,
     pub deadline_unix_seconds: i64,
@@ -533,6 +653,10 @@ pub struct Pass<'a, H: HostDriver = FixtureGithub> {
     /// The installation state root: the one boundary every reclaimable
     /// body (CAS, workspace, out directory, handoff object) lives under.
     pub state_root: &'a Path,
+    /// Scheduling state carried across the run's passes (#721): like
+    /// the host adapter it is owned by the caller so deferral streaks
+    /// and the attention rotation survive between ticks.
+    pub schedule: &'a mut TickSchedule,
 }
 
 /// Retain every issue snapshot a source refresh read as an immutable
@@ -602,6 +726,7 @@ pub fn run_pass<H: HostDriver>(
     let started = clock();
     let deadline = started + pass.settings.loop_config.tick_deadline_seconds as i64;
     let source_deadline = started + pass.settings.loop_config.source_refresh_timeout_seconds as i64;
+    let tick_seconds = pass.settings.loop_config.tick_deadline_seconds as i64;
     let mut phases: Vec<PhaseReport> = Vec::with_capacity(PHASES.len());
     let mut aborted = false;
 
@@ -609,24 +734,27 @@ pub fn run_pass<H: HostDriver>(
     // phase fails, every later phase reports `pass_aborted` instead of
     // silently running on a broken pass. A shutdown signal is checked
     // at the same boundary: the phase that was running finishes, the
-    // rest report `shutdown` and wait for the next run.
+    // rest report `shutdown` and wait for the next run. The deadline
+    // gate itself is starvation-bounded (#721): a phase deferred
+    // `STARVATION_BOUND` passes in a row escalates to a guaranteed
+    // slot — the gate then yields a fresh bounded slice measured from
+    // now instead of the elapsed tick deadline.
     macro_rules! gated {
         ($index:expr) => {{
             let name = PHASES[$index];
             if aborted {
                 phases.push(PhaseReport::skipped(name, "pass_aborted"));
-                false
+                None
             } else if shutdown() {
                 phases.push(PhaseReport::skipped(name, "shutdown"));
-                false
+                None
+            } else if let Some(phase_deadline) =
+                pass.schedule.gate($index, clock(), deadline, tick_seconds)
+            {
+                Some(phase_deadline)
             } else {
-                let now = clock();
-                if now >= deadline {
-                    phases.push(PhaseReport::deferred_phase(name));
-                    false
-                } else {
-                    true
-                }
+                phases.push(PhaseReport::deferred_phase(name));
+                None
             }
         }};
     }
@@ -646,8 +774,20 @@ pub fn run_pass<H: HostDriver>(
     // refused when the run configures its host, so a pass never
     // fabricates reads or receipts for an adapter that does not own
     // them.
-    if gated!(0) {
-        let refresh_deadline = source_deadline.min(deadline);
+    if let Some(phase_deadline) = gated!(0) {
+        // The per-source window is measured from pass start inside the
+        // deadline; under starvation escalation that window already
+        // elapsed, so the escalated slot gets a fresh source window
+        // measured from now — never an already-passed deadline that
+        // would run the refresh as a 0-item no-op — still capped by
+        // the fresh slice the gate granted when the per-source timeout
+        // is configured wider than the tick.
+        let refresh_deadline = if phase_deadline > deadline {
+            (clock() + pass.settings.loop_config.source_refresh_timeout_seconds as i64)
+                .min(phase_deadline)
+        } else {
+            source_deadline.min(phase_deadline)
+        };
         let result = pass.host.refresh_sources(
             pass.store,
             pass.config,
@@ -698,43 +838,41 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else if scope.is_some() {
             phases.push(PhaseReport::skipped(name, "work_scope"));
-        } else {
-            let now = clock();
-            if now >= deadline {
-                phases.push(PhaseReport::deferred_phase(name));
-            } else {
-                push!(match &pass.settings.reconcile {
-                    // A section that failed boundary validation is a
-                    // bounded skip, not a `failed` phase — `failed`
-                    // aborts the whole pass, and a reconcile/selector
-                    // misconfiguration must not stop the lane's other
-                    // phases every tick.
-                    Err(e) => {
-                        let mut p = PhaseReport::skipped(name, "config_error");
-                        p.held.push(format!("reconcile_settings: {e}"));
-                        p
-                    }
-                    Ok(reconcile) => {
-                        let result = pass.host.reconcile_review_coverage_bounded(
-                            pass.store,
-                            pass.config,
-                            clock,
-                            Some(deadline),
-                            reconcile,
-                        );
-                        match result {
-                            Ok(r) => {
-                                let mut p = PhaseReport::completed(name);
-                                p.processed = r.scanned;
-                                p.deferred = r.deferred;
-                                p.held = r.held;
-                                p
-                            }
-                            Err(e) => PhaseReport::failed(name, e),
+        } else if let Some(phase_deadline) = pass.schedule.gate(1, clock(), deadline, tick_seconds)
+        {
+            push!(match &pass.settings.reconcile {
+                // A section that failed boundary validation is a
+                // bounded skip, not a `failed` phase — `failed`
+                // aborts the whole pass, and a reconcile/selector
+                // misconfiguration must not stop the lane's other
+                // phases every tick.
+                Err(e) => {
+                    let mut p = PhaseReport::skipped(name, "config_error");
+                    p.held.push(format!("reconcile_settings: {e}"));
+                    p
+                }
+                Ok(reconcile) => {
+                    let result = pass.host.reconcile_review_coverage_bounded(
+                        pass.store,
+                        pass.config,
+                        clock,
+                        Some(phase_deadline),
+                        reconcile,
+                    );
+                    match result {
+                        Ok(r) => {
+                            let mut p = PhaseReport::completed(name);
+                            p.processed = r.scanned;
+                            p.deferred = r.deferred;
+                            p.held = r.held;
+                            p
                         }
+                        Err(e) => PhaseReport::failed(name, e),
                     }
-                });
-            }
+                }
+            });
+        } else {
+            phases.push(PhaseReport::deferred_phase(name));
         }
     }
 
@@ -751,11 +889,11 @@ pub fn run_pass<H: HostDriver>(
     // nothing: no unbound request means no spawned worker. A probe that
     // does not answer leaves the requests unbound; the supervisor's
     // fail-closed selection handles them at consume.
-    if gated!(2) {
+    if let Some(phase_deadline) = gated!(2) {
         let store = pass.store;
         let config = pass.config;
         let result = store.transact(|tx| {
-            let scan = dispatch_scan(tx, config, &mut *clock, Some(deadline), scope)?;
+            let scan = dispatch_scan(tx, config, &mut *clock, Some(phase_deadline), scope)?;
             // The binding pass stays inside the pass scope: a scoped
             // `--work` run never writes another Work's requests, and a
             // request whose Execution is not Ready — paused, stopping,
@@ -794,7 +932,7 @@ pub fn run_pass<H: HostDriver>(
                     // checked before starting new work — a cut leaves
                     // the remaining requests unbound and durable; the
                     // consume path's fail-closed selection binds them.
-                    if clock() >= deadline {
+                    if clock() >= phase_deadline {
                         binding_cut = true;
                         break;
                     }
@@ -922,7 +1060,7 @@ pub fn run_pass<H: HostDriver>(
     // Every supervision item loop checks the tick deadline before it
     // starts new work; a pass cut short reports `tick.deadline` and the
     // untouched items wait, durable, for the next pass.
-    if gated!(3) {
+    if let Some(phase_deadline) = gated!(3) {
         let result = (|| -> Result<(usize, bool), String> {
             let before = pass
                 .store
@@ -933,7 +1071,7 @@ pub fn run_pass<H: HostDriver>(
             if let Some(supervisor) = pass.supervisor {
                 let now = clock();
                 cut = supervisor
-                    .run_once_scoped(pass.store, now, scope, clock, Some(deadline))
+                    .run_once_scoped(pass.store, now, scope, clock, Some(phase_deadline))
                     .map_err(|e| e.to_string())?;
             }
             let after = pass
@@ -962,7 +1100,7 @@ pub fn run_pass<H: HostDriver>(
     // past the deadline). A read-only reconcile pass runs first so a
     // receipt lost mid-flight settles from the remote's observed
     // state before any new attempt — never by replaying the write.
-    if gated!(4) {
+    if let Some(phase_deadline) = gated!(4) {
         {
             let result = pass
                 .host
@@ -970,7 +1108,7 @@ pub fn run_pass<H: HostDriver>(
                     pass.store,
                     pass.config,
                     clock,
-                    Some(deadline),
+                    Some(phase_deadline),
                     scope,
                     OUTBOX_ITEMS_PER_TICK,
                 )
@@ -980,7 +1118,7 @@ pub fn run_pass<H: HostDriver>(
                             pass.store,
                             pass.config,
                             clock,
-                            Some(deadline),
+                            Some(phase_deadline),
                             scope,
                             OUTBOX_ITEMS_PER_TICK,
                         )
@@ -1119,13 +1257,13 @@ pub fn run_pass<H: HostDriver>(
     // Phase 7 — recovery scheduling (due intents, revalidated, bounded;
     // every intent fires under its own transaction — a per-Work
     // conflict is recorded against that Work, never pass-fatal).
-    if gated!(6) {
+    if let Some(phase_deadline) = gated!(6) {
         let store = pass.store;
         let result = consume_due_recovery_intents(
             store,
             pass.config,
             clock,
-            Some(deadline),
+            Some(phase_deadline),
             scope,
             RECOVERY_ITEMS_PER_TICK,
         );
@@ -1159,47 +1297,49 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else if scope.is_some() {
             phases.push(PhaseReport::skipped(name, "work_scope"));
+        } else if pass
+            .schedule
+            .gate(7, clock(), deadline, tick_seconds)
+            .is_none()
+        {
+            phases.push(PhaseReport::deferred_phase(name));
+        } else if !pass.settings.retention.enabled {
+            phases.push(PhaseReport::skipped(name, "retention_disabled"));
         } else {
             let now = clock();
-            if now >= deadline {
-                phases.push(PhaseReport::deferred_phase(name));
-            } else if !pass.settings.retention.enabled {
-                phases.push(PhaseReport::skipped(name, "retention_disabled"));
-            } else {
-                // Single-owner maintenance: the sweep holds the same
-                // loop-independent installation maintenance lease as an
-                // explicit cleanup. A maintenance pass that loses the
-                // lease reports already_running instead of racing.
-                match RunLeaseGuard::acquire_maintenance(pass.store, now) {
-                    Ok(_maintenance) => {
-                        let r = pass.settings.retention.clone();
-                        let params = SweepParams {
-                            interval_seconds: r.interval_seconds,
-                            max_bodies: r.max_bodies,
-                            max_bytes: r.max_bytes,
-                            delete_error_limit: r.delete_error_limit,
-                            protected: pass.settings.protected_paths.clone(),
-                        };
-                        let result = pass.store.retention_sweep(&params, pass.state_root, now);
-                        push!(match result {
-                            Ok(report) => retention_phase(report),
-                            Err(e) => PhaseReport::failed(name, e),
-                        });
-                    }
-                    Err(e) => {
-                        let reason = match &e {
-                            workloop_store::sqlite::RunLeaseError::Held { .. } => {
-                                format!("already_running: {e}")
-                            }
-                            workloop_store::sqlite::RunLeaseError::Unavailable { .. } => {
-                                format!("lock.unavailable: {e}")
-                            }
-                            workloop_store::sqlite::RunLeaseError::Store(store_error) => {
-                                format!("store_error: {store_error}")
-                            }
-                        };
-                        phases.push(PhaseReport::skipped(name, &reason))
-                    }
+            // Single-owner maintenance: the sweep holds the same
+            // loop-independent installation maintenance lease as an
+            // explicit cleanup. A maintenance pass that loses the
+            // lease reports already_running instead of racing.
+            match RunLeaseGuard::acquire_maintenance(pass.store, now) {
+                Ok(_maintenance) => {
+                    let r = pass.settings.retention.clone();
+                    let params = SweepParams {
+                        interval_seconds: r.interval_seconds,
+                        max_bodies: r.max_bodies,
+                        max_bytes: r.max_bytes,
+                        delete_error_limit: r.delete_error_limit,
+                        protected: pass.settings.protected_paths.clone(),
+                    };
+                    let result = pass.store.retention_sweep(&params, pass.state_root, now);
+                    push!(match result {
+                        Ok(report) => retention_phase(report),
+                        Err(e) => PhaseReport::failed(name, e),
+                    });
+                }
+                Err(e) => {
+                    let reason = match &e {
+                        workloop_store::sqlite::RunLeaseError::Held { .. } => {
+                            format!("already_running: {e}")
+                        }
+                        workloop_store::sqlite::RunLeaseError::Unavailable { .. } => {
+                            format!("lock.unavailable: {e}")
+                        }
+                        workloop_store::sqlite::RunLeaseError::Store(store_error) => {
+                            format!("store_error: {store_error}")
+                        }
+                    };
+                    phases.push(PhaseReport::skipped(name, &reason))
                 }
             }
         }
@@ -1207,7 +1347,12 @@ pub fn run_pass<H: HostDriver>(
 
     // Phase 9 — Attention derivation (recomputed read-only; always runs —
     // it starts no work and must reflect this pass's durable state —
-    // unless the pass is aborted or the driver is shutting down).
+    // unless the pass is aborted or the driver is shutting down). The
+    // unscoped scan is amortised (#721): at most
+    // `ATTENTION_WORKS_PER_TICK` Works derive per pass, rotating
+    // least-recently-serviced over the store's ordering so a growing
+    // installation cannot let this one phase consume the whole tick
+    // budget; the unscanned remainder is named in `deferred`.
     {
         let name = PHASES[8];
         if aborted {
@@ -1216,13 +1361,19 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else {
             let now = clock();
-            let result = pass
-                .store
-                .transact_deferred(|tx| projection::attention(tx, scope, now));
+            let cursor = &mut pass.schedule.attention_cursor;
+            let result = pass.store.transact_deferred(|tx| {
+                projection::attention_bounded(tx, scope, now, ATTENTION_WORKS_PER_TICK, cursor)
+            });
             push!(match result {
                 Ok(QueryResult::Found { value, .. }) => {
                     let mut p = PhaseReport::completed(name);
-                    p.processed = value.len();
+                    p.processed = value.views.len();
+                    p.deferred = value.deferred.iter().map(|w| w.0.clone()).collect();
+                    p.reason = Some(format!(
+                        "works_scanned={}/{}",
+                        value.works_scanned, value.works_total
+                    ));
                     p
                 }
                 // A scoped pass over an unknown Work: no Attention, no
@@ -1668,6 +1819,7 @@ mod tests {
                 supervisor,
                 host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             clock,
@@ -1691,6 +1843,7 @@ mod tests {
                 supervisor: None,
                 host: &mut host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             scope,
             clock,
@@ -1761,6 +1914,544 @@ mod tests {
             execution(&store, &execution_id).state,
             ExecutionState::Queued,
             "a deadline never admits new work; the item waits for the next pass"
+        );
+    }
+
+    /// Drive one pass with the deadline blown at the first gate, sharing
+    /// the driver's scheduling state across passes the way the run loop
+    /// does: `calls` restarts per pass so the first read is the pass
+    /// start and every later read is past the deadline.
+    fn run_blown_pass<'a>(
+        store: &'a SqliteStore,
+        settings: &'a PassSettings,
+        schedule: &'a mut TickSchedule,
+        host: &'a mut FixtureGithub,
+        calls: &std::cell::Cell<u32>,
+    ) -> TickReport {
+        calls.set(0);
+        let state_root = pass_state_root();
+        run_pass(
+            &mut Pass {
+                store,
+                config: &config(),
+                settings,
+                supervisor: None,
+                host,
+                state_root: state_root.as_path(),
+                schedule,
+            },
+            None,
+            &mut || {
+                let c = calls.get() + 1;
+                calls.set(c);
+                if c == 1 { NOW } else { NOW + TICK as i64 }
+            },
+            &|| false,
+        )
+    }
+
+    const DEFERRED_PASS: [&str; 9] = [
+        "deferred",
+        "deferred",
+        "deferred",
+        "deferred",
+        "deferred",
+        "completed",
+        "deferred",
+        "deferred",
+        "completed",
+    ];
+
+    /// #721: a phase deferred `STARVATION_BOUND` passes in a row is
+    /// guaranteed the next slot — the gate escalates it to a fresh
+    /// bounded slice instead of deferring forever, and the streak then
+    /// restarts so a still-overloaded pass defers again.
+    #[test]
+    fn starved_gated_phases_escalate_after_the_bound() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        for pass_index in 0..STARVATION_BOUND {
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            assert_eq!(
+                statuses(&report),
+                DEFERRED_PASS,
+                "pass {pass_index} defers every gated phase: {:?}",
+                report.phases
+            );
+        }
+        // The bound is reached: every gated phase escalates and runs —
+        // the publication and recovery phases can never starve longer
+        // than `STARVATION_BOUND` consecutive passes.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert!(
+            report.phases.iter().all(|p| p.status != "deferred"),
+            "the escalated pass runs every gated phase: {:?}",
+            report.phases
+        );
+        for index in [4, 6, 7] {
+            assert_eq!(
+                report.phases[index].status, "completed",
+                "the starved phase {} ran: {:?}",
+                PHASES[index], report.phases
+            );
+        }
+        assert!(
+            report.deadline_exceeded,
+            "an escalated pass still reports the overrun honestly: {:?}",
+            report.phases
+        );
+        // Escalation resets the streak: the next blown pass defers
+        // again — the guarantee is a bounded deferral, not a lifted
+        // deadline.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "the streak restarts after escalation: {:?}",
+            report.phases
+        );
+    }
+
+    /// The escalated slot is a real bounded slice, not a 0-item pass:
+    /// a pending host intent deferred past the deadline every pass is
+    /// applied when the outbox phase escalates — the wedge that parked
+    /// produced work in `waiting|reconciliation` drains.
+    #[test]
+    fn an_escalated_host_outbox_applies_deferred_intents() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-escalated-outbox");
+        let action_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/escalated", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        for _ in 0..STARVATION_BOUND {
+            run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        }
+        assert_eq!(
+            store.transact(|tx| tx.action_intents()).unwrap()[0].status,
+            HostActionStatus::Pending,
+            "starved passes never attempted the intent"
+        );
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.phase, "host_outbox");
+        assert_eq!(outbox.status, "completed");
+        assert!(
+            outbox.processed > 0,
+            "the escalated drain attempted the intent: {outbox:?}"
+        );
+        assert!(
+            outbox.deferred.is_empty(),
+            "the deferred intent was reached: {outbox:?}"
+        );
+        let intents = store.transact(|tx| tx.action_intents()).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].status,
+            HostActionStatus::Applied,
+            "intent {action_id} applied on the escalated pass: {:?}",
+            intents[0].status
+        );
+    }
+
+    /// #721: the Attention scan is amortised — at most
+    /// `ATTENTION_WORKS_PER_TICK` Works derive per pass, rotating
+    /// least-recently-serviced, and the unscanned remainder is named in
+    /// `deferred` so no leading set can starve the tail.
+    #[test]
+    fn the_attention_scan_is_bounded_and_rotates() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = ATTENTION_WORKS_PER_TICK + 4;
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-att-{n}")).0);
+        }
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut last_deferred: Vec<String> = Vec::new();
+        for pass in 0..2 {
+            let state_root = pass_state_root();
+            let report = run_pass(
+                &mut Pass {
+                    store: &store,
+                    config: &config(),
+                    settings: &settings,
+                    supervisor: None,
+                    host: &mut host,
+                    state_root: state_root.as_path(),
+                    schedule: &mut schedule,
+                },
+                None,
+                &mut || NOW,
+                &|| false,
+            );
+            let attention = &report.phases[8];
+            assert_eq!(attention.phase, "attention_derivation");
+            assert_eq!(attention.status, "completed");
+            assert_eq!(
+                attention.deferred.len(),
+                total - ATTENTION_WORKS_PER_TICK,
+                "the unscanned remainder is named: {attention:?}"
+            );
+            assert_eq!(
+                attention.reason.as_deref(),
+                Some(format!("works_scanned={ATTENTION_WORKS_PER_TICK}/{total}").as_str())
+            );
+            if pass == 1 {
+                assert_ne!(
+                    attention.deferred, last_deferred,
+                    "the second pass rotates the deferred remainder"
+                );
+            }
+            last_deferred = attention.deferred.clone();
+            let scanned: std::collections::HashSet<String> = works
+                .iter()
+                .map(|w| w.0.clone())
+                .filter(|id| !attention.deferred.contains(id))
+                .collect();
+            assert_eq!(
+                scanned.len(),
+                ATTENTION_WORKS_PER_TICK,
+                "the per-pass bound holds: {attention:?}"
+            );
+            covered.extend(scanned);
+        }
+        assert_eq!(
+            covered.len(),
+            total,
+            "ceil(total/bound) passes cover every Work"
+        );
+    }
+
+    /// #721's evidence criterion at loaded-store scale: ~130 works and
+    /// every pass blown past the deadline. Across ten consecutive
+    /// passes no gated phase defers more than `STARVATION_BOUND`
+    /// passes in a row — the publication and recovery phases each get
+    /// their escalated slots — and the bounded Attention window
+    /// rotates through the full work set instead of rescanning the
+    /// same leading slice.
+    #[test]
+    fn ten_blown_passes_on_a_loaded_store_stay_within_the_bound() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let works_total = 130usize;
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 256,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let mut works = Vec::new();
+        for n in 0..works_total {
+            works.push(submit(&store, &format!("k-load-{n}")).0);
+        }
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut streaks = [0u32; PHASES.len()];
+        let mut worst = [0u32; PHASES.len()];
+        let mut escalated = [0u32; PHASES.len()];
+        let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            assert_eq!(report.phases.len(), PHASES.len());
+            for (index, phase) in report.phases.iter().enumerate() {
+                if phase.status == "deferred" {
+                    streaks[index] += 1;
+                    worst[index] = worst[index].max(streaks[index]);
+                } else {
+                    streaks[index] = 0;
+                }
+                // A slot is any non-deferred report — the cadence
+                // gate may still skip the retention sweep inside its
+                // own bound, which is a deliberate skip, not
+                // starvation.
+                if phase.status != "deferred" && index != 5 && index != 8 {
+                    escalated[index] += 1;
+                }
+            }
+            let attention = &report.phases[8];
+            assert!(
+                attention
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("works_scanned="),
+                "attention reports its bounded window: {attention:?}"
+            );
+            covered.extend(
+                works
+                    .iter()
+                    .map(|w| w.0.clone())
+                    .filter(|id| !attention.deferred.contains(id)),
+            );
+        }
+        for index in [0, 1, 2, 3, 4, 6, 7] {
+            assert!(
+                worst[index] <= STARVATION_BOUND,
+                "{} deferred {} passes in a row, beyond the bound",
+                PHASES[index],
+                worst[index]
+            );
+            assert!(
+                escalated[index] >= 2,
+                "{} got {} slots in ten blown passes: {:?}",
+                PHASES[index],
+                escalated[index],
+                escalated
+            );
+        }
+        assert_eq!(
+            covered.len(),
+            works_total,
+            "ten bounded passes rotate the Attention scan over every Work"
+        );
+    }
+
+    /// One durable tick report as the driver itself persists it —
+    /// the resume derivation reads exactly this record back.
+    fn append_report(
+        store: &SqliteStore,
+        statuses: &[&str; 9],
+        attention_deferred: &[String],
+        scope: Option<&str>,
+    ) {
+        let phases = PHASES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut p = PhaseReport::new(name, statuses[i]);
+                if statuses[i] == "deferred" {
+                    p.reason = Some("tick.deadline".into());
+                }
+                if i == 8 {
+                    p.deferred = attention_deferred.to_vec();
+                }
+                p
+            })
+            .collect();
+        let payload = serde_json::to_string(&TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: scope.map(str::to_string),
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: true,
+            aborted: false,
+            phases,
+        })
+        .unwrap();
+        store.append_event("tick_report", &payload).unwrap();
+    }
+
+    /// #721: the starvation bound is a property of the installation,
+    /// not of one process — a restarted run re-derives the trailing
+    /// deferral streaks from the durable tick reports, so a phase the
+    /// crashed lane deferred `STARVATION_BOUND` times escalates on the
+    /// restarted lane's first pass instead of restarting the count.
+    #[test]
+    fn a_restart_recovers_the_deferral_streaks_from_the_reports() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut schedule = TickSchedule::default();
+        for _ in 0..STARVATION_BOUND {
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            let statuses: [&str; 9] = statuses(&report).try_into().unwrap();
+            let attention = report.phases[8].clone();
+            append_report(
+                &store,
+                &statuses,
+                &attention.deferred,
+                report.scope.as_deref(),
+            );
+        }
+        // Restarted process: the resumed schedule continues the
+        // streaks the durable reports recorded.
+        let mut resumed = TickSchedule::resumed(&store).unwrap();
+        let report = run_blown_pass(&store, &settings, &mut resumed, &mut host, &calls);
+        assert!(
+            report.phases.iter().all(|p| p.status != "deferred"),
+            "the streak the crashed lane accrued escalates on restart: {:?}",
+            report.phases
+        );
+        // A shorter trailing streak resumes mid-count: two deferred
+        // reports seed a streak of two, and the next blown pass is
+        // the bound's third — the pass after escalates.
+        let store2 = SqliteStore::in_memory(2).unwrap();
+        for _ in 0..STARVATION_BOUND - 1 {
+            append_report(&store2, &DEFERRED_PASS, &[], None);
+        }
+        let mut resumed = TickSchedule::resumed(&store2).unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "the seeded streak still needs one more deferral: {:?}",
+            report.phases
+        );
+        let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
+        assert!(
+            report.phases.iter().all(|p| p.status != "deferred"),
+            "the resumed streak reaches the bound: {:?}",
+            report.phases
+        );
+        // A phase that ran ends its streak even inside a blown run.
+        let store3 = SqliteStore::in_memory(2).unwrap();
+        for _ in 0..STARVATION_BOUND {
+            append_report(&store3, &DEFERRED_PASS, &[], None);
+        }
+        let mut clear = DEFERRED_PASS;
+        clear[4] = "completed";
+        append_report(&store3, &clear, &[], None);
+        let resumed = TickSchedule::resumed(&store3).unwrap();
+        assert_eq!(resumed.deferrals[4], 0, "the outbox ran last pass");
+        assert_eq!(resumed.deferrals[6], STARVATION_BOUND);
+    }
+
+    /// `tick_deadline_seconds = 0` is not a reachable loop
+    /// configuration: the run boundary refuses it before any pass,
+    /// so the escalation slice `now + tick_seconds` can never be a
+    /// zero-width window that drains nothing (#721).
+    #[test]
+    fn a_zero_tick_deadline_is_refused_at_run_setup() {
+        let installation: workloop_config::Installation =
+            serde_json::from_value(serde_json::json!({
+                "actor_id": "op",
+                "actor_kind": "human",
+                "loop": { "tick_deadline_seconds": 0 }
+            }))
+            .unwrap();
+        let err = PassSettings::from_installation(&installation, Vec::new()).unwrap_err();
+        assert!(err.contains("tick_deadline_seconds"), "{err}");
+    }
+
+    /// The rotation position is re-anchored on the newest unscoped
+    /// report's own `deferred` remainder: a restarted run resumes the
+    /// bounded Attention window where the crashed lane left it
+    /// instead of rescanning the leading Works.
+    #[test]
+    fn a_restart_recovers_the_attention_cursor() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = ATTENTION_WORKS_PER_TICK + 4;
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-resume-{n}")).0);
+        }
+        let mut statuses = DEFERRED_PASS;
+        statuses[8] = "completed";
+        // The crashed lane's last pass deferred the works() tail —
+        // its first deferred entry is where the rotation stands.
+        append_report(
+            &store,
+            &statuses,
+            &works[ATTENTION_WORKS_PER_TICK..]
+                .iter()
+                .map(|w| w.0.clone())
+                .collect::<Vec<_>>(),
+            None,
+        );
+        let schedule = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "the cursor resumes at the first unserviced Work"
+        );
+        // A scoped report is a diagnostic detour: it is not the
+        // rotation's position record.
+        append_report(&store, &statuses, &[], Some("w-1"));
+        let schedule = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "a scoped report does not move the rotation"
+        );
+        // No reports: cold start, same as a first-ever run.
+        let store2 = SqliteStore::in_memory(2).unwrap();
+        assert_eq!(TickSchedule::resumed(&store2).unwrap().attention_cursor, 0);
+    }
+
+    /// A scoped `--work` pass is a diagnostic detour — it derives the
+    /// one Work without disturbing the unscoped rotation, so a
+    /// diagnostic interleaved between passes does not restart the
+    /// window at the leading Works.
+    #[test]
+    fn a_scoped_pass_leaves_the_attention_rotation_alone() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = ATTENTION_WORKS_PER_TICK + 4;
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-scope-{n}")).0);
+        }
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        for scope in [None, Some(&works[0]), None] {
+            run_pass(
+                &mut Pass {
+                    store: &store,
+                    config: &config(),
+                    settings: &settings,
+                    supervisor: None,
+                    host: &mut host,
+                    state_root: state_root.as_path(),
+                    schedule: &mut schedule,
+                },
+                scope,
+                &mut || NOW,
+                &|| false,
+            );
+        }
+        assert_eq!(
+            schedule.attention_cursor,
+            (2 * ATTENTION_WORKS_PER_TICK) % total,
+            "the scoped pass did not consume a rotation window"
         );
     }
 
@@ -2198,6 +2889,7 @@ mod tests {
                 supervisor: None,
                 host: &mut host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             &mut || NOW,
@@ -2552,6 +3244,7 @@ mod tests {
                 supervisor: None,
                 host: &mut host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             &mut || NOW,
@@ -2666,6 +3359,7 @@ mod tests {
                 supervisor: None,
                 host: &mut host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             &mut clock,
@@ -2709,6 +3403,7 @@ mod tests {
                 supervisor: None,
                 host: &mut host,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             &mut clock,
@@ -3376,6 +4071,7 @@ mod tests {
                 supervisor: None,
                 host: adapter,
                 state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
             },
             None,
             clock,
