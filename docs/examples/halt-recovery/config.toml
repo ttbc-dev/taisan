@@ -1,0 +1,133 @@
+schema_version = 1
+
+# Reference halt-recovery profile (issue #391): compact, Docker-free.
+#
+# TARGET-SCHEMA EXAMPLE — the [recovery.automation] and [diagnosis]
+# sections carry the key names the #393/#396 implementing units own;
+# they are not a currently loadable configuration surface. The
+# surrounding profile sections follow the existing v1 schema.
+#
+# Mechanical dispositions ride the ordinary pass; the read-only
+# resolver is declared but disabled — nothing diagnoses and nothing
+# auto-applies beyond the deterministic tiers until the operator opts
+# in. Every value is an example placeholder.
+
+[installation]
+capacity_slots = 1
+
+[hosts.h1]
+adapter = "github"
+endpoint = "https://api.github.com"
+contract_version = 1
+
+# Repository id uses the `owner/name` slug form — the single spelling
+# that matches both the selector backend grammar and the store's
+# installation record (#468); a numeric id is refused by `check`.
+[[hosts.h1.repositories]]
+id = "owner/reference-repository"
+display = "owner/reference-repository"
+use = "publication"
+
+[roles.publication]
+host = "h1"
+actor = "example-publisher"
+credential_ref = "env:TAISAN_GH_TOKEN"
+
+[roles.review]
+host = "h1"
+actor = "example-reviewer"
+credential_ref = "file:/home/operator/.config/taisan/reviewer.token"
+
+[roles.discussion]
+host = "h1"
+actor = "example-publisher"
+credential_ref = "env:TAISAN_GH_TOKEN"
+
+[identity_evidence.publication]
+login = "example-publisher"
+host_instance = "https://api.github.com"
+repository = "owner/reference-repository"
+observed_unix_seconds = 1700000000
+
+[identity_evidence.review]
+login = "example-reviewer"
+host_instance = "https://api.github.com"
+repository = "owner/reference-repository"
+observed_unix_seconds = 1700000000
+
+[identity_evidence.discussion]
+login = "example-publisher"
+host_instance = "https://api.github.com"
+repository = "owner/reference-repository"
+observed_unix_seconds = 1700000000
+
+[worker]
+argv = ["taisan-worker-claude", "--runtime", "claude"]
+isolation_profile = "taisan-reference-v0.1"
+runtime_version = ">=1.0.0"
+max_turns = 200
+
+[verification.egress]
+allowlist = ["api.github.com", "crates.io", "static.crates.io"]
+
+[capabilities.required]
+publication = ["repository_read", "branch_read", "push_ref", "change_request_read", "change_request_create", "change_request_update", "comment_write", "ready"]
+review = ["repository_read", "branch_read", "review_feedback", "inline_comment", "thread_reply", "thread_resolve"]
+discussion = ["comment_read", "comment_write"]
+
+# Existing owner-approved recovery bounds (docs/recovery-policy.md) —
+# unchanged by the halt-recovery policy.
+[recovery]
+effect_reconcile_seconds = 600
+max_fix_invocations = 3
+equivalent_failure_limit = 2
+no_progress_seconds = 1800
+automatic_time_limit_seconds = 14400
+
+[recovery.transport]
+max_retries = 3
+backoff_seconds = [10, 30, 90]
+backoff_jitter_ratio = 0.0
+
+# Per-class automation opt-in (docs/halt-recovery-policy.md §4).
+# Assisted-apply widens the ceiling of *matched* recovery cases only —
+# an episode matching no case stays propose-only under any opt-in.
+# Human-gated classes (resource_auth, approval_spec,
+# unknown_writer_effect) have no spelling here — naming one is a load
+# error.
+[recovery.automation]
+# stale_markers = "assisted-apply"    # H1 — opt-in when confident
+# review_fix    = "propose-only"      # H2 — default, shown for clarity
+# provider_error = "propose-only"     # H3
+# missing_info  = "propose-only"      # H5
+
+# Read-only halt resolver binding (#393 contract, #394 public
+# reference adapter). Selected by configuration independently of the
+# Selector, Worker, and executor; bounded argv exchange like
+# [intake.selector].
+#
+# enabled = false means NO resolver invocations at all — no paid
+# diagnosis and no model-generated propose-only output; the recorded
+# surface then holds only deterministic dispositions and human
+# decisions. Mechanical dispositions are independent of this switch.
+[diagnosis]
+enabled = false
+backoff_seconds = [60, 300]
+max_concurrent_invocations = 1
+max_requests_per_pass = 4
+# adapter         = "halt-resolver"
+# adapter_version = 1
+# argv            = ["public-halt-resolver", "diagnose"]
+
+[diagnosis.episode]
+max_attempts = 2
+deadline_seconds = 900
+max_proposals = 4
+revisit_limit = 4
+
+[diagnosis.work]
+max_episodes = 8
+max_invocations = 16
+max_seconds = 3600
+# max_tokens / max_cost deliberately unset: no ceiling is claimed
+# while usage is unmeasured (docs/halt-recovery-policy.md §8).
