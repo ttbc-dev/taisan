@@ -375,9 +375,11 @@ are decided, and all deferred work is scheduled through durable
 The census leg is wiring this policy adds: today the census exists
 only as the operator-invoked `taisan anomalies` Query and no pass
 phase invokes it, so the implementing units run the same bounded,
-report-only detector machinery — the §11 detector sections covering
-every halt class — inside the pass under the per-tick maintenance
-sub-budget, never as a second loop.
+report-only detector machinery — the `anomalies` census's detector
+sections ([module contracts](module-contracts.md#type-sketch)),
+extended so every §2 class maps to a detector section or named
+transition (the §11 coverage rule) — inside the pass under the
+per-tick maintenance sub-budget, never as a second loop.
 Episode servicing is a maintenance class under #329's per-tick
 sub-budget: diagnosis can be deferred by a busy tick and can never
 starve ready dispatch. There is no second loop, no agent-side
