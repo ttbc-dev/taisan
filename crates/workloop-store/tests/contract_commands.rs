@@ -13641,6 +13641,149 @@ fn a_deterministic_refusal_is_terminal_under_its_own_class() {
     );
 }
 
+/// A `git push:` `non-fast-forward` / `fetch first` verdict is a
+/// server-side write-policy refusal, not a stale position: under
+/// `--force-with-lease` the lease check precedes the update, so the
+/// refusal already ran with the guard satisfied — the fresh read
+/// records the position the intent bound, and an identical re-issue
+/// buys the identical verdict forever, free of the transport account
+/// and never paused. Terminal under the deterministic class (#455,
+/// shadow review on #717).
+#[test]
+fn a_non_fast_forward_push_refusal_is_terminal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nf1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.transport_max_retries = 3;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let mut invocation = recorded_invocation(&e1, "nf1-coding");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "nf1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "nf1-check"),
+            },
+        ],
+    );
+    let branch = format!("work/{}", w.0);
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    // The remote head the first mint binds as its guard.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-seen"),
+        },
+    });
+    emit(ObservationFact::CapabilityReport {
+        host: host(),
+        capabilities: vec![CapabilityEntry {
+            capability: HostCapability::PushRef,
+            support: CapabilityState::Supported,
+            authorization: CapabilityState::Authorized,
+        }],
+    });
+    emit(ObservationFact::Artifact {
+        invocation_id: invocation.id.clone(),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+    let pushes = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+    assert_eq!(pushes(&store).len(), 1);
+    match &pushes(&store)[0].action {
+        HostAction::PushRef { expected_prior, .. } => assert_eq!(
+            expected_prior.as_ref().map(|p| p.object.as_str()),
+            Some("head-seen"),
+            "the mint bound the observed remote head"
+        ),
+        other => panic!("expected push intent: {other:?}"),
+    }
+    // The refusal's fresh read records the *unchanged* head: the lease
+    // held; the server-side fast-forward policy refused the update.
+    emit(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch.clone(),
+        state: BranchState::At {
+            revision: rev("head-seen"),
+        },
+    });
+    emit(ObservationFact::HostActionResult {
+        action_id: pushes(&store)[0].action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/x (non-fast-forward)".into(),
+        },
+        effects: vec![],
+    });
+    let usage = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&w));
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "a deterministic refusal records under its own class, never the \
+         transport account"
+    );
+    assert_eq!(
+        pushes(&store).len(),
+        1,
+        "an identical re-issue buys the identical verdict — never re-issue"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        e.pause_reason.as_deref().unwrap_or("").contains("refused"),
+        "the refusal's own classification surfaces: {:?}",
+        e.pause_reason
+    );
+}
+
 /// Regression: a `ChangeOpened` effect riding along on a NON-open
 /// receipt (e.g. a verified push) cannot establish the diff target —
 /// adoption requires an applied `open_change_request` intent whose

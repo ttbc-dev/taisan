@@ -5633,25 +5633,31 @@ fn is_authorization_verdict(reason: &str) -> bool {
 
 /// Whether a failed host-action receipt reports a stale-position
 /// verdict — the lease's own refusal: `stale_head` when the guarded
-/// ref's observed position differs from the recorded one, or a remote
-/// `git push` verdict the adapter reports as `fetch first` /
-/// `non-fast-forward`. Terminal for the intent but never a transport
-/// failure: the adapter records the remote's fresh position before the
-/// receipt, so a re-issue bound to observed truth never buys the same
-/// refusal — and never consumes the transport account.
+/// ref's observed position differs from the recorded one. Terminal
+/// for the intent but never a transport failure: the adapter records
+/// the remote's fresh position before the receipt, so a re-issue
+/// bound to observed truth never buys the same refusal — and never
+/// consumes the transport account. A remote `git push` update
+/// rejection is *not* staleness: under `--force-with-lease` the lease
+/// check precedes the update, so a `fetch first` / `non-fast-forward`
+/// verdict already ran with the guard satisfied — an identical
+/// re-issue buys the identical verdict, which is the deterministic
+/// `git push:` refusal class below.
 fn is_staleness_refusal(reason: &str) -> bool {
     reason == "stale_head"
-        || (reason.starts_with("git push:")
-            && (reason.contains("fetch first") || reason.contains("non-fast-forward")))
 }
 
 /// Whether a failed host-action receipt reports a deterministic
 /// non-transport refusal — a definite no-effect verdict an identical
-/// re-issue can never change: remote rejections (`git push:`),
-/// transport configuration (`git transport …`), host API verdicts
-/// (`gh api …`), input-validation refusals (`invalid …`,
-/// `repository id …`, `issue id …`, `change request …`), guarded-write
-/// verdicts (`expected head moved`), and stale-position verdicts.
+/// re-issue can never change: remote rejections (`git push:` —
+/// including the `fetch first` / `non-fast-forward` write-policy
+/// verdicts a server can only emit after the lease held), transport
+/// configuration (`git transport …`), definite host API verdicts
+/// (`gh api …` — a transient status such as a throttle or request
+/// timeout is reported `unknown`, never a refusal), input-validation
+/// refusals (`invalid …`, `repository id …`, `issue id …`,
+/// `change request …`), guarded-write verdicts (`expected head
+/// moved`), and stale-position verdicts.
 /// These record under their own class and are terminal for the intent
 /// — never charged to `transport_retries_used` and never given a
 /// backoff: a retry intent can only buy the same refusal (#455).

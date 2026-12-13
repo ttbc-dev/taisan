@@ -1217,6 +1217,127 @@ fn git_transport_rejection_is_a_definite_refusal() {
     );
 }
 
+/// A transient status — 429 throttle, 408 timeout, or a 403 naming a
+/// rate limit — never reached a verdict: the call is `unknown`, not a
+/// definite refusal, so the transport retry account owns the re-issue
+/// instead of the lane parking on an operator decision (#455, shadow
+/// review on #717).
+#[test]
+fn transient_http_statuses_are_unknown_never_refused() {
+    let dir = tempdir("transient-status");
+    fs::write(dir.join("mode.txt"), "429").unwrap();
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+mode=$(cat "MODE_FILE" 2>/dev/null || echo 429)
+case "$mode" in
+  429) echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
+  408) echo 'gh: Request Timeout (HTTP 408)' >&2; exit 1 ;;
+  403rl) echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1 ;;
+  403) echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
+  422) echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1 ;;
+esac
+exit 0
+"#,
+    );
+    let script = fs::read_to_string(&gh)
+        .unwrap()
+        .replace("MODE_FILE", &format!("{}", dir.join("mode.txt").display()));
+    fs::write(&gh, script).unwrap();
+    for (mode, expect_unknown, label) in [
+        ("429", true, "a throttle is retryable"),
+        ("408", true, "a request timeout is retryable"),
+        ("403rl", true, "a rate-limited 403 is retryable"),
+        ("403", false, "a plain 403 is a definite refusal"),
+        ("422", false, "a validation refusal stays definite"),
+    ] {
+        fs::write(dir.join("mode.txt"), mode).unwrap();
+        let mut api = GhCliApi::with_gh(&gh);
+        let err = api.read_branch(&repository(), "b").unwrap_err();
+        if expect_unknown {
+            assert!(matches!(err, ApiError::Unknown { .. }), "{label}: {err:?}");
+        } else {
+            assert!(matches!(err, ApiError::Refused { .. }), "{label}: {err:?}");
+        }
+    }
+    // The write path classifies through the same surface: a throttled
+    // PATCH is `unknown`, not a `gh api` refusal.
+    fs::write(dir.join("mode.txt"), "429").unwrap();
+    let gh = stub_gh(
+        &dir,
+        "gh2",
+        r#"
+case "$2" in
+  repos/owner/repo/git/ref/heads/b) echo '{"object":{"sha":"expected111"}}' ;;
+  repos/owner/repo/git/refs/heads/b)
+    if [ "$4" = "PATCH" ]; then
+      echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1
+    fi ;;
+esac
+exit 0
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let err = api
+        .write_ref(&repository(), "b", "new000", Some("expected111"))
+        .unwrap_err();
+    assert!(
+        matches!(err, ApiError::Unknown { .. }),
+        "a throttled write is unknown: {err:?}"
+    );
+}
+
+/// The git transport's `returned error: NNN` verdicts keep definite
+/// 4xx refusals definite — but a transient 408/429, or a 403 whose
+/// diagnostic names a rate limit, never reached the update's verdict
+/// and is `unknown` like a lost response (#455, shadow review on
+/// #717).
+#[test]
+fn git_transport_transient_http_error_is_unknown() {
+    let dir = tempdir("git-push-transient");
+    fs::write(dir.join("mode.txt"), "408").unwrap();
+    let gh = stub_gh_for_push(&dir);
+    let git = stub_git(
+        &dir,
+        r#"
+mode=$(cat "MODE_FILE" 2>/dev/null || echo 408)
+case "$mode" in
+  408) echo "fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 408" >&2; exit 128 ;;
+  429) echo "fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 429" >&2; exit 128 ;;
+  403) echo "fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403" >&2; exit 128 ;;
+  403rl) echo "fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403" >&2; echo 'remote: You have exceeded a secondary rate limit' >&2; exit 128 ;;
+esac
+exit 0
+"#,
+    );
+    let script = fs::read_to_string(&git)
+        .unwrap()
+        .replace("MODE_FILE", &format!("{}", dir.join("mode.txt").display()));
+    fs::write(&git, script).unwrap();
+    let store = dir.join("handoff-repo.git");
+    fs::create_dir_all(&store).unwrap();
+    for (mode, expect_unknown, label) in [
+        ("408", true, "a request timeout is retryable"),
+        ("429", true, "a throttle is retryable"),
+        ("403rl", true, "a rate-limited 403 is retryable"),
+        ("403", false, "a plain 403 is a definite refusal"),
+    ] {
+        fs::write(dir.join("mode.txt"), mode).unwrap();
+        let mut api = GhCliApi::with_gh(&gh)
+            .with_git(&git)
+            .with_git_transport(&store);
+        let err = api
+            .write_ref(&repository(), "b", "new000", Some("expected111"))
+            .unwrap_err();
+        if expect_unknown {
+            assert!(matches!(err, ApiError::Unknown { .. }), "{label}: {err:?}");
+        } else {
+            assert!(matches!(err, ApiError::Refused { .. }), "{label}: {err:?}");
+        }
+    }
+}
+
 #[test]
 fn git_transport_lost_connection_is_unknown() {
     let dir = tempdir("git-push-lost");
