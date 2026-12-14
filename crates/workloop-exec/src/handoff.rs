@@ -246,23 +246,27 @@ impl From<std::io::Error> for HandoffError {
 /// The export-side git profile (docs/worker-protocol.md): hooks and
 /// fsmonitor disabled, no credential helpers, file protocol only — the
 /// workspace's own config, hooks, and attributes never run trusted code.
-/// Every git invocation in this module goes through here.
+/// `uploadpack.allowAnySHA1InWant` is the declared fetch-by-raw-sha
+/// capability every by-sha site carries — the workspace `SourceObject`
+/// gate's `git_env` and the export profile alike — because
+/// `ensure_adopted_custody` wants the adopted head and fork point by
+/// object id. Every git invocation in this module goes through here.
+const GIT_CONFIG: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "credential.helper=",
+    "protocol.allow=never",
+    "protocol.file.allow=always",
+    "uploadpack.allowAnySHA1InWant=true",
+];
+
 pub(crate) fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, HandoffError> {
-    Ok(Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg("credential.helper=")
-        .arg("-c")
-        .arg("protocol.allow=never")
-        .arg("-c")
-        .arg("protocol.file.allow=always")
-        .args(args)
-        .output()?)
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    for config in GIT_CONFIG {
+        command.arg("-c").arg(config);
+    }
+    Ok(command.args(args).output()?)
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, HandoffError> {
@@ -2906,4 +2910,21 @@ pub(crate) fn record_operational(
     };
     let (_, result) = workloop_core::work::record_verification_result(store, result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_git_carries_fetch_by_unadvertised_sha_capability() {
+        // Same contract as remote_export::GIT_CONFIG: the adopted-custody
+        // fetch wants head and fork point by object id, and the declared
+        // allowance is the only local guard — a permissive local
+        // transport satisfies the want either way.
+        assert!(
+            GIT_CONFIG.contains(&"uploadpack.allowAnySHA1InWant=true"),
+            "handoff git config lost uploadpack.allowAnySHA1InWant"
+        );
+    }
 }

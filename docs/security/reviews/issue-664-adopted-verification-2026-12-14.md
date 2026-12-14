@@ -7,10 +7,16 @@
   `request_v2_dispatch.rs` test, `mechanical-proof-decision.md`
   citation); none alter the reviewed security surfaces, so the pin
   still covers every claim below except this record's own content.
+  A second converge round (verdict `fe3088be` on `86d767800f32`) adds
+  `uploadpack.allowAnySHA1InWant` to the handoff module git profile —
+  the declared allowance the custody invariant already assumed — and
+  corrects the residue wording below; the invariant's behavioral
+  claims are unchanged.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine shadow-review
-  round on `a0a6d4e6` (verdict `d36fec71`, 4 findings — dispositions
-  recorded below).
+  rounds on `a0a6d4e6` (verdict `d36fec71`, 4 findings) and
+  `86d767800f32` (verdict `fe3088be`, 2 findings) — dispositions
+  recorded below.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs` (adopted-head
   verification sweep), `crates/workloop-exec/src/handoff.rs`
   (`VerifySubject`/`VerifySpec` generalization, `ensure_adopted_custody`,
@@ -173,14 +179,39 @@
   per-command-bounds-plus-margin for the absent wire deadline.
   **Accepted residue.**
 - **`ensure_adopted_custody` fetches `+base` as a bare object id**:
-  relies on the configured source mirror admitting reachable-sha1
-  wants — the same allowance the workspace `SourceObject` gate
-  requires; on a mirror that refuses, custody is unmet and the typed
-  marker records — fail-closed. **Accepted residue.**
+  the custody fetch declares the same
+  `uploadpack.allowAnySHA1InWant` allowance the workspace
+  `SourceObject` gate and the export profile carry (`handoff.rs`
+  `GIT_CONFIG`) — a declared contract, since git strips client
+  `-c`/env-scope config for a locally-spawned upload-pack and the
+  negotiated protocol v2 serves any object the mirror holds anyway.
+  On a mirror or transport that genuinely refuses the want, custody
+  is unmet and the typed marker records — fail-closed. **Accepted
+  residue.**
 - **Sweep cost is O(works) per pass** (`supervisor.rs:2107`): the
   same shape as the handoff sweep; each item honors
   `deadline_reached` so a large work set degrades to bounded
   progress, never an unbounded pass. **No finding.**
+
+## Findings and dispositions (shadow-review round on `86d767800f32`)
+
+- **BUG — custody fetch lacked the declared by-sha allowance**
+  (`handoff.rs`, `ensure_adopted_custody`): the module git profile
+  carried no `uploadpack.allowAnySHA1InWant`, unlike the workspace
+  `SourceObject` gate and the export profile. The claimed refusal
+  does not occur under the negotiated protocol v2 — a local
+  upload-pack serves any object it holds, verified on git 2.54
+  (an unreachable sha fetched with `allowAnySHA1InWant=false`
+  configured) and in `upload-pack.c`'s v2 `parse_want`, which checks
+  existence only — but the asymmetry was real: the declared contract
+  every other by-sha site carries was absent here, and this record
+  asserted it applies. **Resolved** — `GIT_CONFIG` declares the
+  allowance; `handoff_git_carries_fetch_by_unadvertised_sha_capability`
+  pins the literal.
+- **DOCS — accepted-residue rationale did not hold**: the residue
+  entry above asserted the `SourceObject` allowance applies to the
+  custody fetch. **Resolved** — the entry now states the actual
+  mechanism.
 
 ## Accepted residues
 
