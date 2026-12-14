@@ -7649,6 +7649,314 @@ fn a_deterministically_refused_remote_verification_pauses_for_repair() {
     assert_no_check_minted(&rig.store, &rig.execution_id);
 }
 
+/// #738: a complete-but-unproven checker assessment holds while the
+/// artifact's machine evidence is still retryable — a refused remote
+/// run that spent its staging window owes its bounded attempts, and
+/// the `verification_argv` rows it could still land are the staged
+/// `verification_evidence` the unproven read depends on. Pending
+/// machine evidence outranks the settle exactly as it outranks every
+/// other nonconclusive class (#602 D-1); once the attempts exhaust,
+/// the unproven settle proceeds. Production shape: run
+/// `verify/inv-454/artifact.json` refused on consumed transport time
+/// (`deterministic_refusal: false`) and the Execution terminalled
+/// `invariant_unproven` while the retry was still owed.
+#[test]
+fn pending_bound_evidence_holds_the_unproven_assessment_settle() {
+    let rig = assess_rig(
+        "ic-unproven-hold",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    // The retryable refusal is seeded before the checker binds its
+    // assessment — the lane's own passes see pending machine evidence
+    // from the first sweep.
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    // The checker judged the current head and honestly reported
+    // unproven — complete evidence carrying an inconclusive item.
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].0, "the bound assessment is complete: {facts:?}");
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the unproven settle: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
+/// #738: a bound-marker row whose outcome field reads `pass` carries
+/// no proof authority (D-7) — it is corrupt evidence, not a settled
+/// verdict, so it cannot close out the slot a retryable run still
+/// owes. The pending-evidence read must see through it to the live
+/// lifecycle: the unproven assessment settle holds until the bounded
+/// attempts exhaust, then proceeds.
+#[test]
+fn a_marker_bound_row_does_not_settle_pending_evidence() {
+    let rig = assess_rig(
+        "ic-unproven-hold-marker",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    // The deadline marker records that no environment ever resolved —
+    // the `pass` in its outcome field is not a verdict — while the
+    // run behind it stays retryable.
+    seed_verification_row(
+        &rig.store,
+        "vr-marker",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    // The sibling slots carry resolved-environment verdicts, so the
+    // marker-bound row is the only thing between the pending read
+    // and the retryable run behind it.
+    for (id, index, argv) in [
+        (
+            "vr-clippy",
+            "verification_argv[1]",
+            &["cargo", "clippy"][..],
+        ),
+        ("vr-doc", "verification_argv[2]", &["cargo", "doc"][..]),
+    ] {
+        seed_verification_row(
+            &rig.store,
+            id,
+            &rig.artifact_id,
+            index,
+            argv,
+            &rig.produced,
+            "env-resolved",
+            VerificationOutcome::Pass,
+        );
+    }
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a marker-bound row is not settled evidence: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
+/// #738 (review): suppressing the `invariant_unproven` terminal on
+/// pending machine evidence must not fall through to the v1 publish
+/// branch. A v1 check — `Done`+exit0 with no `worker_request_body` —
+/// whose unbound lane assessment is complete-but-inconclusive reached
+/// `return Ok(true)` and authorized publication while the retryable
+/// remote run was still owed: the held "could not prove" became a
+/// released revision.
+#[test]
+fn pending_evidence_holds_the_v1_publish_fallthrough() {
+    let rig = assess_rig("ic-v1-pendpub", v2_argv("clean-exit", &[]), true);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+
+    // A v1-shaped check: a `Done` InvariantCheck with a proven exit0
+    // process fact and — unlike `run_assessment_role`'s v2 dispatch —
+    // no `worker_request_body`, so the gate classifies it v1.
+    let rid = format!("{}:inv:7", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("ic-v1".into()),
+                    request_id: rid.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed { request_id: rid })?;
+            Ok(())
+        })
+        .unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("ic-v1".into()),
+                process_identity: "4242@11".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The unbound lane assessment the v1 gate reads separately: a
+    // complete pass carrying an inconclusive item — the unproven
+    // settle the pending run may still contradict.
+    let target = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("an accepted target exists");
+    let set_digest = InvariantSetBody::new(
+        "invariants-1",
+        1,
+        vec!["no-todo".into(), "tests-pass".into()],
+    )
+    .wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target.clone(),
+                        set_digest,
+                        complete: true,
+                        items: vec![
+                            workloop_core::observation::AssessmentItem {
+                                id: "no-todo".into(),
+                                verdict: AssessmentVerdict::Positive,
+                                refs: vec![],
+                            },
+                            workloop_core::observation::AssessmentItem {
+                                id: "tests-pass".into(),
+                                verdict: AssessmentVerdict::Inconclusive,
+                                refs: vec![],
+                            },
+                        ],
+                        invocation_id: None,
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    authorize_push(&rig.store);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the suppressed unproven settle: {e:?}"
+    );
+    let pushes = rig
+        .store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .count();
+    assert_eq!(
+        pushes, 0,
+        "the held unproven read must not fall through to an authorized publish"
+    );
+}
+
 /// A requirement naming a slot the spec never declared has no
 /// supported verification path — the explicit `unsupported` repair
 /// pause, never a semantic fallback and never a checker mint.

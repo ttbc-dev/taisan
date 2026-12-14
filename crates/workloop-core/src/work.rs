@@ -7743,6 +7743,64 @@ fn requirement_row_lifecycle(
     RequirementLifecycle::Unproven
 }
 
+/// Machine evidence owed beyond the invariant set's `proof:` items
+/// (#738): a remote-placed artifact's `verification_argv` rows are
+/// machine-owned whether or not a bound item names them — the checker
+/// binds them as staged `verification_evidence`, so a live or
+/// retryable run can still land the verdict an unproven read depends
+/// on. The caller applies the signal to the `invariant_unproven`
+/// terminals only — a mint or a recheck is owed regardless. The
+/// classification is the same D-1 lifecycle bound items use: a
+/// nonterminal run or a terminal run with attempts owed stays
+/// pending; deterministic refusals, repair-owed deferral classes, and
+/// exhausted attempts do not hold. A remote-pinned slot with no run
+/// or marker row at all is also Pending — the `!exhausted` arm reads
+/// it as the sweep owing the first engagement (a drive pass lands a
+/// run or a typed deferral, `drive_unwired` included, within the
+/// pass); holding the terminal there is what keeps it from racing
+/// ahead of that first pass. Locally placed artifacts record no
+/// run rows — their drive's own pass owns the evidence.
+fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool, StoreError> {
+    let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)? else {
+        return Ok(false);
+    };
+    if !artifact.remote_verify {
+        return Ok(false);
+    }
+    let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
+        return Ok(false);
+    };
+    let results = tx.verification_results(&artifact.artifact_id)?;
+    let runs = tx.verification_runs_for_artifact(&artifact.artifact_id)?;
+    for (index, argv) in spec.payload.verification_argv.iter().enumerate() {
+        if argv.is_empty() {
+            continue;
+        }
+        let requirement = format!("verification_argv[{index}]");
+        // A verdict under a resolved environment — or a contested
+        // slot — is evidence the run owes nothing further (#602
+        // Stage C, M11). A bound-marker row carries no proof
+        // authority even when its outcome field reads a verdict
+        // (D-7): it falls through to the lifecycle, which reads the
+        // live run behind it.
+        if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
+            crate::domain::is_conflict_bound_marker(&r.environment_digest)
+                || (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !is_bound_marker(&r.environment_digest))
+        }) {
+            continue;
+        }
+        if mechanical_requirement_lifecycle(&requirement, argv, &artifact, &runs, &results)
+            == RequirementLifecycle::Pending
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The lane's mechanical resolution over the approval-bound set
 /// (#602): the stamped `SpecInvariantSet` — never live configuration —
 /// evaluated against the durable verification rows on the assessed
@@ -8391,6 +8449,16 @@ fn invariant_lane_gate(
         MechanicalSettle::Hold => true,
         MechanicalSettle::Checker => false,
     };
+    // A retryable or live verification run on the assessed artifact is
+    // pending machine evidence even when no `proof:` item binds it —
+    // the checker binds the artifact's `verification_argv` rows as
+    // staged `verification_evidence`, so a terminal that pretends the
+    // evidence is final loses real work to consumed transport time
+    // (#738). Unlike `hold` it suppresses no mint — the check itself
+    // is owed regardless — it outranks only the `invariant_unproven`
+    // terminals, the same D-1 precedence pending bound evidence
+    // carries.
+    let evidence_pending = !hold && verification_evidence_pending(tx, work)?;
     let check = trailing
         .iter()
         .rev()
@@ -8539,6 +8607,12 @@ fn invariant_lane_gate(
                             return Ok(true);
                         }
                         if classification == ReportClassification::Unproven {
+                            // Machine evidence the judgment lacked can
+                            // still land — a terminal on "could not
+                            // prove" waits for it (#738).
+                            if evidence_pending {
+                                return Ok(false);
+                            }
                             // A completed-but-unproven verdict on the
                             // pending revision is settled evidence
                             // (#575): the publish it judged can never
@@ -8634,8 +8708,24 @@ fn invariant_lane_gate(
     // the unproven items, rather than passing the gate to publish and
     // then parking at `waiting` forever. Fresher unbound conclusive
     // evidence still outranks it: `unjudged` owes that evidence a
-    // re-judged assessment first.
-    if !unjudged && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)? {
+    // re-judged assessment first. And pending machine evidence
+    // outranks the unproven read the same way it outranks every other
+    // nonconclusive class (D-1): a `bound`/`prepared` run that spent
+    // its staging window is retryable, so a settle it could still
+    // contradict never terminals the Execution on consumed transport
+    // time alone (#738).
+    if !unjudged
+        && !hold
+        && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)?
+    {
+        // Machine evidence the judgment lacked can still land — the
+        // terminal waits for it, and so does the v1 publish the
+        // suppressed terminal would otherwise fall through to (#738
+        // review): the gate must not convert a held "could not prove"
+        // into an authorized publish while the run is still owed.
+        if evidence_pending {
+            return Ok(false);
+        }
         fail_terminal(
             tx,
             execution,
