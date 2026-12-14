@@ -10927,6 +10927,99 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Regression (#704): a v28 store lacks the v29 `executions.resume_note`
+/// and `invocation_requests.resume_note` columns; opening it adds both
+/// inside the idempotent upgrade transaction, stamped rows survive and
+/// read back as pre-note rows (`resume_note: None`), and a second open
+/// is a no-op because the migration is idempotent.
+#[test]
+fn a_v28_store_gains_the_resume_note_columns() {
+    let root = temp_root("upgrade-v28-resume-note");
+    let db = root.join("store.db");
+    let (execution_id, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, execution_id) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("k-upgrade-v28"), NOW).unwrap(),
+        );
+        let request_id = format!("{}:inv:0", execution_id.0);
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertRequest {
+                    request: InvocationRequest {
+                        resume_note: None,
+                        request_id: request_id.clone(),
+                        work_id,
+                        execution_id: execution_id.clone(),
+                        role: InvocationRole::Coding,
+                        spec_revision: 1,
+                        payload: serde_json::json!({}),
+                        adapter_binding: None,
+                        placement: None,
+                    },
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        (execution_id, request_id)
+    };
+    // Reshape into a faithful v28 file: both v29 columns absent, stamp 28.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE executions DROP COLUMN resume_note; \
+             ALTER TABLE invocation_requests DROP COLUMN resume_note; \
+             PRAGMA user_version=28;",
+        )
+        .unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has, "the reshaped file is a real v28 table");
+        }
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v28 store upgrades in place");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has, "the v28->v29 migration adds {table}.resume_note");
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 29, "the upgrade lands on the current format");
+    }
+    // The pre-note rows read back unbound — the added columns are NULL on
+    // rows written before they existed.
+    assert!(read_execution(&store, &execution_id).resume_note.is_none());
+    let request = store
+        .transact(|tx| tx.request(&request_id))
+        .unwrap()
+        .expect("the v28 request row survives the upgrade");
+    assert!(request.resume_note.is_none());
+    drop(store);
+    // Re-opening after the upgrade is a no-op, not a second migration.
+    let _ = SqliteStore::open(&db, 1).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (acceptance): new-format records survive a reopen — the
 /// durable Work row, the recorded decision, and the idempotent replay
 /// are all intact on a fresh handle.
