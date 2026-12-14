@@ -16882,7 +16882,7 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
     accepted(&d);
     assert_eq!(
         store
-            .transact(|tx| workloop_core::projection::supervision(tx, &e1))
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
             .unwrap()
             .expect("supervision record exists")
             .deadline_unix_seconds,
@@ -16906,7 +16906,7 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
     accepted(&d);
     assert_eq!(
         store
-            .transact(|tx| workloop_core::projection::supervision(tx, &e1))
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
             .unwrap()
             .expect("supervision record exists")
             .deadline_unix_seconds,
