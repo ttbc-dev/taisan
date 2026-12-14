@@ -258,6 +258,18 @@ fn unmerged_works(
         .collect()
 }
 
+/// How many `ChangeMerged` observations the Work carries — the merge
+/// evidence each bound Work must hold for its own lane, not a shared
+/// record another Work's lane read once.
+fn merged_facts(store: &SqliteStore, work: &WorkId) -> usize {
+    store
+        .transact(|tx| tx.observations_for_work(work))
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o.fact, ObservationFact::ChangeMerged { .. }))
+        .count()
+}
+
 fn mergeability_facts(store: &SqliteStore, work: &WorkId) -> usize {
     store
         .transact(|tx| tx.observations_for_work(work))
@@ -1988,4 +2000,156 @@ fn a_blocked_sibling_is_unknown_not_a_conflict_trigger() {
         })
         .expect("a mergeability fact was recorded");
     assert_eq!(state, MergeabilityState::Unknown);
+}
+
+/// #744: the merge-check worklist is derived per change, not per
+/// (Work, change) pair — several Works bound to the same pull produce
+/// one `merge-check:` key, so the deferred remainder never lists the
+/// same change twice.
+#[test]
+fn merge_check_worklist_is_derived_per_change_not_per_work_pair() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "old-base");
+    api.seed_branch(&repo(), "work/shared", "shared-head");
+    api.seed_branch(&repo(), "work/solo", "solo-head");
+    let shared_pull = api
+        .open_pull(&repo(), "work/shared", "main", "shared", "")
+        .unwrap();
+    let solo_pull = api
+        .open_pull(&repo(), "work/solo", "main", "solo", "")
+        .unwrap();
+    let shared = change(&shared_pull.id);
+    let solo = change(&solo_pull.id);
+    for key in ["shared-work-a", "shared-work-b"] {
+        let work = submit(&store, &config, key);
+        record_change(&store, &work, &shared);
+        ingest_head(&store, &config, &work, &shared, "shared-head");
+        finish_execution(&store, &work);
+    }
+    let solo_work = submit(&store, &config, "solo-work");
+    record_change(&store, &solo_work, &solo);
+    ingest_head(&store, &config, &solo_work, &solo, "solo-head");
+    finish_execution(&store, &solo_work);
+
+    let mut adapter = GitHubAdapter::new(api);
+    // A deadline already past defers every outstanding candidate: the
+    // report must name each distinct change once — the two Works
+    // bound to `shared` are one worklist entry, not a repeated key.
+    let report = adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, Some(NOW), None)
+        .unwrap();
+    let keys: Vec<&String> = report
+        .deferred
+        .iter()
+        .filter(|d| d.starts_with("merge-check:"))
+        .collect();
+    assert_eq!(
+        keys.len(),
+        2,
+        "one deferred key per distinct change: {keys:?}"
+    );
+    assert_eq!(
+        keys.iter()
+            .filter(|d| d.as_str() == format!("merge-check:{shared}"))
+            .count(),
+        1,
+        "the shared change is named once: {keys:?}"
+    );
+    assert_eq!(adapter.client().pull_reads(), 0);
+}
+
+/// #744: with N distinct outstanding `merge-check:` keys and a static
+/// outstanding set, every key is serviced within any window of N
+/// consecutive passes. Works sharing a change share its service — one
+/// read stamps every bound Work's cursor — so per-source fan-out
+/// cannot stretch the window past the documented bound.
+#[test]
+fn merge_check_rotation_services_every_distinct_key_within_n_passes() {
+    let store = SqliteStore::in_memory(64).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "old-base");
+    // N distinct changes, each shared by more Works than the per-pass
+    // bound: a pair-level worklist would need more than N passes to
+    // reach the last key; a change-level one reaches it in
+    // ceil(N/bound).
+    let distinct = MAX_MERGE_CHECKS_PER_PASS + 1;
+    let fanout = MAX_MERGE_CHECKS_PER_PASS + 1;
+    let mut works = Vec::new();
+    for c in 0..distinct {
+        let branch = format!("work/fanout-{c}");
+        api.seed_branch(&repo(), &branch, &format!("fanout-head-{c}"));
+        let pull = api
+            .open_pull(&repo(), &branch, "main", &format!("fanout-{c}"), "")
+            .unwrap();
+        let shared = change(&pull.id);
+        for w in 0..fanout {
+            let work = submit(&store, &config, &format!("fanout-{c}-{w}"));
+            record_change(&store, &work, &shared);
+            ingest_head(&store, &config, &work, &shared, &format!("fanout-head-{c}"));
+            finish_execution(&store, &work);
+            works.push(work);
+        }
+    }
+
+    let mut adapter = GitHubAdapter::new(api);
+    for pass in 0..distinct {
+        adapter
+            .refresh_sources(&store, &config, &mut || NOW + pass as i64, None, None)
+            .unwrap();
+    }
+    for (index, work) in works.iter().enumerate() {
+        assert!(
+            merge_check_facts(&store, work) >= 1,
+            "bound work {index} was serviced within {distinct} passes"
+        );
+    }
+}
+
+/// #744: a merge detected on a change several Works hold consumes one
+/// remote read — merge evidence and the durable service cursor are
+/// recorded for every bound Work instead of re-reading per pair.
+#[test]
+fn one_merge_detection_services_every_work_bound_to_the_change() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "work/shared-merge", "shared-merge-head");
+    api.seed_branch(&repo(), "main", "new-base");
+    let pull = api
+        .open_pull(&repo(), "work/shared-merge", "main", "shared-merge", "")
+        .unwrap();
+    let shared = change(&pull.id);
+    let work_a = submit(&store, &config, "merged-work-a");
+    let work_b = submit(&store, &config, "merged-work-b");
+    for work in [&work_a, &work_b] {
+        record_change(&store, work, &shared);
+        ingest_head(&store, &config, work, &shared, "shared-merge-head");
+        finish_execution(&store, work);
+    }
+    api.set_pull_merged(&repo(), &pull.id);
+
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        adapter.client().pull_reads(),
+        1,
+        "one detection read services every Work bound to the change"
+    );
+    assert_eq!(report.merge_detections, 1);
+    for work in [&work_a, &work_b] {
+        assert_eq!(
+            merged_facts(&store, work),
+            1,
+            "the merge evidence lands on every bound Work's lane"
+        );
+        assert!(
+            merge_check_facts(&store, work) >= 1,
+            "the shared service stamps every bound Work's cursor"
+        );
+    }
 }
