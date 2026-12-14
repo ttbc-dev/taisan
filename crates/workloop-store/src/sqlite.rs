@@ -104,7 +104,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `observations_fact_kind` on the serialized `$.kind` tag, and
 /// `observations_change` on the change identity in whichever recorded
 /// slot the fact carries it — so pass-time reads no longer scan and
-/// deserialize the whole append-only log. Indexes only, no new table.
+/// deserialize the whole append-only log — plus the
+/// `executor_reconcile.settled` flag a terminal-adopted request's
+/// ledger skip keys on. Indexes and one additive column, no new
+/// table.
 /// Older files upgrade additively at open.
 pub(crate) const FORMAT_VERSION: i64 = 29;
 
