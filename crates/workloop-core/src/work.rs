@@ -9180,25 +9180,21 @@ fn terminal_report_outcome(
 /// A `Done` review Invocation whose accepted `WorkerReport`
 /// classified `Invalid` solely for `limit_exceeded` — the durable
 /// permanent collection refusal every lane settles `failed` under
-/// (#670). The newest review Invocation decides: a refusal recorded
-/// under a superseded attempt is stale fact, never the current
-/// lane's verdict. A mixed-reason `Invalid` is not this class — a
-/// second refusal reason is its own evidence question.
+/// (#670). The newest review Invocation bound to the target the lane
+/// currently owes decides: a refusal recorded under a superseded
+/// attempt — or under a superseded head — is stale fact for the
+/// current obligation, never the current lane's verdict. A
+/// mixed-reason `Invalid` is not this class — a second refusal
+/// reason is its own evidence question.
 fn review_limit_exceeded(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     invocations: &[Invocation],
+    target: &DiffTarget,
 ) -> Result<bool, StoreError> {
-    let Some(review) = invocations
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::Review)
-    else {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
         return Ok(false);
     };
-    if review.state != InvocationState::Done {
-        return Ok(false);
-    }
     Ok(matches!(
         check_report_classification(tx, execution_id, review)?,
         Some(ReportClassification::Invalid { ref reasons })
@@ -9311,25 +9307,23 @@ fn classify_review_failure(
 /// `WorkerReport` fact recorded.
 type ReportVerdict = (ReportClassification, Option<String>, Option<String>);
 
-/// The newest `Done` Review Invocation's durable report verdict —
-/// the `(classification, reason_code, detail)` its first-accepted
-/// `WorkerReport` fact recorded. `None` when no review ran or its
-/// report slot is still unresolved.
+/// The newest `Done` Review Invocation bound to the lane's current
+/// target — its durable report verdict, the `(classification,
+/// reason_code, detail)` its first-accepted `WorkerReport` fact
+/// recorded. `None` when no bound review resolved or its report slot
+/// is still unresolved: a failure recorded for a head the lane no
+/// longer owes is stale fact, never the current head's verdict —
+/// the same superseded-target discipline `bind_review` applies to
+/// gate evidence.
 fn newest_review_report(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     invocations: &[Invocation],
+    target: &DiffTarget,
 ) -> Result<Option<ReportVerdict>, StoreError> {
-    let Some(review) = invocations
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::Review)
-    else {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
         return Ok(None);
     };
-    if review.state != InvocationState::Done {
-        return Ok(None);
-    }
     for observation in tx.observations_for_execution(execution_id)? {
         if let ObservationFact::WorkerReport {
             invocation_id,
@@ -9348,6 +9342,86 @@ fn newest_review_report(
         }
     }
     Ok(None)
+}
+
+/// The newest `Done` Review Invocation whose durable request bound
+/// the target the lane currently owes — the freshest verdict *for
+/// this target*. Reviews still in flight supply no verdict and
+/// `Done` reviews bound to a superseded target are stale fact for
+/// the current obligation — both are skipped, so an older review
+/// bound to *this* target still decides even when a newer attempt
+/// is already in flight: the classes the settle parks are exactly
+/// the ones an identical re-issue reproduces.
+fn newest_bound_review<'i>(
+    tx: &dyn ReadView,
+    invocations: &'i [Invocation],
+    target: &DiffTarget,
+) -> Result<Option<&'i Invocation>, StoreError> {
+    for review in invocations
+        .iter()
+        .rev()
+        .filter(|i| i.role == InvocationRole::Review && i.state == InvocationState::Done)
+    {
+        if review_binds_target(tx, review, target)? {
+            return Ok(Some(review));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the review Invocation's durable request bound the target
+/// the lane currently owes. The retained `worker_request_body` wire
+/// record is the only durable proof of which `(change, head, target
+/// revision)` the dispatch examined — the same authority `bind_review`
+/// and the launch record use — and the comparison follows its
+/// identical-target rule: movement in any field invalidates the
+/// binding, and a wire body minted before the revision binding
+/// existed (absent `target_revision`) proves no match. A request
+/// with no retained v2 body — a legacy v1 dispatch — cannot prove
+/// which target it examined, so its verdict keeps the retry-eligible
+/// reading the closed arm ledger still bounds. A recorded body that
+/// fails verification or carries a non-review task is corrupt
+/// durable state — an `Internal` error, never silently unbound.
+fn review_binds_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(body) = tx.worker_request_body(&review.request_id)? else {
+        return Ok(false);
+    };
+    if !body.verifies() {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "worker request body for {} is corrupt or non-v2",
+                review.request_id
+            ),
+        });
+    }
+    let request =
+        WorkerRequestV2::parse(&body.canonical_body).map_err(|e| StoreError::Internal {
+            detail: format!(
+                "worker request body for {} does not parse: {e}",
+                review.request_id
+            ),
+        })?;
+    let TaskBody::CodeReview {
+        target: wire_target,
+        ..
+    } = request.task
+    else {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "review request {} carries a non-review task",
+                review.request_id
+            ),
+        });
+    };
+    Ok(target.change.change_request.as_str() == wire_target.change
+        && target.head.object == wire_target.head
+        && wire_target.target_revision.is_some()
+        && target.target_revision.as_ref().map(|r| r.object.as_str())
+            == wire_target.target_revision.as_deref())
 }
 
 /// The Work-wide transient-review account (#320), counted like
@@ -9453,10 +9527,11 @@ fn settle_review_failure(
     work: &Work,
     execution: &Execution,
     invocations: &[Invocation],
+    target: &DiffTarget,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
     let Some((classification, reason_code, detail)) =
-        newest_review_report(tx, &execution.id, invocations)?
+        newest_review_report(tx, &execution.id, invocations, target)?
     else {
         return Ok(false);
     };
@@ -9972,8 +10047,8 @@ fn assess_completion(
     // identical rows settle the same way, under the same defer rule
     // every terminal settle applies. A lane already satisfied by a
     // sealed complete round is never displaced by a later refusal.
-    if review_limit_exceeded(tx, &execution.id, &invocations)?
-        && let Some(target) = current_target(tx, &work.id)?
+    if let Some(target) = current_target(tx, &work.id)?
+        && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
         if defer_terminal_while_outstanding(
@@ -10007,7 +10082,15 @@ fn assess_completion(
     if review_lane_declared
         && let Some(target) = current_target(tx, &work.id)?
         && !review_lane_satisfied(tx, &work.id, &target)?
-        && settle_review_failure(tx, config, &work, execution, &invocations, now_unix_seconds)?
+        && settle_review_failure(
+            tx,
+            config,
+            &work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
     {
         return Ok(());
     }
@@ -10367,6 +10450,7 @@ fn assess_review_arm_discharge(
             tx,
             &execution.id,
             &tx.invocations_for_execution(&execution.id)?,
+            &target,
         )?
     {
         if defer_terminal_while_outstanding(
@@ -10393,7 +10477,15 @@ fn assess_review_arm_discharge(
     // the bound ship's own outcome is untouched either way.
     let invocations = tx.invocations_for_execution(&execution.id)?;
     if !round.as_ref().is_some_and(|r| r.completeness == "complete")
-        && settle_review_failure(tx, config, work, execution, &invocations, now_unix_seconds)?
+        && settle_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
     {
         return Ok(());
     }
