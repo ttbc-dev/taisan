@@ -1741,10 +1741,11 @@ fn drive_run(
                 }
                 // Stop proof held — the collect tail (bare probe or
                 // §6 pull) is budgeted inside the run's deadline:
-                // VERIFY_RUN_MARGIN_SECONDS prices staging and
-                // collection into it, so a spent deadline with the
-                // body still outstanding refuses rather than waiting
-                // on sessions that may never arrive.
+                // VERIFY_RUN_MARGIN_SECONDS prices collection into
+                // it (staging carries its own bound), so a spent
+                // deadline with the body still outstanding refuses
+                // rather than waiting on sessions that may never
+                // arrive.
                 if now_unix_seconds >= run.deadline_unix_seconds {
                     return terminal_refused(
                         store,
@@ -2057,8 +2058,10 @@ fn drive_prepare_transfer(
     // under no priced bound — its legs answer to the sealed run
     // deadline alone. Spending the last priced leg is a refusal of
     // this attempt's transfer, retryable under the attempt bound —
-    // the next attempt remints its own budget and resumes from the
-    // journaled position.
+    // the next attempt mints under a fresh verification id, so its
+    // transfer is a new journal that re-stages from zero under its
+    // own priced budget; the journaled-position resume above holds
+    // across passes within an attempt, not across attempts.
     let leg_budget = detail.prepare_deadline_unix_seconds.map(|_| {
         staging_leg_budget(
             &material
