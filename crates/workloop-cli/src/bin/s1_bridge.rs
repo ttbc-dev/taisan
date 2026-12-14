@@ -25,11 +25,13 @@ use workloop_config::load_or_create;
 use workloop_core::domain::*;
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef, HostActorId,
-    HostActorRef, HostCapability,
+    HostActorRef, HostCapability, IssueRef,
 };
 use workloop_core::observation::*;
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 use workloop_store::sqlite::SqliteStore;
 
 #[derive(Parser)]
@@ -360,12 +362,29 @@ fn ensure_capability_report(ctx: &Ctx) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// `(source_revision, content_digest, state, display_number)` for one
+/// spec source issue — `gh issue view` in production, a stub in tests.
+type SourceReader = dyn Fn(&IssueRef) -> Result<(String, String, IssueState, u64), String>;
+
 /// Authoritative read of every declared spec source issue.
 fn source_reads(ctx: &Ctx) -> Result<(), String> {
+    source_reads_with(ctx, &|issue| {
+        issue_identity(
+            issue.repository.repository.as_str(),
+            issue.display_number.unwrap_or(0),
+        )
+    })
+}
+
+/// The read loop separated from the remote so tests can inject a fake
+/// `gh issue view` — the dedupe-collect-and-reaffirm wiring is what
+/// this exercises, not the transport (#703).
+fn source_reads_with(ctx: &Ctx, read: &SourceReader) -> Result<(), String> {
     let works = ctx
         .store
         .transact_deferred(|tx| tx.works())
         .map_err(|e| e.to_string())?;
+    let mut deduped = std::collections::BTreeSet::new();
     for work in works {
         let spec = ctx
             .store
@@ -373,10 +392,7 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let Some(spec) = spec else { continue };
         for source in &spec.payload.sources {
-            match issue_identity(
-                source.issue.repository.repository.as_str(),
-                source.issue.display_number.unwrap_or(0),
-            ) {
+            match read(&source.issue) {
                 Ok((revision, digest, state, num)) => {
                     let fact = ObservationFact::Issue {
                         issue: source.issue.clone(),
@@ -388,11 +404,16 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
                     // `(scope, source, event_id)`, so the Work identity
                     // is part of the id: two Works reading the same
                     // issue are distinct subject observations (#186).
-                    let _ = ctx.emit(
+                    // An identical reread dedupes before `assess` runs,
+                    // but the read still happened — the recorded gate
+                    // re-derives on it after the pass (#703).
+                    if let Ok(IngestReceipt::Duplicate) = ctx.emit(
                         Some((&work.id, None)),
                         format!("issue:{}:{num}:{revision}", work.id.0),
                         fact,
-                    );
+                    ) {
+                        deduped.insert(work.id.clone());
+                    }
                 }
                 Err(e) => {
                     let _ = ctx.emit(
@@ -415,6 +436,8 @@ fn source_reads(ctx: &Ctx) -> Result<(), String> {
             }
         }
     }
+    workloop_core::work::reassess_source_gates(&ctx.store, &deduped, now())
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -789,9 +812,11 @@ fn reconcile_push(
     };
     let Some(remote_sha) = remote_sha else {
         // The branch is provably absent — the recorded effect did not
-        // land — so the guarded write re-attempts instead of recording
-        // another `unknown` and burning the bound.
-        return reattempt(ctx, intent, key);
+        // land — so the guarded write re-attempts while the parent can
+        // still take it; under a non-live or terminal parent the gate
+        // refuses every re-attempt and the proven absence settles
+        // `failed` instead of burning the bound (#453).
+        return reattempt_or_fail_absent(ctx, intent, key, "reconciled: the branch is absent");
     };
     let pushed = repo_dir
         .join(".git")
@@ -887,7 +912,17 @@ fn reconcile_push(
             );
             return Ok(());
         }
+        // `behind` proved the remote a strict ancestor of the pushed
+        // commit — the same definite no-effect as an absent branch.
+        return reattempt_or_fail_absent(
+            ctx,
+            intent,
+            key,
+            "reconciled: the branch does not contain the produced revision",
+        );
     }
+    // Without a local HEAD the remote fact is undecidable: re-attempt
+    // or hold like any other unverifiable pass.
     reattempt(ctx, intent, key)
 }
 
@@ -1031,6 +1066,40 @@ fn reconcile_open(
     }
 }
 
+/// Re-attempt through the guarded write path while the parent
+/// Execution can still take the write. When the admission gate
+/// refuses — a `stopping`/`uncertain` or terminal parent — the
+/// provable no-effect settles `failed` instead: the remote read has
+/// already shown the recorded effect never landed, and no re-attempt
+/// can ever run, so holding the row `unknown` would only burn the
+/// reconcile bound toward an operator hold and wedge the parent's
+/// terminal settle on a resolved fact (#453). The verdict mirrors the
+/// GitHub adapter's `reconcile_outstanding`, which settles the same
+/// remote facts `failed` unconditionally.
+fn reattempt_or_fail_absent(
+    ctx: &Ctx,
+    intent: &HostActionIntent,
+    key: &str,
+    reason: &str,
+) -> Result<(), String> {
+    if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, false)
+        .map_err(|e| e.to_string())?
+        == IntentWriteGate::Proceed
+    {
+        return reattempt(ctx, intent, key);
+    }
+    emit_result_keyed(
+        ctx,
+        intent,
+        key,
+        HostActionStatus::Failed {
+            reason: reason.into(),
+        },
+        vec![],
+    );
+    Ok(())
+}
+
 /// Re-attempt through the ordinary guarded write path. When the
 /// attempt cannot run at all — no resolvable Execution or writes not
 /// allowed on it — the pass still records one reconcile receipt so the
@@ -1106,6 +1175,18 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
     let Some(execution) = execution else {
         return Ok(());
     };
+    // A `pending` intent whose owning Execution is already terminal is
+    // a dead letter — the gate tombstones it inside a status-re-checked
+    // transaction; a dead Execution's write never fires under whatever
+    // identity the latest Execution row carries (#576). An `unknown`
+    // intent is never tombstoned: an effect that may have landed stays
+    // reconcilable, the gate only refuses the re-attempt.
+    if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, false)
+        .map_err(|e| e.to_string())?
+        == IntentWriteGate::Resolve
+    {
+        return Ok(());
+    }
     if !execution.allowed_effects.host_write {
         return Ok(());
     }
@@ -1237,6 +1318,16 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
                 );
                 return Ok(());
             }
+            // The attempt mark commits before the remote mutation: a
+            // kill past this point leaves `unknown`, never a `pending`
+            // intent a terminal decision could retire while its write
+            // may have landed (#576).
+            if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, true)
+                .map_err(|e| e.to_string())?
+                == IntentWriteGate::Resolve
+            {
+                return Ok(());
+            }
             let lease = format!("--force-with-lease=refs/heads/{branch}:{prior_sha}");
             let push = git(
                 &repo_dir,
@@ -1359,6 +1450,15 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
             // adopt *this* intent's change rather than any pre-existing
             // one on the same branches.
             let marker = action_marker(intent);
+            // Same attempt mark as the push path: the durable
+            // `unknown{attempt_started}` records that the create may
+            // have landed before any kill or lost response (#576).
+            if gate_intent_write(&ctx.store, &intent.work_id, &intent.action_id, true)
+                .map_err(|e| e.to_string())?
+                == IntentWriteGate::Resolve
+            {
+                return Ok(());
+            }
             match gh(&[
                 "pr",
                 "create",
@@ -1626,6 +1726,9 @@ fn assess_invariants(
         ),
         complete: true,
         items,
+        // s1 works are legacy lanes: the assessment binds no
+        // `InvariantCheck` Invocation.
+        invocation_id: None,
     })
 }
 
@@ -1962,9 +2065,10 @@ mod tests {
     use super::*;
     use workloop_core::command::{CommandBody, CommandDecision, CommandRequest};
     use workloop_core::identity::{
-        ActorRole, AdapterId, CredentialRef, HostInstanceId, RepositoryId, RepositoryRef,
-        RoleBinding,
+        ActorRole, AdapterId, CredentialRef, HostInstanceId, IssueId, RepositoryId, RepositoryRef,
+        RoleBinding, SourceGate, SourceSnapshot,
     };
+    use workloop_core::store::Effect;
     use workloop_core::work::{HostTemplate, handle_command};
 
     // The isolated S1 scenario repository — private, owner-only.
@@ -1981,6 +2085,9 @@ mod tests {
             store: SqliteStore::in_memory(1).unwrap(),
             config: WorkloopConfig {
                 placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+                reviewer: workloop_core::stage::Reviewer::Both,
+                review_arm_revisit_seconds: 3600,
+                review_arm_debounce_seconds: 300,
                 host: HostTemplate {
                     adapter: AdapterId::trusted("s1-bridge"),
                     repository: repository.clone(),
@@ -1998,9 +2105,13 @@ mod tests {
                     HostCapability::ChangeRequestRead,
                     HostCapability::ChecksRead,
                     HostCapability::ReviewFindingsRead,
+                    HostCapability::IssueRead,
                 ]),
                 lanes: LanePolicy::default(),
                 required_checks: vec![],
+                invariant_set: None,
+                invariant_sets: vec![],
+                invariant_set_error: None,
                 allowed_effects: AllowedEffects {
                     workspace_write: true,
                     host_write: true,
@@ -2032,6 +2143,7 @@ mod tests {
                     sources: vec![],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             now(),
@@ -2169,6 +2281,15 @@ mod tests {
                 *expected_prior =
                     Some(CommitRevision::new(repository.clone(), "different-prior").unwrap());
             }
+            // The drain's admission gate needs the durable row: every
+            // production attempt is preceded by the recorded intent.
+            ctx.store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertHostActionIntent {
+                        intent: intent.clone(),
+                    })
+                })
+                .unwrap();
             attempt(&ctx, &intent, &format!("act:{}", work.0)).unwrap();
         }
         let all = ctx
@@ -2295,6 +2416,86 @@ mod tests {
         ));
         let no_effect = push_intent("work-test", HostActionStatus::Applied, "work/test", false);
         assert!(!push_landed_in(&[no_effect], &work, "work/test"));
+    }
+
+    fn submit_work_with_source(ctx: &Ctx, key: &str) -> WorkId {
+        let decision = handle_command(
+            &ctx.store,
+            &ctx.config,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("test".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Submit {
+                    intent: "poll the target branch".into(),
+                    sources: vec![SourceSnapshot {
+                        issue: IssueRef {
+                            repository: ctx.config.host.repository.clone(),
+                            issue: IssueId::trusted("issue-9"),
+                            display_number: Some(9),
+                        },
+                        source_revision: "rev-1".into(),
+                        content_digest: "d-1".into(),
+                    }],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                },
+            },
+            now(),
+        )
+        .unwrap();
+        match decision {
+            CommandDecision::Accepted { work_id, .. } => work_id.expect("accepted work"),
+            other => panic!("expected accepted, got {other:?}"),
+        }
+    }
+
+    fn gate_of(ctx: &Ctx, work_id: &WorkId) -> SourceGate {
+        ctx.store
+            .transact(|tx| Ok(tx.work(work_id)?.unwrap().source_gate))
+            .unwrap()
+    }
+
+    /// #703: an identical reread dedupes before `assess` runs — the
+    /// delivery id embeds only the revision — but the read still
+    /// happened, so `source_reads` collects the work and re-derives
+    /// the recorded gate after the pass. A `Changed` recorded under
+    /// the pre-#703 revision-compare rule flips back to `Matches`
+    /// without the remote moving (the w-126 rescue path).
+    #[test]
+    fn an_identical_reread_reaffirms_the_gate_on_the_bridge() {
+        let ctx = test_ctx();
+        let w = submit_work_with_source(&ctx, "k-bridge-rescue");
+        // The remote's token moved while the content did not — the
+        // shape of GitHub's `updated_at` churn.
+        let read = |_issue: &IssueRef| Ok(("rev-2".into(), "d-1".into(), IssueState::Open, 9u64));
+
+        source_reads_with(&ctx, &read).unwrap();
+        assert_eq!(gate_of(&ctx, &w), SourceGate::Matches);
+
+        // Record the pre-upgrade state: gate Changed with the same
+        // read already latest-recorded, so the next pass dedupes.
+        ctx.store
+            .transact(|tx| {
+                let mut work = tx.work(&w)?.unwrap();
+                let expected = work.version;
+                work.source_gate = SourceGate::Changed;
+                tx.apply(&Effect::UpdateWork { work, expected })
+            })
+            .unwrap();
+
+        // The identical reread ingests nothing (Duplicate receipt),
+        // but the reaffirm re-derives the stale gate.
+        source_reads_with(&ctx, &read).unwrap();
+        assert_eq!(
+            gate_of(&ctx, &w),
+            SourceGate::Matches,
+            "the deduped reread must still re-evaluate the recorded gate"
+        );
     }
 
     #[test]

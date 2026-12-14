@@ -18,26 +18,28 @@
 //! fault ([`BuildError::Fault`]) fails the pass so the request stays
 //! pending for the next one.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
-    ArtifactHandoff, Execution, FindingOccurrence, HandoffState, InvocationRequest, InvocationRole,
-    ReviewRound, RoundJudgment, SpecSnapshot, VerificationOutcome, VerificationResult, Work,
-    WorkId, issue_content_digest,
+    ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
+    InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
+    VerificationOutcome, VerificationResult, Work, WorkProvenance, issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
 };
-use workloop_core::store::{BodyCatalog, ReadView, Store, StoreError};
+use workloop_core::observation::{IssueState, ObservationFact};
+use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
-    FixOrigin, GoalRef, GroupedIssue, InvariantSetBody, InvariantSetRef, IssueBodyRef,
-    IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities, ReviewSourceBody,
-    ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef, ReviewSourceRound, SpecRef,
-    TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence, VerificationEvidenceBody,
-    WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository, WorkerRequestBody, WorkerRequestV2,
-    goal_body_bytes, goal_body_digest,
+    FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
+    IssueBodyRef, IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities,
+    ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef,
+    ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence,
+    VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository,
+    WorkerRequestBody, WorkerRequestV2, goal_body_bytes, goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -88,12 +90,13 @@ pub struct V2BudgetBounds {
 
 /// The installation-approved invariant set an InvariantCheck request
 /// binds. A changed set is a new `(id, revision)` pair — the retained
-/// body is immutable once written.
+/// body is immutable once written. An item may declare a mechanical
+/// proof (`docs/evidence-gates.md`, #602).
 #[derive(Debug, Clone)]
 pub struct InvariantSetConfig {
     pub id: String,
     pub revision: u64,
-    pub items: Vec<String>,
+    pub items: Vec<InvariantItem>,
 }
 
 /// The v2 dispatch profile the composition root supplies: where the
@@ -218,56 +221,152 @@ fn body_error_to_refusal(
     }
 }
 
-/// The newest acknowledged artifact handoff for the Work — the
-/// produced artifact every follow-on role binds. `produced` and
-/// `manifest_digest` must both be recorded: an acknowledged row
-/// without them cannot name an exact artifact.
-pub(crate) fn latest_acknowledged_handoff(
-    tx: &dyn ReadView,
-    work_id: &WorkId,
-) -> Result<Option<ArtifactHandoff>, StoreError> {
-    let mut best: Option<ArtifactHandoff> = None;
-    for execution in tx.executions_for_work(work_id)? {
-        for invocation in tx.invocations_for_execution(&execution.id)? {
-            for required in &invocation.required_artifacts {
-                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
-                let Some(row) = tx.artifact_handoff(&artifact_id)? else {
-                    continue;
-                };
-                if row.state != HandoffState::Acknowledged
-                    || row.work_id != *work_id
-                    || row.produced.is_none()
-                    || row.manifest_digest.is_none()
-                {
-                    continue;
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| row.recorded_seq > b.recorded_seq)
-                {
-                    best = Some(row);
-                }
-            }
-        }
-    }
-    Ok(best)
+/// The produced artifact a follow-on role binds: an acknowledged
+/// handoff row, or — while an adopted Work has no handoff yet — the
+/// coordinator-recorded adopted-head row (#382). Both carry the
+/// fields the wire's `ArtifactRef` needs; the adopted row's produced
+/// commit lives in the Work's bound repository mirror, never in the
+/// handoff bare.
+enum Predecessor {
+    Handoff(ArtifactHandoff),
+    Adopted(AdoptedArtifact),
 }
 
-fn artifact_ref(handoff: &ArtifactHandoff) -> Result<ArtifactRef, DispatchRefusal> {
+impl Predecessor {
+    fn artifact_id(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.artifact_id,
+            Self::Adopted(a) => &a.artifact_id,
+        }
+    }
+
+    fn base(&self) -> &str {
+        match self {
+            Self::Handoff(h) => &h.base,
+            Self::Adopted(a) => &a.base,
+        }
+    }
+
+    fn produced(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => h.produced.as_deref(),
+            Self::Adopted(a) => Some(&a.produced),
+        }
+    }
+
+    fn manifest_digest(&self) -> Option<&str> {
+        match self {
+            Self::Handoff(h) => h.manifest_digest.as_deref(),
+            Self::Adopted(a) => Some(&a.manifest_digest),
+        }
+    }
+}
+
+fn artifact_ref(predecessor: &Predecessor) -> Result<ArtifactRef, DispatchRefusal> {
     Ok(ArtifactRef {
-        artifact_id: handoff.artifact_id.clone(),
-        manifest_digest: handoff.manifest_digest.clone().ok_or_else(|| {
+        artifact_id: predecessor.artifact_id().to_string(),
+        manifest_digest: predecessor
+            .manifest_digest()
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+                detail: format!(
+                    "predecessor {} has no manifest digest",
+                    predecessor.artifact_id()
+                ),
+            })?,
+        produced: predecessor.produced().map(str::to_string).ok_or_else(|| {
             DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no manifest digest", handoff.artifact_id),
+                detail: format!(
+                    "predecessor {} has no produced commit",
+                    predecessor.artifact_id()
+                ),
             }
         })?,
-        produced: handoff
-            .produced
-            .clone()
-            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no produced commit", handoff.artifact_id),
-            })?,
     })
+}
+
+/// The adopted-head provenance a follow-on role binds when the Work
+/// was admitted by `adopt` and no acknowledged handoff exists yet
+/// (#382): `produced` is the Work's current accepted head — the
+/// binding anchor until a `ChangeHead` observation lands — and `base`
+/// the recorded fork point. A row absent from the store is returned
+/// with an empty `manifest_digest` placeholder: the digest is derived
+/// from repository objects, which a store transaction never reads —
+/// the builder derives it and records the row after the gather
+/// commits, before the body the pin goes into is minted.
+fn adopted_predecessor(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<AdoptedArtifact>, StoreError> {
+    let Some(binding) = &work.change_binding else {
+        return Ok(None);
+    };
+    let Some(target) = workloop_core::work::current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    let artifact_id = format!(
+        "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
+        work.id.0.as_str(),
+        target.head.object
+    );
+    if let Some(row) = tx.adopted_artifact(&artifact_id)? {
+        return Ok(Some(row));
+    }
+    Ok(Some(AdoptedArtifact {
+        artifact_id,
+        work_id: work.id.clone(),
+        produced: target.head.object.clone(),
+        base: binding.base.object.clone(),
+        verification_placement: None,
+        manifest_digest: String::new(),
+        recorded_seq: 0,
+    }))
+}
+
+/// Derive and record the adopted-artifact row the gather could not
+/// mint — the manifest digest is a repository read a store transaction
+/// never performs. Objects absent from the configured mirror are a
+/// fault, not a refusal: the request stays pending until a mirror
+/// sync (or `adopt`'s own fetch) lands them. Replays compare content
+/// and are identical-content idempotent, so a crashed mint commits
+/// harmlessly on the next pass.
+fn mint_adopted_artifact(
+    store: &impl Store,
+    dispatch: &V2Dispatch,
+    mut durable: Durable,
+) -> Result<Durable, BuildError> {
+    let Some(Predecessor::Adopted(pending)) = &durable.predecessor else {
+        return Ok(durable);
+    };
+    if !pending.manifest_digest.is_empty() {
+        return Ok(durable);
+    }
+    let source = dispatch
+        .source_for(&durable.work.binding.repository)
+        .filter(|s| s.path.is_dir())
+        .ok_or_else(|| {
+            refusal(DispatchRefusal::BaseUnavailable {
+                detail: "no repository source is configured for this work".into(),
+            })
+        })?;
+    let digest = crate::handoff::canonical_manifest_digest(
+        &source.path,
+        durable.work.binding.repository.repository.as_str(),
+        &pending.base,
+        &pending.produced,
+    )
+    .map_err(|e| BuildError::Fault(format!("adopted head manifest: {e}")))?;
+    let mut artifact = pending.clone();
+    artifact.manifest_digest = digest;
+    store.transact(|tx| {
+        artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+        tx.apply(&Effect::InsertAdoptedArtifact {
+            artifact: artifact.clone(),
+        })
+    })?;
+    durable.predecessor = Some(Predecessor::Adopted(artifact));
+    Ok(durable)
 }
 
 /// The merge-conflict origin a conflict-repair request carries: the
@@ -279,7 +378,7 @@ fn artifact_ref(handoff: &ArtifactHandoff) -> Result<ArtifactRef, DispatchRefusa
 fn conflict_origin(
     request: &InvocationRequest,
     work: &Work,
-    handoff: &ArtifactHandoff,
+    predecessor: &Predecessor,
 ) -> Result<Option<FixOrigin>, BuildError> {
     if request.payload.get("kind").and_then(|k| k.as_str()) != Some("conflict_repair") {
         return Ok(None);
@@ -322,9 +421,12 @@ fn conflict_origin(
             detail: "conflict repair pair does not carry exact commit ids".into(),
         }));
     }
-    let produced = handoff.produced.as_deref().ok_or_else(|| {
+    let produced = predecessor.produced().ok_or_else(|| {
         refusal(DispatchRefusal::ArtifactUnavailable {
-            detail: format!("handoff {} has no produced commit", handoff.artifact_id),
+            detail: format!(
+                "predecessor {} has no produced commit",
+                predecessor.artifact_id()
+            ),
         })
     })?;
     if head.object != produced {
@@ -354,6 +456,58 @@ fn conflict_origin(
     }))
 }
 
+/// The wire review target for an adopted (review-only) Work —
+/// `change`/`base`/`head`/`diff_digest` exact like `wire_target`, but
+/// the base is the adopted binding's host-read fork point in place of
+/// the acknowledged handoff's (review-arming.md D2) and the workspace
+/// pins at the change head itself, so the produced-commit check does
+/// not apply.
+fn wire_target_adopted(
+    work: &Work,
+    target: &CoreDiffTarget,
+    binding: &workloop_core::arm::ChangeBinding,
+) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
+    let base = binding
+        .base
+        .as_ref()
+        .ok_or_else(|| DispatchRefusal::ReviewSourceUnavailable {
+            detail: "the adopted binding records no base revision".into(),
+        })?;
+    if target.change.repository != work.binding.repository
+        || binding.repository != work.binding.repository
+        || base.repository != work.binding.repository
+    {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the current target names a foreign repository".into(),
+        });
+    }
+    if !is_hex_sha1(&base.object) || !is_hex_sha1(&target.head.object) {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the current target does not carry exact commit ids".into(),
+        });
+    }
+    let Some(target_revision) = &target.target_revision else {
+        return Err(DispatchRefusal::HeadStale {
+            detail: "the target-branch revision is not yet observed".into(),
+        });
+    };
+    let repository = work.binding.repository.clone();
+    let snapshot = DiffSnapshot::new(
+        target.change.clone(),
+        CommitRevision::new(repository.clone(), base.object.clone())
+            .map_err(|e| DispatchRefusal::HeadStale { detail: e })?,
+        CommitRevision::new(repository, target.head.object.clone())
+            .map_err(|e| DispatchRefusal::HeadStale { detail: e })?,
+    );
+    Ok(workloop_core::worker_v2::DiffTarget {
+        change: target.change.change_request.as_str().to_string(),
+        base: base.object.clone(),
+        head: target.head.object.clone(),
+        diff_digest: snapshot.snapshot_id(),
+        target_revision: Some(target_revision.object.clone()),
+    })
+}
+
 /// The wire review target for the Work's current accepted head —
 /// `change`/`base`/`head` exact, `diff_digest` derived from the same
 /// `(change, base, head)` triple `DiffSnapshot` digests everywhere
@@ -362,16 +516,17 @@ fn conflict_origin(
 fn wire_target(
     work: &Work,
     target: &CoreDiffTarget,
-    handoff: &ArtifactHandoff,
+    predecessor: &Predecessor,
 ) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
-    let base = &handoff.base;
-    let produced =
-        handoff
-            .produced
-            .as_deref()
-            .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-                detail: format!("handoff {} has no produced commit", handoff.artifact_id),
-            })?;
+    let base = predecessor.base();
+    let produced = predecessor
+        .produced()
+        .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+            detail: format!(
+                "predecessor {} has no produced commit",
+                predecessor.artifact_id()
+            ),
+        })?;
     // The workspace this request launches into is pinned at the
     // acknowledged handoff's produced commit; a current target whose
     // head has moved past it names code the mounted workspace does
@@ -430,12 +585,12 @@ fn resolve_grouped_issue(
     bodies: &BodyStore,
     catalog: &dyn BodyCatalog,
     source: &workloop_core::identity::SourceSnapshot,
+    effective: &(String, String),
     order: u64,
     total: &mut u64,
 ) -> Result<GroupedIssue, BuildError> {
     let expected = wire_issue(&source.issue);
-    let path =
-        IssueSnapshotBody::lookup_path(&expected, &source.source_revision, &source.content_digest);
+    let path = IssueSnapshotBody::lookup_path(&expected, &effective.0, &effective.1);
     let resolved = bodies
         .resolve_at(catalog, CAS_CATEGORY, &path)
         .map_err(|e| {
@@ -445,7 +600,7 @@ fn resolve_grouped_issue(
             refusal(DispatchRefusal::SnapshotMissing {
                 detail: format!(
                     "no retained snapshot for issue {} at {}",
-                    source.issue.issue, source.source_revision
+                    source.issue.issue, effective.0
                 ),
             })
         })?;
@@ -469,11 +624,15 @@ fn resolve_grouped_issue(
             detail: format!("issue {} snapshot: {e}", source.issue.issue),
         })
     })?;
-    // The retained body must be exactly the spec-bound read: identity,
-    // revision, and content digest all agree, and the body's own
-    // title/body recompute to the recorded content digest.
+    // The retained body must be exactly the effective read: identity,
+    // the effective revision, and the spec's content digest all agree,
+    // and the body's own title/body recompute to the recorded content
+    // digest. `effective` is the freshest same-digest authoritative
+    // read (or the spec pair itself), so a refresh keeps this snapshot
+    // retained while a spec-bound revision token would go stale under
+    // benign `source_revision` drift (#703).
     if snapshot.issue != expected
-        || snapshot.source_revision != source.source_revision
+        || snapshot.source_revision != effective.0
         || snapshot.content_digest != source.content_digest
         || issue_content_digest(&snapshot.title, &snapshot.body) != snapshot.content_digest
     {
@@ -487,7 +646,7 @@ fn resolve_grouped_issue(
     Ok(GroupedIssue {
         order,
         issue: expected,
-        source_revision: source.source_revision.clone(),
+        source_revision: effective.0.clone(),
         snapshot_digest: resolved.body_id.clone(),
         body: IssueBodyRef {
             body_ref: path,
@@ -541,7 +700,7 @@ struct Durable {
     work: Work,
     execution: Execution,
     spec: SpecSnapshot,
-    handoff: Option<ArtifactHandoff>,
+    predecessor: Option<Predecessor>,
     target: Option<CoreDiffTarget>,
     /// The work's latest sealed round across all targets — prior-review
     /// context for a CodeReview source.
@@ -557,6 +716,18 @@ struct Durable {
     /// pass, fail, and inconclusive alike — the machine evidence an
     /// InvariantCheck judges from.
     verification: Vec<VerificationResult>,
+    /// The adopted Work's change binding (D2): the bound-change record
+    /// a review-only Work reads its base and target-branch revisions
+    /// from in place of a producing handoff.
+    adopted_binding: Option<workloop_core::arm::ChangeBinding>,
+    /// Per spec source, in declared order: the freshest authoritative
+    /// `(source_revision, content_digest)` read whose digest equals the
+    /// spec's — the read the retained snapshot resolves to — falling
+    /// back to the spec-bound pair when no matching read is recorded.
+    /// `source_revision` drift without a digest move re-baselines the
+    /// freshness check instead of letting the spec-recorded token go
+    /// stale under a `Matches` gate (#703).
+    effective_sources: Vec<(String, String)>,
 }
 
 fn gather(
@@ -587,13 +758,78 @@ fn gather(
     let spec = tx
         .spec(&work.id, Some(request.spec_revision))?
         .ok_or_else(|| refusal(invalid("request spec revision is not recorded")))?;
+    // The effective read a source resolves against is the freshest
+    // authoritative Issue observation whose content digest equals the
+    // spec's — the same latest-wins (observed time, then record order)
+    // rule the source gate evaluates, restricted to Open reads. The
+    // filter cannot diverge from the gate's pick: gather runs only
+    // under a `Matches` gate, and under `Matches` the gate's own latest
+    // observation per source is already an Open read with the spec's
+    // digest — a newer Closed/Unavailable/digest-moved read would have
+    // held the gate upstream in the same ingest that wrote it. The
+    // spec is immutable, so the freshness baseline tracks the latest
+    // same-digest read rather than holding the token recorded at
+    // approval (#703).
+    let mut latest_reads: BTreeMap<&IssueRef, (i64, usize, (String, String))> = BTreeMap::new();
+    let observations = tx.observations_for_work(&work.id)?;
+    for (index, observation) in observations.iter().enumerate() {
+        if let ObservationFact::Issue {
+            issue,
+            source_revision,
+            content_digest,
+            state,
+        } = &observation.fact
+            && state == &IssueState::Open
+        {
+            let replace = latest_reads
+                .get(issue)
+                .is_none_or(|(t, i, _)| (*t, *i) < (observation.observed_unix_seconds, index));
+            if replace {
+                latest_reads.insert(
+                    issue,
+                    (
+                        observation.observed_unix_seconds,
+                        index,
+                        (source_revision.clone(), content_digest.clone()),
+                    ),
+                );
+            }
+        }
+    }
+    let effective_sources = spec
+        .payload
+        .sources
+        .iter()
+        .map(|source| {
+            latest_reads
+                .get(&source.issue)
+                .filter(|(_, _, (_, digest))| digest == &source.content_digest)
+                .map(|(_, _, read)| read.clone())
+                .unwrap_or_else(|| {
+                    (
+                        source.source_revision.clone(),
+                        source.content_digest.clone(),
+                    )
+                })
+        })
+        .collect();
+    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
+        tx.change_binding_for_work(&work.id)?
+    } else {
+        None
+    };
 
-    let needs_handoff = matches!(
+    let needs_predecessor = matches!(
         request.role,
         InvocationRole::Fix | InvocationRole::InvariantCheck | InvocationRole::Review
     );
-    let handoff = if needs_handoff {
-        latest_acknowledged_handoff(tx, &work.id)?
+    let predecessor = if needs_predecessor {
+        match workloop_core::work::latest_acknowledged_handoff(tx, &work.id)? {
+            Some(handoff) => Some(Predecessor::Handoff(handoff)),
+            // An adopted Work with no producing Invocation yet binds
+            // the coordinator-recorded adopted head instead (#382).
+            None => adopted_predecessor(tx, &work)?.map(Predecessor::Adopted),
+        }
     } else {
         None
     };
@@ -602,13 +838,13 @@ fn gather(
     {
         InvocationRole::Coding => (None, None, None, vec![], vec![]),
         InvocationRole::Fix => {
-            let Some(handoff) = &handoff else {
+            let Some(predecessor) = &predecessor else {
                 return Err(refusal(DispatchRefusal::ArtifactUnavailable {
-                    detail: "no acknowledged artifact handoff for this work".into(),
+                    detail: "no acknowledged handoff or adopted head binds this work".into(),
                 }));
             };
             let failed = tx
-                .verification_results(&handoff.artifact_id)?
+                .verification_results(predecessor.artifact_id())?
                 .into_iter()
                 .filter(|r| r.result == VerificationOutcome::Fail)
                 .collect();
@@ -644,15 +880,15 @@ fn gather(
             (target, latest_round, judged_round, failed, vec![])
         }
         InvocationRole::InvariantCheck => {
-            let Some(handoff) = &handoff else {
+            let Some(predecessor) = &predecessor else {
                 return Err(refusal(DispatchRefusal::ArtifactUnavailable {
-                    detail: "no acknowledged artifact handoff for this work".into(),
+                    detail: "no acknowledged handoff or adopted head binds this work".into(),
                 }));
             };
             // The check judges from machine evidence: every recorded
             // verification run on the assessed artifact — pass, fail,
             // and inconclusive — never just the failures.
-            let verification = tx.verification_results(&handoff.artifact_id)?;
+            let verification = tx.verification_results(predecessor.artifact_id())?;
             (None, None, None, vec![], verification)
         }
         InvocationRole::Review => {
@@ -667,12 +903,14 @@ fn gather(
         work,
         execution,
         spec,
-        handoff,
+        predecessor,
         target,
         latest_round,
         judged_round,
         failed_verification,
         verification,
+        adopted_binding,
+        effective_sources,
     })
 }
 
@@ -695,7 +933,11 @@ pub fn build_request_body(
         gathered = Some(gather(tx, request));
         Ok(())
     })?;
-    let durable = gathered.expect("transact ran the gather closure")?;
+    let durable = mint_adopted_artifact(
+        store,
+        dispatch,
+        gathered.expect("transact ran the gather closure")?,
+    )?;
 
     let catalog = store.body_catalog();
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
@@ -709,15 +951,33 @@ pub fn build_request_body(
     let mut input_total: u64 = 0;
     let mut issues = Vec::new();
     if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
-        for (order, source) in durable.spec.payload.sources.iter().enumerate() {
+        for (order, (source, effective)) in durable
+            .spec
+            .payload
+            .sources
+            .iter()
+            .zip(&durable.effective_sources)
+            .enumerate()
+        {
             issues.push(resolve_grouped_issue(
                 &dispatch.bodies,
                 catalog,
                 source,
+                effective,
                 order as u64,
                 &mut input_total,
             )?);
         }
+    }
+
+    // The operator resume note (#704) rides this request as a trailing,
+    // visibly marked constraints entry — the same list the goal body
+    // renders, so the note reaches the worker identically in both
+    // places and the retained goal digest binds it too. Absent a note
+    // the list is the spec's constraints verbatim.
+    let mut constraints = durable.spec.payload.constraints.clone();
+    if let Some(note) = &request.resume_note {
+        constraints.push(format!("operator-resume-note: {note}"));
     }
 
     // The goal body: the approved intent and constraints rendered as
@@ -727,7 +987,7 @@ pub fn build_request_body(
     let goal_bytes = goal_body_bytes(
         request.role.clone(),
         &durable.spec.payload.intent,
-        &durable.spec.payload.constraints,
+        &constraints,
     );
     let goal_digest = goal_body_digest(&goal_bytes);
     let goal = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
@@ -791,32 +1051,58 @@ pub fn build_request_body(
                 other => BuildError::Fault(other.to_string()),
             })?
         }
-        _ => durable
-            .handoff
-            .as_ref()
-            .map(|h| h.base.clone())
-            .filter(|b| !b.is_empty())
-            .ok_or_else(|| {
-                refusal(DispatchRefusal::BaseUnavailable {
-                    detail: "no acknowledged handoff records the workspace base".into(),
-                })
-            })?,
+        _ => {
+            if durable.work.provenance == WorkProvenance::Adopted {
+                // D2: the adopted (review-only) workspace pins at the
+                // change head itself — the current accepted target's
+                // head — in place of a handoff base the Work never
+                // produced (`wire_target_adopted` reads the diff base
+                // from the adopted binding instead).
+                durable
+                    .target
+                    .as_ref()
+                    .map(|t| t.head.object.clone())
+                    .ok_or_else(|| {
+                        refusal(DispatchRefusal::BaseUnavailable {
+                            detail: "no current accepted diff target for this work".into(),
+                        })
+                    })?
+            } else {
+                durable
+                    .predecessor
+                    .as_ref()
+                    .map(|p| p.base().to_string())
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| {
+                        refusal(DispatchRefusal::BaseUnavailable {
+                            detail: "no acknowledged handoff or adopted head records the \
+                                     workspace base"
+                                .into(),
+                        })
+                    })?
+            }
+        }
     };
 
     // --- task body ------------------------------------------------------
+    // Set inside the `InvariantCheck` arm when the approved set the
+    // request ships carries `proof`-bound items — the dispatch then
+    // requires `invariant_set_proof_items` at capability negotiation
+    // (#602 Stage B, D-3).
+    let mut invariant_set_has_proof_items = false;
     let task = match request.role {
         InvocationRole::Coding => TaskBody::Coding {
             goal: goal.expect("coding always builds a goal"),
             issues,
-            constraints: durable.spec.payload.constraints.clone(),
+            constraints,
             verification_argv: durable.spec.payload.verification_argv.clone(),
         },
         InvocationRole::Fix => {
-            let handoff = durable
-                .handoff
+            let predecessor = durable
+                .predecessor
                 .as_ref()
-                .expect("fix requires a handoff — gathered above");
-            let predecessor = artifact_ref(handoff)?;
+                .expect("fix requires a predecessor — gathered above");
+            let predecessor_ref = artifact_ref(predecessor)?;
             // A conflict origin binds the exact re-checked pair and
             // needs neither a review judgment nor failed evidence. Any
             // other fix takes the review origin when the current
@@ -824,7 +1110,7 @@ pub fn build_request_body(
             // Fix dispositions; otherwise it binds failed mechanical
             // evidence. A fix with none is refused — it has no durable
             // basis to repair against.
-            let origin = match conflict_origin(request, &durable.work, handoff)? {
+            let origin = match conflict_origin(request, &durable.work, predecessor)? {
                 Some(conflict) => conflict,
                 None => {
                     let origin = match &durable.judged_round {
@@ -876,7 +1162,7 @@ pub fn build_request_body(
                                     })
                                 })?;
                                 Some(FixOrigin::Review {
-                                    target: wire_target(&durable.work, target, handoff)?,
+                                    target: wire_target(&durable.work, target, predecessor)?,
                                     round: round.id.clone(),
                                     judgment: judgment.id.clone(),
                                     findings,
@@ -947,25 +1233,68 @@ pub fn build_request_body(
             TaskBody::Fix {
                 goal: goal.expect("fix always builds a goal"),
                 issues,
-                predecessor,
+                predecessor: predecessor_ref,
                 origin: Box::new(origin),
-                constraints: durable.spec.payload.constraints.clone(),
+                constraints,
                 verification_argv: durable.spec.payload.verification_argv.clone(),
             }
         }
         InvocationRole::InvariantCheck => {
-            let handoff = durable
-                .handoff
+            let predecessor = durable
+                .predecessor
                 .as_ref()
-                .expect("invariant check requires a handoff — gathered above");
-            let set = dispatch.invariant_set.as_ref().ok_or_else(|| {
-                refusal(DispatchRefusal::InvariantSetMissing {
-                    detail: "no approved invariant set is configured".into(),
-                })
-            })?;
-            let body = InvariantSetBody::new(set.id.clone(), set.revision, set.items.clone());
+                .expect("invariant check requires a predecessor — gathered above");
+            // The set the check judges is the one the Work's approved
+            // spec stamped at admission (#602): configuration read at
+            // dispatch time may have drifted since approval, and the
+            // approved set — never live configuration — is the binding.
+            // A spec recorded before stamping (or under an installation
+            // with no set declared) still falls back to the configured
+            // set for the request's declared coverage — but an
+            // unstamped spec predates machine-proof authority, so the
+            // effective set fixed at mint is the semantic-only set:
+            // `proof:` items degrade to the ids they name, the worker
+            // claims every item, and the binder's `authorized_set`
+            // judges the same contract downstream — a live-config
+            // retrofit can never mint a machine verdict for it (#602
+            // Stage C, M03/D14).
+            let stamped = durable.spec.payload.invariant_set.as_ref();
+            let configured = dispatch.invariant_set.as_ref();
+            let (set_id, set_revision, set_items) = match stamped {
+                Some(stamped) => (stamped.id.clone(), stamped.revision, stamped.items.clone()),
+                None => {
+                    let set = configured.ok_or_else(|| {
+                        refusal(DispatchRefusal::InvariantSetMissing {
+                            detail: "no approved invariant set is configured".into(),
+                        })
+                    })?;
+                    (
+                        set.id.clone(),
+                        set.revision,
+                        workloop_core::domain::semantic_only_items(&set.items),
+                    )
+                }
+            };
+            invariant_set_has_proof_items = set_items.iter().any(|i| i.proof().is_some());
+            // Bound-requirement identities ship evidence first under
+            // the wire bound (D-8) — collected before `set_items` is
+            // consumed by the body build.
+            let bound_requirements: std::collections::BTreeSet<String> = set_items
+                .iter()
+                .filter_map(|i| i.proof())
+                .flat_map(|p| p.mechanical.iter().cloned())
+                .collect();
+            let body = InvariantSetBody::new(set_id.clone(), set_revision, set_items);
             let bytes = body.canonical_bytes();
             let digest = body.wire_digest();
+            // The stamp's recorded digest is the body recomputation:
+            // a disagreement means the durable snapshot is corrupt —
+            // the set resolved does not match the set approved.
+            if stamped.is_some_and(|s| s.digest != digest) {
+                return Err(refusal(DispatchRefusal::InvariantSetStale {
+                    detail: "stamped invariant set digest does not recompute".into(),
+                }));
+            }
             let resolved = retain_derived(
                 &dispatch.bodies,
                 catalog,
@@ -986,15 +1315,49 @@ pub fn build_request_body(
             // artifact, retained immutably and bound by digest — the
             // workspace snapshot alone could never replay a test run.
             // The wire bound is the same `max_verification_commands`
-            // the producing request's argv was checked against; a
-            // durable table that somehow holds more (a v1-produced
-            // artifact under a larger spec argv) degrades to the
-            // newest recorded results rather than refusing every
-            // check dispatch as `request.invalid` forever.
+            // the producing request's argv was checked against.
+            // Bound-requirement rows ship first (#602 Stage B, D-8):
+            // the rows that can carry mechanical-proof authority
+            // binder-side are the ones bound to this produced commit
+            // and the spec's argv slot — a bound row under any other
+            // binding is evidence context, never proof. When even
+            // those authoritative rows cannot fit the wire bound, the
+            // check can never prove and the dispatch refuses with a
+            // typed deficit rather than minting a check that re-mints
+            // with the same missing evidence forever (Stage C, M07).
             let keep = dispatch.budget.max_verification_commands as usize;
-            let skip = durable.verification.len().saturating_sub(keep);
+            let artifact = artifact_ref(predecessor)?;
+            let spec_argv = &durable.spec.payload.verification_argv;
+            let authoritative = |r: &&workloop_core::domain::VerificationResult| {
+                bound_requirements.contains(r.requirement.as_str())
+                    && r.produced == artifact.produced
+                    && workloop_core::domain::verification_requirement_index(&r.requirement)
+                        .and_then(|index| spec_argv.get(index))
+                        .is_some_and(|argv| *argv == r.argv)
+            };
+            let bound_rows: Vec<&workloop_core::domain::VerificationResult> =
+                durable.verification.iter().filter(authoritative).collect();
+            if bound_rows.len() > keep {
+                return Err(refusal(DispatchRefusal::BodyOversize {
+                    detail: format!(
+                        "{} bound verification rows exceed the wire bound {keep} — \
+                         the check can never carry its required proof",
+                        bound_rows.len()
+                    ),
+                }));
+            }
+            let other_rows: Vec<&workloop_core::domain::VerificationResult> = durable
+                .verification
+                .iter()
+                .filter(|r| !authoritative(r))
+                .collect();
+            let slack = keep - bound_rows.len();
+            let staged: Vec<&workloop_core::domain::VerificationResult> = bound_rows
+                .into_iter()
+                .chain(other_rows.iter().rev().take(slack).rev().copied())
+                .collect();
             let mut verification_evidence = Vec::new();
-            for result in &durable.verification[skip..] {
+            for result in staged {
                 let body = VerificationEvidenceBody {
                     format: VERIFICATION_EVIDENCE_FORMAT.into(),
                     work_id: durable.work.id.0.clone(),
@@ -1037,10 +1400,10 @@ pub fn build_request_body(
                 });
             }
             TaskBody::InvariantCheck {
-                artifact: artifact_ref(handoff)?,
+                artifact,
                 invariant_set: InvariantSetRef {
-                    id: set.id.clone(),
-                    revision: set.revision,
+                    id: set_id,
+                    revision: set_revision,
                     digest,
                 },
                 verification_evidence,
@@ -1053,14 +1416,26 @@ pub fn build_request_body(
                 })
             })?;
             // The review base is the recorded fork point: the
-            // acknowledged handoff's base — the same durable start the
-            // producing workspace pinned.
-            let handoff = durable.handoff.as_ref().ok_or_else(|| {
-                refusal(DispatchRefusal::ReviewSourceUnavailable {
-                    detail: "no acknowledged handoff records the review base".into(),
-                })
-            })?;
-            let wire = wire_target(&durable.work, target, handoff)?;
+            // acknowledged handoff's (or adopted head's) base for lane
+            // Work — the same durable start the producing workspace
+            // pinned — or the adopted binding's host-read base for a
+            // review-only Work that never had a producing handoff (D2).
+            let wire = if durable.work.provenance == WorkProvenance::Adopted {
+                let binding = durable.adopted_binding.as_ref().ok_or_else(|| {
+                    refusal(DispatchRefusal::ReviewSourceUnavailable {
+                        detail: "no change binding records the adopted review base".into(),
+                    })
+                })?;
+                wire_target_adopted(&durable.work, target, binding)?
+            } else {
+                let predecessor = durable.predecessor.as_ref().ok_or_else(|| {
+                    refusal(DispatchRefusal::ReviewSourceUnavailable {
+                        detail: "no acknowledged handoff or adopted head records the review base"
+                            .into(),
+                    })
+                })?;
+                wire_target(&durable.work, target, predecessor)?
+            };
             // Prior-review context: the newest sealed round across all
             // targets, with its occurrence set and exact-set judgment —
             // read back fresh because the gather collected identities
@@ -1104,15 +1479,17 @@ pub fn build_request_body(
     };
 
     // --- budget ---------------------------------------------------------
-    // The deadline anchors at first dispatch and is the Execution's
-    // recorded runtime limit; `max_runtime_seconds` is what remains.
-    let started = durable
-        .execution
-        .started_unix_seconds
-        .unwrap_or(now_unix_seconds);
+    // The deadline anchors at first dispatch: the Execution's recorded
+    // runtime limit shifted by the durably excluded pause spans — the
+    // same active-time bound `over_runtime` enforces (#710), so a pause
+    // that spanned the old wall instant does not strand a resumed
+    // Execution at dispatch. `max_runtime_seconds` is what remains.
     let runtime_limit =
         i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
-    let deadline = started.saturating_add(runtime_limit);
+    let deadline = durable
+        .execution
+        .runtime_deadline_unix_seconds(now_unix_seconds)
+        .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
     if deadline <= now_unix_seconds {
         return Err(refusal(invalid("request deadline has already elapsed")));
     }
@@ -1144,12 +1521,32 @@ pub fn build_request_body(
         // check or review it never agreed to contain.
         capabilities.push("workspace_read_only".into());
     }
+    if invariant_set_has_proof_items
+        && !capabilities
+            .iter()
+            .any(|c| c == workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY)
+    {
+        // The shipped set body carries `proof`-bound item objects —
+        // only a worker that declared the full item grammar may
+        // receive it (D-3): negotiation refuses an unamended worker
+        // before dispatch, never after a parse failure mid-run.
+        capabilities.push(workloop_core::worker_v2::INVARIANT_SET_PROOF_ITEMS_CAPABILITY.into());
+    }
     let required_capabilities = RequiredCapabilities {
         role: request.role.clone(),
         protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.to_string()],
         capabilities,
         resume: "unsupported".into(),
         verification_egress_hosts: dispatch.verification_egress_hosts.clone(),
+        // The spec's #672 declaration rides the durable request so a
+        // live-config change can never re-grant a retained request's
+        // verify environment.
+        verification_writable_paths: durable
+            .spec
+            .payload
+            .verification_writable_paths
+            .clone()
+            .unwrap_or_default(),
     };
 
     let read_only = matches!(

@@ -50,6 +50,76 @@ pub struct EndpointConfig {
     /// inputs plus produced output may not exceed it (bounded storage).
     #[serde(default = "default_max_state_bytes")]
     pub max_state_bytes: u64,
+    /// The endpoint-side worker model-API egress allowlist (contract
+    /// §7): a launch's declared `model_api_hosts` must be a subset —
+    /// an unlisted host refuses the request at prepare, the same gate
+    /// shape as verification egress. Empty denies all Worker egress:
+    /// the `worker_model_egress` capability is never declared and no
+    /// CONNECT proxy starts.
+    #[serde(default)]
+    pub worker_model_api_hosts: Vec<String>,
+    /// The endpoint's verification capability (`docs/remote-executor-
+    /// endpoint.md`, #383): absent, `verify-task/1` requests refuse
+    /// `capability_missing` and the capability is never declared.
+    #[serde(default)]
+    pub verification: Option<VerificationConfig>,
+}
+
+/// The endpoint-side verification boundary (#383): the distinct
+/// verifier binary a `verify-task/1` runs, the egress governance it
+/// may grant, and the pre-provisioned toolchain/cache paths digested
+/// into the environment report. Nothing here installs anything — an
+/// absent provisioned path is an explicit refusal, never a network
+/// fetch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationConfig {
+    /// The verifier argv — a binary distinct from the Worker adapter,
+    /// spawned once per `verify/*` request under the same deadline,
+    /// containment, and output bounds every launch answers to. The
+    /// binary doubles as the in-sandbox egress relay through its
+    /// `__sandbox-relay` subcommand.
+    pub verifier_argv: Vec<String>,
+    /// The endpoint-side verification egress allowlist: a verify
+    /// task's declared hosts must be a subset — an undeclared or
+    /// unlisted host refuses the task at prepare (the separately
+    /// governed egress the contract requires, contract §6).
+    #[serde(default)]
+    pub egress_allowlist: Vec<String>,
+    /// A pre-provisioned verification toolchain path, bound
+    /// read-only and digested into the environment report.
+    #[serde(default)]
+    pub toolchain: Option<PathBuf>,
+    /// Pre-provisioned verification caches, bound read-only and
+    /// digested in configured order.
+    #[serde(default)]
+    pub caches: Vec<PathBuf>,
+    /// Installation-owned dependency mounts (#672): a provisioned
+    /// subtree keyed by the produced tree's `key_file` content binds
+    /// read-only at `tree_path` inside the verify workspace —
+    /// `node_modules` as a read-only dependency input, never a
+    /// writable output and never a host path the task picks. Empty
+    /// provisions nothing.
+    #[serde(default)]
+    pub dependency_mounts: Vec<DependencyMountConfig>,
+}
+
+/// One endpoint-side dependency mount declaration (#672) — the
+/// grammar is toolchain-agnostic; nothing here knows a package
+/// manager.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyMountConfig {
+    /// Normalized relative in-tree destination the provisioned
+    /// subtree binds at — the same grammar a spec's declared
+    /// writable path answers to.
+    pub tree_path: String,
+    /// Normalized relative in-tree file whose sha256 selects the
+    /// provisioned subtree under `source_root`.
+    pub key_file: String,
+    /// Installation-owned provisioning root — absolute, and the
+    /// resolved source is `<source_root>/<sha256(key)>/<tree_path>`.
+    pub source_root: PathBuf,
 }
 
 fn default_protocols() -> Vec<String> {
@@ -124,6 +194,108 @@ impl EndpointConfig {
                 "isolation_profile_id {:?} is not an approved profile",
                 self.isolation_profile_id
             )));
+        }
+        {
+            let mut prev: Option<&String> = None;
+            for host in &self.worker_model_api_hosts {
+                if host != &host.to_lowercase() || !workloop_core::executor::is_bare_host_name(host)
+                {
+                    return Err(malformed(format!(
+                        "worker model-API host {host:?} is not a bare lowercase host name — \
+                         labels of letters, digits, and hyphens separated by dots; never a \
+                         wildcard, port, or path"
+                    )));
+                }
+                if let Some(p) = prev
+                    && p.as_str() >= host.as_str()
+                {
+                    return Err(malformed(
+                        "worker model-API host allowlist is not sorted and deduplicated".into(),
+                    ));
+                }
+                prev = Some(host);
+            }
+        }
+        if let Some(verification) = &self.verification {
+            if verification.verifier_argv.is_empty() {
+                return Err(malformed("verification.verifier_argv is empty".into()));
+            }
+            if verification.verifier_argv.iter().any(|a| a.is_empty()) {
+                return Err(malformed(
+                    "verification.verifier_argv carries an empty element".into(),
+                ));
+            }
+            let mut prev: Option<&String> = None;
+            for host in &verification.egress_allowlist {
+                if host != &host.to_lowercase() || !workloop_core::executor::is_bare_host_name(host)
+                {
+                    return Err(malformed(format!(
+                        "verification egress host {host:?} is not a bare lowercase host name — \
+                         labels of letters, digits, and hyphens separated by dots; never a \
+                         wildcard, port, or path"
+                    )));
+                }
+                if let Some(p) = prev
+                    && p.as_str() >= host.as_str()
+                {
+                    return Err(malformed(
+                        "verification egress allowlist is not sorted and deduplicated".into(),
+                    ));
+                }
+                prev = Some(host);
+            }
+            // #672: dependency-mount declarations take the writable-path
+            // grammar for both in-tree members — a malformed member or a
+            // non-absolute provisioning root is a load-time refusal, and
+            // two declarations may never nest (the mount order would let
+            // one decide the other's visibility).
+            if verification.dependency_mounts.len()
+                > workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+            {
+                return Err(malformed(format!(
+                    "verification dependency_mounts carries more than {} entries",
+                    workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+                )));
+            }
+            for (i, mount) in verification.dependency_mounts.iter().enumerate() {
+                workloop_core::domain::validate_verification_writable_path(&mount.tree_path)
+                    .map_err(|e| {
+                        malformed(format!(
+                            "verification dependency_mounts[{i}].tree_path: {e}"
+                        ))
+                    })?;
+                workloop_core::domain::validate_verification_writable_path(&mount.key_file)
+                    .map_err(|e| {
+                        malformed(format!("verification dependency_mounts[{i}].key_file: {e}"))
+                    })?;
+                if !mount.source_root.is_absolute() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root is not absolute"
+                    )));
+                }
+                // The same load-time refusal the installation-side
+                // twin applies — a symlinked provision root would
+                // resolve mounts outside the configured directory.
+                if mount.source_root.is_symlink() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root must not be a symlink"
+                    )));
+                }
+                for other in verification.dependency_mounts.iter().skip(i + 1) {
+                    if other.tree_path == mount.tree_path
+                        || other
+                            .tree_path
+                            .starts_with(&format!("{}/", mount.tree_path))
+                        || mount
+                            .tree_path
+                            .starts_with(&format!("{}/", other.tree_path))
+                    {
+                        return Err(malformed(format!(
+                            "verification dependency_mounts entries {i} nests with another"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -273,6 +445,7 @@ mod tests {
             endpoint_credential_ref: endpoint_ref,
             coordinator_credential_ref: coordinator_ref,
             allowed_protocols: vec!["taisan.executor/1".into()],
+            limits: workloop_core::executor::ExecutorLimits::default(),
         }
     }
 

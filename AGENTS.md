@@ -28,6 +28,24 @@
 
 - PR titles and descriptions are written in English.
 
+## Development
+
+- Follow [docs/development-policy.md](docs/development-policy.md).
+  Classify the change and define contract-derived verification before
+  behavior-changing implementation. Use decision tables, contract
+  matrices or fault models where the affected behavior warrants them;
+  keep localized changes lightweight.
+- Retain the plan, expected outcomes and verification evidence in the
+  Issue/PR or referenced design note. Update the contract and regression
+  tests when review exposes a missing design case.
+
+## Releases
+
+- Plan and execute release acceptance according to `docs/release-policy.md`.
+  Record the acceptance class, scope, evidence reuse, and owner sign-off in
+  the release tracking issue and version-specific acceptance record.
+- Release preparation does not authorize live external effects or publication.
+
 ## Verification
 
 ```bash
@@ -151,6 +169,18 @@ is right.
 - Worker output is read via `symlink_metadata` plus regular-file check and
   byte cap; `copy_tree` refuses symlinks and unsafe paths — a planted
   symlink, FIFO, or device node is a typed refusal, never a follow.
+- A `verify-task` submission's argv is never a mount declaration: an
+  absolute-path element that exists on the host refuses the contained
+  verify launch `input_invalid` — the plan's extra binds are
+  coordinator-derived only, never submission-derived
+  (`crates/workloop-executor/src/runner.rs`).
+- The endpoint verifier bounds `verification.json` to
+  `MAX_VERIFY_RESULT_BYTES` — the negotiated `output_cap` bounds each
+  command's capture, not the collected body; retained tails trim to
+  equal shares of the slack the tail-less members leave, and a body that
+  cannot fit even tail-less yields a bounded `refused` verdict, never an
+  oversized collection member
+  (`crates/workloop-executor/src/verify_run.rs`).
 - Deadline enforcement is monotonic and conservative: measured clock
   offset, uncertainty, and one-way delay are subtracted — skew can consume
   authorized runtime, never extend it. The sweep runs on the endpoint's

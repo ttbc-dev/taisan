@@ -56,7 +56,7 @@ not a weakened remote variant.
 | --- | --- | --- |
 | Worker wire contract `taisan.worker.request/2`, `taisan.worker.report/2`, `taisan.worker.declaration/1`; `argv-v2` transport (`describe`, `run --request <path> --out <dir>`) | [v0.3](v0.3.md#4-executable-request-taisanworkerrequest2) | The remote executor hosts the same argv surface and the same mount contract. The request/report envelopes and their digests are identical on either side of the transport; the executor transport (#374) carries them, it does not redefine them |
 | Request/invocation identity and first-binding rule | [v0.3](v0.3.md#32-identities), [worker protocol](worker-protocol.md#start-observe-stop) | `request_id` `<execution_id>:inv:<sequence>`, `invocation_id`, `request_digest`, and the immutable adapter declaration binding are allocated and recorded coordinator-side before any remote send; the executor never mints, rewrites, or reuses them |
-| Report classes `success`/`negative`/`unavailable`/`failure`/`invalid`/`absent` and closed reason codes | [v0.3](v0.3.md#6-report-taisanworkerreport2) | Ingested identically; a transport fault is not a report class — it surfaces through the executor-operation vocabulary (typed refusal, `unknown`, unreachable) and resolves to `unavailable`/`absent` evidence plus Attention (§4.2), never a clean result |
+| Report classes `success`/`negative`/`unproven`/`unavailable`/`failure`/`invalid`/`absent` and closed reason codes | [v0.3](v0.3.md#6-report-taisanworkerreport2) | Ingested identically; a transport fault is not a report class — it surfaces through the executor-operation vocabulary (typed refusal, `unknown`, unreachable) and resolves to `unavailable`/`absent` evidence plus Attention (§4.2), never a clean result |
 | Artifact handoff: sandboxed export bundle → quarantine import → `refs/taisan/artifacts/<artifact_id>` → `acknowledged` row | [worker protocol](worker-protocol.md#artifact-handoff) | The remote analogue is `collect` + `acknowledge`: produced objects return through quarantined import with the same base-ancestry/exact-commit checks; the durable acknowledgement stays the coordinator store row plus the verified ref, never a remote claim |
 | Supervisor stop proof: durable stop intent, descendant snapshot, identity re-verification, state-not-presence inspection | [worker protocol](worker-protocol.md#process-descendants-and-stop-proof), [decisions](decisions.md) | Remote stop authority follows the same rule: persisted intent plus inspected remote process identities plus executor incarnation evidence. A closed transport session, a missed heartbeat, or an expired lease never proves stop |
 | Verification runner: independent clean worktree of the produced commit, exact argv/commit/environment binding, `Inconclusive` on timeout/signal | [worker protocol](worker-protocol.md#verification-runner), [v0.3 §14.5](v0.3.md#145-verification-toolchain-dependency-setup-and-host-allowlist) | Relocatable to the executor as a supervisor-authorized operation distinct from any Worker Invocation, keeping the same input/result/evidence shapes (#383) |
@@ -97,7 +97,45 @@ The endpoint is static and declared: one configured address plus its
 authentication binding in the installation record. There is no
 discovery, pooling, balancing, or autoscaling. The reference executor
 runs at most one execution slot; capacity admission stays entirely
-coordinator-side.
+coordinator-side. Admission serializes *starts* against the slot:
+while another bound request may still hold a live writer on the
+endpoint, or a remote verification run on it is mid-flight, the next
+start mint defers to a later pass — the pending request or run row is
+untouched, and no `limit_exceeded` refusal is recorded. The deferral
+is recorded (`Deferral` on the deferred request's Execution; a
+`slot_busy` deferred marker for a waiting verification run), so the
+capacity surface can always explain the stall.
+
+A possibly-live peer holds the slot for as long as it stays
+possibly-live: indefinite deferral is the intended fail-closed
+behavior, not a leak — an `UnreceiptedStart`/`UnknownStart`/`Live`
+binding admits no automatic takeover, since an unproven writer may
+still own the endpoint. The settle paths are a stop receipt bound to
+the recorded incarnation proving the writer gone, or operator fencing
+through the named Attention/`remote_fence` flow (§4.3) — never a
+coordinator-side expiry of the recorded binding.
+
+Should endpoint-side contention still answer a start
+`refused:limit_exceeded`, that answer is transient backpressure,
+never the operation's verdict: it is sealed on neither ledger. The
+endpoint keeps the operation recorded-but-unanswered and the request
+`prepared` (its staged credential's retention is unchanged), so a
+replay of the same start identity re-runs admission instead of
+replaying a busy answer — a `prepared` record proves the start effect
+never ran, since start intent commits before spawn. The coordinator
+likewise declines to attach the answer: the start operation stays
+unreceipted, the request stays pending, and — on bound-request
+dispatch — each later pass resends the recorded command until the
+slot admits it or some other verdict lands. A recorded start receipt
+is therefore final for that request by construction: the durable
+operation ledger admits exactly one `start` command per request, and
+an answered receipt replays byte-for-byte. That resend rule belongs
+to bound-request dispatch — the remote-verification drive instead
+re-mints its `start` under a fresh ordinal on each pass
+(`mint_and_issue` in `crates/workloop-exec/src/remote_verify.rs`), so
+a spent `limit_exceeded` attempt is recorded on the run detail
+without ever sealing a verdict, and the pass deadline bounds the
+wait for the slot.
 
 ### 2.2 Two independent pluggability axes
 
@@ -165,7 +203,7 @@ when the stage finishes.
 | Role / stage effect | Placement | Custody needed |
 | --- | --- | --- |
 | Coding, Fix | local | existing local handoff |
-| InvariantCheck | local initially; remotely placeable under Mode B's contract once #381 lands | — |
+| InvariantCheck | local under Mode A; remotely placeable under Mode B's contract (#381) | — |
 | Review | remote | target object closure + materialized `review_source` out; bounded report back — no produced objects |
 | Verification | local | unchanged |
 | Repository-host effects | coordinator | unchanged |
@@ -382,12 +420,14 @@ the milestone splits contract, mechanism, and environment:
 | Executor helper implementation shape (reuse of supervisor components, durable receipt store, process incarnations) | #377 | Mechanism, not contract; must satisfy §4 semantics and the minimal-executable constraint |
 | Input/object transfer mechanics (chunking, staging, quarantine layout) | #376 | Implementation of §4.1–4.2 |
 | Fault reconciliation test surface | #378 | Implementation of §4.3 |
-| Existing-PR admission entry path | #382 | A separate minimal entry-path gap; this spec requires only that admission bind provenance before remote dispatch |
+| Existing-PR admission entry path | #382 | A separate minimal entry-path gap; this spec requires only that admission bind provenance before remote dispatch. The admission contract now lives in [existing-PR admission](existing-pr-adoption.md) |
 | Remote verification environment (toolchain/cache staging, placement binding) | #383 | Extends §5's verification relocation; local verification remains a supported configuration |
 | Interchange suite rows and packaging/quickstart | #384/#385 | Compose the proven slices |
 | Automatic event-driven review arming (#309–#311, #322) | parallel milestone items | Remote review must not depend on webhook ingress; polling and the bounded reconciler supply arming facts. The milestone's automatic-review acceptance rides on those issues, not on this boundary |
 
 #416 is not an open item in this table because it is already decided: the remote handoff manifest is a fresh per-Invocation out-directory record (`handoff.json`) beside `report.json`. The [executor transport contract](executor-transport-contract.md) defines its schema, size and path bounds, collection digest, whitelist, and acknowledgement rules. This spec consumes the decision; it does not treat the workspace-root `artifact.json` as a remote authority.
+
+Coordinator composition wiring is likewise no longer an open item: by owner decision #380 wires the CLI's `RemoteDispatch` port — `ProtocolDriver` over `SshSessionFactory` — into the `taisan run` composition root, so a remote-bound request dispatches across the authenticated executor session and a refused or unreachable session surfaces the typed `Unavailable` bound verdict, never a silent local run (§3.3). What remains with #384 is the interchange suite's exercise of actual network transport through the normal driver, and the `live` claim class still rides on #386's owner-run acceptance (§6).
 
 ### 7.2 Intentionally open design points
 

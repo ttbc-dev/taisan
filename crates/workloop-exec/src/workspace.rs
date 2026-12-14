@@ -13,6 +13,7 @@ use workloop_core::worker_v2::{FixOrigin, TaskBody, WorkerRequestV2};
 use crate::bounded::{self, ExchangeBounds, ExchangeError};
 use crate::handoff::{self, HandoffLayout};
 use crate::isolation;
+use crate::self_effect::{self, SELF_EFFECT_DIR};
 
 #[derive(Debug, Clone)]
 pub struct RepositorySource {
@@ -229,6 +230,7 @@ fn receipt_path(control: &Path, work_id: &str) -> PathBuf {
     control.join(format!("{}.receipt.json", isolation::sanitize_key(work_id)))
 }
 
+#[derive(Clone)]
 struct Receipt {
     request_digest: String,
     work_id: String,
@@ -273,13 +275,26 @@ impl Receipt {
     }
 }
 
-fn write_receipt(control: &Path, work_id: &str, receipt: &Receipt) -> Result<(), PreparationError> {
+#[derive(Clone, Copy)]
+struct ReceiptStamp<'a> {
+    authority: &'a workloop_core::provenance::SelfEffectAuthority,
+    execution_id: &'a ExecutionId,
+    invocation_id: &'a InvocationId,
+}
+
+fn write_receipt(
+    control: &Path,
+    work_id: &str,
+    receipt: &Receipt,
+    stamp: Option<ReceiptStamp<'_>>,
+) -> Result<(), PreparationError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = control.join(format!(
         ".receipt-{}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let bytes = receipt.to_json().to_string().into_bytes();
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -288,12 +303,79 @@ fn write_receipt(control: &Path, work_id: &str, receipt: &Receipt) -> Result<(),
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .map_err(PreparationError::Io)?;
-        f.write_all(receipt.to_json().to_string().as_bytes())
-            .map_err(PreparationError::Io)?;
+        f.write_all(&bytes).map_err(PreparationError::Io)?;
         f.sync_all().map_err(PreparationError::Io)?;
     }
-    std::fs::rename(&tmp, receipt_path(control, work_id)).map_err(PreparationError::Io)?;
-    fsync_dir(control)
+    // A stamp only ever binds the receipt bytes durable at the receipt
+    // path: drop any stamp naming earlier bytes before the new receipt
+    // lands, commit the receipt, then stamp what is on disk. A crash
+    // anywhere in this sequence leaves an honest unverifiable hold —
+    // never a stamp asserting bytes the disk does not hold.
+    let stamp_dir = control.join(SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{work_id}/receipt");
+    self_effect::remove_stamp(&stamp_dir, &subject);
+    if let Err(error) = std::fs::rename(&tmp, receipt_path(control, work_id)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PreparationError::Io(error));
+    }
+    fsync_dir(control)?;
+    if let Some(stamp) = stamp {
+        let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+        self_effect::stamp_effect(
+            &stamp_dir,
+            stamp.authority,
+            stamp.execution_id,
+            stamp.invocation_id,
+            &subject,
+            &digest,
+        )
+        .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
+    }
+    Ok(())
+}
+
+/// Re-stamp a reused receipt whose self-effect marker never landed,
+/// does not verify, or binds different bytes — the convergence the
+/// commit-then-stamp order cannot reach on a no-write path. A stamp
+/// already *verifiably* binding the durable receipt bytes stays — the
+/// reuse path only serves this request's own pin, so re-minting what
+/// already binds would just churn the same attribution. A stamp that
+/// fails verification — wrong key, bad MAC, or an embedded
+/// subject/digest that does not name this receipt — is never kept on
+/// the strength of a coincidental field match; it is re-stamped under
+/// the lane authority.
+fn ensure_receipt_stamp(
+    control: &Path,
+    work_id: &str,
+    receipt_bytes: &[u8],
+    stamp: Option<ReceiptStamp<'_>>,
+) -> Result<(), PreparationError> {
+    let Some(stamp) = stamp else { return Ok(()) };
+    let stamp_dir = control.join(SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{work_id}/receipt");
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", receipt_bytes);
+    let io = |error: self_effect::SelfEffectError| {
+        PreparationError::Io(std::io::Error::other(error.to_string()))
+    };
+    match self_effect::read_stamp(&stamp_dir, &subject).map_err(io)? {
+        Some(existing)
+            if existing.subject == subject
+                && existing.effect_digest == digest
+                && stamp.authority.verify_mac(&existing).is_ok() =>
+        {
+            Ok(())
+        }
+        _ => self_effect::stamp_effect(
+            &stamp_dir,
+            stamp.authority,
+            stamp.execution_id,
+            stamp.invocation_id,
+            &subject,
+            &digest,
+        )
+        .map(|_| ())
+        .map_err(io),
+    }
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> Result<(), PreparationError> {
@@ -366,6 +448,110 @@ fn fsync_dir(path: &Path) -> Result<(), PreparationError> {
         .map_err(PreparationError::Io)
 }
 
+/// Preserved-workspace bound: each Work keeps at most this many
+/// archived trees — enough history to inspect the last few failures,
+/// bounded so repeated dirty retries cannot grow `.archive` without
+/// limit. The newest entries always win; eviction removes the oldest.
+const MAX_PRESERVED_WORKSPACES: usize = 4;
+
+/// The bounded preserved-tree archive for one managed workspace:
+/// `<workspace_root>/.archive/ws-<work_id>`. The single derivation
+/// the writer (`archive_preserved_tree`), the handoff export reader,
+/// and `release_archive` share — a naming change must not strand one
+/// side of the contract.
+pub fn work_archive_dir(workspace_root: &Path, work_id: &str) -> PathBuf {
+    workspace_root
+        .join(".archive")
+        .join(format!("ws-{work_id}"))
+}
+
+/// Move the preserved tree at `<workspace_root>/<workspace_id>` aside
+/// as evidence under `.archive/<workspace_id>/`, retaining at most the
+/// newest `MAX_PRESERVED_WORKSPACES` entries per Work. A successor
+/// request calls this when the live tree no longer matches its pins —
+/// the expected state `artifact_recovery` leaves behind — so the retry
+/// lane rebuilds at a clean pin instead of refusing. The rename is
+/// atomic and same-filesystem (the archive lives under the same
+/// workspace root); `rename_noreplace` never clobbers an earlier
+/// archive, so a name collision retries a fresh name rather than
+/// overwriting evidence. Eviction runs before the rename so the new
+/// entry always fits the bound; an eviction failure is a typed fault,
+/// never a silent cap violation.
+fn archive_preserved_tree(
+    workspace_root: &Path,
+    work_id: &str,
+    request_digest: &str,
+) -> Result<(), PreparationError> {
+    let archive_root = workspace_root.join(".archive");
+    match std::fs::symlink_metadata(&archive_root) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(PreparationError::WorkspaceConflict {
+                    detail: "archive area is not a plain directory".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(PreparationError::Io(e)),
+    }
+    let work_archive = work_archive_dir(workspace_root, work_id);
+    match std::fs::symlink_metadata(&work_archive) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(PreparationError::WorkspaceConflict {
+                    detail: "work archive area is not a plain directory".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&work_archive).map_err(PreparationError::Io)?;
+        }
+        Err(e) => return Err(PreparationError::Io(e)),
+    }
+    // The bound governs our own preserved trees only: a foreign
+    // occupier — an unknown writer's file or a planted symlink — is
+    // evidence, never something eviction may remove or trip on.
+    let mut entries: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&work_archive).map_err(PreparationError::Io)? {
+        let entry = entry.map_err(PreparationError::Io)?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("preserved-") && file_type.is_dir() {
+            entries.push(name);
+        }
+    }
+    // `preserved-<nanos>-*` names sort chronologically, so eviction
+    // always removes the oldest retained evidence first.
+    entries.sort();
+    while entries.len() >= MAX_PRESERVED_WORKSPACES {
+        let oldest = entries.remove(0);
+        std::fs::remove_dir_all(work_archive.join(&oldest)).map_err(PreparationError::Io)?;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let short_digest: String = request_digest.chars().take(16).collect();
+    let final_path = workspace_root.join(format!("ws-{work_id}"));
+    for _ in 0..MAX_PRESERVED_WORKSPACES {
+        let name = format!(
+            "preserved-{nanos:020}-{:06}-{short_digest}",
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        match rename_noreplace(&final_path, &work_archive.join(&name)) {
+            Ok(()) => return fsync_dir(&work_archive),
+            Err(PreparationError::WorkspaceConflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(PreparationError::WorkspaceConflict {
+        detail: "archive name collision".into(),
+    })
+}
+
 /// The generated-residue set preparation owns in `.git/info/exclude`:
 /// interpreter caches a worker runtime drops into the tree it ran in
 /// (`python3 -m unittest` leaves `__pycache__/` and `*.pyc`/`*.pyo` at
@@ -380,7 +566,7 @@ const RESIDUE_EXCLUDE_PATTERNS: &[&str] = &["__pycache__/", "*.pyc", "*.pyo"];
 /// tmp file, rename, dir fsync. Callers run it only where the `.git`
 /// tree is known safe — after `verify_git_dir_safe` on a reused tree,
 /// or on a staging tree `git init` just produced.
-pub(crate) fn seed_residue_excludes(git_dir: &Path) -> std::io::Result<()> {
+pub fn seed_residue_excludes(git_dir: &Path) -> std::io::Result<()> {
     use std::io::{Read, Write};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let info = git_dir.join("info");
@@ -681,6 +867,21 @@ fn verify_existing(
     Ok(())
 }
 
+/// How the request's produced-artifact pin resolves its objects: an
+/// acknowledged handoff ref in the installation's artifact
+/// repository, or — for an adopted Work (#382) — the raw head commit
+/// already in the configured source mirror.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PredecessorGate {
+    Handoff {
+        artifact_id: String,
+        repo: PathBuf,
+    },
+    /// The `adopted/` provenance row's produced commit is fetched by
+    /// object id from `source`, never by artifact ref.
+    SourceObject,
+}
+
 struct Gate {
     request: WorkerRequestV2,
     work: Work,
@@ -688,7 +889,7 @@ struct Gate {
     workspace_id: String,
     base: String,
     head: String,
-    predecessor: Option<(String, PathBuf)>,
+    predecessor: Option<PredecessorGate>,
     /// A conflict-repair Fix binds the post-merge target revision the
     /// worker must merge; it exists only in the configured source
     /// repo, never in the handoff bare.
@@ -843,46 +1044,10 @@ fn gates(
             origin,
             ..
         } => {
-            let layout = handoff.ok_or_else(|| PreparationError::InvalidPredecessor {
-                detail: "no handoff layout is configured".into(),
-            })?;
-            if !valid_ref_components(&predecessor.artifact_id) {
-                return Err(invalid("artifact id is not a safe ref name".into()));
-            }
             if !is_hex_sha1(&predecessor.produced) {
                 return Err(invalid(
                     "predecessor produced is not a 40-lowerhex object id".into(),
                 ));
-            }
-            let row = tx
-                .artifact_handoff(&predecessor.artifact_id)?
-                .ok_or_else(|| PreparationError::InvalidPredecessor {
-                    detail: "no artifact handoff row".into(),
-                })?;
-            if row.state != HandoffState::Acknowledged {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff is not acknowledged".into(),
-                });
-            }
-            if row.work_id != work.id {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff belongs to another work".into(),
-                });
-            }
-            if row.produced.as_deref() != Some(predecessor.produced.as_str()) {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff produced disagrees".into(),
-                });
-            }
-            if row.manifest_digest.as_deref() != Some(predecessor.manifest_digest.as_str()) {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff manifest digest disagrees".into(),
-                });
-            }
-            if row.base != request.base.object {
-                return Err(PreparationError::InvalidPredecessor {
-                    detail: "handoff base disagrees".into(),
-                });
             }
             let conflict_target = match origin.as_ref() {
                 FixOrigin::Conflict {
@@ -897,11 +1062,81 @@ fn gates(
                 }
                 _ => None,
             };
-            (
-                predecessor.produced.clone(),
-                Some((predecessor.artifact_id.clone(), layout.repository.clone())),
-                conflict_target,
-            )
+            let gate = if predecessor.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX) {
+                // Adopted provenance (#382): the same four bindings a
+                // handoff row proves — work, produced, manifest, and
+                // base — read from the coordinator-recorded row; the
+                // objects come from the source mirror, so no handoff
+                // layout is required.
+                let row = tx
+                    .adopted_artifact(&predecessor.artifact_id)?
+                    .ok_or_else(|| PreparationError::InvalidPredecessor {
+                        detail: "no adopted artifact row".into(),
+                    })?;
+                if row.work_id != work.id {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact belongs to another work".into(),
+                    });
+                }
+                if row.produced != predecessor.produced {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact produced disagrees".into(),
+                    });
+                }
+                if row.manifest_digest != predecessor.manifest_digest {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact manifest digest disagrees".into(),
+                    });
+                }
+                if row.base != request.base.object {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "adopted artifact base disagrees".into(),
+                    });
+                }
+                Some(PredecessorGate::SourceObject)
+            } else {
+                let layout = handoff.ok_or_else(|| PreparationError::InvalidPredecessor {
+                    detail: "no handoff layout is configured".into(),
+                })?;
+                if !valid_ref_components(&predecessor.artifact_id) {
+                    return Err(invalid("artifact id is not a safe ref name".into()));
+                }
+                let row = tx
+                    .artifact_handoff(&predecessor.artifact_id)?
+                    .ok_or_else(|| PreparationError::InvalidPredecessor {
+                        detail: "no artifact handoff row".into(),
+                    })?;
+                if row.state != HandoffState::Acknowledged {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff is not acknowledged".into(),
+                    });
+                }
+                if row.work_id != work.id {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff belongs to another work".into(),
+                    });
+                }
+                if row.produced.as_deref() != Some(predecessor.produced.as_str()) {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff produced disagrees".into(),
+                    });
+                }
+                if row.manifest_digest.as_deref() != Some(predecessor.manifest_digest.as_str()) {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff manifest digest disagrees".into(),
+                    });
+                }
+                if row.base != request.base.object {
+                    return Err(PreparationError::InvalidPredecessor {
+                        detail: "handoff base disagrees".into(),
+                    });
+                }
+                Some(PredecessorGate::Handoff {
+                    artifact_id: predecessor.artifact_id.clone(),
+                    repo: layout.repository.clone(),
+                })
+            };
+            (predecessor.produced.clone(), gate, conflict_target)
         }
         _ => {
             return Err(invalid(
@@ -951,7 +1186,10 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 });
             }
         }
-        Some((artifact_id, handoff_repo)) => {
+        Some(PredecessorGate::Handoff {
+            artifact_id,
+            repo: handoff_repo,
+        }) => {
             let reference = handoff::artifact_ref(artifact_id);
             check_ref(&source.path, &reference)?;
             let resolved =
@@ -975,6 +1213,30 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 // must merge; a bound-but-absent revision would stage a
                 // workspace that can never resolve it, so refuse before
                 // any tree exists.
+                let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
+                if object != "commit" {
+                    return Err(PreparationError::MissingBase {
+                        detail: "conflict target is not present in the source".into(),
+                    });
+                }
+            }
+        }
+        Some(PredecessorGate::SourceObject) => {
+            // The adopted head is a commit in the source mirror (#382)
+            // — the same presence and ancestry checks the handoff arm
+            // applies, read against the mirror instead of the bare.
+            let object = git(&source.path, &["cat-file", "-t", &gate.head]).unwrap_or_default();
+            if object != "commit" {
+                return Err(PreparationError::MissingBase {
+                    detail: "produced object is not present in the source".into(),
+                });
+            }
+            if !is_ancestor(&source.path, &gate.base, &gate.head)? {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "produced does not descend from the request base".into(),
+                });
+            }
+            if let Some(target) = &gate.conflict_target {
                 let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
                 if object != "commit" {
                     return Err(PreparationError::MissingBase {
@@ -1078,7 +1340,7 @@ fn build_staging(
     base: &str,
     head: &str,
     branch: &str,
-    predecessor: &Option<(String, PathBuf)>,
+    predecessor: &Option<PredecessorGate>,
     conflict_target: Option<&str>,
     source: &RepositorySource,
 ) -> Result<(), PreparationError> {
@@ -1122,7 +1384,10 @@ fn build_staging(
                 });
             }
         }
-        Some((artifact_id, handoff_repo)) => {
+        Some(PredecessorGate::Handoff {
+            artifact_id,
+            repo: handoff_repo,
+        }) => {
             // Trust boundary: the handoff repository is
             // installation-owned and holds only verified imported
             // objects, so it is inside the trust boundary just like the
@@ -1164,6 +1429,40 @@ fn build_staging(
                 // head; the handoff bare does not carry it, so import
                 // the raw object from the configured source repo the
                 // same way the Coding arm imports the base.
+                import_conflict_target(staging, source, target)?;
+            }
+        }
+        Some(PredecessorGate::SourceObject) => {
+            // The adopted head is a commit in the operator-configured
+            // source mirror (#382) — fetched by object id under the
+            // same upload-pack allowance the Coding arm's base fetch
+            // relies on.
+            let src = source.path.to_string_lossy().into_owned();
+            git(
+                staging,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    &src,
+                    &format!("+{head}"),
+                ],
+            )
+            .map_err(|_| PreparationError::InvalidPredecessor {
+                detail: "predecessor objects could not be imported".into(),
+            })?;
+            if git(staging, &["cat-file", "-t", head])? != "commit" {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "produced object is not present after import".into(),
+                });
+            }
+            if git(staging, &["cat-file", "-t", base])? != "commit" {
+                return Err(PreparationError::InvalidPredecessor {
+                    detail: "request base is not reachable from the predecessor".into(),
+                });
+            }
+            if let Some(target) = conflict_target {
                 import_conflict_target(staging, source, target)?;
             }
         }
@@ -1248,6 +1547,15 @@ fn prepare_locked(
         }
         Err(e) => return Err(PreparationError::Io(e)),
     }
+    let stamp_authority = self_effect::load_or_create_authority(&control)
+        .map_err(|error| PreparationError::Io(std::io::Error::other(error.to_string())))?;
+    let stamp_execution = ExecutionId(gate.request.execution_id.clone());
+    let stamp_invocation = InvocationId(gate.request.invocation_id.clone());
+    let receipt_stamp = ReceiptStamp {
+        authority: &stamp_authority,
+        execution_id: &stamp_execution,
+        invocation_id: &stamp_invocation,
+    };
     let _flock = acquire_flock(&lock_path(&control, &gate.work.id.0))?;
     let receipt = read_receipt(&control, &gate.work.id.0)?;
     let same_pin = |r: &Receipt| {
@@ -1264,15 +1572,17 @@ fn prepare_locked(
                     detail: "workspace path is a symlink".into(),
                 });
             }
-            let receipt = receipt.ok_or_else(|| PreparationError::WorkspaceConflict {
-                detail: "workspace exists without a receipt".into(),
-            })?;
-            if !same_pin(&receipt) {
+            let receipt = receipt
+                .as_ref()
+                .ok_or_else(|| PreparationError::WorkspaceConflict {
+                    detail: "workspace exists without a receipt".into(),
+                })?;
+            if !same_pin(receipt) {
                 return Err(PreparationError::WorkspaceConflict {
                     detail: "workspace exists under a different pin".into(),
                 });
             }
-            if receipt.request_digest == gate.request.request_digest {
+            let reused = if receipt.request_digest == gate.request.request_digest {
                 if receipt.head != gate.head {
                     return Err(PreparationError::WorkspaceConflict {
                         detail: "receipt head disagrees with the request pin".into(),
@@ -1285,37 +1595,16 @@ fn prepare_locked(
                     &gate.head,
                     &gate.declared_artifacts,
                 )?;
-                revalidate(
-                    store,
-                    request_id,
-                    source,
-                    handoff,
-                    now_unix_seconds,
-                    &gate,
-                    || Ok(()),
-                )?;
-            } else {
-                // A different durable request of the same Work may take
-                // over the managed workspace — a retried Execution's
-                // fresh Coding request or a Fix continuing from an
-                // acknowledged predecessor — only after the live tree
-                // proves it still matches this request's pins; the
-                // receipt is then re-bound to the new digest. A dirty
-                // or advanced tree still refuses and preserves WIP —
-                // except untracked files at this request's declared
-                // artifact paths, which are the previous round's
-                // expected output, not dirt.
-                verify_existing(
-                    &final_path,
-                    &gate.branch,
-                    &gate.base,
-                    &gate.head,
-                    &gate.declared_artifacts,
-                )?;
+                // The reused receipt may carry no stamp — or a stale
+                // one — after a crash in a previous commit-then-stamp
+                // window; converge it under the same flock.
                 let control = control.clone();
                 let work_id = gate.work.id.0.clone();
-                let request_digest = gate.request.request_digest.clone();
-                let head = gate.head.clone();
+                // The stamp binds the receipt bytes durable at the
+                // receipt path — read them back rather than trusting a
+                // re-serialization to reproduce the same encoding.
+                let receipt_bytes = std::fs::read(receipt_path(&control, &gate.work.id.0))
+                    .map_err(PreparationError::Io)?;
                 revalidate(
                     store,
                     request_id,
@@ -1324,33 +1613,104 @@ fn prepare_locked(
                     now_unix_seconds,
                     &gate,
                     move || {
-                        write_receipt(
+                        ensure_receipt_stamp(
                             &control,
                             &work_id,
-                            &Receipt {
-                                request_digest,
-                                head,
-                                ..receipt
-                            },
+                            &receipt_bytes,
+                            Some(receipt_stamp),
                         )
                     },
                 )?;
+                true
+            } else {
+                match verify_existing(
+                    &final_path,
+                    &gate.branch,
+                    &gate.base,
+                    &gate.head,
+                    &gate.declared_artifacts,
+                ) {
+                    Ok(()) => {
+                        // A different durable request of the same Work may
+                        // take over the managed workspace — a retried
+                        // Execution's fresh Coding request or a Fix
+                        // continuing from an acknowledged predecessor —
+                        // only after the live tree proves it still matches
+                        // this request's pins; the receipt is then
+                        // re-bound to the new digest. A tree whose only
+                        // delta is untracked files at this request's
+                        // declared artifact paths verifies too: that is
+                        // the previous round's expected output, not dirt.
+                        let control = control.clone();
+                        let work_id = gate.work.id.0.clone();
+                        let request_digest = gate.request.request_digest.clone();
+                        let head = gate.head.clone();
+                        revalidate(
+                            store,
+                            request_id,
+                            source,
+                            handoff,
+                            now_unix_seconds,
+                            &gate,
+                            move || {
+                                write_receipt(
+                                    &control,
+                                    &work_id,
+                                    &Receipt {
+                                        request_digest,
+                                        head,
+                                        ..receipt.clone()
+                                    },
+                                    Some(receipt_stamp),
+                                )
+                            },
+                        )?;
+                        true
+                    }
+                    // A tree that does not verify under this request's
+                    // pins — dirty, advanced, or otherwise off-pin — is
+                    // the preserved evidence a failed run left behind
+                    // (the expected post-`artifact_recovery` state), not
+                    // a refusal. Move it aside under the bounded archive
+                    // and fall through to the fresh-build path below:
+                    // the retried lane gets a clean tree at its own
+                    // pins and the WIP is kept as evidence instead of
+                    // blocking the retry on operator cleanup. Only a
+                    // conflict verdict archives: an I/O failure still
+                    // refuses so a transient error never moves the
+                    // preserved tree.
+                    Err(PreparationError::WorkspaceConflict { .. }) => {
+                        archive_preserved_tree(
+                            &workspace_root,
+                            &gate.work.id.0,
+                            &receipt.request_digest,
+                        )?;
+                        false
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if reused {
+                if let Some(target) = &gate.conflict_target {
+                    // The reused tree pins the produced head but was built
+                    // before this request bound the conflict target — the
+                    // object the remote-less worker must merge. Import it
+                    // from the configured source exactly as a fresh build
+                    // does; the pin checks above already proved the tree.
+                    import_conflict_target(&final_path, source, target)?;
+                }
+                return Ok(PreparedWorkspace {
+                    path: final_path,
+                    branch: gate.branch,
+                    base: gate.base,
+                    head: gate.head,
+                    request_digest: gate.request.request_digest,
+                });
             }
-            if let Some(target) = &gate.conflict_target {
-                // The reused tree pins the produced head but was built
-                // before this request bound the conflict target — the
-                // object the remote-less worker must merge. Import it
-                // from the configured source exactly as a fresh build
-                // does; the pin checks above already proved the tree.
-                import_conflict_target(&final_path, source, target)?;
-            }
-            return Ok(PreparedWorkspace {
-                path: final_path,
-                branch: gate.branch,
-                base: gate.base,
-                head: gate.head,
-                request_digest: gate.request.request_digest,
-            });
+            // Otherwise the preserved tree was just archived and
+            // `final_path` is free; the shared build below lands a
+            // clean tree at this request's pins and re-binds the
+            // receipt.
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(PreparationError::Io(e)),
@@ -1367,8 +1727,9 @@ fn prepare_locked(
             });
         }
         // A different digest under the same pin rebuilds at this
-        // request's pins: the tree is gone, so there is nothing to
-        // preserve and `build_staging` lands exactly on the gate.
+        // request's pins: the tree is gone — missing, or moved aside
+        // under the bounded archive above as preserved evidence — so
+        // `build_staging` lands exactly on the gate.
     }
     let staging = unique_staging(&control, &gate.work.id.0);
     std::fs::create_dir(&staging).map_err(PreparationError::Io)?;
@@ -1403,6 +1764,7 @@ fn prepare_locked(
                         base: gate.base.clone(),
                         head: gate.head.clone(),
                     },
+                    Some(receipt_stamp),
                 )?;
                 rename_noreplace(&staging, &final_path)?;
                 fsync_dir(&workspace_root)
@@ -1430,7 +1792,79 @@ fn prepare_locked(
 /// request"). A missing receipt is a no-op; a symlink at the path is
 /// removed as a link, never followed.
 pub fn release_receipt(workspace_root: &Path, work_id: &str) {
-    let _ = std::fs::remove_file(receipt_path(&control_area(workspace_root), work_id));
+    let control = control_area(workspace_root);
+    let _ = std::fs::remove_file(receipt_path(&control, work_id));
+    self_effect::remove_stamp(
+        &control.join(SELF_EFFECT_DIR),
+        &format!("workspace:ws-{work_id}/receipt"),
+    );
+}
+
+/// The request digest the live `ws-<work>` receipt binds — the
+/// durable proof of which request owns the managed tree. The handoff
+/// export reader uses it to tell "the tree still belongs to the
+/// producing request" (the live tree is the export source) from "a
+/// successor re-bound the tree" (the row's source must be its
+/// archived copy). A missing, unreadable, or corrupt receipt proves
+/// no ownership — the caller treats that as absent evidence, never
+/// as "the live tree is safe to read".
+pub fn live_request_digest(workspace_root: &Path, work_id: &str) -> Option<String> {
+    let control = control_area(workspace_root);
+    read_receipt(&control, work_id)
+        .ok()
+        .flatten()
+        .map(|r| r.request_digest)
+}
+
+/// Reclaim archived preserved trees no incomplete handoff row still
+/// names — `keep` holds the 16-char request-digest suffixes of
+/// entries `drive_handoffs` may still read as export sources, so a
+/// refused launch's release never destroys a producing tree whose
+/// row has not exported. Entries no row names travel with `ws-<work>`
+/// instead of accumulating for the installation's lifetime, and the
+/// directory itself is removed only once nothing it held survives.
+/// `release_receipt`'s discipline: a missing archive is a no-op, a
+/// symlinked entry is unlinked, never followed, and a foreign
+/// non-directory occupier stays as evidence of an unknown writer.
+pub fn release_archive(
+    workspace_root: &Path,
+    work_id: &str,
+    keep: &std::collections::BTreeSet<String>,
+) {
+    let dir = work_archive_dir(workspace_root, work_id);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let _ = std::fs::remove_file(&dir);
+        }
+        Ok(m) if m.is_dir() => {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if !file_type.is_dir() || !name.starts_with("preserved-") {
+                        continue;
+                    }
+                    let suffix = name.rsplit('-').next().unwrap_or_default();
+                    if !suffix.is_empty() && keep.contains(suffix) {
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            let empty = std::fs::read_dir(&dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn prepare(

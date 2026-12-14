@@ -39,7 +39,10 @@ pub enum Effect {
         execution: Execution,
     },
     /// Full-row write guarded by the state `work` read. The store enforces
-    /// the guard, not the transition's legality.
+    /// the guard, not the transition's legality. A committed terminal state
+    /// also frees the execution's held capacity-slot row — a logged,
+    /// clamped release bound to the durable transition, not a silent write
+    /// (#593).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,
@@ -48,6 +51,11 @@ pub enum Effect {
     ClaimSlot {
         execution_id: ExecutionId,
     },
+    /// Free the capacity-slot row `execution_id` holds. The store records
+    /// the release on `event_log` when it actually frees a held row —
+    /// whether the release ran as this effect or was bound to a terminal
+    /// `UpdateExecution` — and a release that frees nothing mints no
+    /// record (#593).
     ReleaseSlot {
         execution_id: ExecutionId,
     },
@@ -235,10 +243,55 @@ pub enum Effect {
         handoff: ArtifactHandoff,
         expected_seq: EventSequence,
     },
+    /// The coordinator-recorded provenance row for one adopted change
+    /// head (#382). One row per `(work_id, produced)`, minted inside
+    /// the dispatch transaction. A duplicate insert with identical
+    /// content is a replay; differing content under the same
+    /// `artifact_id` is a `ConstraintConflict` — the recorded
+    /// provenance of a bound head never changes.
+    InsertAdoptedArtifact {
+        artifact: AdoptedArtifact,
+    },
+    /// Write-once verification-placement pin on an adopted-head
+    /// provenance row (#664) — the same contract the handoff row's
+    /// `verification_placement` carries: bound once by the first
+    /// verification pass, never repointed. `expected_seq` is the
+    /// `recorded_seq` the writer read; a concurrently pinned or
+    /// advanced row is a `ConstraintConflict`, never a silent
+    /// overwrite.
+    UpdateAdoptedArtifactPlacement {
+        artifact: AdoptedArtifact,
+        expected_seq: EventSequence,
+    },
     /// Immutable result of one declared verification argv run against
     /// the handed-off commit. Unique per `(artifact_id, requirement)`.
     InsertVerificationResult {
         result: VerificationResult,
+    },
+    /// Immutable base-revision verification baseline (#693): the
+    /// declared argv set's failure list observed on the unmodified
+    /// base tree. Unique per
+    /// `(repository, base, environment_key, command_set_digest)` —
+    /// a second insert naming the same key replays when the recorded
+    /// failure set is identical and conflicts when it differs: two
+    /// writers must never disagree about what failed on one base.
+    /// The exception is a `Degraded` row: it records a measurement
+    /// that never ran, so a later attempt replaces it — a transient
+    /// degradation (deadline spent, base not yet fetched) must not
+    /// pin the key forever.
+    InsertVerificationBaseline {
+        baseline: VerificationBaseline,
+    },
+    /// The environment pin one requirement slot's newest local verify
+    /// result ran under (#693): the join the settle-side split needs —
+    /// only a baseline under the same `environment_key` classifies
+    /// that slot's failure. Unique per `(artifact_id, requirement)` —
+    /// a partial re-drive can leave an artifact's results split across
+    /// environments, so each slot carries its own pin. A replay with
+    /// identical content is absorbed; a drifted environment re-pins
+    /// the slot's row to the newest drive's key.
+    InsertArtifactVerifyEnv {
+        env: ArtifactVerifyEnv,
     },
     /// The durable WorkerRequest export for one Invocation. Written
     /// before any process is launched; a launch that fails or never
@@ -321,6 +374,18 @@ pub enum Effect {
         cursor: crate::executor::ExecutorReconcile,
         expected_seq: i64,
     },
+    /// Full-row upsert of one supervisor-authorized remote
+    /// verification run (#383): `expected_seq` is the `updated_seq`
+    /// the writer read (0 for a row believed absent). Phase moves are
+    /// monotonic forward along the closed
+    /// `VERIFICATION_RUN_PHASES` vocabulary — a regression, a move off
+    /// a terminal (`acknowledged`/`refused`/`lost`) row, or a stale
+    /// expectation is a `ConstraintConflict`, never a lost drive
+    /// state.
+    UpsertVerificationRun {
+        run: crate::executor::VerificationRunRecord,
+        expected_seq: i64,
+    },
     /// Replaces the singleton intake-settings record, guarded by the
     /// caller-observed revision: `expected_revision` must equal the
     /// currently recorded `settings_revision`, and `None` requires the
@@ -330,6 +395,28 @@ pub enum Effect {
     SetIntakeSettings {
         settings: IntakeSettingsRecord,
         expected_revision: Option<String>,
+    },
+    /// Full-row upsert of the durable change→Work binding
+    /// (review-arming.md §4 `change_binding`). One row per
+    /// `(repository, change_request)`; a lane write over an adopted
+    /// binding upgrades rather than duplicates. `expected_seq` is the
+    /// `recorded_seq` the writer read (0 for a row believed absent).
+    UpsertChangeBinding {
+        binding: crate::arm::ChangeBinding,
+        expected_seq: EventSequence,
+    },
+    /// Full-row upsert of one deferred-arm ledger row. `recorded_seq`
+    /// doubles as the row's optimistic version; `expected_seq` is the
+    /// `recorded_seq` the writer read (0 for a row believed absent).
+    /// The `one_open_arm_per_change` index enforces at most one open
+    /// (`pending`/`deferred`) arm per pair.
+    UpsertReviewArm {
+        arm: crate::arm::ReviewArm,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable arm-gate decision row (§8 telemetry).
+    InsertArmDecision {
+        decision: crate::arm::ArmDecision,
     },
 }
 
@@ -886,6 +973,20 @@ pub trait ReadView {
 
     /// The durable handoff record for one artifact id; `None` = absent.
     fn artifact_handoff(&self, artifact_id: &str) -> Result<Option<ArtifactHandoff>, StoreError>;
+    /// The coordinator-recorded provenance row for one adopted head
+    /// (#382); `None` = absent or not an adopted artifact id.
+    fn adopted_artifact(&self, _artifact_id: &str) -> Result<Option<AdoptedArtifact>, StoreError> {
+        Ok(None)
+    }
+    /// Every adopted-head provenance row recorded for a Work — the
+    /// `base`/`manifest_digest` evidence the adopted-predecessor gate
+    /// checks. Stores that cannot enumerate them return none.
+    fn adopted_artifacts_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<AdoptedArtifact>, StoreError> {
+        Ok(Vec::new())
+    }
     /// The durable WorkerRequest export recorded for a deterministic
     /// request identity; `None` = absent. The supervisor writes this
     /// binding at launch; callers (tests today, lost-start reconciliation
@@ -936,13 +1037,55 @@ pub trait ReadView {
         request_id: &str,
         operation_id: &str,
     ) -> Result<Option<crate::executor::ExecutorOperation>, StoreError>;
-    /// Every durable operation record for one request, ordered by
-    /// `operation_id` — the deterministic reconciliation set a
-    /// restart replays against.
+    /// Every durable operation record for one request in issue order —
+    /// the deterministic reconciliation set a restart replays against.
+    /// The record lands before its send, so insertion order is mint
+    /// order; `operation_id` text order cannot stand in for it
+    /// (`<request>:prepare:9` sorts after `<request>:prepare:12`).
     fn executor_operations_for_request(
         &self,
         request_id: &str,
     ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError>;
+    /// The same read batched over a request set — each request's ops
+    /// contiguous and in issue order, grouped by request_id — so an
+    /// endpoint-scoped admission probe does not pay a transaction per
+    /// bound request.
+    fn executor_operations_for_requests(
+        &self,
+        request_ids: &[String],
+    ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError> {
+        let mut ops = Vec::new();
+        for request_id in request_ids {
+            ops.extend(self.executor_operations_for_request(request_id)?);
+        }
+        Ok(ops)
+    }
+    /// The executor bindings whose recorded request placement names
+    /// `endpoint_id` — the endpoint-scoped admission set (contract
+    /// §2.3) — plus every binding whose placement cannot be resolved:
+    /// a missing or unreadable request row, or a record with no
+    /// executor, is a same-endpoint candidate, never an exclusion —
+    /// the slot probe fails closed on a writer it cannot attribute.
+    fn executor_bindings_for_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<crate::executor::ExecutorBinding>, StoreError> {
+        let mut out = Vec::new();
+        for binding in self.executor_bindings()? {
+            let executor = match self.request(&binding.request_id) {
+                Ok(r) => r.and_then(|r| r.placement).map(|p| p.executor),
+                // An unreadable row proves nothing about the binding's
+                // endpoint — fail closed, count it in.
+                Err(_) => None,
+            };
+            match executor {
+                Some(e) if e == endpoint_id => out.push(binding),
+                Some(_) => {}
+                None => out.push(binding),
+            }
+        }
+        Ok(out)
+    }
     /// The durable remote-collection record for one request; `None` =
     /// absent (nothing collected or declared). A corrupt row is an
     /// error, never silently absent — a collection that cannot prove
@@ -979,6 +1122,63 @@ pub trait ReadView {
         artifact_id: &str,
     ) -> Result<Vec<VerificationResult>, StoreError>;
 
+    /// Base-revision verification baselines recorded for one
+    /// `(repository, base)` pair (#693), all environment and
+    /// command-set keys — callers pick the row their key set names
+    /// (the one matching the artifact's pinned environment). Stores
+    /// that cannot enumerate them return none; absent rows classify
+    /// every work failure as `introduced_by_change`, the status-quo
+    /// behavior.
+    fn verification_baselines(
+        &self,
+        _repository: &str,
+        _base: &str,
+    ) -> Result<Vec<VerificationBaseline>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The environment pins one artifact's local verify drives
+    /// recorded, one row per requirement slot whose newest result ran
+    /// under that environment (#693); empty = remote-placed or never
+    /// locally verified. Stores that cannot read them return an
+    /// empty vec — the settle split then attributes nothing to the
+    /// base, the status-quo read.
+    fn artifact_verify_envs(
+        &self,
+        _artifact_id: &str,
+    ) -> Result<Vec<ArtifactVerifyEnv>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The durable record of one remote verification attempt (#383);
+    /// `None` = never driven under this identity. Stores that cannot
+    /// read it return `None` and the drive treats the run as fresh.
+    fn verification_run(
+        &self,
+        _verification_id: &str,
+    ) -> Result<Option<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(None)
+    }
+    /// Every verification run recorded for one artifact, oldest
+    /// first — the attempt history a re-drive mints its identity
+    /// from. Stores that cannot enumerate them return none.
+    fn verification_runs_for_artifact(
+        &self,
+        _artifact_id: &str,
+    ) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every verification run whose phase is not terminal
+    /// (`acknowledged`/`refused`/`lost`) across all artifacts — the
+    /// live set a sweep keeps coordinator-side transfer journals
+    /// for. Stores that cannot enumerate them return none.
+    fn live_verification_runs(
+        &self,
+    ) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
     fn deferrals(&self) -> Result<Vec<Deferral>, StoreError>;
@@ -1000,13 +1200,128 @@ pub trait ReadView {
     /// System-scope facts not bound to one Work (capability reports).
     fn all_observations(&self) -> Result<Vec<Observation>, StoreError>;
 
+    /// Observations whose fact carries this change-request identity in
+    /// any recorded change slot — `$.change` (`change_head`, `check`,
+    /// `merge_check`, `change_merged`, `change_closed`),
+    /// `$.target.change` (`mergeability`, `review`, `assessment`), or
+    /// `$.subject.change` (a `host_read` of a change-scoped subject) —
+    /// in durable order. The read narrows by `(repository,
+    /// change_request)`; the serialized host spelling is deliberately
+    /// not part of the key — rows written before host-instance
+    /// unification carry raw endpoint spellings — so callers keep the
+    /// parsed-fact comparison. The default filters the full log;
+    /// stores index the slot instead (#733).
+    fn observations_for_change(
+        &self,
+        change: &ChangeRequestRef,
+    ) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.change() == Some(change))
+            .collect())
+    }
+
+    /// Observations whose fact's serialized `$.kind` tag equals
+    /// `kind`, in durable order. The default filters the full log;
+    /// stores index the tag instead (#733).
+    fn observations_of_kind(&self, kind: &str) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.kind_tag() == kind)
+            .collect())
+    }
+
+    /// The recorded observation carrying this delivery identity, if
+    /// any — the dedupe-conflict read-back. The default scans; stores
+    /// resolve it through the delivery index (#733).
+    fn observation_for_delivery(
+        &self,
+        delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .find(|o| o.delivery.as_ref() == Some(delivery)))
+    }
+
     /// All outbox rows; `pending`/`unknown` are outstanding effects.
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
+
+    /// The durable change→Work binding for `(repository, change_request)`,
+    /// if one is recorded (review-arming.md §4).
+    fn change_binding(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// The binding this Work carries, if any.
+    fn change_binding_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+
+    /// The single open (`pending`/`deferred`) arm for the pair, if any —
+    /// enforced by the `one_open_arm_per_change` index.
+    fn open_arm(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
+    /// Every arm row for the pair, oldest first — bound-hit counting and
+    /// supersede history.
+    fn arms_for_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// Every open arm, in recorded order — the service pass work list.
+    fn open_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// Arms whose gate evaluation bound this Work — bound-drop Attention.
+    fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// All `dropped` arms — the unbound half of arm-drop Attention.
+    fn dropped_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError>;
+    /// The append-only decision rows for one arm, oldest first.
+    fn arm_decisions(&self, arm_id: &str) -> Result<Vec<crate::arm::ArmDecision>, StoreError>;
+    /// The arm a delivery identity already fed, for semantic dedup.
+    fn arm_for_delivery(
+        &self,
+        delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
 
     /// The most recently sealed review round for a Work, if any.
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError>;
     /// All sealed review rounds for a Work, oldest first.
     fn rounds_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewRound>, StoreError>;
+
+    /// Every durable arm row. Callers that can scope the read (the
+    /// Attention derivation's per-Work change set, the ledger's own
+    /// transitions) use `arms_for_change`; this full read is
+    /// for whole-ledger inspections — stores without the ledger
+    /// return none.
+    fn review_arms(&self) -> Result<Vec<crate::arm::ReviewArm>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every coverage-evidence row for one repository — the scan's
+    /// least-recently-serviced cursor set. Stores without the table
+    /// return none, which orders every candidate as never-serviced.
+    fn review_coverage(
+        &self,
+        _repository: &RepositoryRef,
+    ) -> Result<Vec<crate::coverage::ReviewCoverage>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The repository's coverage-scan service stamp — the
+    /// repository-level least-recently-serviced cursor. `None` = never
+    /// serviced; stores without the table return none.
+    fn review_repository_service(
+        &self,
+        _repository: &RepositoryRef,
+    ) -> Result<Option<EventSequence>, StoreError> {
+        Ok(None)
+    }
+
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
     /// The judgment recorded for one sealed round, if any.
@@ -1099,6 +1414,35 @@ pub trait TxView: ReadView {
         work_id: &WorkId,
         services: &[MergeCheckService],
     ) -> Result<(), StoreError>;
+    /// Overwrites one per-head coverage-evidence row in place — the
+    /// same deliberately-not-an-audited-[`Effect`] choice as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// `(repository, change, head)` instead of one event row per
+    /// head per scan. The record is a position the next scan reads;
+    /// decisions that matter (arm writes) stay audited Effects.
+    /// The default store without the table records nothing — the
+    /// scan then re-classifies every head as never-serviced rather
+    /// than fabricating a position.
+    fn write_review_coverage(
+        &mut self,
+        _record: &crate::coverage::ReviewCoverage,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Overwrites the repository's service stamp — the same
+    /// deliberately-not-an-audited-[`Effect`] choice as
+    /// [`Self::write_review_coverage`]: one bounded cell per
+    /// repository, written inside the scan's own transaction so a
+    /// completed scan (even one enumerating zero pulls) advances the
+    /// least-recently-serviced cursor. The default store without the
+    /// table records nothing.
+    fn write_review_repository_service(
+        &mut self,
+        _repository: &RepositoryRef,
+        _recorded_seq: EventSequence,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Installation-scoped unique IDs (fresh UUID-based).
     fn alloc_id(&mut self, prefix: &str) -> Result<String, StoreError>;
 

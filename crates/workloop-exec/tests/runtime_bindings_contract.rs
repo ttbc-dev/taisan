@@ -53,6 +53,9 @@ fn config() -> WorkloopConfig {
         declared_capabilities: BTreeSet::from([HostCapability::RepositoryRead]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -61,6 +64,9 @@ fn config() -> WorkloopConfig {
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
     }
 }
 
@@ -541,6 +547,7 @@ fn packaged_runtime_files_stay_under_the_narrow_read_only_binds() {
         extra_rw_binds: vec![],
         supervised_binds: vec![],
         worker: Some(worker),
+        tree_binds: vec![],
         mask_roots: vec![],
         masked_files: vec![],
     };

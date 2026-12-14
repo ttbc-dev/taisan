@@ -3,12 +3,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     Actor, EventSequence, ExecutionId, Origin, WorkId, WriteResource, canonical_json, sha256_hex,
 };
-use crate::identity::{CommitRevision, SourceSnapshot};
+use crate::identity::{ChangeRequestRef, CommitRevision, SourceSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CommandId(pub String);
 
 pub type WorkVersion = u64;
+
+/// The byte bound a `resume --note` text is measured against on its
+/// UTF-8 encoding (#704). A note is already valid UTF-8 by type; it is
+/// stored and digest-bound verbatim — no normalization.
+pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
@@ -31,6 +36,39 @@ pub enum CommandBody {
         sources: Vec<SourceSnapshot>,
         constraints: Vec<String>,
         verification_argv: Vec<Vec<String>>,
+        /// Declared writable output areas for verification (#672) —
+        /// lands on the approved spec. Omitted by bodies recorded
+        /// before the member existed; default keeps their replay bytes
+        /// identical.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        verification_writable_paths: Vec<String>,
+    },
+    /// Admit an already-open change request into bounded review/fix
+    /// convergence (#382). The boundary resolver supplies the same spec
+    /// fields `Submit` carries plus the exact binding the admission
+    /// freezes — change identity, head/source branches, and the exact
+    /// head/base pair the review/fix diff compares against. Core never
+    /// resolves these references itself; a recorded head observation
+    /// that disagrees with the bound head rejects `stale_head`.
+    Adopt {
+        intent: String,
+        sources: Vec<SourceSnapshot>,
+        constraints: Vec<String>,
+        verification_argv: Vec<Vec<String>>,
+        /// Same #672 declaration `submit` carries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        verification_writable_paths: Vec<String>,
+        /// The approved-registry set id `adopt --invariant-set` names
+        /// (#688): admission stamps that set onto this Work's spec in
+        /// place of the installation default, and an id the registry
+        /// does not carry refuses. Omitted by bodies recorded before
+        /// the member existed; default keeps their replay bytes
+        /// identical.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invariant_set: Option<String>,
+        /// The exact binding the admission freezes; boxed to keep the
+        /// enum compact.
+        binding: Box<AdoptBinding>,
     },
     ClaimResources {
         resources: Vec<WriteResource>,
@@ -48,6 +86,14 @@ pub enum CommandBody {
         work_id: WorkId,
         expected_work_version: WorkVersion,
         execution_id: ExecutionId,
+        /// Operator instruction for the resumed round (#704): bounded
+        /// UTF-8 text recorded on the Execution and consumed one-shot by
+        /// the next Coding/Fix request mint. Bodies recorded before the
+        /// member existed parse with `None`, and an absent note
+        /// reserializes to the same canonical bytes — the stored
+        /// payload digest still verifies on replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Cancel {
         work_id: WorkId,
@@ -55,8 +101,12 @@ pub enum CommandBody {
         execution_id: Option<ExecutionId>,
     },
     Acknowledge {
-        work_id: WorkId,
-        expected_work_version: WorkVersion,
+        /// The Work the Attention anchors to. `None` acknowledges an
+        /// unbound Attention version (an `att:arm:` review-arm drop):
+        /// such items carry no Work, so the ack records against the
+        /// arm's own scope instead.
+        work_id: Option<WorkId>,
+        expected_work_version: Option<WorkVersion>,
         attention_id: String,
     },
     JudgeFindings {
@@ -76,24 +126,26 @@ impl CommandBody {
     /// The Work a Command targets, if it names one.
     pub fn work_id(&self) -> Option<&WorkId> {
         match self {
-            Self::Submit { .. } | Self::ClaimResources { .. } | Self::ReleaseResources { .. } => {
-                None
-            }
+            Self::Submit { .. }
+            | Self::Adopt { .. }
+            | Self::ClaimResources { .. }
+            | Self::ReleaseResources { .. } => None,
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
             | Self::Cancel { work_id, .. }
-            | Self::Acknowledge { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
+            Self::Acknowledge { work_id, .. } => work_id.as_ref(),
         }
     }
 
     /// The caller's observed Work version, required for existing-Work Commands.
     pub fn expected_work_version(&self) -> Option<WorkVersion> {
         match self {
-            Self::Submit { .. } | Self::ClaimResources { .. } | Self::ReleaseResources { .. } => {
-                None
-            }
+            Self::Submit { .. }
+            | Self::Adopt { .. }
+            | Self::ClaimResources { .. }
+            | Self::ReleaseResources { .. } => None,
             Self::Retry {
                 expected_work_version,
                 ..
@@ -106,10 +158,6 @@ impl CommandBody {
                 expected_work_version,
                 ..
             }
-            | Self::Acknowledge {
-                expected_work_version,
-                ..
-            }
             | Self::JudgeFindings {
                 expected_work_version,
                 ..
@@ -118,8 +166,33 @@ impl CommandBody {
                 expected_work_version,
                 ..
             } => Some(*expected_work_version),
+            Self::Acknowledge {
+                expected_work_version,
+                ..
+            } => *expected_work_version,
         }
     }
+}
+
+/// The exact external-change binding an `adopt` command records (#382):
+/// the change request identity, the branch pair, and the observed
+/// head/base revisions — every field in the bound repository. Admission
+/// freezes this onto the Work as its `ChangeBinding`, with the admitting
+/// actor added there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptBinding {
+    /// The durable identity of the change request this Work takes
+    /// over — never the display number.
+    pub change: ChangeRequestRef,
+    /// The branch the change request draws its head from; the
+    /// writer reservation and republish target.
+    pub source_branch: String,
+    /// The branch the change request targets.
+    pub target_branch: String,
+    /// The exact head the admission binds.
+    pub head: CommitRevision,
+    /// The recorded fork point the review/fix diff compares against.
+    pub base: CommitRevision,
 }
 
 /// A per-occurrence disposition over one sealed review round. `decisions`
@@ -161,6 +234,10 @@ pub enum RejectionCode {
     /// The Work's required capabilities are not declared as supported by
     /// the installation, or a capability report denies them.
     UnsupportedCapability,
+    /// The installation's configuration failed validation — the
+    /// command cannot be decided against a broken approval bound
+    /// until the record is repaired.
+    ConfigurationInvalid,
 }
 
 /// What an accepted Command changed; recorded with the decision.
@@ -231,4 +308,137 @@ pub fn canonical_payload(origin: &Origin, actor: &Actor, key: &str, body: &Comma
 /// bytes. A key replay with a changed body is `idempotency_conflict`.
 pub fn payload_digest(origin: &Origin, actor: &Actor, key: &str, body: &CommandBody) -> String {
     sha256_hex("command-v1", &canonical_payload(origin, actor, key, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #672: a Submit body recorded before `verification_writable_paths`
+    /// existed parses and re-serializes to identical canonical bytes —
+    /// its stored digest must still verify on replay instead of
+    /// conflicting over a materialized `[]` member.
+    #[test]
+    fn a_pre_writable_paths_submit_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "submit",
+            "intent": "ship it",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [["npm", "test"]],
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(
+            &body,
+            CommandBody::Submit { verification_writable_paths, .. } if verification_writable_paths.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent writable-paths member must not materialize on re-serialization"
+        );
+    }
+
+    /// #704: a Resume body recorded before `note` existed parses and
+    /// re-serializes to identical canonical bytes — its stored digest
+    /// must still verify on replay instead of conflicting over a
+    /// materialized `null` member.
+    #[test]
+    fn a_pre_note_resume_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "resume",
+            "work_id": "w-1",
+            "expected_work_version": 3,
+            "execution_id": "e-1",
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(&body, CommandBody::Resume { note: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent note member must not materialize on re-serialization"
+        );
+    }
+
+    /// A declared note round-trips verbatim.
+    #[test]
+    fn a_resume_body_with_note_round_trips() {
+        let declared = serde_json::json!({
+            "kind": "resume",
+            "work_id": "w-1",
+            "expected_work_version": 3,
+            "execution_id": "e-1",
+            "note": "fix only the TS2554 errors",
+        });
+        let body: CommandBody =
+            serde_json::from_value(declared.clone()).expect("declared body parses");
+        assert_eq!(serde_json::to_value(&body).unwrap(), declared);
+    }
+
+    /// A declared writable set round-trips verbatim.
+    #[test]
+    fn a_submit_body_with_writable_paths_round_trips() {
+        let declared = serde_json::json!({
+            "kind": "submit",
+            "intent": "ship it",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [["npm", "test"]],
+            "verification_writable_paths": ["dist"],
+        });
+        let body: CommandBody =
+            serde_json::from_value(declared.clone()).expect("declared body parses");
+        assert_eq!(serde_json::to_value(&body).unwrap(), declared);
+    }
+
+    /// #688: an Adopt body recorded before `invariant_set` existed
+    /// parses and re-serializes to identical canonical bytes — its
+    /// stored digest must still verify on replay instead of
+    /// conflicting over a materialized `null` member.
+    #[test]
+    fn a_pre_invariant_set_adopt_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "adopt",
+            "intent": "converge the existing change",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [],
+            "binding": {
+                "change": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "change_request": "cr-1",
+                    "display_number": null
+                },
+                "source_branch": "feat",
+                "target_branch": "main",
+                "head": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "object": "a".repeat(40)
+                },
+                "base": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "object": "b".repeat(40)
+                }
+            }
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(
+            &body,
+            CommandBody::Adopt { invariant_set, .. } if invariant_set.is_none()
+        ));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent invariant_set member must not materialize on re-serialization"
+        );
+    }
 }

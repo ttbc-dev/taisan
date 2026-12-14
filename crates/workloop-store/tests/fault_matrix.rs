@@ -62,6 +62,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -82,6 +85,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -116,6 +122,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -665,6 +672,7 @@ fn lp_25_persisted_schedule_fires_exactly_once() {
         &req(
             "lp25-manual-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w2.clone(),
                 expected_work_version: 1,
                 execution_id: e2.clone(),
@@ -929,8 +937,8 @@ fn attention_derivation_reflects_durable_record_mutations() {
         &req(
             "att-ack",
             CommandBody::Acknowledge {
-                work_id: w.clone(),
-                expected_work_version: 1,
+                work_id: Some(w.clone()),
+                expected_work_version: Some(1),
                 attention_id: version,
             },
         ),

@@ -86,6 +86,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -109,6 +112,9 @@ fn config() -> WorkloopConfig {
         .collect(),
         lanes: Default::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -156,6 +162,7 @@ impl Fixture {
             repositories: &self.repositories,
             task_constraints: &self.constraints,
             verification_argv: &self.argv,
+            verification_writable_paths: &[],
             required_permissions: &self.permissions,
             settings_revision: None,
             cwd: &self.cwd,
@@ -393,6 +400,7 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         now(),
@@ -412,6 +420,7 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
         intent: "group old + group new".into(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        verification_writable_paths: vec![],
     };
     let permissions = vec!["perm-a".to_string()];
     let proposal = Proposal {

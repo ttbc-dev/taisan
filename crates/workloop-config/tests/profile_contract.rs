@@ -25,13 +25,12 @@ endpoint = "https://api.github.com"   # stable endpoint identity, not a display 
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"                     # adapter-resolved stable repository id
-display = "team/tool"                 # display metadata only, never an equality key
+id = "team/tool"                      # github backend binds the owner/name slug — never the numeric id
+display = "tool"                      # display metadata only, never an equality key
 use = "publication"                   # publication target
 
 [[hosts.h1.repositories]]
-id = "5566778899"
-display = "org/reference-docs"
+id = "org/reference-docs"
 use = "source"                        # allowlisted read-only source
 
 [roles.publication]
@@ -82,7 +81,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [roles.publication]
@@ -151,7 +150,7 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         profile.publication_targets(),
         vec![(
             "https://api.github.com".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )]
     );
     assert!(
@@ -193,6 +192,7 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         profile.recovery.automatic_time_limit_seconds,
         LimitInput::Int(14400)
     );
+    assert_eq!(profile.recovery.unavailable_retries, LimitInput::Int(3));
 
     // Retention defaults (docs/retention-policy.md), including the
     // archive `unlimited` pair.
@@ -560,7 +560,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "source"
 
 [roles.publication]
@@ -594,7 +594,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [hosts.h1-clone]
@@ -603,7 +603,7 @@ endpoint = "https://api.github.com"
 contract_version = 1
 
 [[hosts.h1-clone.repositories]]
-id = "0123456789"
+id = "team/tool"
 use = "publication"
 
 [roles.publication]
@@ -616,7 +616,7 @@ credential_ref = "env:TAISAN_TOKEN"
         profile.publication_targets(),
         vec![(
             "https://api.github.com".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )],
         "one endpoint names one host instance, so the target collapses"
     );
@@ -632,7 +632,7 @@ credential_ref = "env:TAISAN_TOKEN"
         profile.publication_targets(),
         vec![(
             "https://api.github.org".to_string(),
-            "0123456789".to_string()
+            "team/tool".to_string()
         )],
         "a changed endpoint must yield a changed host identity"
     );
@@ -642,7 +642,7 @@ credential_ref = "env:TAISAN_TOKEN"
     // target — the table alias is never a fallback identity.
     let unvalidated: workloop_config::profile::Profile = toml::from_str(
         "schema_version = 1\n\n[hosts.h1]\nadapter = \"github\"\ncontract_version = 1\n\n\
-         [[hosts.h1.repositories]]\nid = \"0123456789\"\nuse = \"publication\"\n",
+         [[hosts.h1.repositories]]\nid = \"team/tool\"\nuse = \"publication\"\n",
     )
     .expect("a Profile without an endpoint deserializes; only parse_profile validates");
     assert!(
@@ -712,6 +712,21 @@ fn limit_values_follow_the_approved_policies() {
     let err = parse_profile(&text).unwrap_err();
     assert!(
         err.contains("recovery.automatic_time_limit_seconds"),
+        "expected the key: {err}"
+    );
+
+    // `unavailable_retries` is a limit key too: zero and `unlimited`
+    // are refused.
+    let text = base_profile() + "[recovery]\nunavailable_retries = 0\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.unavailable_retries"),
+        "expected the key: {err}"
+    );
+    let text = base_profile() + "[recovery]\nunavailable_retries = \"unlimited\"\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.unavailable_retries"),
         "expected the key: {err}"
     );
 
@@ -793,7 +808,7 @@ fn host_bindings_allowlist_and_capacity_are_validated() {
     assert!(err.contains("adapter"), "expected the key: {err}");
 
     // A repository without its stable id is refused.
-    let text = base_profile().replace("id = \"0123456789\"\n", "");
+    let text = base_profile().replace("id = \"team/tool\"\n", "");
     let err = parse_profile(&text).unwrap_err();
     assert!(err.contains("repositories[0]"), "expected the index: {err}");
 
@@ -1537,4 +1552,44 @@ fn the_shipped_reference_adapters_profile_loads() {
     installation
         .workloop_config()
         .expect("example workloop.config.json must validate into a WorkloopConfig");
+}
+
+/// #672: the `verification_writable_paths` snapshot member serializes
+/// only when declared — a config written before the key existed must
+/// keep the identical settings revision instead of silently gaining
+/// an empty `[]` member.
+#[test]
+fn intake_selector_snapshot_omits_undeclared_writable_paths() {
+    let text = format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n",
+        base_profile()
+    );
+    let selector = parse_profile(&text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    let value = serde_json::to_value(&selector).unwrap();
+    assert!(
+        value.get("verification_writable_paths").is_none(),
+        "undeclared member must stay absent from the snapshot: {value}"
+    );
+
+    let declared = format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_writable_paths = [\"dist\"]\n",
+        base_profile()
+    );
+    let selector = parse_profile(&declared)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    let value = serde_json::to_value(&selector).unwrap();
+    assert_eq!(
+        value["verification_writable_paths"],
+        serde_json::json!(["dist"])
+    );
 }

@@ -82,6 +82,9 @@ pub struct RequestSpec<'a> {
     pub deadline_unix_ms: i64,
     pub task_constraints: &'a [String],
     pub verification_argv: &'a [String],
+    /// The writable-path declaration every candidate's spec carries
+    /// (#672) — policy content, echoed verbatim like the argv.
+    pub verification_writable_paths: &'a [String],
     pub required_permissions: &'a [String],
 }
 
@@ -98,6 +101,7 @@ pub struct ValidatedRequest {
     pub max_candidates: u32,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
 }
 
@@ -281,6 +285,13 @@ pub fn prepare_request(
     {
         return Err(Violation::Contract("verification_argv"));
     }
+    // #672: the declaration is policy content — it takes the shared
+    // grammar (count bound, per-path normalization, no nesting)
+    // before it ever reaches the wire.
+    let verification_writable_paths = workloop_core::domain::validate_verification_writable_paths(
+        spec.verification_writable_paths,
+    )
+    .map_err(|_| Violation::Contract("verification_writable_paths"))?;
     if spec.required_permissions.len() > MAX_PERMISSIONS
         || !spec
             .required_permissions
@@ -291,7 +302,7 @@ pub fn prepare_request(
         return Err(Violation::Contract("required_permissions"));
     }
 
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "capabilities": [CAPABILITY_GROUPED_SOURCES],
         "request_id": spec.request_id,
@@ -316,6 +327,13 @@ pub fn prepare_request(
         "verification_argv": spec.verification_argv,
         "required_permissions": spec.required_permissions,
     });
+    // #672: emitted only when declared — a request that declares
+    // nothing keeps the exact bytes pre-#672 adapters were built
+    // against, and an adapter that echoes a task member it never saw
+    // fails the echo rule below.
+    if !verification_writable_paths.is_empty() {
+        value["verification_writable_paths"] = serde_json::json!(verification_writable_paths);
+    }
     let bytes = canonical_json(&value);
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(Violation::Contract("request_too_large"));
@@ -331,6 +349,7 @@ pub fn prepare_request(
         max_candidates: spec.max_candidates,
         task_constraints: spec.task_constraints.to_vec(),
         verification_argv: spec.verification_argv.to_vec(),
+        verification_writable_paths,
         required_permissions: spec.required_permissions.to_vec(),
     })
 }
@@ -410,6 +429,11 @@ struct WireTask {
     intent: String,
     constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #672: optional — absent means no declaration; a request that
+    /// declares paths makes the member's echo mandatory through the
+    /// equality check in `validate_success`.
+    #[serde(default)]
+    verification_writable_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -595,6 +619,7 @@ fn validate_success(
             intent: wire_candidate.task.intent.clone(),
             constraints: wire_candidate.task.constraints.clone(),
             verification_argv: wire_candidate.task.verification_argv.clone(),
+            verification_writable_paths: wire_candidate.task.verification_writable_paths.clone(),
         };
         if task.constraints.len() > MAX_CONSTRAINTS
             || !task
@@ -623,6 +648,12 @@ fn validate_success(
             || task.verification_argv != req.verification_argv
         {
             return Err(Violation::Contract("verification_argv"));
+        }
+        // #672: the declaration echoes the request verbatim — an
+        // adapter that drops or rewrites it refuses the whole
+        // response, never silently degrading the granted permission.
+        if task.verification_writable_paths != req.verification_writable_paths {
+            return Err(Violation::Contract("verification_writable_paths"));
         }
         let permissions = &wire_candidate.required_permissions;
         if permissions.len() > MAX_PERMISSIONS
@@ -742,6 +773,8 @@ pub struct ParsedRequest {
     pub deadline_unix_ms: i64,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// #672 — absent on the wire means no declaration.
+    pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
 }
 
@@ -760,6 +793,9 @@ struct WireRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #672: optional — pre-#672 requesters never emit it.
+    #[serde(default)]
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -905,6 +941,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, Violation> {
     {
         return Err(Violation::Contract("required_permissions"));
     }
+    // #672: a parsed declaration re-checks the shared grammar — the
+    // adapter must never propagate a shape the caller could not have
+    // emitted.
+    workloop_core::domain::validate_verification_writable_paths(&wire.verification_writable_paths)
+        .map_err(|_| Violation::Contract("verification_writable_paths"))?;
     Ok(ParsedRequest {
         request_id: wire.request_id,
         selector: wire.selector,
@@ -916,6 +957,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, Violation> {
         deadline_unix_ms: wire.deadline_unix_ms,
         task_constraints: wire.task_constraints,
         verification_argv: wire.verification_argv,
+        verification_writable_paths: wire.verification_writable_paths,
         required_permissions: wire.required_permissions,
     })
 }

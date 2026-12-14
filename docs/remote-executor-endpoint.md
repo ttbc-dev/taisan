@@ -133,6 +133,14 @@ from durable state rather than re-running its effect.
 (inputs, workspace, output); identity metadata and the operation ledger
 stay for audit.
 
+A `verify/<artifact_id>[/<attempt>]` request is the supervisor-authorized
+verification operation (#383, contract §6): the request record carries
+`task_kind: "verify"`, its `prepared/request.json` is the staged
+`taisan.executor.verify-task/1` body, `workspace/` is the produced
+commit's detached checkout, and `out/` yields `verification.json`
+(required evidence) plus `verification.log` (optional) — never a
+`report.json`, `handoff.json`, or produced-object bundle.
+
 ## 5. Launch, containment, and honesty
 
 `prepare` validates the launch configuration (profile match, bounded
@@ -147,7 +155,25 @@ runs negative preflight (`containment::gate`), probes the Worker's v2
 `describe` declaration and checks the pinned binding (adapter,
 adapter version, runtime version, capability digest), builds the mount
 plan masking the state root, and spawns through `ProcessControlPort`.
-Uncontained placement (`sandbox_primitive: none`) honestly degrades:
+When the launch config declares `workspace_git`, the managed
+`workspace/` is rebuilt rather than copied: the staged
+`source.bundle` item verifies (`git bundle verify`), its recorded
+tips must pin the request base (`<base sha> refs/taisan/export/base`)
+and — when the request's expected head differs from base — the head
+under the task-role ref (`refs/taisan/export/predecessor` for Fix,
+`artifact` for InvariantCheck, `review-head` for CodeReview; a Coding
+request's head is the base pin itself, so it carries no separate
+head ref), the objects fetch in, and the managed branch
+`work/<work_id>` checks out at exactly that head — a bundle whose
+tips do not carry the pins is refused `known_not_started` before any
+spawn. The bundle itself never
+lands in the workspace; overlay items apply after checkout as
+untracked files. The spawned Worker's scrubbed environment carries
+`TAISAN_REMOTE_INVOCATION=1`, the marker under which the Worker
+adapter applies the remote custody contract (produced-commit sweep
+plus `out/handoff.json`) — see
+[handoff manifest custody](handoff-manifest-custody.md). Uncontained
+placement (`sandbox_primitive: none`) honestly degrades:
 `workspace_read_only` and other containment-dependent enforcement is
 refused at prepare, and the hello capability set reports only what the
 configured profile enforces.
@@ -157,6 +183,10 @@ state, not presence — and answers `running`, `stopped` (with durable
 proof), or `unknown`. A bound request answered by a new incarnation can
 no longer inspect its process tree, so it answers `unknown` with
 `incarnation_mismatch`; a durable stop proof still answers `stopped`.
+The stopped receipt's `proof` member carries `leader_exit_code` — the
+leader's proven exit status, absent for a signal death or an
+unprovable status — the recorded evidence the coordinator's `Exited`
+process fact reads.
 
 `request_stop` persists the stop intent first — a late `start` is
 refused — then escalates TERM→KILL over the verified group within the
@@ -171,6 +201,85 @@ Capabilities are reported in `hello` from the configured profile, not
 claimed. A required capability outside the declared set is refused at
 prepare with `capability_missing`; an unsupported required enforcement
 never silently runs.
+
+The §7 worker boundary (#562): a worker launch may declare
+`runtime_auth_mount` and a `model_api_hosts` egress set. Both are
+containment mechanisms: on a profile without a sandbox primitive the
+`runtime_auth_delivery` and `worker_model_egress` capabilities are
+never declared, and a launch carrying either declaration refuses at
+prepare with `capability_missing` — never at start after the inputs
+are staged. Between `prepare` and `start` the coordinator delivers the
+resolved runtime credential as a `credential/1` session message; the
+endpoint stages it mode-0600 bound to `launch_config_digest` while the
+record is `prepared` and mounts it read-only — never argv, receipts,
+or logs. The staged file's retention ends with the terminal answer: a
+refused or proven-not-started start drops it, an expired `prepared`
+record drops it at the deadline sweep, and a re-prepare drops the
+credential bound to the superseded prepared set. A declared host
+outside `worker_model_api_hosts` — itself validated as sorted,
+lowercase bare host names at boot — refuses the request at prepare
+with `capability_missing`, and a non-string `model_api_hosts` element
+refuses `input_invalid`. A granted launch starts a per-Invocation
+CONNECT proxy (allowlist enforced, evidence journaled under
+`state_root/egress`), mounts its socket read-only, wraps the Worker
+argv in the executor binary's own `__sandbox-relay`, and exports the
+loopback proxy URL. A `provider`-destined prepare item stages at the
+fixed `provider-config` name and is re-validated at launch against the
+staged credential. The proxy dies with the request: it releases at
+stop proof and on every launch failure path, and a proxy setup failure
+answers `known_not_started` — pre-spawn machinery whose failure can
+prove no Worker exists.
+
+The verification task branch (#383) discriminates at `prepare` on the
+staged request item's `format_version`: a
+`taisan.executor.verify-task/1` body parses and validates against the
+wire request identity (`verification_id == request_id`), the endpoint's
+configured profile, the `[verification]` egress allowlist, and the
+no-credential rule (`runtime_auth_mount` refuses). The profile is a
+couple: the task declares the profile the run must answer to, and an
+endpoint configured for a different profile refuses at prepare — remote
+verification needs both installations configured with the same approved
+profile. `start` launches the
+endpoint-configured `verification.verifier_argv` — never the Worker
+adapter — over a workspace rebuilt from the staged `source.bundle`
+object closure: the bundle verifies, the exact produced commit the task
+pins checks out detached, and a bundle that cannot prove the pin is
+refused before spawn. Declared egress hosts travel through a CONNECT
+proxy alive exactly for the verifier's runtime; a hygiene-only
+(uncontained) launch cannot grant egress and refuses honestly. The
+submission's command argv is never a mount declaration: an
+absolute-path element that exists on the host refuses a contained
+launch `input_invalid` — a submitted spelling cannot name a host file
+into the command sandbox — and the plan's extra binds stay
+coordinator-derived (the egress relay executable) only.
+
+A task's `environment.writable_paths` (#672) declares the writable
+output areas each command's contained sandbox binds a fresh
+supervisor-created directory over — the tracked tree itself stays
+read-only. The declaration is negotiated through the
+`verify_writable_paths` capability, declared in `hello` only when
+`[verification]` is configured *and* the profile carries a sandbox
+primitive: a task carrying a non-empty declaration that arrives at an
+endpoint which never claimed the capability refuses at prepare with
+`capability_missing`, and a non-empty declaration under a
+hygiene-enforcement launch refuses `writable_paths_uncontained` —
+never a silent read-only run. Dependency mounts are
+installation-owned, not submission-derived: each
+`[[verification.dependency_mounts]]` entry names an in-tree
+`tree_path`, a `key_file` whose workspace content digest selects the
+provisioned subtree, and the installation's `source_root`; the
+endpoint resolves `<source_root>/<sha256("verify-dep-key:"+key
+bytes)>/<tree_path>` and binds it read-only, leaving a missing
+provision simply unmounted. The verifier's environment report echoes
+the bound writable set and the resolved mount identities, and the
+collector's declared-vs-reported comparison turns a drifted
+environment into invalid evidence. `collect`
+requires `verification.json`, parses it under its own digests and the
+`MAX_VERIFY_RESULT_BYTES` bound the verifier itself produces to, and
+re-binds it to the sealed task — identity, artifact,
+produced commit, command-set digest, and declared environment — before
+the collection seals. The `artifact_verification` capability is
+declared only when `[verification]` is configured.
 
 ## 6. Configuration
 
@@ -189,7 +298,55 @@ supported_protocols  = ["taisan.executor/1"]
 max_clock_offset_ms  = 30000
 max_one_way_delay_ms = 2000
 max_state_bytes      = 268435456
+
+# Optional: the worker model-API egress allowlist (contract §7, #562).
+# A launch's declared `model_api_hosts` must be a subset — an unlisted
+# host refuses the request at prepare. Sorted, lowercase, deduplicated;
+# absent or empty denies all Worker egress and never declares the
+# `worker_model_egress` capability. Granted egress requires a contained
+# launch and runs through the per-Invocation CONNECT proxy.
+# worker_model_api_hosts = ["api.anthropic.com"]
+
+# Optional: the supervisor-authorized verification boundary (#383).
+# Absent: `verify-task/1` requests refuse `capability_missing` and the
+# `artifact_verification` capability is never declared.
+[verification]
+verifier_argv      = ["/usr/local/bin/taisan-verifier"]
+egress_allowlist   = ["api.example.com"]     # sorted, lowercase; [] = no egress
+# toolchain        = "/opt/toolchains/verify-1"  # pre-provisioned, bound read-only
+# caches           = ["/var/cache/verify"]        # pre-provisioned, bound read-only
+
+# Optional (#672): endpoint-owned read-only dependency mounts. Each
+# entry binds `<source_root>/<sha256("verify-dep-key:"+key_file bytes)>/
+# <tree_path>` at `tree_path` inside the verify workspace when the task's
+# workspace carries a matching key_file; a missing provision is left
+# unmounted. At most 8 entries; tree_path/key_file follow the
+# writable-path grammar, source_root must be absolute and not a symlink,
+# and tree_paths must not nest.
+# [[verification.dependency_mounts]]
+# tree_path   = "node_modules"
+# key_file    = "package-lock.json"
+# source_root = "/var/cache/taisan-verify-deps"
+# With `[verification]` configured and a contained profile, hello also
+# declares `verify_writable_paths`, admitting task-level
+# `environment.writable_paths` declarations.
 ```
+
+**Mixed-version order for #672 members.** The environment report echoes
+`writable_paths` only when the task declared them — a negotiated member.
+`dependency_mounts` is not negotiated: an endpoint with mounts configured
+reports them whenever they resolve, and a pre-#672 coordinator parses the
+report under `deny_unknown_fields` and refuses the whole collected body —
+fail-closed, but every verification to that coordinator degrades until it
+upgrades. Apply in this order: (1) upgrade the coordinator to a build that
+understands `writable_paths`/`dependency_mounts`; (2) deploy the new
+endpoint binary; (3) only then add `[[verification.dependency_mounts]]`
+and provision `source_root`. A coordinator that predates #672 paired with
+a mount-configured endpoint is a safe but degraded pairing — evidence
+refuses instead of recording a weaker claim. Task-level
+`environment.writable_paths` has no such cliff: the declaration itself
+carries the `verify_writable_paths` requirement, so an undeclared
+endpoint refuses at prepare before any run exists.
 
 The credential files hold the directional bootstrap secrets (≤4096
 bytes each). Bootstrap is trusted setup; the Worker never sees the
@@ -205,5 +362,8 @@ lifecycle over one session, byte-for-byte replay, conflicting replay,
 durable stop-intent fencing, the single execution slot, reconnect
 recovery, restart/incarnation change (typed `unknown`, preserved
 stop proofs), capability and identity refusals, collect/acknowledge
-authorization, session-credential rejection, credential delivery, and
-executor-side deadline enforcement.
+authorization, session-credential rejection, credential delivery,
+executor-side deadline enforcement, and the `verify-task/1` boundary
+(lifecycle with real `git` bundles, unprovisioned/foreign-identity/
+unlisted-egress/credential-mount refusals, and foreign-evidence
+collection invalidation).

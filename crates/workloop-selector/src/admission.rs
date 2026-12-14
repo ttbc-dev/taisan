@@ -65,6 +65,7 @@ pub fn submit_command(proposal: &Proposal, actor: Actor) -> CommandRequest {
             } else {
                 vec![proposal.task.verification_argv.clone()]
             },
+            verification_writable_paths: proposal.task.verification_writable_paths.clone(),
         },
     }
 }

@@ -7,10 +7,11 @@
 //! recheck, and the lifecycle assessment land in the same durable
 //! pipeline a real adapter would use.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use workloop_core::domain::{ExecutionId, WorkId, new_id};
+use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
+use workloop_core::domain::{ExecutionId, ExecutionState, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
     IssueRef, RepositoryRef, SourceSnapshot,
@@ -26,7 +27,9 @@ use workloop_core::observation::{
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
 use crate::credential::{
@@ -205,13 +208,18 @@ pub struct FixtureGithub {
     objects: std::collections::BTreeSet<String>,
     /// `object` → parent object: the remote's commit ancestry, used to
     /// classify the observed ref against the produced revision on a
-    /// read-back (`Equal`/`Ancestor`/`Diverged`).
+    /// read-back (`Equal`/`Ancestor`/`Diverged`). Test-declared fact —
+    /// `set_parent` and racer-move controls record edges; a guarded
+    /// ref write never implies one.
     parents: BTreeMap<String, String>,
     /// `change_request_id` → the remote's stored title/body: what a
     /// metadata update wrote and a fresh read returns.
     change_meta: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Change ids the remote reports merged.
     merged_changes: std::collections::BTreeSet<String>,
+    /// Change ids the remote reports closed without merge — the
+    /// operator-side close the bound-change refresh records (#578).
+    closed_changes: std::collections::BTreeSet<String>,
     /// `change_request_id` → the mergeability verdict the remote reports
     /// for that change's current head against its base.
     change_mergeability: BTreeMap<String, (MergeabilityState, Vec<String>)>,
@@ -802,7 +810,9 @@ impl FixtureGithub {
     }
 
     /// Test control: record `child`'s parent in the remote's commit
-    /// ancestry — the fact a fast-forward push implies.
+    /// ancestry — declared fact; a push never implies it, so a
+    /// produced head descends from the prior only when the test says
+    /// so (the model of a fast-forward write).
     pub fn set_parent(&mut self, child: &str, parent: &str) {
         self.note_object(child);
         self.parents.insert(child.to_string(), parent.to_string());
@@ -908,6 +918,20 @@ impl FixtureGithub {
     /// Alias for [`Self::set_merged`].
     pub fn mark_merged(&mut self, change: &ChangeRequestRef) {
         self.set_merged(change);
+    }
+
+    /// Test control: mark a change closed without merge on the
+    /// remote — the operator-side close the bound-change refresh
+    /// reports as `ChangeClosed` (#578).
+    pub fn set_closed(&mut self, change: &ChangeRequestRef) {
+        self.closed_changes
+            .insert(change.change_request.as_str().to_string());
+        self.bump_change(change.change_request.as_str());
+    }
+
+    /// Alias for [`Self::set_closed`].
+    pub fn mark_closed(&mut self, change: &ChangeRequestRef) {
+        self.set_closed(change);
     }
 
     /// Alias for [`Self::set_change_mergeability`].
@@ -1752,6 +1776,38 @@ impl FixtureGithub {
                     // possibly never attempted, so absence is not
                     // evidence of failure.
                     if let HostActionStatus::Unknown { .. } = intent.status {
+                        // The reconciliation's fresh read lands before
+                        // the settle — a receipt-driven re-issue guards
+                        // on the observed position, never the record's
+                        // older one (#455).
+                        if let HostAction::PushRef { branch, .. } = &intent.action {
+                            let state = match self
+                                .branches
+                                .get(&(intent.repository.to_string(), branch.clone()))
+                            {
+                                Some(head) => BranchState::At {
+                                    revision: CommitRevision::new(intent.repository.clone(), head)
+                                        .map_err(|detail| StoreError::Internal { detail })?,
+                                },
+                                None => BranchState::Absent,
+                            };
+                            self.emit(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: None,
+                                    subject_work_id: Some(intent.work_id.clone()),
+                                    subject_execution_id: execution_id.clone(),
+                                    fact: ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state,
+                                    },
+                                    observed_unix_seconds: now,
+                                },
+                                now,
+                            )?;
+                        }
                         self.emit(
                             store,
                             config,
@@ -2204,6 +2260,55 @@ impl FixtureGithub {
         }
     }
 
+    /// The §6 coverage pass (`docs/review-arming.md`): enumerate the
+    /// fixture's open change requests per configured repository and
+    /// let Core classify each `(change, head)`, emit bounded arm
+    /// requests, and record the per-head coverage row. The fixture
+    /// enumerates from its model — open means registered and not
+    /// merged — and a change id never registered with its scoped ref
+    /// cannot be scoped to a repository, so it is skipped.
+    pub fn reconcile_review_coverage(
+        &self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        repositories: &[RepositoryRef],
+        bounds: &ScanBounds,
+    ) -> Result<CoverageReport, StoreError> {
+        crate::coverage::reconcile_review_coverage(
+            store,
+            config,
+            repositories,
+            bounds,
+            clock,
+            deadline,
+            &mut |repository| {
+                let mut pulls = Vec::new();
+                for (change_id, head) in &self.changes {
+                    if self.merged_changes.contains(change_id) {
+                        continue;
+                    }
+                    let Some(change) = self.change_refs.get(change_id) else {
+                        continue;
+                    };
+                    if change.repository != *repository {
+                        continue;
+                    }
+                    let Some(head) = CommitRevision::new(repository.clone(), head.clone()).ok()
+                    else {
+                        continue;
+                    };
+                    pulls.push(ObservedPull {
+                        change: change.clone(),
+                        head,
+                    });
+                }
+                Ok(pulls)
+            },
+        )
+    }
+
     /// Phase 1 (read-only source refresh): re-read every declared issue
     /// source for in-scope Works and every change head this fixture
     /// knows, ingesting an Observation only when the fresh read differs
@@ -2230,6 +2335,7 @@ impl FixtureGithub {
         // closed source and an unreadable one both hold dispatch. Only
         // declared sources are ever read — broader remote activity is
         // never ingested as a substitute.
+        let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             let key = source.issue.to_string();
             if let Some(d) = deadline {
@@ -2263,6 +2369,10 @@ impl FixtureGithub {
             }
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                // The read itself still happened: the recorded gate
+                // re-derives on it after the pass (below). No new fact
+                // is ingested — the reread stays a no-op for the log.
+                deduped.insert(work_id);
                 report.unchanged += 1;
                 continue;
             }
@@ -2285,6 +2395,13 @@ impl FixtureGithub {
             )?;
             report.ingested += 1;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts.
@@ -2342,6 +2459,38 @@ impl FixtureGithub {
                     report.deferred.push(change_id.clone());
                     continue;
                 }
+            }
+            // A closed-without-merge change is dead history for the
+            // lane: the close observation retires the bound open stage
+            // in place of another live-head read (#578), deduped on the
+            // same lifecycle ordering the production poll applies.
+            if self.closed_changes.contains(change_id) {
+                if change_currently_closed(store, work_id, change)? {
+                    report.unchanged += 1;
+                    continue;
+                }
+                let execution = store.transact(|tx| {
+                    Ok(tx
+                        .executions_for_work(work_id)?
+                        .into_iter()
+                        .max_by_key(|e| e.ordinal))
+                })?;
+                self.emit(
+                    store,
+                    config,
+                    Observation {
+                        delivery: None,
+                        subject_work_id: Some(work_id.clone()),
+                        subject_execution_id: execution.map(|e| e.id),
+                        fact: ObservationFact::ChangeClosed {
+                            change: change.clone(),
+                        },
+                        observed_unix_seconds: now,
+                    },
+                    now,
+                )?;
+                report.ingested += 1;
+                continue;
             }
             let latest = latest_recorded_head(store, work_id, change)?;
             if latest.as_deref() == Some(head.as_str()) {
@@ -2429,6 +2578,27 @@ impl FixtureGithub {
                 }
                 detections += 1;
                 report.merge_detections += 1;
+                // A closed-unmerged change reports the close the same
+                // way the production merge-detection read does (#578);
+                // the service cursor below still records the check.
+                if self.closed_changes.contains(change_id)
+                    && !change_currently_closed(store, &owner_work, &change)?
+                {
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(owner_work.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangeClosed {
+                                change: change.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                }
                 // The same fallback the production adapter applies: a head
                 // that cannot build a revision still consumed the check,
                 // so the ordering record binds the last recorded head —
@@ -2744,6 +2914,29 @@ impl FixtureGithub {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is `stopping` or
+        // `uncertain` is stranded in the cancel→settle or repair-stop
+        // window — the parent is non-live and can no longer stand
+        // behind the write, so the pass records a skip and holds the
+        // row `pending` rather than firing it (#453).
+        if matches!(
+            execution.state,
+            ExecutionState::Stopping | ExecutionState::Uncertain
+        ) {
+            return Ok(AttemptOutcome::Skipped("execution_not_live"));
+        }
+        // A `pending` intent whose owning Execution is already terminal
+        // is a dead letter: the drain's grant keys the Work's latest
+        // Execution, so firing it would land a dead Execution's write
+        // under whatever identity that row carries (#576). The gate
+        // tombstones it inside a status-re-checked transaction instead
+        // of skipping it — a stranded durable row stays dead forever,
+        // the write is recorded, and a receipt that landed since the
+        // snapshot read is never clobbered.
+        if gate_intent_write(store, &work_id, &intent.action_id, false)? == IntentWriteGate::Resolve
+        {
+            return Ok(AttemptOutcome::Attempted);
+        }
         if !execution.allowed_effects.host_write {
             return Ok(AttemptOutcome::Skipped("host_write_denied"));
         }
@@ -2878,6 +3071,32 @@ impl FixtureGithub {
         // its own record — a fault in one effect never rewrites the
         // receipts of the others.
         if let Some(reason) = self.forced_failures.remove(intent.action.name()) {
+            // A refused push surfaces the remote's position before the
+            // receipt — the same order the bridge reports it, so a
+            // receipt-driven re-issue derives its guard from the
+            // observed remote, never the pre-read position (#455).
+            if let HostAction::PushRef { branch, .. } = &intent.action {
+                let state = match self
+                    .branches
+                    .get(&(intent.repository.to_string(), branch.clone()))
+                {
+                    Some(head) => BranchState::At {
+                        revision: CommitRevision::new(intent.repository.clone(), head)
+                            .map_err(|detail| StoreError::Internal { detail })?,
+                    },
+                    None => BranchState::Absent,
+                };
+                self.emit(
+                    store,
+                    config,
+                    obs(ObservationFact::BranchState {
+                        repository: intent.repository.clone(),
+                        branch: branch.clone(),
+                        state,
+                    }),
+                    now,
+                )?;
+            }
             self.emit(
                 store,
                 config,
@@ -2891,17 +3110,28 @@ impl FixtureGithub {
             return Ok(AttemptOutcome::Attempted);
         }
 
+        // The attempt mark commits before the remote mutation: a crash
+        // past this point leaves `unknown`, never a `pending` intent a
+        // terminal decision could retire while its write may have
+        // landed (#576).
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
+            return Ok(AttemptOutcome::Attempted);
+        }
+
         match &intent.action {
             HostAction::PushRef {
                 branch,
                 produced,
                 expected_prior,
             } => {
-                // The guarded fast-forward: the remote ref must still
-                // hold the position recorded at intent time (`None` =
-                // absent). A moved ref refuses the write — no ref
-                // update occurs, and the fresh position surfaces so
-                // the caller can re-issue against it.
+                // The guarded move: the remote ref must still hold the
+                // position recorded at intent time (`None` = absent) —
+                // the lease is the whole policy, and the produced head
+                // need not descend from the prior (#570). A moved ref
+                // refuses the write — no ref update occurs, and the
+                // fresh position surfaces so the caller can re-issue
+                // against it.
                 let key = (intent.repository.to_string(), branch.clone());
                 let actual = self.branches.get(&key).cloned();
                 let expected = expected_prior.as_ref().map(|p| p.object.clone());
@@ -2942,9 +3172,11 @@ impl FixtureGithub {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 self.branches.insert(key.clone(), produced.object.clone());
-                if let Some(prior) = &actual {
-                    self.parents.insert(produced.object.clone(), prior.clone());
-                }
+                // The write moves the ref only — it never records
+                // `produced → prior` ancestry: the lease is the whole
+                // policy and the produced head need not descend, so
+                // the remote's commit ancestry stays test-declared
+                // fact (`set_parent`), never implied by the push.
                 self.note_object(&produced.object);
                 self.branch_actors.insert(key, authenticated.clone());
                 self.bump(&ReadSubject::Head {
@@ -3793,6 +4025,37 @@ pub(crate) fn latest_recorded_issue(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, v)| v))
+}
+
+/// Whether the newest lifecycle evidence for one change is a
+/// host-reported close: a `ChangeClosed` recorded after the latest
+/// `ChangeHead` or `ChangeMerged` retires the live state; a fresh
+/// `ChangeHead` after the close is a reopen. Ordered by
+/// `(observed_unix_seconds, index)` — the same latest-wins rule the
+/// recorded-fact lookups and the core stage gate share (#578).
+pub(crate) fn change_currently_closed(
+    store: &impl Store,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    let observations = store.transact(|tx| tx.observations_for_work(work_id))?;
+    let mut live: Option<(i64, usize)> = None;
+    let mut closed: Option<(i64, usize)> = None;
+    for (index, o) in observations.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. }
+            | ObservationFact::ChangeMerged { change: c, .. }
+                if c == change =>
+            {
+                live = Some((o.observed_unix_seconds, index));
+            }
+            ObservationFact::ChangeClosed { change: c } if c == change => {
+                closed = Some((o.observed_unix_seconds, index));
+            }
+            _ => {}
+        }
+    }
+    Ok(closed.is_some_and(|closed| live.is_none_or(|live| live < closed)))
 }
 
 /// The latest recorded `change_head` for one change, ordered by

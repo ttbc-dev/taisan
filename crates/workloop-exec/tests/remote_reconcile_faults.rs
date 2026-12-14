@@ -25,7 +25,8 @@ use workloop_core::observation::{
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_exec::remote_reconcile::{
-    RemoteTransport, StartOutcome, TransportError, ensure_started, reconcile_once,
+    CredentialDeliveryOutcome, RemoteTransport, StartOutcome, TransportError, ensure_started,
+    reconcile_once,
 };
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_store::sqlite::SqliteStore;
@@ -75,8 +76,14 @@ fn config() -> WorkloopConfig {
             HostCapability::ReviewFindingsRead,
         ]),
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -109,6 +116,17 @@ struct Seeded {
 /// Work + execution (queued) + request + running invocation + binding
 /// — the re-adoption set a coordinator restart replays against.
 fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
+    seed_shaped(store, tag, incarnation, true)
+}
+
+/// Work + execution (queued) + request + binding — the
+/// admission-deferral set: a bound request dispatch has not yet
+/// launched, so no Invocation row exists.
+fn seed_pending(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
+    seed_shaped(store, tag, incarnation, false)
+}
+
+fn seed_shaped(store: &SqliteStore, tag: &str, incarnation: &str, launch: bool) -> Seeded {
     let (work_id, execution_id) = match handle_command(
         store,
         &config(),
@@ -124,6 +142,7 @@ fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -146,6 +165,7 @@ fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),
@@ -156,19 +176,21 @@ fn seed(store: &SqliteStore, tag: &str, incarnation: &str) -> Seeded {
                     placement: None,
                 },
             })?;
-            tx.apply(&Effect::InsertInvocation {
-                invocation: Invocation {
-                    id: InvocationId(invocation_id.clone()),
-                    request_id: request_id.clone(),
-                    execution_id: execution_id.clone(),
-                    role: InvocationRole::Coding,
-                    state: InvocationState::Running,
-                    process_identity: None,
-                    required_artifacts: vec![],
-                    evidence_refs: vec![],
-                    descendants: vec![],
-                },
-            })?;
+            if launch {
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: Invocation {
+                        id: InvocationId(invocation_id.clone()),
+                        request_id: request_id.clone(),
+                        execution_id: execution_id.clone(),
+                        role: InvocationRole::Coding,
+                        state: InvocationState::Running,
+                        process_identity: None,
+                        required_artifacts: vec![],
+                        evidence_refs: vec![],
+                        descendants: vec![],
+                    },
+                })?;
+            }
             tx.apply(&Effect::InsertExecutorBinding {
                 binding: ExecutorBinding::new(ExecutorBindingFields {
                     installation_id: "install-a".into(),
@@ -369,6 +391,14 @@ impl RemoteTransport for FakeTransport {
         &self.responder_incarnation
     }
 
+    fn protocol_version(&self) -> &str {
+        EXECUTOR_PROTOCOL_V1
+    }
+
+    fn capabilities(&self) -> &[String] {
+        &[]
+    }
+
     fn issue_recorded(
         &mut self,
         command: &ExecutorCommandV1,
@@ -391,6 +421,16 @@ impl RemoteTransport for FakeTransport {
                 detail: "scripted transport fault".into(),
             }),
         }
+    }
+
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        Ok(CredentialDeliveryOutcome::Staged)
     }
 }
 
@@ -560,6 +600,98 @@ fn lost_start_answer_replays_verbatim_and_adopts() {
     assert_eq!(inv_state(&store, &seeded), InvocationState::Running);
 }
 
+/// An unreceipted start on a request with no Invocation is the
+/// admission-deferral shape: the pass replays the recorded command —
+/// a `refused:limit_exceeded` answer is transient backpressure sealed
+/// on neither ledger — and the request stays `awaiting_dispatch` for
+/// the dispatch path that owns it. No observe is minted against a
+/// request that cannot have spawned, and no fault is counted.
+#[test]
+fn unreceipted_start_without_invocation_awaits_dispatch() {
+    let store = rig("awaiting");
+    let seeded = seed_pending(&store, "awaiting", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, None); // unreceipted
+
+    let mut transport =
+        FakeTransport::new(INCARNATION, vec![Step::Answer(refused("limit_exceeded"))]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        transport.sent[0].command_digest, start.command_digest,
+        "the recorded start is resent under its one identity"
+    );
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert!(report.faults.is_empty());
+    assert!(report.fenced.is_empty());
+    // The transient answer was never sealed: the start op stays
+    // unreceipted and no observe was minted.
+    let recorded = ops(&store, &seeded.request_id);
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .is_some_and(|o| o.receipt_body.is_none())
+    );
+}
+
+/// A start receipt a pre-upgrade build already sealed as
+/// `refused:limit_exceeded` is the same transient busy status: the
+/// reconcile pass reads it as an unanswered start and hands the
+/// request to `awaiting_dispatch` — no `refused` fact, no observe —
+/// and the start primitive's resend re-runs admission under the same
+/// command bytes. The real answer that lands replaces the recorded
+/// busy status — the single supersede the ledger admits.
+#[test]
+fn stored_transient_start_answer_resends_and_is_superseded() {
+    let store = rig("transient");
+    let seeded = seed_pending(&store, "transient", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert!(report.refused.is_empty());
+    assert!(report.fenced.is_empty());
+    assert!(
+        transport.sent.is_empty(),
+        "a stored busy answer is never settled on, but the pending dispatch owns its resend"
+    );
+
+    // The dispatch path's start primitive resends the recorded command
+    // verbatim; the `started` answer replaces the stored busy status.
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }))],
+    );
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+    assert!(
+        matches!(outcome, StartOutcome::Started { .. }),
+        "expected the resent start to admit, got {outcome:?}"
+    );
+    assert_eq!(transport.sent[0].command_digest, start.command_digest);
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    let receipt = ExecutorReceiptV1::parse(&recorded.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        receipt.result.get("status").and_then(|s| s.as_str()),
+        Some("started"),
+        "the real answer superseded the stored busy status"
+    );
+}
+
 /// The coordinator restart cannot reach the endpoint at all: every
 /// issue faults. Faults persist in the reconcile cursor; at
 /// `transport_max_retries` the writer fences `transport_exhausted` —
@@ -621,6 +753,7 @@ fn fenced_request_mints_nothing() {
                     fenced_class: Some("incarnation_changed".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -662,6 +795,7 @@ fn fenced_request_replays_nothing() {
                     fenced_class: Some("unanswerable".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -700,6 +834,7 @@ fn a_fence_without_its_fact_is_re_reported() {
                     fenced_class: Some("transport_exhausted".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -755,6 +890,7 @@ fn an_unknown_stored_fence_class_still_fences() {
                     fenced_class: Some("v2_fence_class".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1426,6 +1562,7 @@ fn backoff_gate_holds_until_the_slot() {
                     fenced_class: None,
                     next_attempt_unix_ms: (NOW + 600) * 1000,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1520,6 +1657,53 @@ fn ensure_started_refuses_a_foreign_incarnation() {
     assert!(transport.sent.is_empty());
 }
 
+/// A chunked prepare's op ids do not sort by ordinal —
+/// `prepare:12` precedes `prepare:9` textually — so the recorded
+/// `prepared` receipt on the finalize leg must be found by issue
+/// order, not by the largest id bytes. A crash between a
+/// many-chunked prepare and the start mint still recovers.
+#[test]
+fn ensure_started_finds_prepared_past_nine_chunked_legs() {
+    let store = rig("ensure-chunked");
+    let seeded = seed(&store, "ensure-chunked", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    // Twelve legs: declare/chunks answered `pending`, the finalize
+    // answered `prepared`. `prepare:12` sorts before `prepare:9`
+    // lexicographically, so id-order picks a `pending` leg.
+    for ordinal in 1..=11 {
+        let command = record_command(&store, &seeded, OperationKind::Prepare, ordinal, json!({}));
+        attach_receipt(
+            &store,
+            &command,
+            INCARNATION,
+            json!({"status": "pending", "transfer_id": "tr-1", "next_offset": 64}),
+        );
+    }
+    let finalize = record_command(&store, &seeded, OperationKind::Prepare, 12, json!({}));
+    attach_receipt(
+        &store,
+        &finalize,
+        INCARNATION,
+        json!({"status": "prepared", "prepared_id": "prep-1"}),
+    );
+
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }))],
+    );
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        matches!(outcome, StartOutcome::Started { .. }),
+        "the recorded prepare sequence must yield its prepared answer: {outcome:?}"
+    );
+    assert_eq!(transport.sent.len(), 1);
+}
+
 /// No `prepared` receipt — no start may be minted.
 #[test]
 fn ensure_started_requires_prepared() {
@@ -1551,6 +1735,7 @@ fn ensure_started_refuses_a_fenced_request() {
                     fenced_class: Some("transport_exhausted".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1656,4 +1841,126 @@ fn remote_bound_writer_blocks_local_settle() {
         exec_state(&store, &seeded.execution_id),
         ExecutionState::Stopping
     );
+}
+
+// =====================================================================
+// Bounded reads (#733)
+// =====================================================================
+
+/// The per-pass `executor_operations` read is what a 2.9 GB ledger
+/// costs: a request whose bound terminal proof is adopted while its
+/// Invocation stands resolved owes the pass nothing further. The
+/// cursor records `settled`, and every later pass returns before the
+/// ledger read — nothing reported, nothing sent.
+#[test]
+fn a_terminal_adopted_request_settles_and_later_passes_skip_the_ledger() {
+    let store = rig("settle-terminal");
+    let seeded = seed(&store, "settle-terminal", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let observe = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    attach_receipt(&store, &observe, INCARNATION, stopped(INCARNATION));
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    // The productive adoption pass resolves the writer — settling is
+    // the *next* pass's job.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert!(report.proven.contains(&seeded.request_id));
+    assert_eq!(inv_state(&store, &seeded), InvocationState::Done);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the pass that resolves the writer does not settle"
+    );
+
+    // The adoption is durable and reported — this pass settles.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert!(report.proven.contains(&seeded.request_id));
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a non-productive terminal adoption settles the cursor"
+    );
+
+    // Settled: the pass returns before the ledger read.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 2).unwrap();
+    assert!(report.proven.is_empty());
+    assert!(report.faults.is_empty());
+    assert!(transport.sent.is_empty());
+}
+
+/// A fenced request never settles: the `RemoteFence` fact's
+/// at-least-once repair duty outlives the terminal adoption, so the
+/// ledger read — and the refence gate past it — keep running.
+#[test]
+fn a_fenced_request_never_settles() {
+    let store = rig("fenced-no-settle");
+    let seeded = seed(&store, "fenced-no-settle", INCARNATION);
+    live_writer(&store, &seeded);
+    let observe = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    attach_receipt(&store, &observe, INCARNATION, stopped(INCARNATION));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: Some("transport_exhausted".into()),
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a fenced request keeps its repair duty — never settled"
+    );
+}
+
+/// Inside the persisted backoff window the pass returns before the
+/// operation-ledger read: a ledger row that would fail integrity
+/// verification reports `held`, never a `record_corrupt` fence (#733).
+#[test]
+fn a_backoff_held_request_reports_held_without_reading_the_ledger() {
+    let db = tmp_root("held-before-ledger").join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "held-before-ledger", INCARNATION);
+    live_writer(&store, &seeded);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 1,
+                    fenced_class: None,
+                    next_attempt_unix_ms: (NOW + 600) * 1000,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    drop(store);
+    // Tamper with a durable operation body — a pass that reads the
+    // ledger fences `record_corrupt`; a pass that returns `held`
+    // first never pays for the read.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE executor_operations SET command_body=X'7b7d';")
+        .unwrap();
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.held, vec![seeded.request_id.clone()]);
+    assert!(report.fenced.is_empty());
+    assert!(report.faults.is_empty());
 }

@@ -85,8 +85,8 @@ configuration.
 The immutable launch configuration contains an installation-configured
 launch-profile ID and digest, an opaque Worker binding digest, the
 read-only or writable workspace grant, sandbox-profile digest, mount grants,
-runtime-credential delivery reference, resource limits, data bounds, and
-deadline. The local Worker adapter configuration holds the Worker argv,
+runtime-credential delivery reference, the declared model-API egress host
+set, resource limits, data bounds, and deadline. The local Worker adapter configuration holds the Worker argv,
 declaration, and runtime identity. Their digest binds them without adding
 runtime-specific types to Core or the executor transport. The configuration
 excludes secret values. The executor rejects a launch whose configuration
@@ -115,7 +115,21 @@ Capabilities describe observable contract support, such as bounded object
 transfer, process control, read-only workspace enforcement, and supported
 resource limits. A capability declaration is not evidence that enforcement
 works. The reference environment and contract fixtures must verify the
-declared behavior.
+declared behavior. An optional wire extension an operation uses only when
+advertised — such as `chunked_collect`, the §6 collect-direction transfer —
+is never extended silently to an endpoint that did not declare it; the
+undeclared endpoint sees only the operation's closed inline form.
+
+`verify_writable_paths` (#672) is the verification-direction instance of
+that rule: an endpoint declares it in `hello` only when `[verification]` is
+configured *and* the bound profile carries a sandbox primitive — fresh
+per-command writable scratch bound over declared in-workspace paths is a
+containment mechanism, so a hygiene-only endpoint never claims it. A
+`verify-task/1` whose `environment.writable_paths` is non-empty travels as
+a required capability: an endpoint that did not declare it refuses at
+prepare with `capability_missing`, never running the recorded read-only
+plan silently. A task that declares no writable paths places no such
+requirement.
 
 ## 4. Wire envelope and replay rules
 
@@ -188,7 +202,13 @@ The executor also keeps one start slot keyed by installation, request, and
 Invocation. A second start ID for that Invocation returns the recorded start
 state or a conflict. It never creates another process. Start and stop intents
 serialize on that slot. Once stop intent is durable, a delayed start is
-refused. The coordinator retains operation IDs and receipts for as long as the
+refused. A `start` answer `refused`/`limit_exceeded` is the single exception
+to receipt durability: it is transient slot backpressure, not the operation's
+verdict, so neither side stores it — the operation stays recorded-but-
+unanswered, the request stays `prepared` with its staged credential, and a
+replay of the identical command re-runs admission (a `prepared` record proves
+the start effect never ran, since start intent commits before spawn). The
+coordinator retains operation IDs and receipts for as long as the
 Invocation or an unresolved recovery decision can refer to them. The executor
 retains operation receipts and acknowledgement tombstones as durable metadata
 for the lifetime of their installation records. It retains WIP and body data
@@ -245,7 +265,7 @@ not expose JSON values or transport errors to Core.
 | `start` | Start at most one process tree for the bound request. Persist start intent and process identity before returning `started`. | `started`, `known_not_started`, `unknown`, `refused` |
 | `observe` | Return recorded process facts, latest bounded progress sequence, and receipt identities for the same Invocation. It may query a prior bound incarnation after reconnect or reboot. | `running`, `exited`, `stopped`, `unknown`, `unavailable` |
 | `request_stop` | Persist stop intent, snapshot descendants, signal the recorded process tree, apply the bound grace period and escalation, then inspect process state. | `stop_requested`, `stopped`, `unknown`, `unavailable` |
-| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
+| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. On an endpoint declaring `chunked_collect`, a `transfer` member runs the §6 collect-direction pull: `declare` commits the durable collection and names the manifest its retained bodies serve, `chunk` serves one bounded slice per op, and `finalize` seals the collection once the reported manifest re-derives byte-identically. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
 | `acknowledge` | Confirm that the coordinator durably stored the validated collection. Release executor retention only for the matching collection digest and Invocation. | `acknowledged`, `conflict`, `refused`, `unknown` |
 
 `known_not_started` is valid only when durable executor state proves no process
@@ -260,10 +280,14 @@ process identity. A closed transport connection, elapsed heartbeat, expired
 lease, or quiet log does not prove exit. `request_stop` may return `stopped`
 only with a receipt bound to the stop operation, process identity, descendant
 snapshot digest, and bound incarnation, after inspection proves those
-processes are gone. If inspection fails or the endpoint incarnation changed,
-the result is `unknown`. A later responder incarnation may replay a durable
-stop proof or completed collection receipt from the bound incarnation. It may
-not create a new start or infer process exit from reboot.
+processes are gone. The proof member also carries `leader_exit_code` — the
+leader's proven exit status for a normal exit, absent when the leader ended
+by signal or its status cannot be proven — so status-gated consumers read
+recorded evidence, never a guess. If inspection fails or the endpoint
+incarnation changed, the result is `unknown`. A later responder incarnation
+may replay a durable stop proof or completed collection receipt from the
+bound incarnation. It may not create a new start or infer process exit from
+reboot.
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
@@ -303,6 +327,43 @@ the Worker only after the full request digest and object closure validate. A
 `pending` receipt returns the transfer ID and next expected offset. Replaying
 the same operation resumes that transfer. The final `prepared` or `collected`
 receipt is immutable and replays byte-for-byte.
+
+`transfer_id` and `collection_id` are bounded wire tokens in the request-safe
+identifier grammar — a `verify/<artifact_id>[/<attempt>]` request id, carrying
+`/`, is not one. A request's bound collection token is the request id itself
+when it is already a valid token, else the deterministic derived token
+`col-<sha256_hex("taisan.executor.collection-id.v1", request_id)[..16]>`, which
+both peers compute from the request id alone; the input and output transfer
+sessions declare `tr-in-`/`tr-out-` over that bound token. In the input
+direction the coordinator is the sender, and a manifest naming any collection
+other than the bound token is `request_identity_mismatch`, the same refusal as
+a foreign request id. The durable output collection the endpoint commits —
+served inline or over the chunked pull — always carries the derived
+`col-<digest>` token, even when the request id is itself a valid token; in the
+collect direction a leg naming a foreign transfer or collection is
+`conflicting_replay`/`invalid`, and an acknowledgement mismatching the durable
+identity is `acknowledgement_conflict`.
+
+The same machinery carries the collect direction when the endpoint declares
+`chunked_collect`. The endpoint is the sender and its retained collection
+bodies are authoritative: a `collect` op whose `transfer.phase` is `declare`
+runs the same gather the bare op runs, commits the durable collection
+record, and answers `pending` carrying the declared manifest (the required
+`next_offset` member is 0 — nothing is served yet). The
+coordinator then issues `collect` ops with `phase` `chunk` naming
+`transfer_id`, `collection_id`, `item_id`, `offset`, and `bytes`; each is a
+request the endpoint may answer with fewer bytes than asked, served as a
+`pending` receipt carrying the chunk header, its `data_b64` body, and a
+`next_offset` naming the served slice's end, and the
+coordinator applies it through the same journaled store the input direction
+uses — its own declared manifest bound under the output limits, digest-
+verified per chunk and per item. A final `finalize` op seals the collection
+once the manifest the coordinator reports re-derives byte-identically from
+the durable record; its `collected` receipt carries the verbatim item
+descriptors without bodies. A collection whose bounded items exceed the
+inline delivery budget is `incomplete` only on the bare path — a coordinator
+without the pull never mints a `transfer` member, so an endpoint that does
+not declare the capability sees no behavior change.
 
 For a producing Invocation, the Worker writes `handoff.json` beside
 `report.json` in a fresh out directory assigned to that Invocation. The
@@ -379,6 +440,155 @@ the exact collected artifact and exact command and environment bindings. A
 Worker report's claimed checks remain claims and cannot substitute for this
 evidence.
 
+A remote verification run is a supervisor-authorized `verify/*` request over
+the same six operations — never an Invocation. Its `request_id` and
+`invocation_id` are both `verify/<artifact_id>[/<attempt>]`, and its staged
+`request` item is a `taisan.executor.verify-task/1` body:
+
+```json
+{
+  "format_version": "taisan.executor.verify-task/1",
+  "verification_id": "verify/<artifact_id>[/<attempt>]",
+  "artifact_id": "<invocation_id>/<kind>",
+  "repository": {"host": "<host>", "repository": "<repository>"},
+  "base_commit": "<40 lowercase hex or empty>",
+  "produced_commit": "<40 lowercase hex>",
+  "argv": [["cargo", "test"]],
+  "environment": {
+    "profile_id": "<approved isolation profile id>",
+    "egress_hosts": ["<sorted lowercase hostnames>"],
+    "writable_paths": ["dist"]
+  },
+  "bounds": {
+    "per_command_timeout_ms": 300000,
+    "output_cap_bytes": 65536
+  }
+}
+```
+
+`environment.writable_paths` (#672) is optional — absent means no
+declaration, and a task minted before the member existed carries none.
+When present it names the spec's declared writable output areas:
+normalized relative in-tree paths (≤8 entries, ≤512 bytes each, no
+duplicates or ancestor/descendant nesting, no `.git`) over which each
+command's contained sandbox binds a fresh supervisor-created directory.
+The tracked tree stays read-only; an uncontained launch that receives a
+non-empty declaration refuses `writable_paths_uncontained`. Dependency
+mounts are never submission-derived: the endpoint resolves them from its
+own `[verification].dependency_mounts` installation configuration, so the
+task carries no mount member at all.
+
+The task's `verification_id` must equal the wire `request_id`; the
+`source.bundle` workspace item carries the produced commit's object closure
+under the durable artifact ref. The endpoint refuses a task naming a
+verification identity, profile, or egress host it does not serve, a
+`runtime_auth_mount` launch (a verification boundary carries no credential),
+and any request whose declared `artifact_verification` capability is
+unprovisioned — the capability is declared in `hello` only when the
+endpoint's `[verification]` section is configured. The collected evidence is
+the `verification.json` collection item, a
+`taisan.executor.verify-result/1` body:
+
+```json
+{
+  "format_version": "taisan.executor.verify-result/1",
+  "verification_id": "verify/<artifact_id>[/<attempt>]",
+  "artifact_id": "<invocation_id>/<kind>",
+  "repository": {"host": "<host>", "repository": "<repository>"},
+  "produced_commit": "<40 lowercase hex>",
+  "command_set_digest": "<64 lowercase hex>",
+  "environment": {
+    "profile_id": "<profile the run bound>",
+    "enforcement": "contained|hygiene",
+    "egress_hosts": ["<enforced host set>"],
+    "toolchain_digest": "<64 lowercase hex or null>",
+    "cache_digests": ["<64 lowercase hex>"],
+    "writable_paths": ["<writable path actually bound>"],
+    "dependency_mounts": [
+      {
+        "tree_path": "<in-tree mount destination>",
+        "key_file": "<in-tree file whose digest selected the provision>",
+        "key_sha256": "<64 lowercase hex>",
+        "content_digest": "<64 lowercase hex>"
+      }
+    ]
+  },
+  "environment_digest": "<64 lowercase hex>",
+  "status": "complete|interrupted|refused",
+  "refusal_reason": "<bounded reason or null>",
+  "results": [
+    {
+      "argv_digest": "<64 lowercase hex>",
+      "argv": ["cargo", "test"],
+      "outcome": "pass|fail|inconclusive|unavailable",
+      "detail": "<bounded detail>",
+      "exit_code": 0,
+      "signal": null,
+      "elapsed_ms": 3,
+      "output_bytes": 11,
+      "output_digest": "<64 lowercase hex>",
+      "output_tail": "<bounded tail>"
+    }
+  ],
+  "result_set_digest": "<64 lowercase hex>"
+}
+```
+
+`environment_digest` covers the reported descriptor plus the binding
+context (artifact, produced commit, command-set digest, verification
+identity); the coordinator records it verbatim and never recomputes
+endpoint provisioning policy. Evidence that names a foreign verification
+identity, artifact, produced commit, command set, or declared environment
+is invalid at both collection and coordinator record — it never downgrades
+to a weaker claim.
+
+The report's `writable_paths` (#672) must equal the task's declared
+`environment.writable_paths` exactly — the collector compares declared
+against reported set, and a drifted, dropped, or fabricated member makes
+the evidence invalid rather than a weaker verdict. `dependency_mounts`
+(#672) reports the mount set the endpoint's own
+`[verification].dependency_mounts` configuration resolved for the run —
+each entry recording the applied `tree_path`, the `key_file` that
+selected it, the key's SHA-256, and the mounted subtree's measured
+`content_digest` — and is bound into the evidence under
+`environment_digest` like every other reported member. Both members are
+absent-on-empty, mirroring the task's declaration rule.
+
+Per-command `outcome` is a closed set of four values. `pass` and `fail`
+are verdicts the command's own exit code earned. `inconclusive` is a run
+that started but yielded no verdict — a timeout, a signal kill, a missing
+exit code. `unavailable` names an *operational* failure on the endpoint:
+the machinery could not run the command at all — a spawn failure, a typed
+pre-launch refusal, or a relay-reported infrastructure fault — and its
+`detail` names the operational class (`spawn: …`, `relay: …`, the typed
+refusal). The distinction is load-bearing: `unavailable` is honest
+non-evidence, never a legitimate `fail`, and the coordinator records it
+under the typed operational marker (never the run's real environment
+digest) so the lifecycle classifies the slot `Unavailable` rather than
+`Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
+downgrade a slot, never fabricate a proof. Mixed-version behaviour is
+fail-closed in both directions — an older collector parses the same
+format version with the narrower three-value set and refuses an
+`unavailable` body with a typed `verify_result.invalid` error (the run is
+refused, never silently accepted, and no sibling verdict is fabricated);
+a newer collector accepts every outcome an older endpoint emits. The
+`unavailable` vocabulary took effect in Stage C (#602); peers are
+expected to run matching versions, and the mismatch surface is the
+bounded, operator-visible typed refusal — the same failure class as any
+other wire-contract divergence.
+
+The collected body is bounded by `MAX_VERIFY_RESULT_BYTES` (1 MiB) and the
+endpoint's verifier bounds its own write to that limit: the negotiated
+`output_cap` bounds each command's *capture*, not the collected body, so
+the retained `output_tail` windows share the slack the tail-less members
+leave — each command keeps the largest trailing window its equal share of
+the declared command set's budget buys, measured on the canonical wire
+rendering. `output_bytes` stays the honest total and `output_digest`
+covers the retained window, so a trimmed tail is recorded, never silent.
+A body whose members alone exceed the bound yields a `refused` verdict
+with the results withheld — bounded, parseable evidence either way, never
+an oversized collection member that fails at collect time.
+
 For producing roles, the coordinator commits the validated artifact record
 and verified handoff ref before it sends `acknowledge`. For report-only roles,
 the coordinator durably stores the validated report and required logs before
@@ -409,7 +619,14 @@ channel bound to the authenticated endpoint and immutable launch
 configuration. The executor stages it in a mode-0600 file and exposes only
 that selected runtime credential to the Worker through the existing
 read-only runtime-auth mount. The executor retains the file only while the
-Invocation may run and removes it after stop proof. Secret values never appear
+Invocation may run: it removes it after stop proof, on a refused or
+proven-not-started start answer, when a `prepared` record's bound deadline
+expires, and when a re-prepare supersedes the prepared set it was bound to.
+The mount and the egress grant are containment mechanisms — a launch whose
+profile carries no sandbox primitive cannot provide either, so it never
+declares the `runtime_auth_delivery` or `worker_model_egress` capabilities
+and refuses a launch carrying those declarations at prepare. Secret values
+never appear
 in argv, request bodies, operation receipts, reports, or logs. Endpoint
 administration credentials, SSH agent sockets, keyrings, and host credentials
 are unavailable inside the Worker.
@@ -421,7 +638,13 @@ branch, PR, review, comment, thread action, or ready transition.
 
 The executor applies the v0.3 mount, PID, network, and credential controls,
 including the mandatory CONNECT proxy that allows only the configured
-model-API hosts. No remote profile may weaken those controls. Review and
+model-API hosts. The host set is governed on both sides: the coordinator's
+launch configuration declares it, the endpoint's configured
+`worker_model_api_hosts` allowlist must contain it, and a declared host
+outside the endpoint allowlist refuses the request at prepare with
+`capability_missing`. Granted egress is containment-only — a launch whose
+profile carries no sandbox primitive never mounts the proxy. No remote
+profile may weaken those controls. Review and
 invariant-check workspaces are enforced read-only at the executor filesystem
 boundary. A Worker declaration or request flag alone does not prove that a
 workspace is read-only. Preflight refuses dispatch if the selected
@@ -438,6 +661,38 @@ process/runtime limits, and the stop grace period. Each field is explicit in
 the launch configuration digest. A missing, zero, negative, or unsupported
 required limit refuses preparation. Installation defaults must be finite and
 versioned; later config edits do not change a bound request.
+
+The installation's versioned limits resolve per endpoint: the installation
+record's `placement.endpoint.limits` carries `max_input_bytes`,
+`max_output_bytes`, `max_item_count`, and `operation_timeout_ms`, each
+optional and each required to be nonzero when present; an absent field — and
+a placement binding recorded before the field existed — resolves to the
+documented defaults, so an existing installation's bound never changes
+implicitly. The bound endpoint descriptor carries the resolved limits into
+every placement binding it mints, and the remote-verification drive resolves
+the same descriptor — one limits path for both drives, so a verify request
+never runs under bounds an Invocation to the same endpoint would refuse.
+
+The endpoint applies the limits at the earliest boundary that knows the
+input is final: before a prepare commits its request record, a request whose
+staged input bytes plus its declared `max_output_bytes` exceed the
+endpoint's storage bound is refused `limit_exceeded` on both the inline and
+the chunked-transfer prepare path — a request whose declared output bound
+cannot fit beside its own input refuses at prepare, never after the run it
+would have paid for. The check is a per-request admission bound, not a disk
+reservation or a concurrency guarantee, and it never weakens the existing
+storage bound. An over-bound collection refusal is durable before its
+bodies are reclaimed: the endpoint's tombstone lands ahead of `out/`
+removal and retains bounded diagnostic identity (request and Invocation
+ids, the over-bound member, measured bytes against the applied bound, and
+the worker-*claimed* produced/base commits where the manifest parsed —
+claims, never verified artifact identity), so a later collect or pull
+`declare` replays the same `limit_exceeded` verdict across restarts. A
+refusal durably sealed for `limit_exceeded` alone is permanent under the
+request's sealed binding; the coordinator settles it `failed`
+(`collection_limit_exceeded`) under the normal terminal path rather than
+parking the Execution for operator repair — recovery is a bound change
+plus a formal retry, which mints a new request carrying the new limits.
 
 The executor command carries the absolute deadline, coordinator send time, and
 remaining runtime measured against the coordinator's monotonic clock. These

@@ -6,41 +6,100 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1,
-    ExecutorReceiptV1, OperationKind, endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1, ExecutorHelloReplyV1,
+    ExecutorHelloV1, ExecutorReceiptV1, ExecutorTransferV1, OperationKind,
+    endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
+use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
 
 use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
 use crate::config::EndpointConfig;
 use crate::runner::{
-    CollectOutcome, LaunchOutcome, ObserveOutcome, Runner, StageItem, StopOutcome,
+    CollectChunkRequest, CollectOutcome, CollectTransferOutcome, LaunchOutcome, ObserveOutcome,
+    Runner, StageItem, StopOutcome,
 };
 use crate::state::{AckTombstone, EndpointState, OpRecord, RequestRecord, StopIntent, StopProof};
 
 /// Capabilities the endpoint always declares — each one is enforced
-/// by code in this crate, never merely claimed.
+/// by code in this crate, never merely claimed. `chunked_prepare` is
+/// the contract §6 input transfer inside `prepare` operations and
+/// `chunked_collect` its collect-direction counterpart (#650): the
+/// retained collection bodies that serve chunks live under the
+/// request record that already exists, so both capabilities are
+/// honest on every profile.
 const BASE_CAPABILITIES: &[&str] = &[
     "bounded_transfer",
     "process_control",
     "runtime_deadline",
     "bounded_output",
     "bounded_storage",
-    "runtime_auth_delivery",
+    "chunked_prepare",
+    "chunked_collect",
 ];
 
 /// Capabilities declared only when the configured profile carries a
 /// sandbox primitive — the honest report the AC requires: an
 /// uncontained profile never claims namespace or read-only
-/// enforcement.
-const CONTAINED_CAPABILITIES: &[&str] = &["containment_namespaces", "workspace_read_only"];
+/// enforcement, and it cannot mount a staged runtime credential
+/// either (the mount is a containment mechanism), so
+/// `runtime_auth_delivery` lives here as well.
+const CONTAINED_CAPABILITIES: &[&str] = &[
+    "containment_namespaces",
+    "workspace_read_only",
+    "runtime_auth_delivery",
+];
+
+/// The verification capability, declared only when the endpoint is
+/// configured with a verifier (`#383`): an endpoint without
+/// `[verification]` never claims it, and a `verify-task/1` request it
+/// receives refuses `capability_missing` — the same honesty rule the
+/// contained set follows.
+const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
+
+/// `verify_writable_paths` (#672): the endpoint honors a verify
+/// task's `environment.writable_paths` — fresh per-command writable
+/// scratch bound over declared in-workspace destinations while the
+/// tracked tree stays read-only — plus the installation's declared
+/// dependency mounts. A containment mechanism by construction: an
+/// uncontained launch cannot keep tracked inputs read-only, so the
+/// capability is declared only when the verifier exists AND the
+/// profile carries a sandbox primitive — never claimed on hygiene.
+const VERIFY_WRITABLE_PATHS_CAPABILITY: &str =
+    workloop_exec::remote_reconcile::VERIFY_WRITABLE_PATHS_CAPABILITY;
+
+/// Worker model-API egress (contract §7), declared only when the
+/// endpoint is configured with a worker egress allowlist AND the
+/// profile carries a sandbox primitive — the proxy socket mount and
+/// the relay wrap are containment mechanisms, so an uncontained
+/// endpoint never claims egress it cannot grant, and a launch
+/// declaring hosts it does not allow refuses `capability_missing`
+/// at prepare.
+const WORKER_EGRESS_CAPABILITIES: &[&str] = &["worker_model_egress"];
+
+/// The launch-configuration gate's extracted fields — everything a
+/// `prepare` record or a chunked op needs after `checked_launch`
+/// passes, kept so the chunked path does not re-derive it.
+#[derive(Clone)]
+struct LaunchGate {
+    launch_config: serde_json::Value,
+    computed_digest: String,
+    workspace_grant: String,
+    required: Vec<String>,
+    deadline_unix_seconds: i64,
+    stop_grace_ms: u64,
+    limits: workloop_core::executor::ExecutorLimits,
+    work_id: String,
+    runtime_auth_mount: bool,
+}
 
 /// The executor service: one configured endpoint identity, one
 /// incarnation, one execution slot, a durable receipt store.
@@ -48,6 +107,10 @@ pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
     runner: Runner,
+    /// The §6 chunked-input receiving store — declare/chunk/finalize
+    /// `prepare` ops stage bodies here until finalize commits them
+    /// through the same `runner.stage` an inline prepare uses.
+    transfers: TransferStore,
     endpoint_credential: Vec<u8>,
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
@@ -78,10 +141,12 @@ impl ExecutorService {
             state.clone(),
             profile,
             config.worker_argv.clone(),
+            config.verification.clone(),
             config.max_state_bytes,
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
         Ok(Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
@@ -90,6 +155,7 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
         })
     }
@@ -101,6 +167,7 @@ impl ExecutorService {
         config: EndpointConfig,
         port: std::sync::Arc<dyn ProcessControlPort + Send + Sync>,
     ) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
         let profile = config.profile().expect("profile resolves");
         let state = EndpointState::open(config.state_root.clone()).map_err(|e| e.to_string())?;
         let endpoint_credential = config.endpoint_credential().map_err(|e| e.to_string())?;
@@ -113,10 +180,12 @@ impl ExecutorService {
             state.clone(),
             profile,
             config.worker_argv.clone(),
+            config.verification.clone(),
             config.max_state_bytes,
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
         Ok(Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
@@ -125,6 +194,7 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
         })
     }
@@ -151,18 +221,33 @@ impl ExecutorService {
         &self.endpoint_identity_digest
     }
 
+    /// Whether the configured profile carries a sandbox primitive —
+    /// the one fact the contained-capability set and the §7 boundary
+    /// gates share.
+    fn contained(&self) -> bool {
+        self.config
+            .profile()
+            .map(|p| p.sandbox_primitive.is_some())
+            .unwrap_or(false)
+    }
+
     /// The capabilities this endpoint honestly declares: the base
     /// enforced set plus the contained set only when the configured
     /// profile carries a sandbox primitive.
     pub fn declared_capabilities(&self) -> Vec<String> {
         let mut caps: Vec<String> = BASE_CAPABILITIES.iter().map(|s| s.to_string()).collect();
-        if self
-            .config
-            .profile()
-            .map(|p| p.sandbox_primitive.is_some())
-            .unwrap_or(false)
-        {
+        let contained = self.contained();
+        if contained {
             caps.extend(CONTAINED_CAPABILITIES.iter().map(|s| s.to_string()));
+        }
+        if self.config.verification.is_some() {
+            caps.extend(VERIFICATION_CAPABILITIES.iter().map(|s| s.to_string()));
+            if contained {
+                caps.push(VERIFY_WRITABLE_PATHS_CAPABILITY.to_string());
+            }
+        }
+        if contained && !self.config.worker_model_api_hosts.is_empty() {
+            caps.extend(WORKER_EGRESS_CAPABILITIES.iter().map(|s| s.to_string()));
         }
         caps
     }
@@ -259,7 +344,24 @@ impl ExecutorService {
                                 detail: "stored receipt body does not decode".into(),
                             }
                         })?;
-                        return Ok(bytes);
+                        // A stored `limit_exceeded` start answer is a
+                        // busy status, not the operation's verdict —
+                        // re-run admission rather than replay it
+                        // forever (fresh records store no receipt for
+                        // it at all; this arm covers records written
+                        // before that rule).
+                        let transient = command.operation_kind == OperationKind::Start
+                            && ExecutorReceiptV1::parse(&bytes)
+                                .map(|r| {
+                                    r.result.get("status").and_then(|s| s.as_str())
+                                        == Some("refused")
+                                        && r.result.get("reason").and_then(|s| s.as_str())
+                                            == Some("limit_exceeded")
+                                })
+                                .unwrap_or(false);
+                        if !transient {
+                            return Ok(bytes);
+                        }
                     }
                     // Recorded but unanswered: resume from durable
                     // state — never re-run an effect blindly.
@@ -306,12 +408,23 @@ impl ExecutorService {
         command: &ExecutorCommandV1,
         result: serde_json::Value,
     ) -> Result<Vec<u8>, EnvelopeError> {
+        // A `start` refused `limit_exceeded` is the exception to
+        // receipt storage: the slot's busy answer is transient
+        // backpressure, not the operation's verdict — the command
+        // stays recorded but unanswered so a replay re-runs admission
+        // (a `prepared` record proves the effect never ran) instead of
+        // replaying a busy answer the request could never outlive.
+        // The returned receipt still carries the answer to the caller.
+        let transient = command.operation_kind == OperationKind::Start
+            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
+            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
-        if let Ok(Some(mut op)) = self
-            .state
-            .operation(&command.request_id, &command.operation_id)
+        if !transient
+            && let Ok(Some(mut op)) = self
+                .state
+                .operation(&command.request_id, &command.operation_id)
         {
             let receipt_digest = ExecutorReceiptV1::parse(&bytes)
                 .map(|r| r.receipt_digest)
@@ -384,6 +497,14 @@ impl ExecutorService {
                 None => self.dispatch(command),
             },
             OperationKind::Start => match record {
+                // A still-`prepared` record proves the recorded start
+                // never ran — start intent commits before spawn — so
+                // re-running admission is a resume, never a blind
+                // re-effect. This is also the transient
+                // `limit_exceeded` retry: the busy answer was never
+                // stored, so the replayed command re-evaluates the
+                // slot fresh.
+                Some(r) if r.state == "prepared" => self.dispatch(command),
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
                     Some(p) => json!({
                         "status": "started",
@@ -405,7 +526,7 @@ impl ExecutorService {
                 match self.state.stop_proof(&command.request_id).ok().flatten() {
                     Some(proof) => {
                         let sequence = self.next_sequence(&command.request_id);
-                        self.stopped_result_with_seq(&proof, sequence)
+                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
                     }
                     None => self.dispatch(command),
                 }
@@ -524,126 +645,21 @@ impl ExecutorService {
             });
         }
 
-        // --- launch configuration ------------------------------------
-        let payload = &command.payload;
-        let launch_config = match payload.get("launch_config").cloned() {
-            Some(v) if v.is_object() => v,
-            _ => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": "payload lacks a launch_config object",
-                });
-            }
+        let gate = match self.checked_launch(&command.payload) {
+            Ok(gate) => gate,
+            Err(result) => return result,
         };
-        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
-                });
-            }
-        };
-        let computed_digest = launch_config_digest(&canonical);
-        let declared_digest = payload
-            .get("launch_config_digest")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if declared_digest != computed_digest {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch_config_digest does not cover the launch_config",
-            });
-        }
-        let field = |name: &str| launch_config.get(name);
-        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
 
-        // The endpoint runs exactly its configured profile — a config
-        // naming another profile is a configuration refusal.
-        if str_field("profile_id") != self.config.isolation_profile_id {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch profile differs from the endpoint's configured profile",
-            });
+        // A `transfer` member runs the §6 chunked-input path: declare
+        // binds the manifest, chunks land bounded bodies, finalize
+        // materializes them into the same stage the inline `items`
+        // member produces.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_prepare_transfer(command, &gate, transfer);
         }
-        let workspace_grant = str_field("workspace_grant").to_string();
-        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "workspace_grant is not writable|read_only",
-            });
-        }
-        let required: Vec<String> = field("required_capabilities")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let declared = self.declared_capabilities();
-        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
-        if !missing.is_empty() {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
-            });
-        }
-        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": "read_only workspace grant requires enforceable containment",
-            });
-        }
-        let deadline_unix_seconds = field("deadline_unix_seconds")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_default();
-        let stop_grace_ms = field("stop_grace_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5_000);
-        let limits = field("limits").and_then(|v| {
-            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
-        });
-        let Some(limits) = limits else {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "launch_config.limits is absent or malformed",
-            });
-        };
-        if limits.max_input_bytes == 0
-            || limits.max_output_bytes == 0
-            || limits.max_item_count == 0
-            || limits.operation_timeout_ms == 0
-        {
-            return json!({
-                "status": "refused",
-                "reason": "limit_exceeded",
-                "diagnostic": "launch limits must all be finite and nonzero",
-            });
-        }
-        let work_id = str_field("work_id").to_string();
-        if work_id.is_empty() || work_id.len() > 256 {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "work_id is absent or overlong",
-            });
-        }
-        let runtime_auth_mount = launch_config
-            .get("runtime_auth_mount")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
 
         // --- staged items ----------------------------------------------
-        let items_value = match payload.get("items").and_then(|v| v.as_array()) {
+        let items_value = match command.payload.get("items").and_then(|v| v.as_array()) {
             Some(a) => a.clone(),
             None => {
                 return json!({
@@ -685,6 +701,313 @@ impl ExecutorService {
                 bytes,
             });
         }
+        self.stage_and_commit(command, gate, items)
+    }
+
+    /// The launch-configuration gate every `prepare` operation passes,
+    /// chunked or inline: canonical digest coverage, the endpoint's own
+    /// profile, grant vocabulary, declared capabilities, finite limits,
+    /// and work identity. A chunked op sequence repeats it on every
+    /// operation — each command binds independently.
+    fn checked_launch(&self, payload: &serde_json::Value) -> Result<LaunchGate, serde_json::Value> {
+        let launch_config = match payload.get("launch_config").cloned() {
+            Some(v) if v.is_object() => v,
+            _ => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "payload lacks a launch_config object",
+                }));
+            }
+        };
+        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
+                }));
+            }
+        };
+        let computed_digest = launch_config_digest(&canonical);
+        let declared_digest = payload
+            .get("launch_config_digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if declared_digest != computed_digest {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch_config_digest does not cover the launch_config",
+            }));
+        }
+        let field = |name: &str| launch_config.get(name);
+        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
+
+        // The endpoint runs exactly its configured profile — a config
+        // naming another profile is a configuration refusal.
+        if str_field("profile_id") != self.config.isolation_profile_id {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch profile differs from the endpoint's configured profile",
+            }));
+        }
+        let workspace_grant = str_field("workspace_grant").to_string();
+        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "workspace_grant is not writable|read_only",
+            }));
+        }
+        let required: Vec<String> = field("required_capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let declared = self.declared_capabilities();
+        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
+        if !missing.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
+            }));
+        }
+        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "read_only workspace grant requires enforceable containment",
+            }));
+        }
+        let deadline_unix_seconds = field("deadline_unix_seconds")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default();
+        let stop_grace_ms = field("stop_grace_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000);
+        let limits = field("limits").and_then(|v| {
+            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
+        });
+        let Some(limits) = limits else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "launch_config.limits is absent or malformed",
+            }));
+        };
+        if limits.max_input_bytes == 0
+            || limits.max_output_bytes == 0
+            || limits.max_item_count == 0
+            || limits.operation_timeout_ms == 0
+        {
+            return Err(json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": "launch limits must all be finite and nonzero",
+            }));
+        }
+        let work_id = str_field("work_id").to_string();
+        if work_id.is_empty() || work_id.len() > 256 {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "work_id is absent or overlong",
+            }));
+        }
+        let runtime_auth_mount = launch_config
+            .get("runtime_auth_mount")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(LaunchGate {
+            launch_config,
+            computed_digest,
+            workspace_grant,
+            required,
+            deadline_unix_seconds,
+            stop_grace_ms,
+            limits,
+            work_id,
+            runtime_auth_mount,
+        })
+    }
+
+    /// The §7 worker egress declaration and the runtime-auth mount
+    /// gate: a worker launch's declared model-API hosts must live
+    /// inside the endpoint's configured allowlist — an unlisted host
+    /// refuses the whole request, never degrades to a no-egress launch
+    /// silently. Verify tasks declare their own separately governed
+    /// egress_hosts and never carry these members.
+    fn checked_worker_boundary(&self, gate: &LaunchGate) -> Result<(), serde_json::Value> {
+        // The runtime-auth mount is a containment mechanism — a
+        // mount declaration on an uncontained profile is a launch
+        // the endpoint can never honor, so it refuses at prepare
+        // with the same `capability_missing` the required-capability
+        // check uses, never at start after the inputs are staged.
+        if gate.runtime_auth_mount && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "runtime_auth_mount requires a contained profile",
+            }));
+        }
+        let declared_hosts: Vec<String> = match gate.launch_config.get("model_api_hosts") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(a)) => {
+                // A non-string element is a malformed declaration —
+                // refuse it rather than silently narrowing the set
+                // the endpoint enforces.
+                let mut hosts = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(host) => hosts.push(host.to_string()),
+                        None => {
+                            return Err(json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": "launch_config.model_api_hosts carries a non-string element",
+                            }));
+                        }
+                    }
+                }
+                hosts
+            }
+            Some(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "launch_config.model_api_hosts is not a string array",
+                }));
+            }
+        };
+        let unlisted: Vec<&String> = declared_hosts
+            .iter()
+            .filter(|h| !self.config.worker_model_api_hosts.contains(h))
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!(
+                    "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
+                ),
+            }));
+        }
+        // Declared hosts grant egress only through the proxy —
+        // a containment mechanism — so a host declaration on an
+        // uncontained profile refuses at prepare, the same class
+        // the unlisted-host gate uses, never a launch that would
+        // fail at start.
+        if !declared_hosts.is_empty() && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
+            }));
+        }
+        Ok(())
+    }
+
+    /// The terminal half of a `prepare`, shared by the inline path and
+    /// a chunked finalize: the staged request body discriminates the
+    /// task kind, the launch's durable record commits, and the bodies
+    /// stage under the same digest-binding rules either way.
+    fn stage_and_commit(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: LaunchGate,
+        items: Vec<StageItem>,
+    ) -> serde_json::Value {
+        // --- task kind: the staged request body discriminates ----------
+        // A `verify-task/1` request is a supervisor-authorized
+        // verification operation, not an Invocation (#383): it parses
+        // and validates here so a malformed or unprovisioned task
+        // refuses before anything is staged durably.
+        let mut task_kind = "worker".to_string();
+        if let Some(request_item) = items.iter().find(|i| i.dest == "request") {
+            let declared = serde_json::from_slice::<serde_json::Value>(&request_item.bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("format_version")
+                        .and_then(|f| f.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if declared == workloop_core::executor::VERIFY_TASK_V1_FORMAT {
+                let task = match workloop_core::executor::VerifyTaskV1::parse(&request_item.bytes) {
+                    Ok(task) => task,
+                    Err(e) => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": format!("verify task refused: {e}"),
+                        });
+                    }
+                };
+                let Some(verification) = &self.config.verification else {
+                    return json!({
+                        "status": "refused",
+                        "reason": "capability_missing",
+                        "diagnostic": "endpoint is not configured for artifact verification",
+                    });
+                };
+                if task.verification_id != command.request_id {
+                    return json!({
+                        "status": "refused",
+                        "reason": "request_identity_mismatch",
+                        "diagnostic": "verify task names a different verification identity",
+                    });
+                }
+                if task.environment.profile_id != self.config.isolation_profile_id {
+                    return json!({
+                        "status": "refused",
+                        "reason": "configuration_mismatch",
+                        "diagnostic": "verify task names a profile this endpoint does not run",
+                    });
+                }
+                // The separately governed verification egress: the
+                // task's declared set must live inside the endpoint's
+                // configured allowlist — an unlisted host refuses the
+                // whole task, never degrades silently.
+                let unlisted: Vec<&String> = task
+                    .environment
+                    .egress_hosts
+                    .iter()
+                    .filter(|h| !verification.egress_allowlist.contains(h))
+                    .collect();
+                if !unlisted.is_empty() {
+                    return json!({
+                        "status": "refused",
+                        "reason": "capability_missing",
+                        "diagnostic": format!(
+                            "verify task declares egress hosts outside the endpoint allowlist: {unlisted:?}"
+                        ),
+                    });
+                }
+                // A verification run never mounts a runtime credential
+                // — the verifier's boundary carries none by design.
+                if gate.runtime_auth_mount {
+                    return json!({
+                        "status": "refused",
+                        "reason": "input_invalid",
+                        "diagnostic": "verify requests never mount a runtime credential",
+                    });
+                }
+                task_kind = "verify".to_string();
+            }
+        }
+
+        if task_kind == "worker"
+            && let Err(result) = self.checked_worker_boundary(&gate)
+        {
+            return result;
+        }
 
         let record = RequestRecord {
             installation_id: command.installation_id.clone(),
@@ -695,16 +1018,17 @@ impl ExecutorService {
             invocation_id: command.invocation_id.clone(),
             request_digest: command.request_digest.clone(),
             prepared_id: format!("prep-{}", &command.request_digest[..16]),
-            launch_config_body: launch_config,
-            launch_config_digest: computed_digest,
+            launch_config_body: gate.launch_config,
+            launch_config_digest: gate.computed_digest,
             input_manifest_digest: String::new(),
-            workspace_grant,
-            work_id,
-            deadline_unix_seconds,
-            limits,
-            stop_grace_ms,
-            required_capabilities: required,
-            runtime_auth_mount,
+            workspace_grant: gate.workspace_grant,
+            work_id: gate.work_id,
+            deadline_unix_seconds: gate.deadline_unix_seconds,
+            limits: gate.limits,
+            stop_grace_ms: gate.stop_grace_ms,
+            required_capabilities: gate.required,
+            runtime_auth_mount: gate.runtime_auth_mount,
+            task_kind,
             state: "prepared".into(),
         };
         // A torn prepare leaves `prepared/` without a binding; repair
@@ -712,6 +1036,18 @@ impl ExecutorService {
         self.runner.clear_torn_prepare(&record.request_id);
         let manifest_digest = match self.runner.stage(&record, &items) {
             Ok(digest) => digest,
+            // `unavailable` is a retryable fault, not a verdict: the
+            // staged tree may be torn — the retry above clears and
+            // re-stages it — and a recorded `refused` would tombstone
+            // a request a transient IO error only delayed. Terminal
+            // refusals keep their typed reasons.
+            Err(refusal) if refusal.code == "unavailable" => {
+                return json!({
+                    "status": "unknown",
+                    "reason": refusal.code,
+                    "diagnostic": refusal.detail,
+                });
+            }
             Err(refusal) => {
                 return json!({
                     "status": "refused",
@@ -735,6 +1071,392 @@ impl ExecutorService {
     }
 
     // -----------------------------------------------------------------
+    // chunked input transfer (contract §6)
+    // -----------------------------------------------------------------
+
+    /// One leg of a chunked-input `prepare` sequence. `declare` binds
+    /// the manifest to this request and the bound limits; `chunk` lands
+    /// one journaled, digest-verified body segment; `finalize` verifies
+    /// the whole transfer and runs the same stage-and-commit an inline
+    /// `prepare` runs. Declare and chunk answer `pending` — the only
+    /// operation that can mint a request record is finalize.
+    fn op_prepare_transfer(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: &LaunchGate,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        // The worker-egress and runtime-auth declarations bind before
+        // the request body exists — a chunked op's task kind is only
+        // knowable at finalize, and a verify task can never
+        // legitimately carry either declaration, so the gate runs
+        // unconditionally here.
+        if let Err(result) = self.checked_worker_boundary(gate) {
+            return result;
+        }
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self
+                    .transfers
+                    .declare(&manifest, &TransferBound::input(&gate.limits))
+                {
+                    Ok(progress) => {
+                        let next_offset = progress.iter().map(|(_, offset)| offset).sum();
+                        Self::transfer_pending(&manifest.transfer_id, next_offset)
+                    }
+                    Err(e) => self.transfer_result(&manifest, e),
+                }
+            }
+            "chunk" => {
+                let chunk = match Self::transfer_chunk(transfer) {
+                    Ok(chunk) => chunk,
+                    Err(result) => return result,
+                };
+                let body = match transfer
+                    .get("data_b64")
+                    .and_then(|v| v.as_str())
+                    .map(crate::auth::base64_nopad_decode)
+                {
+                    Some(Ok(body)) => body,
+                    Some(Err(_)) => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk body does not decode",
+                        });
+                    }
+                    None => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk operation lacks a data_b64 member",
+                        });
+                    }
+                };
+                let manifest = match self.transfers.manifest(&chunk.transfer_id) {
+                    Ok(manifest) => manifest,
+                    Err(e) => {
+                        let detail = e.to_string();
+                        return match e {
+                            TransferError::Corrupt { .. } | TransferError::Fault { .. } => {
+                                json!({
+                                    "status": "unknown",
+                                    "reason": "unavailable",
+                                    "diagnostic": detail,
+                                })
+                            }
+                            _ => json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": detail,
+                            }),
+                        };
+                    }
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.accept_chunk(
+                    &manifest,
+                    &TransferBound::input(&gate.limits),
+                    &chunk,
+                    &body,
+                ) {
+                    Ok(ChunkOutcome::Accepted { next_offset })
+                    | Ok(ChunkOutcome::Replayed { next_offset }) => {
+                        Self::transfer_pending(&chunk.transfer_id, next_offset)
+                    }
+                    Err(e) => {
+                        let result = self.transfer_result(&manifest, e);
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
+                        result
+                    }
+                }
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.finalize(&manifest) {
+                    Ok(dir) => match self.staged_items(&dir, &manifest) {
+                        Ok(items) => {
+                            let result = self.stage_and_commit(command, gate.clone(), items);
+                            // `prepared` or `refused` — the transfer is
+                            // terminal either way: the request owns the
+                            // staged bodies, or a refused finalize can
+                            // never resume into a different outcome.
+                            // `unknown` keeps the finalized directory:
+                            // a recorded `unknown` receipt is unproven,
+                            // so the coordinator retries the leg under
+                            // a fresh op id, and the kept directory
+                            // lets that re-run commit the finalize
+                            // under the same manifest.
+                            if result.get("status").and_then(|v| v.as_str()) != Some("unknown") {
+                                self.drop_transfer(&manifest.transfer_id);
+                            }
+                            result
+                        }
+                        Err(result) => {
+                            // `staged_items` only yields `unknown`
+                            // — the same keep-the-directory rule as
+                            // the commit arm: a re-issued finalize
+                            // retries the materialization against
+                            // the kept bytes.
+                            result
+                        }
+                    },
+                    Err(e) => {
+                        let result = self.transfer_result(&manifest, e);
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
+                        result
+                    }
+                }
+            }
+            _ => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
+            }),
+        }
+    }
+
+    /// The declared transfer manifest inside a `declare`/`finalize`
+    /// payload — parsed and validated under the same bound the wire
+    /// envelope gives it.
+    fn transfer_manifest(
+        transfer: &serde_json::Value,
+    ) -> Result<ExecutorTransferV1, serde_json::Value> {
+        let Some(member) = transfer.get("manifest") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer operation lacks a manifest member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "transfer manifest is not representable",
+                }));
+            }
+        };
+        ExecutorTransferV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("transfer manifest refused: {e}"),
+            })
+        })
+    }
+
+    /// The chunk header inside a `chunk` payload — the body itself
+    /// rides the same payload as `data_b64`.
+    fn transfer_chunk(transfer: &serde_json::Value) -> Result<ExecutorChunkV1, serde_json::Value> {
+        let Some(member) = transfer.get("chunk") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks a chunk member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "chunk header is not representable",
+                }));
+            }
+        };
+        ExecutorChunkV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("chunk refused: {e}"),
+            })
+        })
+    }
+
+    /// The transfer's collection names this request — a chunk or
+    /// manifest claiming a foreign collection is the same refusal a
+    /// mismatched request binding is. A request id outside the
+    /// transfer-id grammar (`verify/...` carries `/`) binds through
+    /// the deterministic derived token both peers compute.
+    fn transfer_binds_request(
+        command: &ExecutorCommandV1,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<(), serde_json::Value> {
+        if manifest.collection_id
+            == workloop_core::executor::request_collection_id(&command.request_id)
+        {
+            Ok(())
+        } else {
+            Err(json!({
+                "status": "refused",
+                "reason": "request_identity_mismatch",
+                "diagnostic": "transfer collection does not name this request",
+            }))
+        }
+    }
+
+    /// The in-progress answer a declare/chunk/finalize-not-yet op
+    /// returns: the durable receipt the coordinator's resume replays,
+    /// carrying where the sender continues.
+    fn transfer_pending(transfer_id: &str, next_offset: u64) -> serde_json::Value {
+        json!({
+            "status": "pending",
+            "transfer_id": transfer_id,
+            "next_offset": next_offset,
+        })
+    }
+
+    /// A transfer-layer failure mapped into the operation's result:
+    /// a recoverable position is `pending`, a terminal condition is
+    /// the typed `refused` the contract's refusal vocabulary names,
+    /// and a store fault is `unavailable`.
+    fn transfer_result(
+        &self,
+        manifest: &ExecutorTransferV1,
+        e: TransferError,
+    ) -> serde_json::Value {
+        let detail = e.to_string();
+        match e {
+            TransferError::OutOfOrder { next_offset, .. } => {
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::Incomplete { .. } => {
+                let next_offset = self
+                    .transfers
+                    .progress(manifest)
+                    .map(|p| p.iter().map(|(_, offset)| offset).sum())
+                    .unwrap_or(0);
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::ConflictingReplay { .. } => json!({
+                "status": "refused",
+                "reason": "conflicting_replay",
+                "diagnostic": detail,
+            }),
+            TransferError::LimitExceeded { .. } => json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": detail,
+            }),
+            TransferError::Corrupt { .. } | TransferError::Fault { .. } => json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            }),
+            TransferError::Foreign { .. }
+            | TransferError::UnknownItem { .. }
+            | TransferError::DigestMismatch { .. } => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": detail,
+            }),
+        }
+    }
+
+    /// Materialize a finalized transfer's item bodies into the
+    /// `StageItem` shape the inline path produces — the same dest
+    /// grammar the coordinator's export item ids encode.
+    fn staged_items(
+        &self,
+        dir: &std::path::Path,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<Vec<StageItem>, serde_json::Value> {
+        let unavailable = |detail: String| {
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            })
+        };
+        let mut items = Vec::with_capacity(manifest.items.len());
+        for item in &manifest.items {
+            let body_path = workloop_exec::remote_transfer::item_path(dir, &item.item_id);
+            let file = std::fs::File::open(&body_path).map_err(|e| {
+                unavailable(format!(
+                    "finalized item {} is not readable: {e}",
+                    item.item_id
+                ))
+            })?;
+            let mut bytes = Vec::new();
+            std::io::Read::take(file, item.bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    unavailable(format!(
+                        "finalized item {} could not be read: {e}",
+                        item.item_id
+                    ))
+                })?;
+            if bytes.len() as u64 != item.bytes {
+                return Err(unavailable(format!(
+                    "finalized item {} changed after digest verification",
+                    item.item_id
+                )));
+            }
+            let (dest, path) = if item.item_id == workloop_exec::remote_export::REQUEST_ITEM {
+                ("request".to_string(), "request.json".to_string())
+            } else if item.item_id == workloop_exec::remote_export::PROVIDER_ITEM {
+                ("provider".to_string(), item.path.clone())
+            } else if let Some(name) = item.item_id.strip_prefix("input-") {
+                ("input".to_string(), name.to_string())
+            } else {
+                ("workspace".to_string(), item.path.clone())
+            };
+            items.push(StageItem {
+                item_id: item.item_id.clone(),
+                dest,
+                path,
+                digest: item.digest.clone(),
+                bytes,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Reclaim a transfer's durable footprint — a committed or
+    /// terminally refused prepare leaves nothing to resume under the
+    /// same manifest.
+    fn drop_transfer(&self, transfer_id: &str) {
+        let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        let _ = std::fs::remove_dir_all(self.transfers.complete_dir(transfer_id));
+    }
+
+    /// A `refused` transfer verdict retires the staged bytes: the
+    /// refusal is the recorded terminal answer for the sender's
+    /// sequence, so the journaled staging can no longer be resumed by
+    /// it. `pending` names a resumable position and `unknown` keeps
+    /// the bytes — a re-issued op retries against them. Only the
+    /// staging dir goes: the completed set belongs to the manifest
+    /// that finalized it and may still back a kept `unknown` retry.
+    fn retire_on_refusal(&self, transfer_id: &str, result: &serde_json::Value) {
+        if result.get("status").and_then(|v| v.as_str()) == Some("refused") {
+            let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        }
+    }
+
+    // -----------------------------------------------------------------
     // start
     // -----------------------------------------------------------------
 
@@ -745,9 +1467,21 @@ impl ExecutorService {
         };
         let payload = &command.payload;
         let payload_str = |k: &str| payload.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+        // A terminal start answer releases the staged runtime
+        // credential: the durable refusal or the proven-absent launch
+        // means this request can never consume the staged secret
+        // (re-delivery re-stages idempotently while `prepared`), so
+        // the file's retention ends with the answer — never waiting
+        // on a stop proof that requires a process record. Two refusals
+        // are exceptions: `incarnation_mismatch` (the bound
+        // incarnation may still arrive and legitimately mount it) and
+        // `limit_exceeded` (transient backpressure — the request can
+        // still consume the mount once the slot frees).
+        let release_staged = |record: &RequestRecord| self.runner.release_credential(record);
         if payload_str("prepared_id") != record.prepared_id
             || payload_str("launch_config_digest") != record.launch_config_digest
         {
+            release_staged(&record);
             return json!({
                 "status": "refused",
                 "reason": "request_identity_mismatch",
@@ -766,6 +1500,7 @@ impl ExecutorService {
             .flatten()
             .is_some()
         {
+            release_staged(&record);
             return json!({
                 "status": "refused",
                 "reason": "request_identity_mismatch",
@@ -805,6 +1540,11 @@ impl ExecutorService {
         // The check fails closed — an enumeration error (one corrupt
         // binding record aborts the scan) cannot skip the guard and
         // admit a second live Invocation.
+        // `limit_exceeded` is transient backpressure, not a terminal
+        // answer: the staged credential stays (the record remains
+        // `prepared`, so its retention bound is unchanged) and the
+        // busy answer is never sealed as the operation's receipt — a
+        // replay re-runs this admission instead.
         match self.state.requests() {
             Ok(requests)
                 if requests
@@ -819,6 +1559,7 @@ impl ExecutorService {
             }
             Ok(_) => {}
             Err(e) => {
+                release_staged(&record);
                 return json!({
                     "status": "refused",
                     "reason": "unavailable",
@@ -860,7 +1601,10 @@ impl ExecutorService {
                 // Durable proof no process exists — the request stays
                 // prepared-but-fenced; the coordinator decides the next
                 // step with typed evidence. The start intent releases
-                // with the same durability the answer claims.
+                // with the same durability the answer claims, and the
+                // staged credential's retention ends with it: no
+                // process can ever consume the mount now.
+                release_staged(&record);
                 record.state = "prepared".into();
                 if let Err(e) = self.state.put_request(&record) {
                     return json!({
@@ -952,7 +1696,7 @@ impl ExecutorService {
                     record.state = "stopped".into();
                     let _ = self.state.put_request(&record);
                 }
-                self.stopped_result_with_seq(&proof, sequence)
+                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
             }
             ObserveOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
@@ -965,7 +1709,23 @@ impl ExecutorService {
         result
     }
 
-    fn stopped_result_with_seq(&self, proof: &StopProof, sequence: u64) -> serde_json::Value {
+    fn stopped_result_with_seq(
+        &self,
+        request_id: &str,
+        proof: &StopProof,
+        sequence: u64,
+    ) -> serde_json::Value {
+        // The proven leader exit travels beside the stop proof: the
+        // durable process record holds it once inspect proved the
+        // exit, and the coordinator's `Exited` fact cannot satisfy a
+        // status-zero gate without it. Absent stays absent — the
+        // manner already says whether an exit was proven at all.
+        let leader_exit_code = self
+            .state
+            .process(request_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.leader_exit_code);
         json!({
             "status": "stopped",
             "sequence": sequence,
@@ -975,6 +1735,7 @@ impl ExecutorService {
                 "incarnation_id": proof.incarnation_id,
                 "manner": proof.manner,
                 "proven_at_unix_seconds": proof.proven_at_unix_seconds,
+                "leader_exit_code": leader_exit_code,
             },
         })
     }
@@ -1014,7 +1775,7 @@ impl ExecutorService {
                 record.state = "stopped".into();
                 let _ = self.state.put_request(&record);
                 let sequence = self.next_sequence(&record.request_id);
-                self.stopped_result_with_seq(&proof, sequence)
+                self.stopped_result_with_seq(&record.request_id, &proof, sequence)
             }
             StopOutcome::StopRequested => json!({"status": "stop_requested"}),
             StopOutcome::Unknown { code, detail } => json!({
@@ -1060,6 +1821,12 @@ impl ExecutorService {
                 "diagnostic": "the named stop-proof receipt does not match the recorded proof",
             });
         }
+        // A `transfer` member runs the §6 chunked-output path (#650):
+        // declare commits the durable collection and names its
+        // manifest, chunk legs serve bounded slices, finalize seals.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_collect_transfer(&record, transfer);
+        }
         match self.runner.collect(&record) {
             CollectOutcome::Collected {
                 collection_id,
@@ -1099,6 +1866,178 @@ impl ExecutorService {
                 "diagnostic": detail,
             }),
             CollectOutcome::Unknown { code, detail } => json!({
+                "status": "unknown",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+        }
+    }
+
+    /// One leg of a chunked-output `collect` sequence (contract §6,
+    /// #650): `declare` commits the durable collection and names the
+    /// manifest its retained bodies serve under, `chunk` serves one
+    /// bounded slice, and `finalize` seals the collection once the
+    /// manifest the coordinator reports re-derives byte-identically.
+    /// Every leg runs under the stop-proof authorization `op_collect`
+    /// already established.
+    fn op_collect_transfer(
+        &self,
+        record: &RequestRecord,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => self.collect_transfer_result(record, self.runner.collect_declare(record)),
+            "chunk" => {
+                let request = match Self::collect_chunk_request(transfer) {
+                    Ok(request) => request,
+                    Err(result) => return result,
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_serve_chunk(record, &request),
+                )
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return Self::collect_input_invalid(result),
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_finalize(record, &manifest),
+                )
+            }
+            _ => json!({
+                "status": "invalid",
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
+            }),
+        }
+    }
+
+    /// `collect`'s closed result vocabulary has no `refused` (contract
+    /// §5): a malformed transfer member maps to `invalid` — the same
+    /// class a collect op missing its `stop_proof_receipt` answers.
+    fn collect_input_invalid(result: serde_json::Value) -> serde_json::Value {
+        if result.get("status").and_then(|s| s.as_str()) == Some("refused") {
+            json!({
+                "status": "invalid",
+                "reason": result.get("reason").cloned().unwrap_or(json!("input_invalid")),
+                "diagnostic": result.get("diagnostic").cloned().unwrap_or(json!("malformed transfer member")),
+            })
+        } else {
+            result
+        }
+    }
+
+    /// The pull coordinates a `collect` `chunk` payload names —
+    /// `transfer_id`, `collection_id`, `item_id`, `offset`, `bytes`.
+    /// No digest rides the request: the endpoint is authoritative,
+    /// and the served header in the `pending` receipt carries it.
+    fn collect_chunk_request(
+        transfer: &serde_json::Value,
+    ) -> Result<CollectChunkRequest, serde_json::Value> {
+        let string = |key: &str| {
+            transfer
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let number = |key: &str| transfer.get(key).and_then(|v| v.as_u64());
+        let (Some(transfer_id), Some(collection_id), Some(item_id), Some(offset), Some(bytes)) = (
+            string("transfer_id"),
+            string("collection_id"),
+            string("item_id"),
+            number("offset"),
+            number("bytes"),
+        ) else {
+            return Err(json!({
+                "status": "invalid",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks \
+                     transfer_id|collection_id|item_id|offset|bytes",
+            }));
+        };
+        Ok(CollectChunkRequest {
+            transfer_id,
+            collection_id,
+            item_id,
+            offset,
+            bytes,
+        })
+    }
+
+    /// Map a collect-transfer outcome into the operation's result:
+    /// `declare` and `chunk` legs answer `pending` — `declare`
+    /// carries the declared manifest, `chunk` the served header plus
+    /// its body — and `finalize` answers the `collected` seal whose
+    /// item descriptors carry no bodies (the coordinator already
+    /// holds them under its own transfer store).
+    fn collect_transfer_result(
+        &self,
+        record: &RequestRecord,
+        outcome: CollectTransferOutcome,
+    ) -> serde_json::Value {
+        match outcome {
+            CollectTransferOutcome::Declared { manifest } => json!({
+                "status": "pending",
+                "transfer_id": manifest.transfer_id,
+                // Nothing served yet — the pending result's required
+                // resume-position member is the served end, zeroed at
+                // declare.
+                "next_offset": 0,
+                "manifest": manifest,
+            }),
+            CollectTransferOutcome::Chunk { chunk, body } => json!({
+                "status": "pending",
+                "transfer_id": chunk.transfer_id,
+                // The served slice's end — the endpoint's honest
+                // position for the pull direction's resume member.
+                "next_offset": chunk.offset + chunk.bytes,
+                "chunk": chunk,
+                "data_b64": crate::auth::base64_nopad_encode(&body),
+            }),
+            CollectTransferOutcome::Finalized {
+                collection_id,
+                collection_digest,
+                items,
+            } => {
+                let mut record = record.clone();
+                record.state = "collected".into();
+                let _ = self.state.put_request(&record);
+                let items_json: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "item_id": item.item_id,
+                            "bytes": item.bytes,
+                            "content_digest": item.content_digest,
+                            "source": item.source,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "status": "collected",
+                    "collection_id": collection_id,
+                    "collection_digest": collection_digest,
+                    "items": items_json,
+                })
+            }
+            CollectTransferOutcome::Incomplete { code, detail } => json!({
+                "status": "incomplete",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+            CollectTransferOutcome::Invalid { code, detail } => json!({
+                "status": "invalid",
+                "reason": code,
+                "diagnostic": detail,
+            }),
+            CollectTransferOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
                 "reason": code,
                 "diagnostic": detail,
@@ -1316,6 +2255,10 @@ impl ExecutorService {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // BSD-derived platforms inherit the listener's
+                    // O_NONBLOCK on the accepted socket — session I/O
+                    // needs a blocking stream.
+                    let _ = stream.set_nonblocking(false);
                     let service = Arc::clone(self);
                     std::thread::spawn(move || {
                         let _ = service.serve_stream(&mut stream);
@@ -1323,7 +2266,18 @@ impl ExecutorService {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Wait for readiness instead of a fixed sleep: the
+                    // idle loop must not churn accept4/EAGAIN, and the
+                    // poll timeout bounds how late a stop flag is seen
+                    // (#733).
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 200);
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }

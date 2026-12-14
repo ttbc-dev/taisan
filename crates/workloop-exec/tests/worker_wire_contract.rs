@@ -103,6 +103,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -127,6 +130,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -195,6 +201,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -226,6 +233,7 @@ fn admit_ex(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId, String) {
     let cfg = config();
     let d = handle_command(
@@ -240,6 +248,7 @@ fn admit_ex(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv,
+                verification_writable_paths,
             },
         },
         NOW,
@@ -300,6 +309,7 @@ fn layout(root: &Path) -> HandoffLayout {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     }
 }
 
@@ -469,6 +479,7 @@ fn class_name(c: &ReportClassification) -> String {
     match c {
         ReportClassification::Success => "success".into(),
         ReportClassification::Negative => "negative".into(),
+        ReportClassification::Unproven => "unproven".into(),
         ReportClassification::Unavailable => "unavailable".into(),
         ReportClassification::Failure { code } => format!("failure:{code}"),
         ReportClassification::Invalid { reasons } => {
@@ -514,6 +525,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
@@ -1554,6 +1566,7 @@ fn produced_commit_is_verified_and_handed_off(bin: &str, tag: &str) -> WireRun {
         &store,
         &format!("wire-{tag}-artifact"),
         vec![vec!["sh".into(), "-c".into(), "true".into()]],
+        vec![],
     );
     let argv = wire_argv(bin, "clean-exit", &["--git-commit", "--claim-head", "HEAD"]);
     let (sup, calls) = wire_sup(&root, &state_root, &src, argv);

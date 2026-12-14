@@ -179,7 +179,11 @@ pub struct AttentionView {
     /// Identifies the acknowledged version; a condition change resurfaces
     /// under a different id.
     pub attention_id: String,
-    pub work_id: WorkId,
+    /// The Work this Attention anchors to; `None` for records that carry
+    /// no Work (e.g., an unbound review-arm drop). Such items acknowledge
+    /// under their own scope (`att:arm:` ids ack against the arm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<WorkId>,
     pub reason: String,
     pub evidence: Vec<String>,
     /// The threshold that produced this Attention, where one applies.
@@ -263,6 +267,49 @@ pub(crate) fn derivable_attention_ids(
         .collect())
 }
 
+/// Dropped review arms whose recorded binding cannot anchor the
+/// per-work attention derivation — the set the global scan reads.
+/// "Bound" means the recorded decision can actually derive: the
+/// per-work loop only runs when the Work has a current Execution, so
+/// a bound Work with none is covered nowhere and the arm record must
+/// surface unbound instead.
+fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>, StoreError> {
+    let mut out = Vec::new();
+    for arm in tx.dropped_arms()? {
+        let bound = match &arm.bound_work_id {
+            Some(w) => tx.work(w)?.is_some() && current_execution(tx, w)?.is_some(),
+            None => false,
+        };
+        if !bound {
+            out.push(arm);
+        }
+    }
+    Ok(out)
+}
+
+/// The unbound Attention versions the global scan derives right now,
+/// before the acknowledgement filter, each with the scope its ack
+/// records under — the arm itself. These are the only ids a work-less
+/// `acknowledge` may name, the same derivable-only rule the Work path
+/// applies.
+pub(crate) fn derivable_unbound_attention_ids(
+    tx: &dyn ReadView,
+) -> Result<Vec<(WorkId, String)>, StoreError> {
+    Ok(unbound_dropped_arms(tx)?
+        .into_iter()
+        .map(|arm| {
+            let closed = arm
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "dropped".into());
+            (
+                WorkId(arm.arm_id.clone()),
+                format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
+            )
+        })
+        .collect())
+}
+
 /// Attention derived from a decidable condition: paused human judgment,
 /// confirmed failure with an eligible retry, or `uncertain` unresolved
 /// beyond its investigation threshold. Queue/CI waits are not Attention.
@@ -291,13 +338,20 @@ fn attention_views(
         .observations_for_work(work_id)?
         .into_iter()
         .filter(|observation| {
-            // A merge-detection check is ordering bookkeeping — evidence
-            // of the read itself, minted fresh every pass — so it must
-            // not count as new Work evidence: its per-pass record would
-            // mint a new occurrence id and resurface an acknowledged
-            // Attention on every pass.
+            // Per-pass bookkeeping — evidence of the read itself, not
+            // new Work evidence — must not count: its per-pass record
+            // would mint a new occurrence id and resurface an
+            // acknowledged Attention on every pass. A merge-detection
+            // check is ordering bookkeeping minted fresh every pass; a
+            // scoped capability report is stamped with its Work only to
+            // bound the `capability_held` re-drive (#454), and its real
+            // consequences (minted intents, stage effects) carry their
+            // own evidence facts.
             observation.subject_execution_id.is_none()
-                && !matches!(observation.fact, ObservationFact::MergeCheck { .. })
+                && !matches!(
+                    observation.fact,
+                    ObservationFact::MergeCheck { .. } | ObservationFact::CapabilityReport { .. }
+                )
         })
         .count();
     let occurrence = format!(
@@ -324,7 +378,7 @@ fn attention_views(
                     evidence: Vec<String>| {
         out.push(AttentionView {
             attention_id: format!("att:{}:{}:{}:{}", work_id.0, reason, anchor, occurrence),
-            work_id: work_id.clone(),
+            work_id: Some(work_id.clone()),
             reason: reason.to_string(),
             evidence,
             investigation_threshold_seconds: threshold,
@@ -347,18 +401,59 @@ fn attention_views(
             );
         }
         ExecutionState::Failed => {
-            let anchor = execution
-                .outcome
-                .as_ref()
-                .map(|o| o.recorded_seq.to_string())
-                .unwrap_or_else(|| execution.id.0.clone());
-            push(
-                "confirmed_failure",
-                anchor,
-                None,
-                "decide retry or repair for the failed Execution",
-                outcome_evidence.clone(),
-            );
+            // A `review_discharged` settle only carries the bound
+            // ship's class — the arm's obligation is already closed on
+            // the sealed round and retry on the vehicle is always
+            // `Ineligible` (#622). The failure that still owes a
+            // decision is the producing attempt's at the end of the
+            // arm-ledger bound chain — a fresh arm can bind a
+            // discharged vehicle, so the chain is followed past
+            // discharged hops to the first non-discharged ancestor.
+            // `decide_retry` admits a retry naming that producer, so
+            // when it is `failed` the derivation contract's "eligible
+            // retry" holds and the confirmed_failure anchors on it —
+            // the retry's target. An unresolvable or non-failed
+            // producer owes no decision and mints nothing.
+            if execution.terminal_code.as_deref() == Some("review_discharged") {
+                if let Some(bound) = crate::arm::bound_producer_id(tx, work_id, execution)?
+                    && let Some(ship) = tx.execution(&bound)?
+                    && ship.state == ExecutionState::Failed
+                {
+                    let anchor = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.recorded_seq.to_string())
+                        .unwrap_or_else(|| ship.id.0.clone());
+                    let evidence = ship
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.evidence_refs.iter().map(|r| r.id.clone()).collect())
+                        .unwrap_or_default();
+                    push(
+                        "confirmed_failure",
+                        anchor,
+                        None,
+                        &format!(
+                            "decide retry or repair for the failed bound ship {}",
+                            ship.id.0
+                        ),
+                        evidence,
+                    );
+                }
+            } else {
+                let anchor = execution
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.recorded_seq.to_string())
+                    .unwrap_or_else(|| execution.id.0.clone());
+                push(
+                    "confirmed_failure",
+                    anchor,
+                    None,
+                    "decide retry or repair for the failed Execution",
+                    outcome_evidence.clone(),
+                );
+            }
         }
         ExecutionState::Uncertain => {
             let threshold = execution.budget.uncertain_threshold_seconds;
@@ -412,6 +507,35 @@ fn attention_views(
             );
         }
     }
+    // A `requeue` recovery intent retired because the recorded head
+    // moved past the pin it was minted against (#592): the intent
+    // itself is tombstoned, so the decision ledger is the only record
+    // that the automatic recovery was dropped — the Execution stays
+    // paused on its original hold and nothing surfaces why the intent
+    // is gone without this derivation. The same scoping
+    // `conflict_unresolvable` uses applies: only decisions recorded
+    // under the current queueing describe the hold the operator still
+    // owes, and a resume re-stamps `enqueued_seq` to clear them.
+    if matches!(
+        execution.state,
+        ExecutionState::Paused | ExecutionState::Stopping
+    ) {
+        for decision in tx.recovery_decisions(work_id)? {
+            if decision.execution_id.as_ref() != Some(&execution.id)
+                || decision.classification != "requeue_pin_moved"
+                || decision.seq <= execution.enqueued_seq
+            {
+                continue;
+            }
+            push(
+                "requeue_pin_moved",
+                decision.id.clone(),
+                None,
+                "reconcile the moved recorded head, then resume or retire the Execution",
+                vec![decision.detail.clone()],
+            );
+        }
+    }
     // A remote-executor fence (contract §14, #378) is a recorded
     // decision too — the possibly-live writer keeps the Execution in
     // `stopping`, `uncertain`, or `paused` while the fence class holds
@@ -449,6 +573,25 @@ fn attention_views(
                 vec![decision.detail.clone()],
             );
         }
+    }
+    // A dropped review arm (review-arming.md D4) is recorded on the
+    // bound Work's decision ledger as `review_arm_dropped:<reason>`:
+    // the bound producer's liveness stayed unprovable past the revisit
+    // bound, or its binding proof never landed. The drop is permanent,
+    // so the derivation holds in every Execution state until the
+    // operator acknowledges it — there is no state change that clears
+    // a dropped arm.
+    for decision in tx.recovery_decisions(work_id)? {
+        if !decision.classification.starts_with("review_arm_dropped:") {
+            continue;
+        }
+        push(
+            "review_arm_dropped",
+            decision.id.clone(),
+            None,
+            "investigate the dropped review arm; re-arm manually if review is still wanted",
+            vec![decision.detail.clone()],
+        );
     }
     // No-progress: durable usage says nothing material happened inside the
     // policy window. Attention only — never proof of termination. A
@@ -764,18 +907,151 @@ pub fn attention(
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<QueryResult<Vec<AttentionView>>, StoreError> {
+    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, 0)? {
+        QueryResult::Found {
+            value,
+            as_of,
+            sources,
+        } => Ok(QueryResult::Found {
+            value: value.views,
+            as_of,
+            sources,
+        }),
+        QueryResult::NotFound => Ok(QueryResult::NotFound),
+        QueryResult::Forbidden => Ok(QueryResult::Forbidden),
+        QueryResult::StoreUnavailable => Ok(QueryResult::StoreUnavailable),
+    }
+}
+
+/// What one bounded Attention pass derived (#721): the Attention
+/// versions plus the scan's coverage record — how many Works were
+/// serviced this pass and which ones the per-pass bound left for
+/// later passes.
+#[derive(Debug, Clone)]
+pub struct AttentionScan {
+    pub views: Vec<AttentionView>,
+    /// Works the pass serviced / Works in the store — equal unless
+    /// the bound cut the window.
+    pub works_scanned: usize,
+    pub works_total: usize,
+    /// Works deferred to a later pass by the per-pass bound, in
+    /// service order — the first entry is the Work the next window
+    /// starts at, so a caller persisting a bounded prefix keeps the
+    /// resume anchor.
+    pub deferred: Vec<WorkId>,
+    /// Where the next unscoped window starts — the caller owns
+    /// committing it, so a scan whose reads fail never consumes a
+    /// rotation window: the caller leaves its cursor where it was.
+    pub next_cursor: usize,
+}
+
+/// The bounded Attention derivation the run loop's pass uses (#721):
+/// an unscoped scan services at most `max_works` Works per pass,
+/// rotating least-recently-serviced — `cursor` is the caller-carried
+/// index into the `works()` ordering at which the next window starts,
+/// so the same leading set cannot consume the bound on every pass and
+/// every Work is reached within `ceil(total / max_works)` passes. The
+/// rotation reads `works()`'s `created_seq` order as append-only — a
+/// future Work-deletion path would shift indices under a held cursor.
+/// The cursor is an input only: the position after this window comes
+/// back as `AttentionScan::next_cursor`, which the caller commits
+/// only once the scan's reads — and the transaction they run in —
+/// have succeeded. A scoped scan — and a store that fits the bound —
+/// is unaffected; the unbound dropped-arm scan is global bookkeeping
+/// and still runs on every call.
+pub fn attention_bounded(
+    tx: &dyn ReadView,
+    work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
+    max_works: usize,
+    cursor: usize,
+) -> Result<QueryResult<AttentionScan>, StoreError> {
     let mut out = Vec::new();
     let works: Vec<WorkId> = match work_id {
         Some(w) => vec![w.clone()],
         None => tx.works()?.into_iter().map(|w| w.id).collect(),
     };
-    for w in works {
-        if let Some(e) = current_execution(tx, &w)? {
-            out.extend(derive_attention(tx, &w, &e, now_unix_seconds)?);
+    let works_total = works.len();
+    let (scanned, deferred, next_cursor) = if work_id.is_some() {
+        // A scoped scan is a diagnostic detour: the rotation cursor
+        // tracks unscoped windows only, so it is left untouched.
+        (works, Vec::new(), cursor)
+    } else if works_total <= max_works {
+        (works, Vec::new(), 0)
+    } else {
+        let start = cursor % works_total;
+        let scanned: Vec<WorkId> = works
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(max_works)
+            .cloned()
+            .collect();
+        let next_cursor = (start + scanned.len()) % works_total;
+        // The remainder in service order — wrapping from the window
+        // the next pass opens at — so the first entry is itself the
+        // resume anchor a restarted run re-reads from the report.
+        let deferred = works
+            .iter()
+            .cycle()
+            .skip(next_cursor)
+            .take(works_total - scanned.len())
+            .cloned()
+            .collect();
+        (scanned, deferred, next_cursor)
+    };
+    let works_scanned = scanned.len();
+    for w in &scanned {
+        if let Some(e) = current_execution(tx, w)? {
+            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
+        }
+    }
+    // D4's unbound half: a dropped review arm with no live bound Work
+    // cannot ride a Work's recovery ledger — the global scan surfaces
+    // the standing arm record directly. A bound drop is already
+    // derived from that Work's `review_arm_dropped` recovery decision.
+    if work_id.is_none() {
+        for arm in unbound_dropped_arms(tx)? {
+            // The ack scope for an unbound item is the arm itself:
+            // `acknowledge` (without a Work) writes the same
+            // `attention_acks` row under it, and the same
+            // acknowledgement filter the per-work derivation applies
+            // retires the item here.
+            let closed = arm
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "dropped".into());
+            let attention_id = format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed);
+            if tx
+                .attention_acks(&WorkId(arm.arm_id.clone()))?
+                .contains(&attention_id)
+            {
+                continue;
+            }
+            out.push(AttentionView {
+                attention_id,
+                work_id: None,
+                reason: "review_arm_dropped".into(),
+                evidence: vec![format!(
+                    "review arm {} for {} dropped: {}",
+                    arm.arm_id, arm.change, closed
+                )],
+                investigation_threshold_seconds: None,
+                next_actor: "operator".into(),
+                next_action:
+                    "investigate the dropped review arm; re-arm manually if review is still wanted"
+                        .into(),
+            });
         }
     }
     Ok(QueryResult::Found {
-        value: out,
+        value: AttentionScan {
+            views: out,
+            works_scanned,
+            works_total,
+            deferred,
+            next_cursor,
+        },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
     })
@@ -1179,27 +1455,30 @@ pub fn outstanding_actions(tx: &dyn ReadView, work_id: &WorkId) -> Result<Vec<St
 /// Outstanding effects that still justify deferring a terminal
 /// outcome: `unknown` intents always — the write may already have
 /// landed and only reconciliation settles it — and `pending` intents
-/// only while the Work's latest Execution still grants `host_write`.
-/// Under a denied grant the write drain can never attempt a pending
-/// intent, so deferring on it stalls the terminal outcome forever
-/// with no effect to wait for (the intent record itself stays
-/// `pending` — a denied permission is a deferral, not a verdict).
+/// only while the Work's latest Execution could still attempt them:
+/// a live state (not terminal, `stopping`, or `uncertain`) that
+/// still grants `host_write`. The write drain can never attempt a
+/// pending intent under a denied grant or a non-live parent — the
+/// admission gate refuses it there (`gate_intent_write`) — so
+/// deferring on it stalls the terminal outcome forever with no
+/// effect to wait for; the terminal commit retires the row instead
+/// (lifecycle.md rule 6).
 pub fn settlement_blocking_actions(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<Vec<String>, StoreError> {
-    let host_write = tx
+    let attemptable = tx
         .executions_for_work(work_id)?
         .into_iter()
         .max_by_key(|execution| execution.ordinal)
-        .is_some_and(|execution| execution.allowed_effects.host_write);
+        .is_some_and(|execution| execution.allowed_effects.host_write && execution.state.is_live());
     Ok(tx
         .action_intents()?
         .into_iter()
         .filter(|i| {
             &i.work_id == work_id
                 && match i.status {
-                    HostActionStatus::Pending => host_write,
+                    HostActionStatus::Pending => attemptable,
                     HostActionStatus::Unknown { .. } => true,
                     _ => false,
                 }
@@ -1277,10 +1556,11 @@ pub enum WriterState {
 pub struct SupervisionRecord {
     pub execution_id: ExecutionId,
     /// The earliest bound supervision must act on, as a wall-clock
-    /// instant: the Execution's runtime deadline once dispatched, and
-    /// the Work-wide automatic-time deadline once the chain has a first
-    /// dispatch (shifted by recorded human-decision waiting, which the
-    /// ceiling excludes). `None` while neither bound is anchored.
+    /// instant: the Execution's active-runtime deadline once dispatched
+    /// (shifted by durably excluded pause spans, evaluated at `now`),
+    /// and the Work-wide automatic-time deadline once the chain has a
+    /// first dispatch (shifted by recorded human-decision waiting, which
+    /// the ceiling excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1297,13 +1577,12 @@ pub struct SupervisionRecord {
 pub fn supervision(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
+    now_unix_seconds: i64,
 ) -> Result<Option<SupervisionRecord>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    let mut deadline = execution
-        .started_unix_seconds
-        .map(|s| s + execution.budget.runtime_limit_seconds as i64);
+    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
@@ -1411,7 +1690,7 @@ pub fn current_read(
     subject: &ReadSubject,
 ) -> Result<Option<RecordedRead>, StoreError> {
     let mut current: Option<RecordedRead> = None;
-    for o in tx.all_observations()? {
+    for o in tx.observations_of_kind("host_read")? {
         let ObservationFact::HostRead {
             subject: s,
             revision,

@@ -52,6 +52,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -75,6 +78,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -98,7 +104,7 @@ fn actor() -> Actor {
 
 /// Submit+admit so `works`/`executions` rows exist for FK integrity.
 fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
-    admit_with_verification(store, key, vec![])
+    admit_with_verification(store, key, vec![], vec![])
 }
 
 /// `admit` with a caller-declared spec argv — the verification commands
@@ -107,6 +113,7 @@ fn admit_with_verification(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId) {
     let req = CommandRequest {
         actor: actor(),
@@ -117,6 +124,7 @@ fn admit_with_verification(
             sources: vec![],
             constraints: vec![],
             verification_argv,
+            verification_writable_paths,
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();
@@ -228,6 +236,7 @@ fn layout(root: &Path, work_id: &WorkId) -> (HandoffLayout, PathBuf) {
             verification: None,
             verification_placement: workloop_core::placement::PlacementTarget::Local,
             remote_verification_executor: None,
+            remote_verify: None,
         },
         ws_root.join(format!("ws-{}", work_id.0)),
     )
@@ -240,7 +249,9 @@ fn seed(invocation: &Invocation, work_id: &WorkId, base: &str) -> HandoffSeed {
         branch_start: String::new(),
         branch: format!("work/{}", work_id.0),
         work_id: work_id.clone(),
+        request_digest: String::new(),
         verification_argv: vec![],
+        verification_writable_paths: vec![],
         verification_egress_hosts: vec![],
     }
 }
@@ -443,6 +454,109 @@ fn crash_after_export_started_resumes_from_the_row() {
     .unwrap();
     assert_eq!(h.state, HandoffState::Acknowledged);
     assert_eq!(h.produced.as_deref(), Some(produced.as_str()));
+}
+
+/// A produced commit survives the workspace rebuild a retried request
+/// performs: the retry displaced this row's tree into `.archive` and
+/// rebuilt `ws-<work>` at its own pin, so the row's export source is
+/// the archived copy the producing request's receipt-bound digest
+/// names. Reading the rebuilt tree instead would record
+/// `nothing_produced` and lose the commit the refusal path preserved.
+#[test]
+fn an_archived_workspace_still_exports_its_produced_commit() {
+    let root = tmp_root("archived-export");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-arch-exp");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-arch");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    seed_export_started(&store, &invocation, &w, &base);
+
+    // The retried request's prepare displaced this row's tree: the
+    // archive entry's name carries the displaced receipt's digest —
+    // the producing request's own — and `ws-<work>` is rebuilt at the
+    // retry's pin.
+    let request_digest = "d".repeat(64);
+    let work_archive = layout
+        .workspace_root
+        .join(".archive")
+        .join(format!("ws-{}", w.0));
+    std::fs::create_dir_all(&work_archive).unwrap();
+    std::fs::rename(
+        &ws_dir,
+        work_archive.join(format!(
+            "preserved-{:020}-000042-{}",
+            7,
+            &request_digest[..16]
+        )),
+    )
+    .unwrap();
+    // The rebuilt tree's `work/<work>` carries the retry's own commit —
+    // a source read there settles `nothing_produced` only when that tip
+    // equals the row's recorded branch start, so give the retry a
+    // distinct tip.
+    let (_rebuilt_base, _rebuilt_produced) = git_workspace(&ws_dir, &w);
+    std::fs::write(ws_dir.join("retry.txt"), "retry").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "rebuilt"]);
+    let rebuilt_tip = git(&ws_dir, &["rev-parse", "HEAD"]);
+
+    let mut s = seed(&invocation, &w, &base);
+    s.branch_start = rebuilt_tip;
+    s.request_digest = request_digest;
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        h.state,
+        HandoffState::Acknowledged,
+        "invalid_reason={:?}",
+        h.invalid_reason
+    );
+    assert_eq!(h.produced.as_deref(), Some(produced.as_str()));
+    assert_eq!(
+        git(&layout.repository, &["rev-parse", &artifact_ref(&aid)]),
+        produced,
+        "the produced commit was exported from the archived tree"
+    );
+}
+
+/// A `.archive` area that exists but is not a plain directory is
+/// corrupt managed state — charged as a transport failure against the
+/// bound, never silently read as 'no archive' so a different attempt's
+/// rebuilt tree settles `nothing_produced` under a false claim.
+#[test]
+fn a_symlinked_archive_area_is_a_transport_fault_not_a_source() {
+    let root = tmp_root("archive-symlink");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-arsl");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-arsl");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    seed_export_started(&store, &invocation, &w, &base);
+
+    // The archive root is real but this Work's archive area is a
+    // planted symlink — even pointing at a live tree, it is never
+    // followed and never read as 'absent'.
+    let archive_root = layout.workspace_root.join(".archive");
+    std::fs::create_dir_all(&archive_root).unwrap();
+    std::os::unix::fs::symlink(&ws_dir, archive_root.join(format!("ws-{}", w.0))).unwrap();
+
+    let mut s = seed(&invocation, &w, &base);
+    s.request_digest = "d".repeat(64);
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        h.state,
+        HandoffState::ExportStarted,
+        "the corrupt area is a transport charge, not invalid({:?})",
+        h.invalid_reason
+    );
+    assert_eq!(
+        h.attempt, 2,
+        "the transport failure is charged to the bound"
+    );
 }
 
 /// A truncated bundle left by a crash is not evidence: it is deleted
@@ -652,6 +766,7 @@ fn verification_runs_on_the_handed_off_commit() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -667,6 +782,7 @@ fn verification_runs_on_the_handed_off_commit() {
         "verification_argv[1]",
         &["sh".into(), "-c".into(), "exit 3".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -684,10 +800,53 @@ fn verification_runs_on_the_handed_off_commit() {
             &["true".into()],
             &scratch,
             &[],
+            &[],
             &Ok(None),
             &mut || 0,
         )
         .is_err()
+    );
+}
+
+/// #672: a spec declaring writable output areas under a hygiene-only
+/// runner refuses as environment evidence — the read-only tracked
+/// guarantee cannot be honored, so the command never runs and the
+/// recorded outcome is typed `Inconclusive`, never a verdict.
+#[test]
+fn writable_paths_refuse_under_the_hygiene_runner() {
+    let root = tmp_root("verify-wp-hygiene");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-wp-hygiene");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-wp1");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        // The command would pass trivially — proof the refusal is the
+        // environment, never a verdict on it.
+        &["/usr/bin/true".into()],
+        &scratch,
+        &[],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.contains("writable_paths_uncontained"),
+        "typed refusal names the unmet guarantee: {}",
+        res.output
     );
 }
 
@@ -721,6 +880,7 @@ fn multibyte_verification_output_truncates_without_a_panic() {
             "yes 'ああ' | head -c 70000".into(),
         ],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -757,6 +917,7 @@ fn only_a_proven_dead_invocation_exports() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], config())
         .with_handoff(layout);
@@ -908,6 +1069,399 @@ fn an_acknowledged_handoff_runs_declared_verification() {
     );
 }
 
+/// #693: after the artifact's own verification runs, the declared
+/// argv set runs once on the unmodified base tree and the recorded
+/// baseline names the requirement slots the base already fails —
+/// `artifact.json` exists only on the produced commit, `never-there`
+/// on neither. The drive pins the artifact's verify environment so
+/// the settle-side split can join on it. A re-drive does not
+/// duplicate either row, and a second artifact sharing the base
+/// reuses the recorded baseline.
+#[test]
+fn an_acknowledged_handoff_baselines_the_declared_verification() {
+    let root = tmp_root("baseline");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-baseline");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-baseline");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![
+        vec!["sh".into(), "-c".into(), "test -f artifact.json".into()],
+        vec!["sh".into(), "-c".into(), "test -f never-there".into()],
+    ];
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+
+    // The work's own results stand: slot 0 fails on base but passes
+    // on the produced commit, slot 1 fails on both.
+    let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+    assert_eq!(results[0].result, VerificationOutcome::Pass);
+    assert_eq!(results[1].result, VerificationOutcome::Fail);
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1, "one baseline per key set");
+    let baseline = &baselines[0];
+    assert_eq!(baseline.repository, "fixture/repo");
+    assert_eq!(baseline.base, base);
+    assert_eq!(baseline.state, VerificationBaselineState::Recorded);
+    assert_eq!(
+        baseline.known_base_failures,
+        vec![
+            "verification_argv[0]".to_string(),
+            "verification_argv[1]".to_string()
+        ],
+        "both declared argv fail on the unmodified base tree"
+    );
+
+    // The drive pinned, per requirement slot, the environment the
+    // artifact's verify ran under — the join the settle-side split
+    // reads.
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert_eq!(envs.len(), 2, "one pin per declared slot");
+    assert!(
+        envs.iter()
+            .all(|e| e.environment_key == baseline.environment_key),
+        "every slot's pin names the drive's environment"
+    );
+
+    // A re-drive records nothing twice — the durable key absorbs it.
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.artifact_verify_envs(&aid))
+            .unwrap()
+            .iter()
+            .map(|e| e.environment_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        envs.iter()
+            .map(|e| e.environment_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        "a re-drive re-pins the identical environments"
+    );
+    let _ = produced;
+}
+
+/// #693: an artifact whose terminal results predate the pin — an
+/// upgraded store, or a drive that crashed between the last result
+/// and the pin write — still gets pinned on the next drive so the
+/// settle-side join is never empty forever. The settled row keeps
+/// the drive from re-running the slot.
+#[test]
+fn a_pre_pin_artifact_is_pinned_on_the_next_drive() {
+    let root = tmp_root("baseline-prepin");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-prepin");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-prepin");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    let argv = vec!["sh".into(), "-c".into(), "true".into()];
+    s.verification_argv = vec![argv.clone()];
+
+    // The v25-upgrade shape: an acknowledged handoff plus a settled
+    // terminal row, no environment pin.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(produced.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-prepin".into(),
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv.clone(),
+                    produced: produced.clone(),
+                    // The digest a hygiene-run result under the current
+                    // environment carries — the backfill pins only a
+                    // result provably recorded under this drive's key.
+                    environment_digest: hygiene_verification_env_digest(
+                        &argv,
+                        &produced,
+                        &artifact_ref(&aid),
+                    ),
+                    result: VerificationOutcome::Pass,
+                    output: "ok".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&aid))
+            .unwrap()
+            .len(),
+        1,
+        "the settled row absorbs the slot — nothing re-ran"
+    );
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert_eq!(
+        envs.iter()
+            .map(|e| e.requirement.as_str())
+            .collect::<Vec<_>>(),
+        vec!["verification_argv[0]"],
+        "a drive observing results mints the missing pin"
+    );
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(envs[0].environment_key, baselines[0].environment_key);
+}
+
+/// #693: the pre-pin backfill never assigns the current drive's key
+/// to a settled row whose digest it cannot reproduce — a result left
+/// over from a drifted environment stays unpinned, so the settle-side
+/// split reads it unclassified rather than crediting a baseline
+/// measured under the foreign environment.
+#[test]
+fn a_settled_row_from_a_foreign_environment_is_never_pinned() {
+    let root = tmp_root("baseline-foreign");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-foreign");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-foreign");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    let argv = vec!["sh".into(), "-c".into(), "true".into()];
+    s.verification_argv = vec![argv.clone()];
+
+    // A settled row whose digest names an environment this drive
+    // cannot reproduce — the v25-era shape after a toolchain drift.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(produced.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-foreign".into(),
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv.clone(),
+                    produced: produced.clone(),
+                    environment_digest: "ab".repeat(32),
+                    result: VerificationOutcome::Fail,
+                    output: "failed under the old toolchain".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.artifact_verify_envs(&aid))
+            .unwrap()
+            .is_empty(),
+        "an unproven environment earns no pin"
+    );
+}
+
+/// #693: a `Recorded` baseline minted under a *different* environment
+/// key does not satisfy the idempotency guard — the settle-side split
+/// joins on the artifact's pinned key, so a drive under a drifted
+/// environment must mint that environment's own row even when the
+/// artifact's own slots are fully settled.
+#[test]
+fn a_baseline_under_a_different_environment_does_not_cover_this_drive() {
+    let root = tmp_root("baseline-envdrift");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-envdrift");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-envdrift");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![vec!["sh".into(), "-c".into(), "true".into()]];
+
+    // The env-A measurement a previous toolchain generation left
+    // behind — same command set, different environment key.
+    let command_set_digest =
+        workloop_core::executor::verify_command_set_digest(&s.verification_argv).unwrap();
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationBaseline {
+                baseline: VerificationBaseline {
+                    id: "vb-env-a".into(),
+                    repository: "fixture/repo".into(),
+                    base: base.clone(),
+                    environment_key: "cc".repeat(32),
+                    command_set_digest,
+                    known_base_failures: vec![],
+                    state: VerificationBaselineState::Recorded,
+                    detail: None,
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 2, "the drifted environment keys a new row");
+    let envs = store.transact(|tx| tx.artifact_verify_envs(&aid)).unwrap();
+    assert!(
+        envs.iter().any(|e| {
+            baselines.iter().any(|b| {
+                b.environment_key == e.environment_key
+                    && b.state == VerificationBaselineState::Recorded
+            })
+        }),
+        "this drive's environment earns its own Recorded row: {:?}",
+        baselines
+    );
+}
+
+/// #693: a baseline the environment refuses to run records `degraded`
+/// with the typed refusal — declared writable paths under the
+/// hygiene-only runner — rather than silently absent, so the
+/// classification read stays explicit.
+#[test]
+fn a_refused_baseline_records_degraded() {
+    let root = tmp_root("baseline-deg");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-bdeg");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-bdeg");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![vec!["sh".into(), "-c".into(), "true".into()]];
+    s.verification_writable_paths = vec!["out".into()];
+
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].state, VerificationBaselineState::Degraded);
+    assert!(
+        baselines[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("writable_paths_uncontained")),
+        "detail names the refusal: {:?}",
+        baselines[0].detail
+    );
+}
+
+/// #693: the baseline defers while a declared slot still owes a
+/// terminal result — it shares the Execution deadline, so running it
+/// early could consume the budget a re-drive of the pending slot
+/// needs. The drive that settles the last slot mints the row.
+#[test]
+fn a_pending_slot_defers_the_baseline_until_it_settles() {
+    let root = tmp_root("baseline-defer");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-bdefer");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-bdefer");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    s.verification_argv = vec![
+        vec!["no-such-verification-binary".into()],
+        vec!["sh".into(), "-c".into(), "true".into()],
+    ];
+
+    // Slot 0 cannot spawn (Inconclusive — unsettled), slot 1 passes.
+    // The baseline defers rather than spending budget slot 0's
+    // re-drive still needs.
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&aid))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+            .unwrap()
+            .is_empty(),
+        "a pending slot defers the baseline"
+    );
+
+    // The spec revision points slot 0 at a runnable command; the
+    // drive that settles it is the drive that mints the baseline.
+    s.verification_argv = vec![
+        vec!["git".into(), "rev-parse".into(), "HEAD".into()],
+        vec!["sh".into(), "-c".into(), "true".into()],
+    ];
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1, "the settled drive mints the baseline");
+    assert_eq!(baselines[0].state, VerificationBaselineState::Recorded);
+}
+
 /// A Coding/Fix branch that never moved past base produced nothing —
 /// `nothing_produced` is a distinct classification, not an exportable
 /// artifact (docs/worker-protocol.md evidence table).
@@ -1057,6 +1611,7 @@ fn a_stale_worktree_registration_does_not_wedge_verification() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -1121,6 +1676,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         Duration::from_millis(200),
         64 * 1024,
         &[],
+        &[],
         &Ok(None),
     )
     .unwrap();
@@ -1136,6 +1692,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(10),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1153,6 +1710,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(10),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1174,6 +1732,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_secs(30),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1206,6 +1765,7 @@ fn a_timed_out_or_killed_runner_is_inconclusive() {
         &scratch,
         Duration::from_millis(200),
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1250,6 +1810,7 @@ fn a_spent_deadline_runs_no_command_at_all() {
         &scratch,
         Duration::ZERO,
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1317,6 +1878,7 @@ fn a_spent_deadline_short_circuits_before_enforcement_and_worktree_maintenance()
         &scratch,
         Duration::ZERO,
         64 * 1024,
+        &[],
         &[],
         &Ok(None),
     )
@@ -1436,6 +1998,7 @@ fn a_source_bound_work_derives_base_from_the_workspace() {
             sources: vec![source.clone()],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let d = handle_command(&store, &cfg, &req, NOW).unwrap();
@@ -1490,6 +2053,7 @@ fn a_source_bound_work_derives_base_from_the_workspace() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], cfg)
         .with_handoff(layout.clone());
@@ -1558,6 +2122,7 @@ fn an_unreadable_workspace_base_wedges_the_recovery_bound() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root, vec![], config()).with_handoff(layout);
     let invocation = done_invocation(&e, "inv-badbase");
@@ -1720,6 +2285,7 @@ fn install_sandbox(
         model_api_hosts,
         egress_dir: root.join("egress"),
         relay_exe: relay.clone(),
+        dependency_mounts: vec![],
     });
     (bwrap, relay, bwrap_log, relay_log)
 }
@@ -1751,6 +2317,7 @@ fn a_refused_enforcement_boundary_registers_no_worktree() {
         &["git".into(), "rev-parse".into(), "HEAD".into()],
         &scratch,
         &["model.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -1791,6 +2358,7 @@ fn contained_verification_binds_the_declared_sandbox_shape() {
         &argv,
         &scratch,
         &["extra.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -1873,6 +2441,64 @@ fn contained_verification_binds_the_declared_sandbox_shape() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #672: the local runner mounts the worktree at its own host path
+/// (no `/workspace` member in its plan), so a declared writable path's
+/// tree bind must land at `<worktree>/<rel>` — a `/workspace/<rel>`
+/// destination is beneath no granted root and would refuse the run.
+#[test]
+fn contained_verification_binds_writable_paths_at_the_worktree_path() {
+    let root = tmp_root("verify-wp");
+    let (store, mut layout, scratch, aid) = acknowledged(&root, "vc-wp");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let port = workloop_exec::scripted::ScriptedProcessControl::new();
+    let (_bwrap, _relay, bwrap_log, _relay_log) = install_sandbox(
+        &mut layout,
+        &root,
+        port,
+        vec!["deps.example".into()],
+        vec!["model.example".into()],
+    );
+    let marker = root.join("proof-marker.txt");
+    let argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("echo verified > '{}'", marker.display()),
+    ];
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &argv,
+        &scratch,
+        &["extra.example".into()],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Pass, "{}", res.output);
+
+    let log = std::fs::read_to_string(&bwrap_log).unwrap();
+    // The writable bind's host half is this command's scratch (the
+    // canonicalized `/tree/dist` under `verify-scratch-<tag>`); its
+    // destination is the worktree's own-path spelling — strictly
+    // beneath the supervised bind the plan carries.
+    let worktree = scratch.join(format!(
+        "verify-{}-verification_argv-0-",
+        aid.replace('/', "-")
+    ));
+    assert!(
+        log.contains(&format!("/tree/dist\n{}", worktree.join("dist").display())),
+        "writable bind must land at <worktree>/dist, not /workspace/dist:\n{log}"
+    );
+    assert!(
+        !log.contains("/workspace/dist"),
+        "no /workspace spelling in the local plan:\n{log}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A resolved `file:` credential source rides the verification mount
 /// plans as a `masked_files` entry: placed beneath the cache's own-path
 /// bind it is visible inside the sandbox at its own spelling, so both
@@ -1898,6 +2524,7 @@ fn contained_verification_shadows_the_credential_source() {
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(Some(credential.clone())),
         &mut || 0,
@@ -1956,6 +2583,7 @@ fn a_refused_credential_mask_source_records_inconclusive() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Err("boundary cannot produce a credential mask".to_string()),
         &mut || 0,
     )
@@ -1992,6 +2620,7 @@ fn contained_verification_without_egress_grants_no_proxy() {
         "verification_argv[0]",
         &argv,
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2042,6 +2671,7 @@ fn contained_verification_never_binds_a_path_the_submission_argv_names() {
         &argv,
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2088,6 +2718,7 @@ fn contained_verification_admits_the_supervisor_produced_tree() {
         &argv,
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2125,6 +2756,7 @@ fn contained_verification_still_refuses_a_declared_cache_holding_a_special_file(
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2166,6 +2798,7 @@ fn contained_verification_refuses_a_model_api_egress_host() {
         // A declared host that names a Worker model-API destination is
         // an admission gap — refused, never granted.
         &["model.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2200,6 +2833,7 @@ fn declared_egress_hosts_without_a_sandbox_are_refused() {
         &["/bin/sh".into(), "-c".into(), "echo never".into()],
         &scratch,
         &["deps.example".into()],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2235,6 +2869,7 @@ fn contained_verification_refuses_a_missing_toolchain() {
         "verification_argv[0]",
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
+        &[],
         &[],
         &Ok(None),
         &mut || 0,
@@ -2278,6 +2913,7 @@ fn contained_verification_refuses_a_symlinked_cache() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2314,6 +2950,7 @@ fn contained_verification_refuses_when_the_containment_gate_fails() {
         &["/bin/sh".into(), "-c".into(), "true".into()],
         &scratch,
         &[],
+        &[],
         &Ok(None),
         &mut || 0,
     )
@@ -2327,6 +2964,108 @@ fn contained_verification_refuses_when_the_containment_gate_fails() {
     assert!(
         !bwrap_log.exists(),
         "the declared argv never ran under a failed gate"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A real relay listen failure on the local verify path is
+/// operational, never a terminal `Fail` (#602 Stage D final, L1):
+/// the spawned `taisan-executor __sandbox-relay` fails its bind,
+/// emits the typed `TAISAN-RELAY-STATUS:listen-failed` sentinel into
+/// the command log, and exits nonzero — the recorded row carries the
+/// operational bound marker with `Inconclusive`, the same shape the
+/// remote collector records for `unavailable`. Machinery failure is
+/// never a legitimate negative verdict.
+#[test]
+fn a_local_relay_operational_failure_is_not_a_terminal_fail() {
+    let root = tmp_root("relayop");
+    let (store, layout, scratch, aid) = acknowledged(&root, "relayop");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = blocker.local_addr().unwrap().to_string();
+    let relay = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/taisan-executor")
+        .to_string_lossy()
+        .into_owned();
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            relay,
+            "__sandbox-relay".into(),
+            scratch.join("proxy.sock").to_string_lossy().into_owned(),
+            listen,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 0".into(),
+        ],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(
+        res.result,
+        VerificationOutcome::Inconclusive,
+        "an operational failure is never a terminal Fail: {res:?}"
+    );
+    assert_eq!(
+        res.environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "the operational marker, not a resolved environment: {res:?}"
+    );
+    assert!(
+        res.output.contains("TAISAN-RELAY-STATUS:listen-failed"),
+        "the relay's typed class is the retained evidence: {}",
+        res.output
+    );
+    drop(blocker);
+
+    // Legitimate sibling evidence is untouched: a genuine pass and a
+    // genuine fail record under their real resolved environments.
+    let pass = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[1]",
+        &["sh".into(), "-c".into(), "exit 0".into()],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(pass.result, VerificationOutcome::Pass);
+    assert!(
+        !workloop_core::domain::is_bound_marker(&pass.environment_digest),
+        "a genuine run resolves a real environment: {pass:?}"
+    );
+    let fail = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[2]",
+        &["sh".into(), "-c".into(), "exit 1".into()],
+        &scratch,
+        Duration::from_secs(30),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(fail.result, VerificationOutcome::Fail);
+    assert!(
+        !workloop_core::domain::is_bound_marker(&fail.environment_digest),
+        "a genuine fail keeps its real environment: {fail:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2359,7 +3098,7 @@ fn remote_placed_verification_records_the_bound_marker_without_running() {
     let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
     assert_eq!(h.state, HandoffState::Acknowledged);
 
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
     assert_eq!(results.len(), 2, "one bounded record per requirement");
     for (i, r) in results.iter().enumerate() {
@@ -2467,7 +3206,7 @@ fn remote_placement_pin_survives_config_reload_and_executor_change() {
             executor: "edge-1".into(),
         })
     );
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
     assert_eq!(
         store.transact(|tx| tx.verification_results(&aid)).unwrap()[0].environment_digest,
         marker
@@ -2618,7 +3357,7 @@ fn legacy_remote_pending_row_refuses_a_changed_placement() {
     s.verification_argv = vec![vec!["true".into()]];
 
     handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
-    let marker = handoff::placement_bound_marker("edge-1");
+    let marker = workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1");
 
     // Simulate a row written before the pin existed.
     let mut legacy = row(&store, &aid).unwrap();
@@ -2881,7 +3620,7 @@ fn a_concurrent_pin_backfill_is_not_overwritten() {
     assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
     assert_eq!(
         results[0].environment_digest,
-        handoff::placement_bound_marker("edge-1")
+        workloop_core::domain::deferred_bound_marker("drive_unwired", "edge-1")
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2979,7 +3718,7 @@ fn binding_a_pre_pin_row_preserves_its_recorded_seq() {
 fn a_placement_conflict_does_not_starve_later_handoffs() {
     let root = tmp_root("placement-conflict-isolation");
     let store = SqliteStore::in_memory(1).unwrap();
-    let (w, e) = admit_with_verification(&store, "h-conflict-isolation", vec![vec![]]);
+    let (w, e) = admit_with_verification(&store, "h-conflict-isolation", vec![vec![]], vec![]);
     let ws_root = root.join("ws");
     std::fs::create_dir_all(&ws_root).unwrap();
     let ws_dir = ws_root.join(format!("ws-{}", w.0));
@@ -2992,6 +3731,7 @@ fn a_placement_conflict_does_not_starve_later_handoffs() {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Remote,
         remote_verification_executor: Some("edge-1".into()),
+        remote_verify: None,
     };
     let sup = Supervisor::new(PosixProcessControl, ws_root.clone(), vec![], config())
         .with_handoff(layout);
@@ -3100,6 +3840,133 @@ fn a_placement_conflict_does_not_starve_later_handoffs() {
             .len(),
         1,
         "no evidence was rewritten under the changed placement"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #672 Stage B2: the LOCAL contained verify path over the host's
+/// real `bwrap` — `handoff::verify` with the profile's primitive
+/// resolved to the real bubblewrap binary, a declared writable path
+/// bound to a fresh per-command scratch, and an
+/// installation-provisioned dependency mount bound read-only. The
+/// command runs for real inside the sandbox: it writes under the
+/// declared area, reads the dep mount, and cannot touch the tracked
+/// tree. Linux-only; skips where `bwrap` is absent.
+#[test]
+#[cfg(target_os = "linux")]
+fn contained_verification_runs_declared_mounts_under_the_real_bwrap() {
+    let bwrap = Path::new("/usr/bin/bwrap");
+    if !bwrap.is_file() {
+        eprintln!("no /usr/bin/bwrap on this host — real-containment local verify skipped");
+        return;
+    }
+    let root = tmp_root("verify-real-bwrap");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-realbwrap");
+    let (mut layout, ws_dir) = layout(&root, &w);
+    // The produced tree carries the dep key file and tracked source —
+    // the mount resolution reads this tree as authority.
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    git(&ws_dir, &["init", "-b", "main"]);
+    git(&ws_dir, &["config", "user.email", "t@t"]);
+    git(&ws_dir, &["config", "user.name", "t"]);
+    std::fs::write(ws_dir.join("seed.txt"), "base").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "base"]);
+    let base = git(&ws_dir, &["rev-parse", "HEAD"]);
+    git(&ws_dir, &["checkout", "-b", &format!("work/{}", w.0)]);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    std::fs::write(ws_dir.join("dep.key"), dep_key).unwrap();
+    std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+    std::fs::write(ws_dir.join("src/tracked.txt"), b"tracked\n").unwrap();
+    std::fs::write(ws_dir.join("artifact.json"), "{\"ok\":true}").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-m", "produced"]);
+    let produced = git(&ws_dir, &["rev-parse", "HEAD"]);
+    let _ = produced;
+
+    let invocation = done_invocation(&e, "inv-realbwrap");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // The provisioned dependency subtree, keyed like production
+    // provisioning: <source_root>/<sha256("verify-dep-key", key)>/<tree_path>.
+    let prov = root.join("prov");
+    let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    layout.verification = Some(workloop_exec::handoff::VerificationSandbox {
+        port: std::sync::Arc::new(PosixProcessControl),
+        profile: contained_profile(bwrap),
+        toolchain: None,
+        caches: vec![],
+        egress_allowlist: vec![],
+        model_api_hosts: vec![],
+        egress_dir: root.join("egress"),
+        // No egress hosts are declared — the relay is never spawned.
+        relay_exe: bwrap.to_path_buf(),
+        dependency_mounts: vec![workloop_core::domain::DependencyMountDecl {
+            tree_path: "deps".into(),
+            key_file: "dep.key".into(),
+            source_root: prov,
+        }],
+    });
+
+    let argv = vec![
+        "sh".into(),
+        "-c".into(),
+        "test -f deps/marker.txt \
+         && echo produced-output > dist/out.txt \
+         && ! touch src/evil.txt \
+         && ! touch deps/evil.txt \
+         && echo verify-ok"
+            .into(),
+    ];
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &argv,
+        &scratch,
+        &[],
+        &["dist".into()],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(
+        res.result,
+        VerificationOutcome::Pass,
+        "the declared command did not pass under real bwrap: {}",
+        res.output
+    );
+    // The writable landing spot is the per-command scratch, never the
+    // worktree: the command's real output sits under supervisor
+    // custody at `verify-scratch-<tag>/tree/dist/`, while the
+    // worktree's materialized mountpoint stays empty.
+    let tag = format!("{}-verification_argv-0-", aid.replace('/', "-"));
+    let worktree = scratch.join(format!("verify-{tag}"));
+    let scratch_out = scratch.join(format!("verify-scratch-{tag}"));
+    assert!(
+        !worktree.join("dist/out.txt").exists(),
+        "a command's writable output must not persist into the host worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(scratch_out.join("tree/dist/out.txt"))
+            .unwrap()
+            .trim(),
+        "produced-output",
+        "the command's declared-area output lands in the per-command scratch"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

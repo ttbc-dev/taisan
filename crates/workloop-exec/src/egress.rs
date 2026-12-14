@@ -21,6 +21,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
+
+use crate::spawn_retry::spawn_with_retry;
 
 /// The loopback endpoint the in-sandbox relay binds. Every sandbox
 /// has its own network namespace, so one fixed port cannot collide.
@@ -109,6 +112,7 @@ struct ProxyState {
     evidence_path: PathBuf,
     dialer: Dialer,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    head_timeout: Duration,
 }
 
 /// A running CONNECT proxy. [`ConnectProxy::shutdown`] closes the
@@ -134,17 +138,20 @@ impl ConnectProxy {
         allowlist: Vec<String>,
         evidence_path: &Path,
     ) -> std::io::Result<Self> {
-        Self::start_with(sock_path, allowlist, evidence_path, None, None)
+        Self::start_with(sock_path, allowlist, evidence_path, None, None, None)
     }
 
     /// `start` with an injectable dialer and clock — the deterministic
     /// seam the suite uses to prove allow/deny without real egress.
+    /// `head_timeout` overrides the request-head read bound so tests
+    /// do not have to wait out the production 10 s.
     pub(crate) fn start_with(
         sock_path: &Path,
         allowlist: Vec<String>,
         evidence_path: &Path,
         dialer: Option<Dialer>,
         now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+        head_timeout: Option<Duration>,
     ) -> std::io::Result<Self> {
         if let Some(parent) = sock_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -166,6 +173,7 @@ impl ConnectProxy {
             allowlist: allowlist.clone(),
             evidence_path: evidence_path.to_path_buf(),
             dialer: dialer.unwrap_or_else(|| Arc::new(default_dialer)),
+            head_timeout: head_timeout.unwrap_or(HEAD_TIMEOUT),
             now: now.unwrap_or_else(|| {
                 Arc::new(|| {
                     std::time::SystemTime::now()
@@ -186,7 +194,18 @@ impl ConnectProxy {
                         std::thread::spawn(move || handle_conn(stream, conn_state));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(25));
+                        // Wait for readiness instead of a fixed sleep:
+                        // the idle loop must not churn accept/EAGAIN,
+                        // and the poll timeout bounds how late the
+                        // shutdown flag is seen (#733).
+                        let mut pfd = libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        unsafe {
+                            libc::poll(&mut pfd, 1, 250);
+                        }
                     }
                     Err(_) => break,
                 }
@@ -235,9 +254,11 @@ impl Drop for ConnectProxy {
     }
 }
 
-/// Read one bounded request head from `stream`.
-fn read_head(stream: &mut UnixStream) -> Option<String> {
-    stream.set_read_timeout(Some(HEAD_TIMEOUT)).ok()?;
+/// Read one bounded request head from `stream`. The bound is a
+/// handshake cap only — the caller restores the untimed socket before
+/// the tunnel splice takes over.
+fn read_head(stream: &mut UnixStream, timeout: Duration) -> Option<String> {
+    stream.set_read_timeout(Some(timeout)).ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -317,9 +338,20 @@ fn record(state: &ProxyState, destination: &str, verdict: &'static str) {
 
 fn handle_conn(stream: UnixStream, state: Arc<ProxyState>) {
     let mut stream = stream;
-    let Some(head) = read_head(&mut stream) else {
+    // Accepted sockets inherit the listener's nonblocking flag on
+    // BSD/macOS (Linux does not propagate it) — the splice owns
+    // blocking reads, so drop the flag explicitly at the boundary
+    // instead of relying on accept semantics.
+    let _ = stream.set_nonblocking(false);
+    let Some(head) = read_head(&mut stream, state.head_timeout) else {
         return;
     };
+    // The head bound must not leak into the splice: the socket's
+    // read timeout is shared by the `try_clone` handles below, so
+    // left armed it ends the client→upstream pump after
+    // `head_timeout` of post-request silence and FINs the upstream —
+    // mid-response — long before a streaming answer can finish.
+    let _ = stream.set_read_timeout(None);
     let Some((host, port)) = parse_connect(&head) else {
         respond(&mut stream, "400 Bad Request");
         return;
@@ -404,6 +436,23 @@ where
     writer.shutdown_write();
 }
 
+/// The typed status line the relay emits on its own infrastructure
+/// failures, before exiting its reserved code (#602 Stage C, M16):
+/// the line separates the relay's failure from the child argv's own
+/// exit — a child can never be assigned `127`/`2` as *the relay's*
+/// verdict. A forged line in child output can only downgrade a
+/// genuine `Fail` to `Inconclusive`, never fabricate a `Pass`, so
+/// scanning for it is fail-safe.
+pub const RELAY_STATUS_PREFIX: &str = "TAISAN-RELAY-STATUS:";
+
+/// The relay-reported infrastructure class in captured output, if
+/// any — `listen-failed`, `spawn-failed`, or `no-command`.
+pub fn relay_status(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(RELAY_STATUS_PREFIX))
+}
+
 /// The in-sandbox relay entry point (`taisan __sandbox-relay`). Binds
 /// `listen` on loopback inside the sandbox's network namespace, then
 /// spawns `command` as its child — the relay is the sandbox's init
@@ -413,13 +462,20 @@ where
 /// supervisor's contained env) points at `listen`.
 ///
 /// Returns the child's exit code, or 127 when the child cannot start.
+/// Every relay-side failure emits its typed `TAISAN-RELAY-STATUS:*`
+/// line first so the settle reader separates machinery failure from
+/// the command's own verdict.
 pub fn relay_main(proxy_sock: &Path, listen: &str, command: &[String]) -> i32 {
     let Some(program) = command.first() else {
+        eprintln!("{RELAY_STATUS_PREFIX}no-command");
         return 2;
     };
     let listener = match TcpListener::bind(listen) {
         Ok(listener) => listener,
-        Err(_) => return 2,
+        Err(_) => {
+            eprintln!("{RELAY_STATUS_PREFIX}listen-failed");
+            return 2;
+        }
     };
     let sock = proxy_sock.to_path_buf();
     std::thread::spawn(move || {
@@ -429,18 +485,23 @@ pub fn relay_main(proxy_sock: &Path, listen: &str, command: &[String]) -> i32 {
             std::thread::spawn(move || relay_conn(tcp, &sock));
         }
     });
-    match std::process::Command::new(program)
+    let mut child = std::process::Command::new(program);
+    child
         .args(&command[1..])
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::inherit());
+    // The relay has no wall-clock bound of its own: the retry count
+    // alone bounds the wait on a transiently busy program.
+    match spawn_with_retry(&mut child, None) {
         Ok(mut child) => match child.wait() {
             Ok(status) => status.code().unwrap_or(1),
             Err(_) => 1,
         },
-        Err(_) => 127,
+        Err(_) => {
+            eprintln!("{RELAY_STATUS_PREFIX}spawn-failed");
+            127
+        }
     }
 }
 
@@ -523,6 +584,7 @@ mod tests {
             &dir.join("evidence.jsonl"),
             Some(echo_dialer()),
             None,
+            None,
         )
         .unwrap();
         let mut conn = UnixStream::connect(proxy.sock_path()).unwrap();
@@ -550,6 +612,7 @@ mod tests {
             vec!["model.example".into()],
             &dir.join("evidence.jsonl"),
             Some(echo_dialer()),
+            None,
             None,
         )
         .unwrap();
@@ -604,6 +667,7 @@ mod tests {
             &dir.join("evidence.jsonl"),
             Some(Arc::new(|_, _| Err(std::io::Error::other("no route")))),
             None,
+            None,
         )
         .unwrap();
         let mut conn = UnixStream::connect(proxy.sock_path()).unwrap();
@@ -617,6 +681,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Regression (issue #655): the request-head read bound used to
+    /// stay armed on the tunneled socket — `try_clone` shares
+    /// `SO_RCVTIMEO`, so a client that went quiet after its request
+    /// timed the client→upstream pump out, and the pump's terminal
+    /// `Err` break FINed the upstream mid-response. Any answer
+    /// streaming past the bound died with a remote close.
+    #[test]
+    fn a_quiet_client_keeps_its_tunnel_past_the_head_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The upstream echoes and reports the moment the client's
+        // send side closes — the leaked bound's signature.
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 256];
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        return;
+                    }
+                    Ok(n) => {
+                        if conn.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let dialer: Dialer = Arc::new(move |_, _| TcpStream::connect(addr));
+        let dir = tmp("head-bound-leak");
+        let proxy = ConnectProxy::start_with(
+            &dir.join("p.sock"),
+            vec!["model.example".into()],
+            &dir.join("evidence.jsonl"),
+            Some(dialer),
+            None,
+            Some(Duration::from_millis(150)),
+        )
+        .unwrap();
+        let mut conn = UnixStream::connect(proxy.sock_path()).unwrap();
+        let response = connect_request(&mut conn, "model.example:443");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // Stay silent well past the head bound: an armed timeout
+        // would already have FINed the upstream here.
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            eof_rx.try_recv().is_err(),
+            "upstream saw the client's send side close while the tunnel was still open"
+        );
+        // The tunnel still carries bytes both ways.
+        conn.write_all(b"ping").unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(conn);
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn relay_conn_splices_tcp_to_the_proxy_socket() {
         let dir = tmp("relay");
@@ -625,6 +753,7 @@ mod tests {
             vec!["model.example".into()],
             &dir.join("evidence.jsonl"),
             Some(Arc::new(|_, _| Err(std::io::Error::other("no dial")))),
+            None,
             None,
         )
         .unwrap();

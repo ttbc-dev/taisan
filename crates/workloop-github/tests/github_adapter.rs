@@ -16,7 +16,7 @@ use workloop_core::work::{
     HostTemplate, IngestReceipt, WorkloopConfig, admit_queued, handle_command,
 };
 use workloop_github::adapter::{GitHubAdapter, WebhookDelivery, WebhookFact};
-use workloop_github::api::{GitHubApi, PullState};
+use workloop_github::api::{ApiError, GitHubApi, PullState};
 use workloop_github::fixture::FixtureGithub;
 use workloop_github::port::IntegrationPort;
 use workloop_store::sqlite::SqliteStore;
@@ -59,6 +59,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("github"),
             repository: repo(),
@@ -75,6 +78,9 @@ fn config() -> WorkloopConfig {
             .collect(),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -109,6 +115,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -123,6 +130,74 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
         panic!("submit: {d:?}")
     };
     (work_id.unwrap(), execution_id)
+}
+
+/// A 40-hex commit object spelling — the adopt binding pins exact
+/// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
+/// distinct tags give distinct objects.
+fn hex40(tag: char) -> String {
+    tag.to_string().repeat(40)
+}
+
+/// An `adopt` command over the shared `change()`: the binding carries
+/// the durable change id and exact 40-hex head/base, like the CLI
+/// mints after its boundary resolution.
+fn adopt(store: &SqliteStore, key: &str, head: char) -> (WorkId, ExecutionId) {
+    let d = handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the existing change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: change(),
+                    source_branch: "feat-adopted".into(),
+                    target_branch: "main".into(),
+                    head: rev(&hex40(head)),
+                    base: rev(&hex40('b')),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id,
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = d
+    else {
+        panic!("adopt: {d:?}")
+    };
+    (work_id.unwrap(), execution_id)
+}
+
+/// Settle a Work's execution to a terminal state directly — the
+/// attribution rule under test only cares about terminal vs live, not
+/// how the execution settled.
+fn finish_execution(store: &SqliteStore, eid: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(eid)?.unwrap();
+            let expected_state = execution.state;
+            execution.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state,
+            })
+        })
+        .unwrap();
 }
 
 fn insert_intent(store: &SqliteStore, work_id: &WorkId, action: HostAction) -> String {
@@ -313,6 +388,7 @@ fn an_unverifiable_ambient_credential_blocks_the_guarded_write() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -410,6 +486,27 @@ fn waiting_with_applied_publish(store: &SqliteStore, key: &str) -> (WorkId, Exec
                     },
                     observed_unix_seconds: NOW,
                 },
+            })?;
+            // The produced revision's durable record (Stage C, M01):
+            // the acknowledged handoff commits the produced commit —
+            // artifact facts alone leave the newest produce in flight.
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{}-coding/artifact.json", eid.0),
+                    invocation_id: InvocationId(format!("{}-coding", eid.0)),
+                    request_id: format!("{}:inv:0", eid.0),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("artifact-digest".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
             })?;
             tx.apply(&Effect::InsertInvocation {
                 invocation: Invocation {
@@ -670,6 +767,48 @@ fn webhook_deliveries_deduplicate_on_source_event_id() {
         observations(&store, &work_id).len(),
         recorded,
         "a redelivered webhook records no new observation"
+    );
+}
+
+/// A change bound by a *terminal* Work and then re-adopted by a live
+/// one attributes inbound facts to the live owner — the surviving
+/// dead binding must not shadow it (#382).
+#[test]
+fn webhook_facts_follow_the_live_re_adoption_binding() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (dead, dead_eid) = adopt(&store, "k-adopt-old", 'a');
+    finish_execution(&store, &dead_eid);
+    let (live, _live_eid) = adopt(&store, "k-adopt-new", 'c');
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "delivery-readopt".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change(),
+                    head: rev("moved-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert_eq!(receipt, IngestReceipt::Recorded);
+    assert!(
+        observations(&store, &live)
+            .iter()
+            .any(|o| matches!(&o.fact, ObservationFact::ChangeHead { .. })),
+        "the webhook's head fact lands on the live re-adoption"
+    );
+    assert!(
+        !observations(&store, &dead)
+            .iter()
+            .any(|o| matches!(&o.fact, ObservationFact::ChangeHead { .. })),
+        "the terminal Work's binding never shadows the live owner"
     );
 }
 
@@ -984,6 +1123,340 @@ fn unknown_result_stays_outstanding_until_reconciled_by_action_id() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The lease is the whole write policy (#570): the transport double
+/// records no `produced → prior` edge for a guarded write, so a re-based
+/// republish reconciles the displaced head as not-applied — the
+/// adapter's ancestry read sees only declared parentage.
+#[test]
+fn a_rebased_republish_reconciles_the_displaced_push_not_applied() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "rebased-republish");
+
+    // The original push landed head-old; its receipt was lost.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().lose_response("write_ref");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Unknown { .. }
+    ));
+
+    // The re-based republish moves the ref under the lease: head-new
+    // is not a descendant of head-old — no ancestry was declared.
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 5).unwrap();
+    assert_eq!(
+        adapter.client().branch_head(&repo(), "work/w").as_deref(),
+        Some("head-new"),
+        "the lease carried the re-based head"
+    );
+
+    // The displaced push does not reconcile: head-new does not
+    // contain head-old — the write invented no ancestry for it.
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 10)
+        .unwrap();
+    assert_eq!(resolved, vec![push_id.clone()]);
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch does not contain the produced revision".into()
+        }
+    );
+    // The reconcile's fresh read lands before the settle receipt.
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-new"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the fresh read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
+}
+
+/// #455: every refused push records the remote's fresh position before
+/// the refusal receipt — a receipt-driven re-issue derives its
+/// `expected_prior` guard from observed truth, never the position the
+/// refused intent bound.
+#[test]
+fn a_refused_push_records_the_fresh_position_before_the_receipt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "refused-push-fresh-read");
+
+    // The remote holds a leftover head the intent's guard did not see.
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-leftover");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "write_ref",
+        "git push: ! [remote rejected] work/w (protected branch hook declined)",
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed { .. }
+    ));
+
+    // The fresh read lands before the receipt in observation order.
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-leftover"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the fresh read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
+    }
+}
+
+/// #455 (shadow review on #717): `Failed{stale_head}` claims the
+/// curable verdict only when the fresh position it would rebind to was
+/// recorded. When the post-refusal read is unobservable, minting the
+/// bare receipt lets the receipt-driven re-issue bind the stale guard
+/// it just failed — the identical refusal repeats for free, forever.
+/// The adapter reports the read's own verdict instead: an `unknown`
+/// read keeps the intent outstanding for reconcile (bounded re-reads,
+/// no charge, no doomed re-issue).
+#[test]
+fn a_stale_head_with_an_unobservable_fresh_position_reports_the_reads_verdict() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "stale-head-unobservable-fresh");
+
+    // The remote moved past the bound guard — the write refuses
+    // `stale_head` — and the post-refusal fresh-position read dies:
+    // `fail_after` stages the loss behind the reconcile-before-write
+    // read the attempt performs first.
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-other");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.client_mut().fail_after(
+        "read_branch",
+        1,
+        ApiError::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    match intent_status(&store, &push_id) {
+        HostActionStatus::Unknown { .. } => {}
+        other => panic!(
+            "a stale_head without its fresh record must not mint the curable receipt: {other:?}"
+        ),
+    }
+    assert!(
+        observations(&store, &work_id)
+            .iter()
+            .all(|o| !matches!(o.fact, ObservationFact::BranchState { .. })),
+        "an unobservable remote records no fresh position"
+    );
+}
+
+/// Same failure with a definite read refusal: the receipt keeps the
+/// read's deterministic reason — never the curable `stale_head` token
+/// a free re-issue would loop on.
+#[test]
+fn a_stale_head_with_a_refused_fresh_read_reports_the_reads_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "stale-head-refused-fresh");
+
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "work/w", "head-other");
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    adapter.client_mut().fail_after(
+        "read_branch",
+        1,
+        ApiError::Refused {
+            reason: "gh api repos/local-repo/branches/work/w: HTTP 403".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    match intent_status(&store, &push_id) {
+        HostActionStatus::Failed { ref reason } => {
+            assert_ne!(
+                reason, "stale_head",
+                "the curable token requires its fresh record: {reason}"
+            );
+            assert!(
+                reason.starts_with("gh api "),
+                "the read's own deterministic reason is reported: {reason}"
+            );
+        }
+        other => {
+            panic!("a refused fresh-position read is a definite no-effect failure: {other:?}")
+        }
+    }
+    assert!(
+        observations(&store, &work_id)
+            .iter()
+            .all(|o| !matches!(o.fact, ObservationFact::BranchState { .. })),
+        "an unobservable remote records no fresh position"
+    );
+}
+
+/// #455: an `unknown` push that reconciles to absent records the
+/// `Absent` position before the settle receipt — the receipt-driven
+/// re-issue binds `Absent` as its `expected_prior`, matching remote
+/// truth.
+#[test]
+fn an_absent_reconcile_settle_records_the_position_before_the_receipt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, _eid) = submit(&store, "absent-reconcile-position");
+
+    // The write never landed — the response died before the effect —
+    // and the remote never held the branch.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().fail_next("write_ref");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Unknown { .. }
+    ));
+
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 10)
+        .unwrap();
+    assert_eq!(resolved, vec![push_id.clone()]);
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconciled: the branch is absent".into()
+        }
+    );
+    let observations = observations(&store, &work_id);
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the absent read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
 }
 
 /// #514: an `unknown` open reconciles on the intent's own payload, not
@@ -1631,6 +2104,7 @@ fn merge_is_outside_the_adapter_and_never_part_of_succeeded() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: opened.clone(),
                 head: rev("sha-1"),
@@ -1726,6 +2200,7 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -1739,6 +2214,7 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: false,
@@ -1771,11 +2247,20 @@ fn a_superseded_positive_assessment_never_completes_the_invariant_lane() {
     );
 
     let execution = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
+    // The newest assessment records a violation — the lane's honest
+    // bounded disposition is the operator pause a sweep would reach,
+    // never a `succeeded` the superseded positive would imply.
     assert_eq!(
         execution.state,
-        ExecutionState::Waiting,
+        ExecutionState::Paused,
         "the latest assessment is incomplete — a superseded positive \
          never seals the lane"
+    );
+    assert_eq!(
+        execution.pause_reason.as_deref(),
+        Some("invariant assessment recorded a violation"),
+        "{:?}",
+        execution.pause_reason
     );
 }
 
@@ -1882,6 +2367,7 @@ fn a_superseded_passed_invariant_check_never_completes_the_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: opened.clone(),
                 head: rev("sha-1"),
@@ -2197,6 +2683,7 @@ fn review_findings_from_the_host_block_the_review_lane_until_dispositioned() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: change.clone(),
                 head: rev("head-1"),
@@ -2247,7 +2734,9 @@ fn review_findings_from_the_host_block_the_review_lane_until_dispositioned() {
         ExecutionState::Succeeded,
         "a finding-bearing review is never recorded as clean"
     );
-    assert_eq!(execution.state, ExecutionState::Stopping);
+    // Every writer is already resolved, so the findings pause settles
+    // straight to `paused` in the same pass (#574).
+    assert_eq!(execution.state, ExecutionState::Paused);
     assert_eq!(
         execution.pause_reason.as_deref(),
         Some("review findings require human disposition"),
@@ -2766,6 +3255,7 @@ fn an_empty_review_stream_seals_a_complete_round_and_passes_the_review_lane() {
     emit(
         &adapter,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: DiffTarget {
                 change: change.clone(),
                 head: rev("head-1"),
@@ -3179,6 +3669,7 @@ fn a_pending_write_binds_the_declared_credential_before_writing() {
                     sources: vec![],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             NOW,
@@ -3372,6 +3863,7 @@ fn a_held_outbox_intent_leaves_a_durable_hold_record() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

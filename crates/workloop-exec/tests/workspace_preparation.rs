@@ -9,6 +9,7 @@ use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_core::worker_v2::*;
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
+use workloop_exec::self_effect;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_exec::workspace::{PreparationError, RepositorySource};
 use workloop_store::sqlite::SqliteStore;
@@ -44,6 +45,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -67,6 +71,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -94,6 +101,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();
@@ -188,6 +196,7 @@ fn capabilities(role: InvocationRole) -> RequiredCapabilities {
         capabilities: vec![],
         resume: "unsupported".into(),
         verification_egress_hosts: vec![],
+        verification_writable_paths: vec![],
     }
 }
 
@@ -272,6 +281,7 @@ fn insert_request_row(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
@@ -326,6 +336,7 @@ fn layout(root: &Path) -> HandoffLayout {
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     }
 }
 
@@ -378,6 +389,30 @@ fn assert_clean_pinned(ws: &Path, branch: &str, base: &str, head: &str) {
     assert!(git(ws, &["remote"]).is_empty());
 }
 
+/// The bounded archive one Work's displaced trees land in:
+/// `workspace_root/.archive/ws-<work>/`.
+fn archive_area(root: &Path, work_id: &WorkId) -> PathBuf {
+    root.join("ws")
+        .join(".archive")
+        .join(format!("ws-{}", work_id.0))
+}
+
+fn archive_entries(root: &Path, work_id: &WorkId) -> Vec<PathBuf> {
+    let dir = archive_area(root, work_id);
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    entries
+}
+
+fn only_archive_entry(root: &Path, work_id: &WorkId) -> PathBuf {
+    let entries = archive_entries(root, work_id);
+    assert_eq!(entries.len(), 1, "expected exactly one archived tree");
+    entries.into_iter().next().unwrap()
+}
+
 #[test]
 fn coding_workspace_pins_exact_base_not_the_moved_source_head() {
     let root = tmp_root("coding-pin");
@@ -397,6 +432,585 @@ fn coding_workspace_pins_exact_base_not_the_moved_source_head() {
     assert_eq!(prepared.head, base, "pinned to base, not the moved head");
     assert_eq!(prepared.request_digest, request.request_digest);
     assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+}
+
+#[test]
+fn prepared_workspace_receipt_carries_a_self_effect_stamp() {
+    let root = tmp_root("receipt-stamp");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-stamp", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
+}
+
+/// A stamp only ever binds the receipt bytes durable at the receipt
+/// path: residue left by a crash between commit and stamp — an absent
+/// stamp, or a stamp asserting other bytes — converges on the next
+/// reuse-path prepare instead of persisting a false binding.
+#[test]
+fn receipt_stamp_binds_only_durable_receipt_bytes() {
+    let root = tmp_root("receipt-stamp-converge");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-converge", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+    let verify = || {
+        self_effect::verify_effect(
+            &stamp_dir,
+            &authority,
+            &e,
+            &InvocationId(request.invocation_id.clone()),
+            &subject,
+            &digest,
+        )
+    };
+
+    // Residue one: the receipt is durable but the stamp never landed.
+    self_effect::remove_stamp(&stamp_dir, &subject);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // Residue two: a stale stamp asserts bytes that are not the receipt
+    // on disk — the reuse path re-binds the durable bytes, it does not
+    // leave the false assertion standing.
+    self_effect::stamp_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        "stale-binding",
+    )
+    .unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // A durable receipt re-encoded to a different byte shape still
+    // parses to the same receipt — the reuse path stamps the disk
+    // bytes, not a re-serialized copy.
+    let pretty =
+        serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            .unwrap();
+    std::fs::write(&receipt_path, &pretty).unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    let stamp = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("reuse still stamps");
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-workspace-receipt-v1", &disk_bytes),
+        "the stamp binds the durable receipt bytes, not a re-serialized copy"
+    );
+}
+
+/// A stamp that happens to carry the correct effect digest but does not
+/// verify under the lane authority — minted by a foreign key, or
+/// asserting a different subject — is not a binding marker. The reuse
+/// path's keep decision is cryptographic: only a stamp that verifies
+/// *and* binds the durable receipt bytes stays; anything else is
+/// re-stamped under the lane authority.
+#[test]
+fn receipt_stamp_convergence_rejects_a_stamp_that_does_not_verify() {
+    let root = tmp_root("receipt-stamp-forged");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-forged", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+    let verify = || {
+        self_effect::verify_effect(
+            &stamp_dir,
+            &authority,
+            &e,
+            &InvocationId(request.invocation_id.clone()),
+            &subject,
+            &digest,
+        )
+    };
+    verify().unwrap();
+
+    // Residue three: a parseable stamp naming the right digest but
+    // minted under a foreign key — matching fields alone must not keep
+    // it; convergence re-stamps under the lane authority.
+    let foreign = workloop_core::provenance::SelfEffectAuthority::from_secret(
+        "foreign-key",
+        b"not the lane key",
+    );
+    self_effect::stamp_effect(
+        &stamp_dir,
+        &foreign,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    verify().unwrap();
+
+    // A stamp already verifiably binding the receipt survives a
+    // re-prepare of the same request — convergence keeps what already
+    // binds, it does not churn the same attribution.
+    let prior = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("converged stamp");
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    assert_eq!(
+        self_effect::read_stamp(&stamp_dir, &subject).unwrap(),
+        Some(prior),
+        "a stamp already verifiably binding the receipt is kept, not re-minted"
+    );
+}
+
+/// A stamp that verifies under the lane authority but names another
+/// subject — a valid stamp planted at this subject's path — does not
+/// bind this receipt: MAC alone is not the keep decision, the embedded
+/// subject must name the effect the path serves.
+#[test]
+fn receipt_stamp_convergence_rejects_a_subject_mismatched_stamp() {
+    let root = tmp_root("receipt-stamp-misplaced");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, request) = coding_fixture(&store, "p-misplaced", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let source = source(&root, &src);
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+
+    // Plant a lane-keyed stamp whose embedded subject names a different
+    // effect at this subject's path — `write_stamp` always lands on its
+    // own subject's path, so reaching this state means the file was
+    // moved into place.
+    let misplaced = authority.stamp(
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        "workspace:ws-other/receipt",
+        &digest,
+    );
+    let planted = stamp_dir.join(format!(
+        "{}.json",
+        sha256_hex("self-effect-stamp-name-v1", subject.as_bytes())
+    ));
+    std::fs::write(&planted, serde_json::to_vec(&misplaced).unwrap()).unwrap();
+
+    sup.prepare_workspace(&store, &rid, &source, NOW).unwrap();
+    let stamp = self_effect::read_stamp(&stamp_dir, &subject)
+        .unwrap()
+        .expect("the mismatched stamp is replaced");
+    assert_eq!(
+        stamp.subject, subject,
+        "convergence re-stamps the receipt's own subject"
+    );
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .unwrap();
+}
+
+/// A successor request that re-binds the receipt writes new durable
+/// bytes: any stamp asserting the earlier bytes is dropped before the
+/// new receipt lands, and the fresh stamp binds the receipt on disk —
+/// never the bytes it replaced.
+#[test]
+fn rewriting_a_receipt_replaces_a_stale_stamp() {
+    let root = tmp_root("receipt-stamp-rewrite");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-rewrite", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    let authority = self_effect::load_or_create_authority(&control).unwrap();
+
+    // A retried Execution's fresh Coding request: same Work, same pin,
+    // different durable identity — the receipt is rewritten.
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let second_request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &second_request);
+    sup.prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+
+    let receipt_path = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    let bytes = std::fs::read(&receipt_path).unwrap();
+    let digest = sha256_hex("self-effect-workspace-receipt-v1", &bytes);
+    self_effect::verify_effect(
+        &stamp_dir,
+        &authority,
+        &e,
+        &InvocationId(second_request.invocation_id.clone()),
+        &subject,
+        &digest,
+    )
+    .expect("the rewritten receipt's stamp binds the durable bytes");
+}
+
+/// Releasing a receipt removes its self-effect stamp too — the marker
+/// must not outlive the effect it bound.
+#[test]
+fn release_receipt_removes_the_stamp() {
+    let root = tmp_root("release-stamp");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, _e, rid, _r) = coding_fixture(&store, "p-release", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+
+    let control = root.join("ws").join(".prepare");
+    let stamp_dir = control.join(self_effect::SELF_EFFECT_DIR);
+    let subject = format!("workspace:ws-{}/receipt", w.0);
+    assert!(
+        self_effect::read_stamp(&stamp_dir, &subject)
+            .unwrap()
+            .is_some()
+    );
+
+    workloop_exec::workspace::release_receipt(&root.join("ws"), &w.0);
+    assert!(
+        self_effect::read_stamp(&stamp_dir, &subject)
+            .unwrap()
+            .is_none(),
+        "the stamp is released with the receipt it bound"
+    );
+}
+
+/// `release_archive` follows `release_receipt`'s discipline: a real
+/// archive directory is reclaimed, a symlinked `.archive/ws-<work>`
+/// is unlinked — never followed into its target — and a foreign
+/// non-directory occupier stays as evidence of an unknown writer.
+#[test]
+fn releasing_the_managed_workspace_reclaims_its_archive() {
+    let root = tmp_root("release-archive");
+    let ws_root = root.join("ws");
+    let archive_root = ws_root.join(".archive");
+
+    // A real archive directory is reclaimed with its contents.
+    let w1 = "w-release";
+    let w1_archive = archive_root.join(format!("ws-{w1}"));
+    std::fs::create_dir_all(
+        w1_archive.join("preserved-00000000000000000001-000000-abcdef0123456789"),
+    )
+    .unwrap();
+    workloop_exec::workspace::release_archive(&ws_root, w1, &std::collections::BTreeSet::new());
+    assert!(!w1_archive.exists(), "the archive tree is reclaimed");
+    assert!(archive_root.is_dir(), "the shared archive root stays");
+
+    // A symlinked entry is unlinked, never followed — the foreign
+    // target's contents are untouched.
+    let w2 = "w-link";
+    let w2_archive = archive_root.join(format!("ws-{w2}"));
+    let foreign = root.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("keep.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&foreign, &w2_archive).unwrap();
+    workloop_exec::workspace::release_archive(&ws_root, w2, &std::collections::BTreeSet::new());
+    assert!(
+        !std::fs::symlink_metadata(&w2_archive).is_ok(),
+        "the symlink itself is removed"
+    );
+    assert!(
+        foreign.join("keep.txt").is_file(),
+        "the link target is never followed"
+    );
+
+    // A foreign non-directory occupier stays as evidence of an
+    // unknown writer; a missing archive is a no-op.
+    let w3 = "w-file";
+    let w3_archive = archive_root.join(format!("ws-{w3}"));
+    std::fs::write(&w3_archive, "foreign").unwrap();
+    workloop_exec::workspace::release_archive(&ws_root, w3, &std::collections::BTreeSet::new());
+    assert!(w3_archive.is_file(), "a foreign occupier is evidence");
+    workloop_exec::workspace::release_archive(
+        &ws_root,
+        "w-absent",
+        &std::collections::BTreeSet::new(),
+    );
+}
+
+/// The preserved bound evicts our own `preserved-*` trees only: a
+/// foreign occupier — an unknown writer's file or directory — is
+/// evidence of an unknown writer, never something eviction removes
+/// or trips on.
+#[test]
+fn archive_eviction_leaves_foreign_occupiers_untouched() {
+    let root = tmp_root("archive-foreign");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-afr", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // The bound's worth of retained trees plus foreign occupiers.
+    let work_archive = archive_area(&root, &w);
+    for i in 0..4 {
+        std::fs::create_dir_all(work_archive.join(format!("preserved-{i:020}-000000-{:016x}", i)))
+            .unwrap();
+    }
+    std::fs::write(work_archive.join("foreign.txt"), "foreign").unwrap();
+    std::fs::create_dir_all(work_archive.join("foreign-dir")).unwrap();
+
+    // The preserved-WIP state a failed run leaves.
+    std::fs::write(ws.join("wip.txt"), "wip").unwrap();
+
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    sup.prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .expect("a foreign occupier never wedges preparation");
+
+    assert!(work_archive.join("foreign.txt").is_file());
+    assert!(work_archive.join("foreign-dir").is_dir());
+    let preserved = archive_entries(&root, &w)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("preserved-")
+        })
+        .count();
+    assert_eq!(preserved, 4, "the bound counts preserved trees only");
+}
+
+/// The archive entry's digest and the handoff seed's digest are the
+/// same durable string — the producing request's `request_digest`.
+/// A real `prepare` writes both halves: the receipt-bound digest the
+/// archive entry's name carries and the request-body digest
+/// `handoff_seed` reads back, so a pending export resolves its
+/// displaced producing tree with no test-side stitching.
+#[test]
+fn an_archived_workspace_binds_prepare_digest_to_handoff_seed() {
+    let root = tmp_root("digest-bind");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, request1) = coding_fixture(&store, "p-dbind", &base, coding_task(vec![]));
+    let (sup, layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // The producing invocation's commit on `work/<work>`, plus the
+    // durable Invocation and the in-flight export row that owns it.
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("artifact.json"), "{\"ok\":true}").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-m", "produced"]);
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+    let invocation = Invocation {
+        id: InvocationId("inv-dbind".into()),
+        request_id: rid.clone(),
+        execution_id: e.clone(),
+        role: InvocationRole::Coding,
+        state: InvocationState::Done,
+        process_identity: None,
+        required_artifacts: vec![RequiredArtifact {
+            kind: "patch".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        evidence_refs: vec![],
+        descendants: vec![],
+    };
+    let aid = format!("{}/patch", invocation.id.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::ExportStarted,
+                    invalid_reason: None,
+                    attempt: 1,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    // The retried request's prepare displaces the producing tree —
+    // the archive entry's name carries the receipt-bound digest, which
+    // is request1's durable `request_digest`.
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    sup.prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+
+    let digest16: String = request1.request_digest.chars().take(16).collect();
+    let preserved = only_archive_entry(&root, &w);
+    let name = preserved.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        name.starts_with("preserved-") && name.ends_with(&format!("-{digest16}")),
+        "the archive entry names the producing request's receipt-bound \
+         digest: {name}"
+    );
+    // The rebuilt tree sits at the retry's own pin — a source read
+    // there finds only `branch_start`.
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), base);
+
+    // A drive pass resolves the pending export's source through the
+    // durable digest — no stitching — and lands the produced commit
+    // on the artifact ref.
+    let mut clock = || NOW;
+    sup.drive_handoffs_scoped(&store, Some(&w), &mut clock, None)
+        .unwrap();
+    let row = store
+        .transact(|tx| tx.artifact_handoff(&aid))
+        .unwrap()
+        .expect("the handoff row persists");
+    assert_eq!(
+        row.state,
+        HandoffState::Acknowledged,
+        "invalid_reason={:?}",
+        row.invalid_reason
+    );
+    assert_eq!(row.produced.as_deref(), Some(produced.as_str()));
+    assert_eq!(
+        git(&layout.repository, &["rev-parse", &artifact_ref(&aid)]),
+        produced,
+        "the produced commit was exported from the archived tree"
+    );
+}
+
+/// A self-effect key that violates the `file:` credential acceptance
+/// rule fails prepare closed — the lane never stamps under a key it
+/// would refuse as secret material.
+#[test]
+fn prepare_refuses_a_non_owner_only_self_effect_key() {
+    let root = tmp_root("prepare-weak-key");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (_w, _e, rid, _r) = coding_fixture(&store, "p-weakkey", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    let control = root.join("ws").join(".prepare");
+    std::fs::create_dir_all(&control).unwrap();
+    let key_path = control.join(self_effect::SELF_EFFECT_KEY_FILE);
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &key_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+
+    assert!(
+        sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+            .is_err(),
+        "a group/world-readable self-effect key fails prepare"
+    );
 }
 
 #[test]
@@ -1884,9 +2498,9 @@ fn a_successor_request_rebinds_the_receipt_only_while_the_tree_matches() {
     assert_eq!(second.request_digest, second_request.request_digest);
     assert_clean_pinned(&ws_path(&root, &w), &format!("work/{}", w.0), &base, &base);
 
-    // Once the tree moves, another different-digest request refuses:
-    // the successor cannot claim WIP it did not produce, and the
-    // committed work is preserved untouched.
+    // Once the tree moves, another different-digest request archives
+    // the moved tree as evidence and rebuilds at its own pins rather
+    // than refusing — the WIP commit is kept under `.archive`.
     let ws = ws_path(&root, &w);
     git(&ws, &["config", "user.email", "t@t"]);
     git(&ws, &["config", "user.name", "t"]);
@@ -1907,15 +2521,18 @@ fn a_successor_request_rebinds_the_receipt_only_while_the_tree_matches() {
     );
     insert_body(&store, &third_request);
     assert_ne!(second_request.request_digest, third_request.request_digest);
-    let err = sup
+    let third = sup
         .prepare_workspace(&store, &rid3, &source(&root, &src), NOW)
-        .unwrap_err();
-    assert!(
-        matches!(err, PreparationError::WorkspaceConflict { .. }),
-        "{err:?}"
+        .unwrap();
+    assert_eq!(third.request_digest, third_request.request_digest);
+    assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+    let preserved = only_archive_entry(&root, &w);
+    assert_eq!(git(&preserved, &["rev-parse", "HEAD"]), wip_head);
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("wip.txt")).unwrap(),
+        "wip",
+        "the WIP commit is preserved under the archive"
     );
-    assert!(ws.join("wip.txt").exists(), "the WIP commit is kept");
-    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), wip_head);
 }
 
 #[test]
@@ -1947,6 +2564,263 @@ fn a_successor_request_rebuilds_a_missing_workspace_at_the_new_pins() {
     assert_eq!(prepared.head, base);
     assert_eq!(prepared.request_digest, request.request_digest);
     assert_clean_pinned(&prepared.path, &format!("work/{}", w.0), &base, &base);
+}
+
+/// Issue #591: a workspace `artifact_recovery` preserved dirty after a
+/// failed run is evidence, not a refusal. A retried Execution's fresh
+/// request archives the preserved tree under `.archive` and rebuilds
+/// at its own pin — unattended retry proceeds with no operator
+/// cleanup, and the evidence bytes survive intact.
+#[test]
+fn a_successor_request_archives_a_preserved_dirty_workspace() {
+    let root = tmp_root("retry-archive");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-arc", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // The failed run's preserved WIP: files written, no commit — the
+    // exact state bounded artifact recovery leaves for evidence.
+    std::fs::write(ws.join("seed.txt"), "wip").unwrap();
+    std::fs::write(ws.join("wip.txt"), "wip").unwrap();
+
+    // The retried Execution's fresh Coding request: same pin,
+    // different durable identity — it previously refused
+    // `workspace is not clean` on this expected post-failure state.
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws);
+    assert_eq!(prepared.request_digest, request2.request_digest);
+    assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+
+    // The preserved tree is evidence under the bounded archive —
+    // bytes intact, nothing deleted.
+    let preserved = only_archive_entry(&root, &w);
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("seed.txt")).unwrap(),
+        "wip"
+    );
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("wip.txt")).unwrap(),
+        "wip"
+    );
+
+    // A replayed prepare of the same request reuses the rebuilt tree —
+    // the archived evidence is not churned.
+    let replayed = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(replayed, prepared);
+    assert_eq!(archive_entries(&root, &w).len(), 1);
+}
+
+/// Repeated preserved-failure retries stay bounded: each archive keeps
+/// the freshest evidence and evicts the oldest once the per-Work bound
+/// is reached, so the archive never grows without limit.
+#[test]
+fn preserved_workspace_archives_are_bounded() {
+    let root = tmp_root("archive-bound");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-bnd", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // Six consecutive failed-run → retry cycles: each leaves a dirty
+    // tree that the next request archives.
+    for cycle in 1..=6 {
+        std::fs::write(ws.join(format!("wip-{cycle}.txt")), format!("wip-{cycle}")).unwrap();
+        let rid = format!("{}:inv:{cycle}", e.0);
+        insert_request_row(&store, &w, &e, &rid, InvocationRole::Coding);
+        let request = v2_request(
+            &store,
+            &w,
+            &e,
+            &rid,
+            InvocationRole::Coding,
+            &base,
+            coding_task(vec![]),
+        );
+        insert_body(&store, &request);
+        let prepared = sup
+            .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+            .unwrap();
+        assert_eq!(prepared.request_digest, request.request_digest);
+        assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+    }
+
+    let entries = archive_entries(&root, &w);
+    assert_eq!(
+        entries.len(),
+        4,
+        "the per-Work archive bound retains the newest evidence only"
+    );
+    assert!(entries[3].join("wip-6.txt").exists());
+    assert!(entries[2].join("wip-5.txt").exists());
+    assert!(
+        !entries.iter().any(|p| p.join("wip-1.txt").exists()),
+        "the oldest archives were evicted"
+    );
+}
+
+/// Only a conflict verdict archives: an I/O failure inside
+/// `verify_existing` still refuses — a transient error is a diagnosis
+/// the archive path does not own, never a reason to displace evidence.
+#[test]
+fn a_successor_request_refuses_a_verify_io_failure_without_archiving() {
+    let root = tmp_root("verify-io");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-vio", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // A preserved tree whose .git vanished — the metadata read fails
+    // Io, not conflict, so the successor must refuse in place.
+    std::fs::remove_dir_all(ws.join(".git")).unwrap();
+
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    let err = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::Io(_)),
+        "an I/O failure still refuses: {err:?}"
+    );
+    assert!(ws.exists(), "the preserved tree was not displaced");
+    assert!(!archive_area(&root, &w).exists());
+}
+
+/// The archive area is untrusted-shaped input like every managed path:
+/// a symlinked `.archive/ws-<work>` is a typed refusal, never a follow
+/// into the link target.
+#[test]
+fn a_symlinked_work_archive_area_is_refused() {
+    let root = tmp_root("archive-symlink");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-asl", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+    std::fs::write(ws.join("wip.txt"), "wip").unwrap();
+
+    // `.archive` is a real directory but the per-Work entry below it is
+    // a symlink into a decoy — listing, eviction, or the rename must
+    // never reach through it.
+    std::fs::create_dir(root.join("ws").join(".archive")).unwrap();
+    let decoy = root.join("decoy");
+    std::fs::create_dir(&decoy).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&decoy, archive_area(&root, &w)).unwrap();
+
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    let err = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::WorkspaceConflict { .. }),
+        "a symlinked archive area refuses: {err:?}"
+    );
+    assert!(ws.join("wip.txt").exists(), "the preserved tree stayed put");
+    assert!(
+        std::fs::read_dir(&decoy).unwrap().next().is_none(),
+        "nothing was moved through the symlink"
+    );
+}
+
+/// A crash between the archive rename and the rebuild-finalize leaves
+/// an empty `ws-<work>` slot, the predecessor's receipt, and the
+/// evidence already under `.archive`. The successor's replayed prepare
+/// rebuilds at its own pins — the state converges and the archive is
+/// untouched.
+#[test]
+fn a_successor_request_rebuilds_after_a_crash_between_archive_and_rebuild() {
+    let root = tmp_root("archive-crash");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-acr", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    // The crash window: the preserved tree was renamed aside but the
+    // staging build never finalized — empty slot, stale receipt, one
+    // archived entry.
+    std::fs::write(ws.join("wip.txt"), "wip").unwrap();
+    let work_archive = archive_area(&root, &w);
+    std::fs::create_dir_all(&work_archive).unwrap();
+    std::fs::rename(&ws, work_archive.join("preserved-manual")).unwrap();
+    assert!(!ws.exists());
+
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    let prepared = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.request_digest, request2.request_digest);
+    assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+    let preserved = only_archive_entry(&root, &w);
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("wip.txt")).unwrap(),
+        "wip",
+        "the archived evidence survived the crash recovery"
+    );
 }
 
 #[test]
@@ -2508,4 +3382,154 @@ fn a_nonregular_receipt_is_a_prompt_typed_refusal() {
         "the fifo was never opened for reading"
     );
     assert!(ws_path(&root, &w).exists());
+}
+
+/// A displaced producing tree whose archived copy is gone — evicted
+/// past the bound or released — leaves the row with no honest
+/// source: the rebuilt `ws-<work>` carries a different attempt's
+/// commits, so the export must converge on `missing_source` instead
+/// of bundling that tree's branch tip as this row's produced commit.
+#[test]
+fn a_displaced_export_source_gone_marks_missing_source() {
+    let root = tmp_root("missing-source");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _request1) = coding_fixture(&store, "p-miss", &base, coding_task(vec![]));
+    let (sup, layout) = supervisor(&root);
+    sup.prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    let ws = ws_path(&root, &w);
+
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("artifact.json"), "{\"ok\":true}").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-m", "produced"]);
+    let invocation = Invocation {
+        id: InvocationId("inv-miss".into()),
+        request_id: rid.clone(),
+        execution_id: e.clone(),
+        role: InvocationRole::Coding,
+        state: InvocationState::Done,
+        process_identity: None,
+        required_artifacts: vec![RequiredArtifact {
+            kind: "patch".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        evidence_refs: vec![],
+        descendants: vec![],
+    };
+    let aid = format!("{}/patch", invocation.id.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: aid.clone(),
+                    invocation_id: invocation.id.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::ExportStarted,
+                    invalid_reason: None,
+                    attempt: 1,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    // The retried request displaces the producing tree into the
+    // archive and re-binds the receipt to its own digest.
+    let rid2 = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid2, InvocationRole::Coding);
+    let request2 = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Coding,
+        &base,
+        coding_task(vec![]),
+    );
+    insert_body(&store, &request2);
+    sup.prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(archive_entries(&root, &w).len(), 1);
+
+    // The archived copy is then gone — the bound evicted it or a
+    // release reclaimed it — while the row is still pending export.
+    let entry = only_archive_entry(&root, &w);
+    std::fs::remove_dir_all(&entry).unwrap();
+
+    let mut clock = || NOW;
+    sup.drive_handoffs_scoped(&store, Some(&w), &mut clock, None)
+        .unwrap();
+    let row = store
+        .transact(|tx| tx.artifact_handoff(&aid))
+        .unwrap()
+        .expect("the handoff row persists");
+    assert_eq!(row.state, HandoffState::Invalid);
+    assert_eq!(row.invalid_reason.as_deref(), Some("missing_source"));
+    assert_eq!(row.produced, None, "no foreign tip is recorded");
+    assert!(
+        git(
+            &layout.repository,
+            &["for-each-ref", "--format=%(refname)", &artifact_ref(&aid)]
+        )
+        .is_empty(),
+        "the rebuilt tree's commits were never published as this row's artifact"
+    );
+}
+
+/// `release_archive` keeps the entries an incomplete handoff still
+/// names — the keep-set is the producing rows' request-digest
+/// suffixes — while entries no row names are reclaimed with the
+/// managed tree. A foreign occupier is evidence, never touched.
+#[test]
+fn release_archive_keeps_entries_still_named_by_incomplete_handoffs() {
+    let root = tmp_root("release-keep");
+    let ws_root = root.join("ws");
+    let w = "w-keep";
+    let dir = ws_root.join(".archive").join(format!("ws-{w}"));
+    let kept = dir.join("preserved-00000000000000000001-000000-aaaa1111bbbb2222");
+    let dropped = dir.join("preserved-00000000000000000002-000001-cccc3333dddd4444");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::create_dir_all(&dropped).unwrap();
+    std::fs::write(dir.join("foreign.txt"), "occupier").unwrap();
+
+    let keep = BTreeSet::from(["aaaa1111bbbb2222".to_string()]);
+    workloop_exec::workspace::release_archive(&ws_root, w, &keep);
+
+    assert!(kept.is_dir(), "a needed entry survives the release");
+    assert!(!dropped.exists(), "an unnamed entry is reclaimed");
+    assert!(
+        dir.join("foreign.txt").is_file(),
+        "a foreign occupier stays as evidence"
+    );
+
+    // Once no row names anything, the release removes the rest and
+    // the (now empty) archive directory itself.
+    std::fs::remove_dir_all(&kept).unwrap();
+    std::fs::create_dir_all(dir.join("preserved-00000000000000000003-000002-deadbeefdeadbeef"))
+        .unwrap();
+    workloop_exec::workspace::release_archive(&ws_root, w, &BTreeSet::new());
+    assert!(
+        !dir.join("preserved-00000000000000000003-000002-deadbeefdeadbeef")
+            .exists(),
+        "an unneeded entry is reclaimed"
+    );
+    assert!(
+        dir.join("foreign.txt").is_file(),
+        "a foreign occupier keeps the directory alive"
+    );
 }

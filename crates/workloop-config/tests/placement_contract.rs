@@ -13,7 +13,8 @@
 
 use workloop_config::Installation;
 use workloop_core::domain::InvocationRole;
-use workloop_core::placement::{PLACEMENT_SCHEMA_VERSION, PlacementTarget};
+use workloop_core::executor::ExecutorLimits;
+use workloop_core::placement::{BoundEndpoint, PLACEMENT_SCHEMA_VERSION, PlacementTarget};
 
 /// The minimal installation record every scenario builds from —
 /// required identity fields plus the declarations `workloop_config`
@@ -341,4 +342,129 @@ fn malformed_placement_defers_to_the_dispatch_boundary() {
         .placement
         .expect_err("the section's bounded error rides the config");
     assert!(err.contains("unsupported"), "unexpected error: {err}");
+}
+
+// ---------------------------------------------------------------------
+// `placement.endpoint.limits` — the per-endpoint request bound (#670)
+// ---------------------------------------------------------------------
+
+fn remote_review_installation(endpoint: serde_json::Value) -> Installation {
+    installation(serde_json::json!({
+        "placement": {
+            "schema_version": PLACEMENT_SCHEMA_VERSION,
+            "endpoint": endpoint,
+            "roles": { "review": "remote" }
+        },
+        "worker_dispatch": worker_dispatch_json()
+    }))
+}
+
+/// An endpoint without a `limits` table binds the documented
+/// `ExecutorLimits` defaults — an existing configuration's bound
+/// never changes implicitly (D2).
+#[test]
+fn absent_endpoint_limits_bind_the_documented_defaults() {
+    let inst = remote_review_installation(endpoint_json());
+    let policy = inst.executor_placement().unwrap();
+    let endpoint = policy
+        .binding_for(&InvocationRole::Review)
+        .endpoint
+        .expect("remote endpoint");
+    assert_eq!(endpoint.limits, ExecutorLimits::default());
+}
+
+/// Supplied fields bind; absent siblings keep their defaults.
+#[test]
+fn explicit_endpoint_limits_bind_fieldwise() {
+    let mut endpoint = endpoint_json();
+    endpoint["limits"] = serde_json::json!({ "max_output_bytes": 67108864 });
+    let inst = remote_review_installation(endpoint);
+    let policy = inst.executor_placement().unwrap();
+    let limits = policy
+        .binding_for(&InvocationRole::Review)
+        .endpoint
+        .expect("remote endpoint")
+        .limits;
+    assert_eq!(limits.max_output_bytes, 64 * 1024 * 1024);
+    assert_eq!(
+        limits.max_input_bytes,
+        ExecutorLimits::default().max_input_bytes
+    );
+    assert_eq!(
+        limits.operation_timeout_ms,
+        ExecutorLimits::default().operation_timeout_ms
+    );
+}
+
+/// A zero bound could never be honored: every `limits` field refuses
+/// `0` at the boundary rather than sealing an impossible launch
+/// configuration into a durable binding.
+#[test]
+fn zero_endpoint_limits_refuse_named() {
+    for field in [
+        "max_input_bytes",
+        "max_output_bytes",
+        "max_item_count",
+        "operation_timeout_ms",
+    ] {
+        let mut endpoint = endpoint_json();
+        endpoint["limits"] = serde_json::json!({ field: 0 });
+        let inst = remote_review_installation(endpoint);
+        let err = inst.executor_placement().unwrap_err();
+        assert!(
+            err.contains(&format!("limits.{field}")),
+            "{field}: expected the field named in: {err}"
+        );
+    }
+}
+
+/// A misspelled limit key is refused, never silently absent —
+/// `limits` is `deny_unknown_fields` like the rest of the section.
+#[test]
+fn unknown_endpoint_limit_keys_refuse() {
+    let mut endpoint = endpoint_json();
+    endpoint["limits"] = serde_json::json!({ "max_output_byte": 1024 });
+    let inst = remote_review_installation(endpoint);
+    assert!(inst.executor_placement().is_err());
+}
+
+/// An absurdly large bound is admitted deliberately: the endpoint's
+/// own storage bound refuses impossible capacity at prepare, and an
+/// inflated bound is the operator's explicit choice — never an
+/// implicit one (D2).
+#[test]
+fn an_absurdly_large_endpoint_limit_is_admitted() {
+    let mut endpoint = endpoint_json();
+    endpoint["limits"] = serde_json::json!({ "max_output_bytes": u64::MAX });
+    let inst = remote_review_installation(endpoint);
+    let policy = inst.executor_placement().unwrap();
+    assert_eq!(
+        policy
+            .binding_for(&InvocationRole::Review)
+            .endpoint
+            .expect("remote endpoint")
+            .limits
+            .max_output_bytes,
+        u64::MAX
+    );
+}
+
+/// A durable `BoundEndpoint` recorded before the `limits` field
+/// existed deserializes with the documented defaults — retained
+/// requests and bindings stay valid across the schema change (D1/D8).
+#[test]
+fn a_legacy_bound_endpoint_without_limits_deserializes_with_defaults() {
+    let record = serde_json::json!({
+        "installation_id": "inst-1",
+        "endpoint_id": "edge-1",
+        "kind": "ssh",
+        "host": "edge-1.internal",
+        "port": 2222,
+        "expected_identity_digest": "ab".repeat(32),
+        "endpoint_credential_ref": "env:TAISAN_ENDPOINT_KEY",
+        "coordinator_credential_ref": "env:TAISAN_COORDINATOR_KEY",
+        "allowed_protocols": ["taisan.executor/1"]
+    });
+    let endpoint: BoundEndpoint = serde_json::from_value(record).expect("legacy record parses");
+    assert_eq!(endpoint.limits, ExecutorLimits::default());
 }

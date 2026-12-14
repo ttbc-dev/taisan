@@ -15,7 +15,7 @@ pub type EventSequence = i64;
 pub type SpecRevision = u64;
 
 /// A durable human intent; survives retries.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,6 +241,16 @@ impl ExecutionState {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
+
+    /// Write-admission liveness: the Execution may still stand behind a
+    /// `pending` host write. `stopping`/`uncertain` (stop in flight)
+    /// and terminal states are non-live — the drain's admission gate
+    /// refuses under them, so a `pending` intent there can never be
+    /// attempted (`gate_intent_write`, `settlement_blocking_actions`).
+    /// `paused` is live: a resumed parent still fires its writes.
+    pub fn is_live(&self) -> bool {
+        !self.is_terminal() && !matches!(self, Self::Stopping | Self::Uncertain)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,10 +377,33 @@ pub struct WorkPolicy {
     /// Work-wide automatic-execution ceiling from first dispatch,
     /// excluding recorded human-decision waiting.
     pub automatic_time_limit_seconds: u64,
+    /// Bounded review spend per change request: the maximum number of
+    /// armed review passes the deferred-arm gate may record for one
+    /// `(repository, change_request)` pair. `recovery.max_review_arms_per_change`
+    /// in the recovery policy; rows written before the bound existed
+    /// decode to the documented default.
+    #[serde(default = "default_max_review_arms_per_change")]
+    pub max_review_arms_per_change: u32,
+    /// Bounded `unavailable`-class re-issues of the invariant check:
+    /// every `unavailable` check report consumes one durable, Work-wide
+    /// retry under `recovery.unavailable_retries` in the recovery
+    /// policy, and exhaustion pauses the lane for an operator decision
+    /// rather than parking `waiting` forever. Rows written before the
+    /// bound existed decode to the documented default.
+    #[serde(default = "default_unavailable_retries")]
+    pub unavailable_retries: u32,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
     vec![10, 30, 90]
+}
+
+fn default_max_review_arms_per_change() -> u32 {
+    8
+}
+
+fn default_unavailable_retries() -> u32 {
+    3
 }
 
 impl Default for WorkPolicy {
@@ -383,6 +416,8 @@ impl Default for WorkPolicy {
             effect_reconcile_seconds: 600,
             no_progress_seconds: 1800,
             automatic_time_limit_seconds: 4 * 3600,
+            max_review_arms_per_change: default_max_review_arms_per_change(),
+            unavailable_retries: default_unavailable_retries(),
         }
     }
 }
@@ -630,6 +665,10 @@ pub enum RepairPrerequisite {
     /// The pause itself is the human decision; any resume Command
     /// satisfies it.
     OperatorDecision,
+    /// The pause already authorized its own continuation — the
+    /// scheduled `requeue` intent fires without an operator Command;
+    /// a `resume` Command fires it early (#713).
+    AutomaticRequeue,
     /// A new approved spec revision is required; `resume` alone can
     /// never satisfy it.
     SpecReapproval,
@@ -653,6 +692,107 @@ impl Default for LanePolicy {
     }
 }
 
+/// One approved invariant — a bare id, or an id carrying a declared
+/// proof binding (`docs/evidence-gates.md`, #602). The untagged member
+/// keeps a bare id serializing to the same string a pre-proof set
+/// recorded, so a set without bindings keeps its wire digest. This is a
+/// durable domain type (`SpecInvariantSet` carries it) that the
+/// `worker_v2` wire module re-exports — never the reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InvariantItem {
+    /// A free-text invariant: only a checker verdict can prove it.
+    Id(String),
+    /// An invariant id plus its declared proof binding.
+    Bound(InvariantItemBody),
+}
+
+/// An invariant id carrying the proof it declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantItemBody {
+    pub id: String,
+    pub proof: InvariantProof,
+}
+
+/// The proof an invariant item declares. `mechanical` names the
+/// verification requirements (`verification_argv[N]`) whose bound
+/// `pass` records on the assessed artifact prove the item directly —
+/// every named requirement must carry one, and an empty list proves
+/// nothing. A declared-but-unsatisfied binding leaves the item
+/// machine-owned: a member claim for it is rejected coverage, and
+/// the unresolved requirement is lifecycle-classified instead of
+/// driving the checker — live evidence holds the lane's mints,
+/// exhausted or missing verification paths settle a named
+/// nonpositive disposition, never a model fallback (#602 Stage B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvariantProof {
+    pub mechanical: Vec<String>,
+}
+
+impl InvariantItem {
+    /// The invariant id either member form carries.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Bound(body) => &body.id,
+        }
+    }
+
+    /// The declared proof binding, when the item carries one.
+    pub fn proof(&self) -> Option<&InvariantProof> {
+        match self {
+            Self::Id(_) => None,
+            Self::Bound(body) => Some(&body.proof),
+        }
+    }
+}
+
+/// The effective items an unapproved invariant set declares: every
+/// `proof:`-bound item degrades to the plain semantic id it names. An
+/// unstamped spec predates machine-verdict authority, so request mint,
+/// collection classification, and report binding all judge this one
+/// contract — a live-config retrofit can never mint a machine verdict
+/// for a spec that never approved one (#602, M03/D14).
+pub fn semantic_only_items(items: &[InvariantItem]) -> Vec<InvariantItem> {
+    items
+        .iter()
+        .map(|item| match item {
+            InvariantItem::Bound(body) => InvariantItem::Id(body.id.clone()),
+            item => item.clone(),
+        })
+        .collect()
+}
+
+impl From<String> for InvariantItem {
+    fn from(id: String) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl From<&str> for InvariantItem {
+    fn from(id: &str) -> Self {
+        Self::Id(id.into())
+    }
+}
+
+/// The approved invariant set a spec snapshot stamps (#602): the
+/// `(id, revision)` pair plus the canonical-body digest every request
+/// and assessment binds, and the declared items the gate resolves.
+/// Stamped once at admission — a changed set is a new spec revision,
+/// never an edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecInvariantSet {
+    pub id: String,
+    pub revision: u64,
+    /// `InvariantSetBody::wire_digest()` of the stamped items — the
+    /// same digest a request's `invariant_set` ref carries.
+    pub digest: String,
+    pub items: Vec<InvariantItem>,
+}
+
 /// The immutable spec snapshot payload. Source snapshots carry the
 /// authoritative `source_revision`/`content_digest` read the boundary
 /// resolver performed before submission; they are compared against
@@ -664,10 +804,164 @@ pub struct SpecPayload {
     pub constraints: Vec<String>,
     /// Human-configured verification commands for the work's change.
     pub verification_argv: Vec<Vec<String>>,
+    /// The approved spec's declared writable output areas for
+    /// verification (#672): normalized relative in-tree paths each
+    /// command's sandbox binds a fresh supervisor-created directory
+    /// over, so a build/test argv can write `dist`-style outputs while
+    /// tracked inputs stay read-only. `None` for every spec recorded
+    /// before the declaration existed — the recorded read-only
+    /// behavior applies and the payload re-serializes to the bytes its
+    /// digest was taken over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_writable_paths: Option<Vec<String>>,
     /// Named host checks that must conclude `success` on the current
     /// target before completion.
     pub required_checks: Vec<String>,
     pub lanes: LanePolicy,
+    /// The approval-bound invariant set (#602) — `None` for every spec
+    /// recorded before proof bindings existed and whenever the
+    /// installation declares no set; the lane falls back to the legacy
+    /// checker path either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_set: Option<SpecInvariantSet>,
+}
+
+/// The `verification_argv[N]` slot index a mechanical-proof
+/// requirement names — the same canonical string the
+/// handoff/remote-verify paths mint per declared argv slot
+/// (`format!("verification_argv[{i}]")` over a `usize`). Fail-closed:
+/// a requirement that cannot equal a minted string — leading zeros, a
+/// sign, padding, or one that overflows `usize` — can never satisfy an
+/// item's proof, so it parses to `None`.
+pub fn verification_requirement_index(value: &str) -> Option<usize> {
+    let digits = value
+        .strip_prefix("verification_argv[")?
+        .strip_suffix(']')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `usize`'s `Display` never renders leading zeros, so
+    // `verification_argv[00]` can never match the minted
+    // `verification_argv[0]` the requirement compares verbatim.
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The declared `verification_writable_paths` bound (#672): a finite
+/// declaration — eight output areas per spec and 512 bytes per path
+/// keep the sealed task inside the command envelope bound.
+pub const MAX_VERIFICATION_WRITABLE_PATHS: usize = 8;
+/// Per-path byte bound for a `verification_writable_paths` element.
+pub const MAX_VERIFICATION_WRITABLE_PATH_BYTES: usize = 512;
+
+/// Validate one `verification_writable_paths` element and return its
+/// normalized form (#672): a relative in-tree path with no `.`/`..`
+/// components, no duplicate or leading/trailing separators, no NUL,
+/// and no `.git` component — Git metadata is never a writable output
+/// area. Validation is grammar-only; collision against the produced
+/// commit's tracked tree runs at verify-plan time where the tree is
+/// the authority. Fail-closed: anything outside the normalized shape
+/// is a refusal, never a rewrite.
+pub fn validate_verification_writable_path(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err("verification writable path is empty".into());
+    }
+    if value.len() > MAX_VERIFICATION_WRITABLE_PATH_BYTES {
+        return Err(format!(
+            "verification writable path exceeds {MAX_VERIFICATION_WRITABLE_PATH_BYTES} bytes"
+        ));
+    }
+    if value.contains('\0') {
+        return Err("verification writable path contains NUL".into());
+    }
+    if value.starts_with('/') {
+        return Err(format!(
+            "verification writable path {value:?} is absolute — only relative in-tree paths are allowed"
+        ));
+    }
+    if value.ends_with('/') {
+        return Err(format!(
+            "verification writable path {value:?} is not normalized (trailing separator)"
+        ));
+    }
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        match component {
+            "" => {
+                return Err(format!(
+                    "verification writable path {value:?} is not normalized (empty component)"
+                ));
+            }
+            "." | ".." => {
+                return Err(format!(
+                    "verification writable path {value:?} is not normalized ({component:?} component)"
+                ));
+            }
+            ".git" => {
+                return Err(format!(
+                    "verification writable path {value:?} names Git metadata"
+                ));
+            }
+            c => components.push(c),
+        }
+    }
+    Ok(components.join("/"))
+}
+
+/// Validate a whole declared `verification_writable_paths` set
+/// (#672): the count bound plus per-element grammar, duplicates, and
+/// ancestor/descendant nesting — two output areas where one contains
+/// the other would let a command's writes reach another mount's
+/// backing directory shape.
+pub fn validate_verification_writable_paths(declared: &[String]) -> Result<Vec<String>, String> {
+    if declared.len() > MAX_VERIFICATION_WRITABLE_PATHS {
+        return Err(format!(
+            "verification writable paths exceed the {MAX_VERIFICATION_WRITABLE_PATHS}-entry bound"
+        ));
+    }
+    let mut normalized: Vec<String> = Vec::with_capacity(declared.len());
+    for value in declared {
+        let path = validate_verification_writable_path(value)?;
+        for existing in &normalized {
+            if *existing == path {
+                return Err(format!(
+                    "verification writable path {value:?} duplicates a declared entry"
+                ));
+            }
+            if path.starts_with(&format!("{existing}/"))
+                || existing.starts_with(&format!("{path}/"))
+            {
+                return Err(format!(
+                    "verification writable path {value:?} nests with declared entry {existing:?}"
+                ));
+            }
+        }
+        normalized.push(path);
+    }
+    Ok(normalized)
+}
+
+/// One installation-owned dependency mount declaration (#672): the
+/// provisioned subtree under `source_root` keyed by the workspace's
+/// `key_file` content digest binds read-only at `tree_path` inside
+/// the workspace — `node_modules` as a read-only dependency input,
+/// never a writable output. The grammar is toolchain-agnostic;
+/// nothing here knows a package manager. Both configuration faces —
+/// the coordinator's installation record and a remote endpoint's
+/// `verification.dependency_mounts` — resolve to this one type so a
+/// declaration can never mean different permissions by placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyMountDecl {
+    /// Normalized relative in-tree destination.
+    pub tree_path: String,
+    /// Normalized relative in-tree file whose sha256 selects the
+    /// provisioned subtree.
+    pub key_file: String,
+    /// Installation-owned provisioning root: the resolved source is
+    /// `<source_root>/<sha256(key bytes)>/<tree_path>`.
+    pub source_root: std::path::PathBuf,
 }
 
 /// A stored spec snapshot.
@@ -680,6 +974,45 @@ pub struct SpecSnapshot {
     pub digest: String,
     pub approved_by: Actor,
     pub recorded_seq: EventSequence,
+}
+
+/// Where a Work's change came from. `Lane` Work was submitted through
+/// `submit`/`decide_submit` and produces host writes through recorded
+/// intents. `Adopted` Work was created by the review-arm gate for a
+/// change the lane did not open; it exists to carry review-round
+/// evidence and write-capable stage effects refuse under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkProvenance {
+    Lane,
+    Adopted,
+}
+
+/// The immutable adoption record for a Work that converges an
+/// already-open change request (#382): recorded at acceptance from the
+/// `adopt` Command, never derived from remote evidence — the binding is
+/// the coordinator-authorized provenance the open-request intent is
+/// for an ordinary Work. `head`/`base` freeze the admission anchor; the
+/// live head is always the latest `ChangeHead` observation on `change`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeBinding {
+    /// The durable identity of the adopted change request.
+    pub change: crate::identity::ChangeRequestRef,
+    /// The branch the change request draws its head from; the writer
+    /// reservation and republish target (`work/<id>` is never used).
+    pub source_branch: String,
+    /// The branch the change request targets.
+    pub target_branch: String,
+    /// The exact head bound at admission — provenance: externally
+    /// produced, operator-bound. The current head lives in `ChangeHead`
+    /// observations; this field is only the immutable admission anchor.
+    pub head: CommitRevision,
+    /// The recorded fork point the review/fix diff compares against.
+    pub base: CommitRevision,
+    /// Who authorized the adoption.
+    pub adopted_by: Actor,
+    /// The acceptance sequence the binding was recorded at.
+    pub adopted_seq: EventSequence,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -697,7 +1030,77 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The immutable recovery policy recorded at acceptance.
     pub policy: WorkPolicy,
+    /// Whether this Work produces lane changes or carries an adopted
+    /// (unowned) change for review evidence. Rows written before
+    /// provenance was tracked decode to `lane`.
+    #[serde(default = "default_provenance")]
+    pub provenance: WorkProvenance,
     pub created_seq: EventSequence,
+    /// Set when the Work was admitted by `adopt` rather than `submit`:
+    /// the immutable binding to the already-open change request this
+    /// Work converges. `None` for every submitted Work — the field is
+    /// absent from pre-v23 rows and decodes as `None`.
+    #[serde(default)]
+    pub change_binding: Option<Box<ChangeBinding>>,
+}
+
+/// The `artifact_id` prefix every adopted-head provenance row carries
+/// (`adopted/<work_id>/<produced>`). The namespace can never collide
+/// with a real handoff id — `<invocation_id>/<kind>` names a recorded
+/// Invocation — so callers branch on the prefix to pick the
+/// provenance table and the fetch source.
+pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
+
+/// The work id an `adopted/<work_id>/<produced>` artifact identity
+/// names. Fail-closed: the prefix must be exact and the id must carry
+/// exactly two more `/`-separated segments — a bare `adopted/` prefix
+/// or a differently shaped id parses to `None` (#664).
+pub fn adopted_artifact_work_id(artifact_id: &str) -> Option<&str> {
+    let rest = artifact_id.strip_prefix(ADOPTED_ARTIFACT_PREFIX)?;
+    let (work_id, produced) = rest.split_once('/')?;
+    if work_id.is_empty() || produced.is_empty() || produced.contains('/') {
+        return None;
+    }
+    Some(work_id)
+}
+
+/// The coordinator-recorded provenance row for one adopted head (#382).
+/// An adopted change's head is produced outside the store's handoff
+/// pipeline, so review/fix dispatch binds this record instead of an
+/// `ArtifactHandoff`: same shape (base/produced/manifest digest), minted
+/// once per observed head inside the dispatch transaction, and carrying
+/// the coordinator-derived manifest digest of `base..produced`.
+/// `artifact_id` is `adopted/<work_id>/<produced>` — it can never
+/// collide with a real handoff id. Since #664 the row is also the
+/// durable verification subject: `verification_results` and
+/// `verification_runs` may name it, and `verification_placement` is the
+/// same immutable pin the handoff row carries — bound once by the
+/// first verification pass, never repointed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedArtifact {
+    pub artifact_id: String,
+    pub work_id: WorkId,
+    /// The commit object the review/fix pin binds — the observed change
+    /// head. Bare object id like `ArtifactHandoff::produced`, not a
+    /// repository-qualified revision: every adopted row lives in the
+    /// Work's bound repository.
+    pub produced: String,
+    /// The recorded fork point object the diff compares against.
+    pub base: String,
+    /// The verification placement pinned on the first verification
+    /// pass (#664) — the durable record every later drive answers to.
+    /// `None` on rows minted before the pin existed.
+    #[serde(default)]
+    pub verification_placement: Option<VerificationPlacement>,
+    /// Coordinator-derived manifest digest over `base..produced` in the
+    /// bound repository — the wire's binding to the reviewed artifact.
+    pub manifest_digest: String,
+    /// The durable sequence the row was recorded at.
+    pub recorded_seq: EventSequence,
+}
+
+fn default_provenance() -> WorkProvenance {
+    WorkProvenance::Lane
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -738,10 +1141,27 @@ pub struct Execution {
     /// Set when entering `paused`; elapsed time here counts as
     /// human-decision waiting, not automatic usage.
     pub paused_since_unix_seconds: Option<i64>,
+    /// Completed pause spans folded in as each `paused` exit clears
+    /// `paused_since_unix_seconds`. Durable so the runtime bound's
+    /// pause exclusion survives restarts; rows and records written
+    /// before the field existed decode to zero (#710). Only spans
+    /// closed after `started` anchors belong to the exclusion — spans
+    /// folded before first dispatch are queue-side waits, and the
+    /// first-dispatch anchor resets this ledger to zero.
+    #[serde(default)]
+    pub paused_seconds_total: u64,
     /// The role the next admitted Invocation runs as. `None` means
     /// `Coding`; a judgment containing `fix` dispositions sets `Fix` so
     /// the bounded fix account is charged on the next dispatch.
     pub next_role: Option<InvocationRole>,
+    /// The operator instruction a `resume --note` recorded (#704):
+    /// one-shot — the next Coding/Fix request mint moves it onto the
+    /// durable request row and clears it here in the same commit; a
+    /// resume without `--note` writes `None`, never a stale note.
+    /// `None` reserializes without the member so rows written before
+    /// the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// Which budget bound a next Invocation would exceed. Exhaustion is a
@@ -751,6 +1171,9 @@ pub struct Execution {
 pub enum BudgetLimit {
     Invocations,
     ReviewRounds,
+    /// The active-runtime deadline, `started + runtime_limit_seconds`
+    /// plus durably excluded pause time.
+    Runtime,
 }
 
 impl BudgetLimit {
@@ -758,6 +1181,7 @@ impl BudgetLimit {
         match self {
             Self::Invocations => "invocation_budget_exhausted",
             Self::ReviewRounds => "review_budget_exhausted",
+            Self::Runtime => "runtime_budget_exhausted",
         }
     }
 
@@ -765,11 +1189,33 @@ impl BudgetLimit {
         match self {
             Self::Invocations => "invocation budget exhausted".into(),
             Self::ReviewRounds => "review round budget exhausted".into(),
+            Self::Runtime => "runtime budget exhausted".into(),
         }
     }
 }
 
 impl Execution {
+    /// The wall-clock instant the active-runtime bound fires under the
+    /// pause accounting currently recorded: `started + runtime_limit`
+    /// shifted by `paused_seconds_total` plus the span still open at
+    /// `paused_since_unix_seconds`. While a pause stays open the instant
+    /// slides forward with `now`. The durable request body, the executor
+    /// binding deadline, and the supervision record all derive from this
+    /// same active-time bound `over_runtime` enforces — a pause that
+    /// spanned the old wall instant must not strand a resumed Execution
+    /// at dispatch (#710). `None` while first dispatch has not anchored
+    /// `started`.
+    pub fn runtime_deadline_unix_seconds(&self, now_unix_seconds: i64) -> Option<i64> {
+        self.started_unix_seconds.map(|s| {
+            s.saturating_add(self.budget.runtime_limit_seconds as i64)
+                .saturating_add(self.paused_seconds_total as i64)
+                .saturating_add(
+                    self.paused_since_unix_seconds
+                        .map_or(0, |p| (now_unix_seconds - p).max(0)),
+                )
+        })
+    }
+
     /// The budget bound the next Invocation for `role` would exceed, if any.
     /// Checked before any counter increment or request emission, so
     /// `invocations_used`/`review_rounds_used` can never grow past their
@@ -784,6 +1230,46 @@ impl Execution {
             return Some(BudgetLimit::ReviewRounds);
         }
         None
+    }
+
+    /// Whether the active-runtime deadline has passed. The budget
+    /// anchors at first dispatch; wall time spent `paused` — every
+    /// completed span in `paused_seconds_total` plus the span still
+    /// open at `paused_since_unix_seconds` — is human-decision waiting
+    /// and never consumes the bound (#710). A `paused` row carrying no
+    /// `paused_since` subtracts nothing.
+    pub fn over_runtime(&self, now_unix_seconds: i64) -> bool {
+        self.runtime_deadline_unix_seconds(now_unix_seconds)
+            .is_some_and(|deadline| now_unix_seconds > deadline)
+    }
+
+    /// Whether the bound can still grant a dispatch: the derived
+    /// deadline is at or behind `now` — the same instant
+    /// `build_request_body` refuses (`deadline <= now`, zero
+    /// `max_runtime_seconds`). This is a different question than
+    /// `over_runtime`: a live worker owns the bound through the
+    /// deadline instant, so the sweep keeps the strict `>`; but a
+    /// `queued`/`paused` row that has *reached* the bound can never
+    /// launch again, and requeueing one wedges it — admit mints a
+    /// request the builder refuses, the refusal re-parks the row, and
+    /// the next resume repeats (#710). The requeue and admission
+    /// seams read this spent predicate so a bound with nothing left
+    /// to grant settles `runtime_budget_exhausted` instead.
+    pub fn runtime_spent(&self, now_unix_seconds: i64) -> bool {
+        self.runtime_deadline_unix_seconds(now_unix_seconds)
+            .is_some_and(|deadline| deadline <= now_unix_seconds)
+    }
+
+    /// Close the open pause span: fold `now - paused_since` into the
+    /// durable `paused_seconds_total` and clear `paused_since`. Called
+    /// by every `paused` → `queued` exit so the exclusion survives
+    /// restarts and repeat pause/resume cycles accumulate.
+    pub fn close_pause_span(&mut self, now_unix_seconds: i64) {
+        if let Some(paused_since) = self.paused_since_unix_seconds.take() {
+            self.paused_seconds_total = self
+                .paused_seconds_total
+                .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
+        }
     }
 
     /// Whether this Execution may receive a new Invocation request for
@@ -879,6 +1365,13 @@ pub struct InvocationRequest {
     /// never retargeted, including while the request stays pending.
     #[serde(default)]
     pub placement: Option<crate::placement::PlacementBinding>,
+    /// The operator resume note this mint consumed from the Execution
+    /// record (#704). Bound to this `request_id` for its whole life —
+    /// the wire body builder appends it to `task.constraints` as the
+    /// trailing marked entry. `None` reserializes without the member so
+    /// rows written before the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// A resource a writer may change.
@@ -1031,6 +1524,285 @@ pub enum VerificationOutcome {
     Inconclusive,
 }
 
+/// What a base-revision verification baseline row records
+/// (docs/v0.3.md §14.5): `Recorded` carries the declared-argv failure
+/// set observed on the unmodified base tree; `Degraded` means the
+/// baseline could not run (declaration refused, base commit
+/// unresolvable, every command inconclusive) and `detail` carries the
+/// reason — a degraded baseline still pauses the work on failure but
+/// attributes nothing to the base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationBaselineState {
+    Recorded,
+    Degraded,
+}
+
+/// One base-revision verification baseline (#693): each declared
+/// `verification_argv` run once on the unmodified base commit, keyed
+/// by the repository, the base revision, the environment key, and
+/// the declared command-set digest. `known_base_failures` names the
+/// requirement slots (`verification_argv[i]`) whose command exited
+/// nonzero on base — the check names the issue calls the baseline
+/// failure set. A later work whose verification fails on a base that
+/// already has a baseline splits its failing slots into
+/// `pre_existing` (in `known_base_failures`) vs `introduced_by_change`.
+///
+/// `environment_key` isolates baselines run under different
+/// enforcement/toolchain/digest contexts: a drift in any of them
+/// re-keys the row instead of silently reusing an incompatible
+/// baseline. `command_set_digest` is `verify_command_set_digest` over
+/// the spec's argv set — a spec revision that changes a declared
+/// command re-keys rather than reusing a baseline measured under the
+/// old commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationBaseline {
+    pub id: String,
+    /// `HostInstanceId/RepositoryId` — the repository the base commit
+    /// belongs to, matching `Work.binding.repository`'s display form.
+    pub repository: String,
+    /// The resolved base revision (git commit) the argv set ran on.
+    pub base: String,
+    /// Digest of the environment the baseline ran under —
+    /// `verification-baseline-env-v1` over enforcement identity,
+    /// declared writable paths, and each resolved dependency mount's
+    /// key material plus measured subtree digest (no produced
+    /// artifact or ref exists on base). Retained so an environment
+    /// drift mints a new baseline row rather than reusing one
+    /// measured under a different toolchain or mount set.
+    pub environment_key: String,
+    /// `verify_command_set_digest` over the declared argv set.
+    pub command_set_digest: String,
+    /// Requirement slots (`verification_argv[i]`) whose command ran
+    /// to a conclusive nonzero-exit `Fail` on the base tree.
+    /// Inconclusive slots are absent: machinery failure (spawn,
+    /// worktree, timeout) on base is not a known failure the work
+    /// can inherit.
+    pub known_base_failures: Vec<String>,
+    pub state: VerificationBaselineState,
+    /// The refusal/degradation reason when `state` is `Degraded`;
+    /// `None` on a `Recorded` row.
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub recorded_seq: EventSequence,
+}
+
+/// Which environment one requirement slot's newest local verify
+/// result ran under (#693): the pin the settle-side split joins on —
+/// only a baseline recorded under the *same* `environment_key` may
+/// classify that requirement's failure, so a baseline measured under
+/// a drifted or foreign environment can never stand in. The pin is
+/// per requirement because a partial re-drive can leave an artifact's
+/// results split across environments: a slot that re-ran under a
+/// drifted environment re-pins, while a settled sibling keeps the
+/// key its own result ran under. Remote-placed artifacts never
+/// carry rows — the local baseline vocabulary cannot describe a
+/// remote boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactVerifyEnv {
+    pub artifact_id: String,
+    /// Identity of the declared requirement (e.g.
+    /// `verification_argv[i]`) the pin covers.
+    pub requirement: String,
+    /// `baseline_environment_key` digest computed at the verify
+    /// drive — the same recipe the baseline rows key on.
+    pub environment_key: String,
+    pub recorded_seq: EventSequence,
+}
+
+/// The artifact ref spelling every custody and verification digest
+/// binds: `refs/taisan/artifacts/<artifact_id>`. Durable evidence
+/// (the §14.5 environment digests) commits to this exact spelling, so
+/// the recipe lives here next to the record that consumes it.
+pub fn artifact_ref(artifact_id: &str) -> String {
+    format!("refs/taisan/artifacts/{artifact_id}")
+}
+
+/// The prefix every bound marker carries. A real `environment_digest`
+/// is exactly 64 lowercase hex characters (`docs/v0.3.md` §3.1); the
+/// prefix makes a marker structurally distinguishable, so recorded
+/// evidence can never present it as a digest of an environment that
+/// never ran.
+pub const BOUND_MARKER_PREFIX: &str = "bound-marker-v1:";
+
+/// The marker digest recorded when the Execution deadline is already
+/// spent. No enforcement hashing or worktree maintenance ran, so the
+/// evidence identifies the checked bound instead: SHA-256 over the
+/// canonical `{"kind":"deadline"}` structure under the
+/// `verification-bound-marker-v1` tag. The shape is
+/// `bound-marker-v1:deadline:<64 lowercase hex>` — never an
+/// `environment_digest` and never a refused/contained identity.
+pub fn deadline_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deadline:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "deadline"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is a bound marker rather than a real
+/// `environment_digest`. Evidence presentation must use this to avoid
+/// mislabelling a marker as an environment identity — and proof
+/// authority must never attach to one (#602): a marker records that no
+/// environment was resolved, so a `Pass` under it is corrupt evidence.
+pub fn is_bound_marker(digest: &str) -> bool {
+    digest.starts_with(BOUND_MARKER_PREFIX)
+}
+
+/// Whether a recorded digest is a remote-placement deferral marker
+/// rather than an environment identity or another bound marker.
+pub fn is_placement_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}placement:"))
+}
+
+/// The marker recorded when verification is remote-placed but the
+/// remote verification machinery (#383) has not run it. No command
+/// ran, so the evidence identifies the deferred executor instead of a
+/// fabricated environment: SHA-256 over the canonical
+/// `{"kind":"placement","executor":…}` structure under the
+/// `verification-bound-marker-v1` tag. The executor identity binds the
+/// deferral to *which* endpoint was owed the run.
+pub fn placement_bound_marker(executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}placement:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "placement",
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The marker digest recorded when the run machinery — not the
+/// command — failed after enforcement resolved (#602 Stage C, M06):
+/// spawn failure, worktree/repository failure, containment refusal,
+/// or egress-relay infrastructure failure. `output` carries the
+/// reason; the digest identifies the checked class so proof
+/// classification reads repair-owed, never a concluded run.
+pub fn operational_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}operational:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "operational"})),
+        )
+    )
+}
+
+/// The marker digest a contested slot records (#602 Stage C, M11):
+/// two terminal verdicts under one binding can never reconcile
+/// silently, so the slot's row is superseded by this marker naming
+/// both verdicts — never usable as positive evidence while the
+/// contradiction stands.
+pub fn conflict_bound_marker() -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}conflict:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({"kind": "conflict"})),
+        )
+    )
+}
+
+/// Whether a recorded digest is the terminal-conflict marker — a
+/// contested slot whose evidence can never satisfy proof under this
+/// binding.
+pub fn is_conflict_bound_marker(digest: &str) -> bool {
+    digest.starts_with(&format!("{BOUND_MARKER_PREFIX}conflict:"))
+}
+
+/// The marker digest a remote-verification deferral records (#602
+/// Stage C, M05): the remote drive could not progress and the row
+/// names the typed reason — `pin_mismatch`, `drive_unwired`,
+/// `artifact_unavailable`, or `session_unavailable` — bound to the
+/// pinned executor the evidence is owed to. The marker is
+/// per-requirement, dedups through the guarded write, and yields to
+/// real evidence the pass the drive recovers.
+pub fn deferred_bound_marker(class: &str, executor: &str) -> String {
+    format!(
+        "{BOUND_MARKER_PREFIX}deferred:{class}:{}",
+        sha256_hex(
+            "verification-bound-marker-v1",
+            &canonical_json(&serde_json::json!({
+                "kind": "deferred",
+                "class": class,
+                "executor": executor,
+            })),
+        )
+    )
+}
+
+/// The deferral class a `bound-marker-v1:deferred:<class>:` digest
+/// carries, if any.
+pub fn deferred_marker_class(digest: &str) -> Option<&str> {
+    digest
+        .strip_prefix(&format!("{BOUND_MARKER_PREFIX}deferred:"))
+        .and_then(|rest| rest.rsplit(':').nth(1))
+        .filter(|class| !class.is_empty())
+}
+
+/// The environment digest a §14.5 enforcement refusal records — the
+/// canonical `{"kind":"refused"}` structure over the same
+/// `argv`/`produced`/`ref` binding the resolved-enforcement digests
+/// use. Proof classification reads it to tell "the environment could
+/// not be established" (repair owed) apart from "the command ran and
+/// concluded inconclusively" (honest unproven) (#602 Stage B).
+pub fn refused_verification_env_digest(argv: &[String], produced: &str, reference: &str) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": {"kind": "refused"},
+        })),
+    )
+}
+
+/// The environment digest a hygiene-runner §14.5 verify run binds —
+/// the recipe the recorded `environment_digest` carries when no
+/// containment applies.
+pub fn hygiene_verification_env_digest(argv: &[String], produced: &str, reference: &str) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": {"kind": "hygiene-only"},
+        })),
+    )
+}
+
+/// The environment digest a contained §14.5 verify run binds: the
+/// `argv`/`produced`/`ref` binding plus the applied environment —
+/// enforcement identity, resolved writable areas, and each resolved
+/// dependency mount's identity and measured subtree (#672).
+pub fn contained_verification_env_digest(
+    argv: &[String],
+    produced: &str,
+    reference: &str,
+    enforcement_identity: &serde_json::Value,
+    writable_rels: &[std::path::PathBuf],
+    dependency_mounts: &[serde_json::Value],
+) -> String {
+    sha256_hex(
+        "verification-env-v1",
+        &canonical_json(&serde_json::json!({
+            "argv": argv,
+            "produced": produced,
+            "ref": reference,
+            "enforcement": enforcement_identity,
+            "writable_paths": writable_rels,
+            "dependency_mounts": dependency_mounts,
+        })),
+    )
+}
+
 /// One bounded verification run: a declared argv executed on an
 /// independent clean worktree of the exact produced commit. Unique per
 /// `(artifact_id, requirement)` — a rerun replaces nothing; the record
@@ -1151,5 +1923,82 @@ mod tests {
         let forward = serde_json::json!({"a": 1, "b": {"x": 2, "y": 3}, "c": [4, 5]});
         let backward = serde_json::json!({"c": [4, 5], "b": {"y": 3, "x": 2}, "a": 1});
         assert_eq!(canonical_json(&forward), canonical_json(&backward));
+    }
+
+    /// #672 grammar: ordinary in-tree output directories pass and
+    /// every escape-shaped spelling refuses — absolute, empty, dot,
+    /// dot-dot, non-normalized, NUL, and `.git` components.
+    #[test]
+    fn verification_writable_path_grammar() {
+        for good in ["dist", "target", "build/out", ".next", "a/b/c-d_e"] {
+            assert_eq!(
+                validate_verification_writable_path(good).as_deref(),
+                Ok(good),
+                "{good}"
+            );
+        }
+        for bad in [
+            "",
+            "/etc",
+            "/",
+            ".",
+            "..",
+            "a/../b",
+            "a//b",
+            "./a",
+            "a/./b",
+            "a/",
+            "dist\0x",
+            ".git",
+            ".git/objects",
+            "x/.git",
+            "x/.git/y",
+        ] {
+            assert!(
+                validate_verification_writable_path(bad).is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+        let oversized = "a".repeat(MAX_VERIFICATION_WRITABLE_PATH_BYTES + 1);
+        assert!(validate_verification_writable_path(&oversized).is_err());
+        let at_bound = "a".repeat(MAX_VERIFICATION_WRITABLE_PATH_BYTES);
+        assert!(validate_verification_writable_path(&at_bound).is_ok());
+    }
+
+    /// #672 set grammar: the count bound, duplicates, and
+    /// ancestor/descendant nesting refuse — one output area inside
+    /// another would let a command's writes reach a sibling mount's
+    /// backing shape.
+    #[test]
+    fn verification_writable_paths_set_grammar() {
+        let ok: Vec<String> = ["dist", "target", "coverage"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            validate_verification_writable_paths(&ok).unwrap(),
+            vec!["dist", "target", "coverage"]
+        );
+        assert!(
+            validate_verification_writable_paths(&[])
+                .unwrap()
+                .is_empty()
+        );
+        for set in [
+            vec!["dist", "dist"],
+            vec!["dist", "dist/sub"],
+            vec!["dist/sub", "dist"],
+            vec!["a/b", "a/b/c"],
+        ] {
+            let owned: Vec<String> = set.iter().map(|s| s.to_string()).collect();
+            assert!(
+                validate_verification_writable_paths(&owned).is_err(),
+                "{set:?} must refuse"
+            );
+        }
+        let over: Vec<String> = (0..=MAX_VERIFICATION_WRITABLE_PATHS)
+            .map(|i| format!("out-{i}"))
+            .collect();
+        assert!(validate_verification_writable_paths(&over).is_err());
     }
 }

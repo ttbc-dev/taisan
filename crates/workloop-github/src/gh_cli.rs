@@ -11,8 +11,10 @@
 //! Failure classification follows the trait contract:
 //! - a spawn failure or a definite HTTP 4xx is [`ApiError::Refused`] —
 //!   the host (or the transport itself) refused before any effect;
-//! - a 5xx, a lost/garbled response, or an unclassifiable non-zero exit
-//!   is [`ApiError::Unknown`] — the effect may have landed;
+//! - a 5xx, a transient status (408/429, or a 403 naming a rate
+//!   limit — the request never reached a verdict), a lost/garbled
+//!   response, or an unclassifiable non-zero exit is
+//!   [`ApiError::Unknown`] — the effect may have landed;
 //! - `write_ref` re-reads the ref and enforces `expected_prior`
 //!   before issuing the write, returning `Refused { "stale_head" }` on
 //!   mismatch — the reason string the adapter's guarded-write path
@@ -22,20 +24,23 @@
 //! installation-owned handoff repository — see
 //! [`GhCliApi::with_git_transport`]) the write is a real `git push`:
 //! the produced objects upload in the same server-side ref update and
-//! `--force-with-lease` makes the prior-position guard atomic. Without
-//! one it falls back to the refs API — which cannot stage objects, so
-//! a head the host has never seen fails the write honestly, and which
-//! retains a known limitation recorded for the runbook: the API has
-//! no compare-and-swap on the prior value, so the guard is
-//! read-then-write plus the server-side fast-forward check
-//! (`force: false`); a ref moved by a third party in the narrow window
-//! between the read and the PATCH can still be overwritten when the
-//! new head remains a descendant.
+//! `--force-with-lease` makes the prior-position guard atomic — the
+//! ref may move to the bound head only while the remote still holds
+//! `expected_prior`, descendant or not (a judged fix may rebase its
+//! produced head; #570). Without one it falls back to the refs API —
+//! which cannot stage objects, so a head the host has never seen fails
+//! the write honestly, and which holds a conservative subset of the
+//! same policy: the API has no compare-and-swap on the prior value, so
+//! the guard is read-then-write plus the server-side fast-forward
+//! check (`force: false`); a ref moved by a third party in the narrow
+//! window between the read and the PATCH can still be overwritten when
+//! the new head remains a descendant.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -57,8 +62,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Ceiling on one subprocess's captured output. `--paginate --slurp`
 /// reads every page into one response; an unbounded read would let a
-/// pathological host exhaust memory. Excess is truncated, which fails
-/// JSON parsing as `Unknown` — never a fabricated success.
+/// pathological host exhaust memory. Excess is drained but not
+/// retained — the overflow flag then fails the completeness gate as
+/// `Unknown`, never a fabricated success.
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 
 /// Branch names interpolated into request paths or query fields:
@@ -95,17 +101,60 @@ fn valid_marker(marker: &str) -> bool {
     !marker.is_empty() && !marker.contains("-->")
 }
 
+/// Spawn retries granted on `ETXTBSY`: `execve` refuses a program
+/// file whose inode any process still holds open for writing — a
+/// just-staged stub shared across the test suite's inherited fd
+/// table, or a `gh`/`git` binary mid-deploy. The transient clears in
+/// milliseconds, so a short bounded retry inside the call's own
+/// deadline clears it rather than classifying a phantom launch
+/// refusal; a genuinely busy program still surfaces once the budget
+/// is spent. The same bound `workloop-exec`'s bounded exchange
+/// already applies.
+const ETXTBSY_RETRIES: u32 = 10;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether `error` is `ETXTBSY` — the exec'd inode held open for
+/// writing. Unix-only; other platforms never take the retry arm.
+#[cfg(unix)]
+fn is_etxtbsy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_: &std::io::Error) -> bool {
+    false
+}
+
+/// `spawn()` with the ETXTBSY retry above, bounded by the call's
+/// deadline: a retry fires only while its delay still fits inside
+/// it. Every other spawn error — and the error left when the retry
+/// budget is spent — returns to the caller immediately.
+fn spawn_with_retry(
+    mut spawn: impl FnMut() -> std::io::Result<Child>,
+    deadline: Instant,
+) -> std::io::Result<Child> {
+    let mut retries = ETXTBSY_RETRIES;
+    loop {
+        match spawn() {
+            Err(error)
+                if is_etxtbsy(&error)
+                    && retries > 0
+                    && Instant::now() + ETXTBSY_RETRY_DELAY < deadline =>
+            {
+                retries -= 1;
+                std::thread::sleep(ETXTBSY_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The raw result of one `gh` invocation, before trait-level
 /// classification. `http_status` is parsed from `gh`'s stderr
 /// diagnostic and is `None` for transport-level failures (spawn,
 /// DNS, reset, TLS) where no HTTP answer exists.
 struct GhOutput {
     success: bool,
-    /// The child's exit code — `None` when the process died to a
-    /// signal. `merge-base --is-ancestor` distinguishes a verdict
-    /// (`1`) from an undeterminable answer (`128`), which `success`
-    /// alone cannot.
-    code: Option<i32>,
     http_status: Option<u16>,
     stdout: String,
     stderr: String,
@@ -242,7 +291,12 @@ impl GhCliApi {
         body: Option<&serde_json::Value>,
         token_override: Option<&ResolvedCredential>,
     ) -> Result<GhOutput, ApiError> {
-        let effective = self.effective_timeout(&format!("gh api {}", args.join(" ")))?;
+        let label = format!("gh api {}", args.join(" "));
+        let effective = self.effective_timeout(&label)?;
+        // One deadline for the whole call: spawn retries and the
+        // bounded wait spend the same budget, so a retry can consume
+        // authorized runtime but never extend it.
+        let deadline = Instant::now() + effective;
         let mut command = Command::new(&self.gh);
         command.arg("api").args(args);
         if let Some(hostname) = &self.hostname {
@@ -261,16 +315,16 @@ impl GhCliApi {
         if body.is_some() {
             command.arg("--input").arg("-");
         }
-        let mut child = command
+        command
             .stdin(if body.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| ApiError::Refused {
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_with_retry(|| command.spawn(), deadline).map_err(|e| ApiError::Refused {
                 reason: format!("gh spawn failed: {e}"),
             })?;
         // The stdin payload write runs on its own thread: a child
@@ -287,7 +341,7 @@ impl GhCliApi {
                 }
             })
         });
-        self.wait_bounded(&mut child, effective, &format!("gh api {}", args.join(" ")))
+        self.wait_bounded(child, deadline, &label)
     }
 
     /// Spawn `program` directly — no `api` prefix — for the calls the
@@ -302,6 +356,7 @@ impl GhCliApi {
     ) -> Result<GhOutput, ApiError> {
         let label = format!("{} {}", program.display(), args.join(" "));
         let effective = self.effective_timeout(&label)?;
+        let deadline = Instant::now() + effective;
         let mut command = Command::new(program);
         command.args(args);
         if let Some(vars) = env {
@@ -310,15 +365,15 @@ impl GhCliApi {
                 command.env(key, value);
             }
         }
-        let mut child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| ApiError::Refused {
+            .stderr(Stdio::piped());
+        let child =
+            spawn_with_retry(|| command.spawn(), deadline).map_err(|e| ApiError::Refused {
                 reason: format!("{label} spawn failed: {e}"),
             })?;
-        self.wait_bounded(&mut child, effective, &label)
+        self.wait_bounded(child, deadline, &label)
     }
 
     /// The per-call ceiling: the read window's deadline when one is
@@ -338,55 +393,115 @@ impl GhCliApi {
         }
     }
 
-    /// Wait for `child` under `effective`, draining both pipes on
-    /// reader threads into shared buffers while it runs: output larger
-    /// than the OS pipe buffer would otherwise block the child
-    /// mid-write. The call never blocks on join — a descendant
-    /// surviving the kill can hold a pipe open, so readers get only a
-    /// short flush grace. `label` names the invocation in failure
-    /// reasons; a timeout is [`ApiError::Unknown`] — the effect may
-    /// have landed.
+    /// Wait for `child` under the call's `deadline` — the same anchor
+    /// the spawn retries spent — draining both pipes on reader
+    /// threads into shared buffers while it runs: output larger than
+    /// the OS pipe buffer would otherwise block the child mid-write.
+    /// The call never blocks on join — a descendant surviving the
+    /// kill can hold a pipe open, so readers get only a short flush
+    /// grace. `label` names the invocation in failure reasons; a
+    /// timeout is [`ApiError::Unknown`] — the effect may have landed.
+    ///
+    /// A returned [`GhOutput`] is the call's answer only when both
+    /// drains observed EOF inside the budget. A stream still open
+    /// when the deadline lands may yet deliver bytes, so the retained
+    /// prefix is unproven — the call reports [`ApiError::Unknown`]
+    /// rather than presenting it, and a status observed only after
+    /// the deadline classifies the same as a still-running child.
+    /// The reap after a kill is detached: a child in uninterruptible
+    /// sleep cannot hold the call past its anchor either.
     fn wait_bounded(
         &self,
-        child: &mut Child,
-        effective: Duration,
+        child: Child,
+        deadline: Instant,
         label: &str,
+    ) -> Result<GhOutput, ApiError> {
+        self.wait_bounded_with_cap(child, deadline, label, MAX_OUTPUT)
+    }
+
+    /// `wait_bounded` with an explicit drain cap — the tests pin the
+    /// overflow arm without emitting `MAX_OUTPUT` bytes.
+    fn wait_bounded_with_cap(
+        &self,
+        mut child: Child,
+        deadline: Instant,
+        label: &str,
+        cap: u64,
     ) -> Result<GhOutput, ApiError> {
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        let stdout_reader = spawn_drain(child.stdout.take(), MAX_OUTPUT, &stdout_buf);
-        let stderr_reader = spawn_drain(child.stderr.take(), MAX_OUTPUT, &stderr_buf);
-        let deadline = Instant::now() + effective;
+        let stdout_eof = Arc::new(AtomicBool::new(false));
+        let stderr_eof = Arc::new(AtomicBool::new(false));
+        let stdout_overflow = Arc::new(AtomicBool::new(false));
+        let stderr_overflow = Arc::new(AtomicBool::new(false));
+        let stdout_reader = spawn_drain(
+            child.stdout.take(),
+            cap,
+            &stdout_buf,
+            &stdout_eof,
+            &stdout_overflow,
+        );
+        let stderr_reader = spawn_drain(
+            child.stderr.take(),
+            cap,
+            &stderr_buf,
+            &stderr_eof,
+            &stderr_overflow,
+        );
         let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Ok(None) => {
+                // The anchor is re-read at acceptance, not only before
+                // the poll: a status — like a still-running child —
+                // is the deadline's outcome once the budget is spent.
+                // The reap is detached: a child in uninterruptible
+                // sleep cannot hold this call past its anchor.
+                Ok(_) if Instant::now() >= deadline => {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    flush_readers(&[&stdout_reader, &stderr_reader]);
+                    flush_readers(&[&stdout_reader, &stderr_reader], deadline);
+                    // A failed spawn drops the child unreaped rather
+                    // than panicking out of the deadline path.
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _ = child.wait();
+                    });
                     return Err(ApiError::Unknown {
                         reason: format!("{label} timed out"),
                     });
                 }
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(Duration::from_millis(25).min(remaining));
+                }
                 Err(e) => {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    flush_readers(&[&stdout_reader, &stderr_reader]);
+                    flush_readers(&[&stdout_reader, &stderr_reader], deadline);
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _ = child.wait();
+                    });
                     return Err(ApiError::Unknown {
                         reason: format!("{label} wait failed: {e}"),
                     });
                 }
             }
         };
-        flush_readers(&[&stdout_reader, &stderr_reader]);
+        flush_readers(&[&stdout_reader, &stderr_reader], deadline);
+        let complete = |eof: &AtomicBool, overflow: &AtomicBool| {
+            eof.load(Ordering::SeqCst) && !overflow.load(Ordering::SeqCst)
+        };
+        if !complete(&stdout_eof, &stdout_overflow) || !complete(&stderr_eof, &stderr_overflow) {
+            let reason = if stdout_overflow.load(Ordering::SeqCst)
+                || stderr_overflow.load(Ordering::SeqCst)
+            {
+                format!("{label}: output exceeded the capture cap inside the call deadline")
+            } else {
+                format!("{label}: output streams did not close inside the call deadline")
+            };
+            return Err(ApiError::Unknown { reason });
+        }
         let stdout = buffer_string(&stdout_buf);
         let stderr = buffer_string(&stderr_buf);
         Ok(GhOutput {
             success: status.success(),
-            code: status.code(),
             http_status: http_status(stderr.trim()),
             stdout: stdout.trim().to_string(),
             stderr: stderr.trim().to_string(),
@@ -428,7 +543,8 @@ impl GhCliApi {
 
     /// A JSON REST call that surfaces the HTTP status on failure —
     /// `read_branch` maps 404 to `None`. `Ok(Err(status))` carries the
-    /// status; transport-level failures stay `Err(ApiError)`.
+    /// status; transport-level failures and transient statuses (the
+    /// request never reached a verdict) stay `Err(ApiError)`.
     fn api_status(
         &self,
         method: &str,
@@ -446,7 +562,15 @@ impl GhCliApi {
             })?;
             return Ok(Ok(value));
         }
+        let detail = if output.stderr.is_empty() {
+            output.stdout.clone()
+        } else {
+            output.stderr.clone()
+        };
         match output.http_status {
+            Some(status) if transient_http_status(status, &detail) => Err(ApiError::Unknown {
+                reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+            }),
             Some(status) => Ok(Err(status)),
             None => Err(self.classify_err(endpoint, &output)),
         }
@@ -508,6 +632,9 @@ impl GhCliApi {
             output.stderr.clone()
         };
         match output.http_status {
+            Some(status) if transient_http_status(status, &detail) => ApiError::Unknown {
+                reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+            },
             Some(status) if (400..500).contains(&status) => ApiError::Refused {
                 reason: format!("gh api {endpoint}: {detail}"),
             },
@@ -541,9 +668,9 @@ impl GhCliApi {
     }
 
     /// The scrubbed environment every `git` child runs under — the
-    /// object transport's push and the local `merge-base` ancestry
-    /// check alike: no ambient config, prompts dead, replacement
-    /// objects denied (a `replace` ref could fake ancestry), HTTPS
+    /// object transport's push: no ambient config, prompts dead,
+    /// replacement objects denied (a `replace` ref could substitute
+    /// pushed objects), HTTPS
     /// only. `config` appends env-scoped `GIT_CONFIG_KEY_N`/
     /// `GIT_CONFIG_VALUE_N` pairs — the emptied credential helper
     /// and, for the push, the Authorization extraHeader whose value
@@ -592,14 +719,15 @@ impl GhCliApi {
     /// updates the remote ref in one server-side operation —
     /// `--force-with-lease` makes the prior-position guard atomic on
     /// the host, closing the refs-API read-then-write window the
-    /// module header records. Two guards, not one: the lease covers
-    /// only the ref's *position*, so a `merge-base --is-ancestor`
-    /// check first re-states the descendant requirement the refs
-    /// API's `force: false` enforced server-side — the push alone
-    /// would happily rewrite the branch to a non-descendant history.
-    /// An absent `expected_prior` is a new ref: there is no ancestry
-    /// to check, only the empty lease's must-not-exist guard. The
-    /// child runs under a scrubbed environment: no ambient config,
+    /// module header records. The lease is the whole write policy:
+    /// the ref may move to `new_head` while — and only while — the
+    /// remote still holds `expected_prior`. Whether `new_head`
+    /// descends from the prior is deliberately not checked: the head
+    /// being published is the durable produced artifact, and a judged
+    /// fix may legitimately rebase it onto the request base (#570).
+    /// An absent `expected_prior` is a new ref: the empty lease's
+    /// must-not-exist guard. The child runs under a scrubbed
+    /// environment: no ambient config,
     /// no credential helper, prompts dead, HTTPS only — the bound
     /// credential (or the ambient gh token for the `default` slot)
     /// reaches it only as an Authorization header value carried in
@@ -629,47 +757,6 @@ impl GhCliApi {
         // git spawn so a credential that cannot form it refuses fast
         // with an explicit reason, never a retry-burning remote 401.
         let authorization = push_authorization(&token)?;
-        // The descendant guard the refs API's `force: false` enforced
-        // server-side, re-stated locally before any write is issued:
-        // `--force-with-lease` guards only the ref's position and
-        // would happily rewrite history to a non-descendant head.
-        // `merge-base --is-ancestor` distinguishes its verdict (exit
-        // 1) from an answer it cannot give (128 — a missing object),
-        // which refuses rather than pushing blind. The check runs
-        // after credential resolution: a transport that cannot
-        // authenticate never spawns git at all.
-        if let Some(prior) = expected_prior {
-            let output = self.run_plain(
-                &self.git.clone(),
-                &[
-                    "-C".to_string(),
-                    object_source.to_string_lossy().into_owned(),
-                    "merge-base".to_string(),
-                    "--is-ancestor".to_string(),
-                    prior.to_string(),
-                    new_head.to_string(),
-                ],
-                Some(&self.scrubbed_git_env(&[])),
-            )?;
-            match output.code {
-                Some(0) => {}
-                Some(1) => {
-                    return Err(ApiError::Refused {
-                        reason: "non_fast_forward".into(),
-                    });
-                }
-                _ => {
-                    let detail = if output.stderr.is_empty() {
-                        output.stdout
-                    } else {
-                        output.stderr
-                    };
-                    return Err(ApiError::Refused {
-                        reason: format!("git merge-base --is-ancestor: {detail}"),
-                    });
-                }
-            }
-        }
         // The prior-position guard rides in the push itself: the
         // server refuses the update unless the remote ref still
         // holds `expected_prior` — and an empty expectation means
@@ -867,23 +954,43 @@ impl Default for GhCliApi {
 /// most `cap` bytes. The reader never stops consuming — a child
 /// writing past the cap cannot block — while the retained prefix
 /// stays small enough that an oversized response fails JSON parsing
-/// as `Unknown` instead of exhausting memory.
+/// as `Unknown` instead of exhausting memory. `eof` records whether
+/// the stream was drained to its end: a clean EOF (or an absent
+/// pipe) sets it; a read error leaves it false — `Interrupted`
+/// retries, a signal is not stream end. `overflow` records whether
+/// bytes were drained past `cap`, so the caller can tell a complete
+/// capture from either an unproven prefix or a retained one.
 fn spawn_drain(
     pipe: Option<impl Read + Send + 'static>,
     cap: u64,
     buf: &Arc<Mutex<Vec<u8>>>,
+    eof: &Arc<AtomicBool>,
+    overflow: &Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let buf = Arc::clone(buf);
+    let eof = Arc::clone(eof);
+    let overflow = Arc::clone(overflow);
     std::thread::spawn(move || {
-        let Some(mut pipe) = pipe else { return };
+        let Some(mut pipe) = pipe else {
+            eof.store(true, Ordering::SeqCst);
+            return;
+        };
         let mut chunk = [0u8; 16 * 1024];
         let mut kept = 0u64;
         loop {
             match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    eof.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(n) => {
-                    if kept < cap {
-                        let take = ((cap - kept) as usize).min(n);
+                    let take = ((cap - kept) as usize).min(n);
+                    if take < n {
+                        overflow.store(true, Ordering::SeqCst);
+                    }
+                    if take > 0 {
                         if let Ok(mut guard) = buf.lock() {
                             guard.extend_from_slice(&chunk[..take]);
                         }
@@ -897,11 +1004,14 @@ fn spawn_drain(
 
 /// Give pipe readers a short flush window after the child exits —
 /// long enough for the final bytes, short enough that a descendant
-/// holding a pipe open cannot stall the call past the deadline.
-/// Unfinished readers are detached; whatever they already drained
-/// stays in the shared buffer.
-fn flush_readers(readers: &[&JoinHandle<()>]) {
-    let grace = Instant::now() + Duration::from_secs(2);
+/// holding a pipe open cannot stall the call past the deadline. The
+/// grace spends the same call budget: it ends at `deadline` or after
+/// two seconds, whichever lands first, so a straggler never extends
+/// the call past its anchor. Unfinished readers are detached;
+/// whatever they already drained stays in the shared buffer — a
+/// prefix the caller must not present as the response.
+fn flush_readers(readers: &[&JoinHandle<()>], deadline: Instant) {
+    let grace = (Instant::now() + Duration::from_secs(2)).min(deadline);
     while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -924,6 +1034,31 @@ fn http_status(detail: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
+/// Extract `NNN` from git's `The requested URL returned error: NNN`
+/// diagnostic. Absent for ref-update rejections and failures below
+/// HTTP.
+fn returned_error_status(detail: &str) -> Option<u16> {
+    let marker = "returned error: ";
+    let start = detail.find(marker)? + marker.len();
+    let digits: String = detail[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Whether an HTTP status names a transient condition — the request
+/// never reached a verdict, so it is never a definite refusal: 408
+/// (request timeout) and 429 (too many requests) are transient by
+/// status, and GitHub also answers rate limiting as a 403 whose
+/// diagnostic names the limit. A transient status classifies
+/// [`ApiError::Unknown`] like a 5xx — the transport retry account
+/// owns the re-issue, where a `Refused` receipt would pause the lane
+/// permanently (#455, shadow review on #717).
+fn transient_http_status(status: u16, detail: &str) -> bool {
+    status == 408 || status == 429 || (status == 403 && detail.contains("rate limit"))
+}
+
 /// Classify a failed `git push`. A ref update is atomic server-side,
 /// so a git-reported rejection — the lease verdict, a non-fast-forward,
 /// an auth refusal, or a client-side error that means no request ever
@@ -940,6 +1075,17 @@ fn classify_push(output: &GhOutput) -> ApiError {
     if combined.contains("stale info") {
         return ApiError::Refused {
             reason: "stale_head".into(),
+        };
+    }
+    // A transient HTTP status never reached the update's verdict —
+    // `returned error: 40` below keeps definite 4xx refusals definite,
+    // but a throttle, a request timeout, or a rate-limited 403 is
+    // `Unknown` like a lost response (#455).
+    if let Some(status) = returned_error_status(&combined)
+        && transient_http_status(status, &combined)
+    {
+        return ApiError::Unknown {
+            reason: format!("git push: {detail}"),
         };
     }
     for marker in [
@@ -1425,6 +1571,18 @@ impl GitHubApi for GhCliApi {
             .collect()
     }
 
+    fn list_open_pull_requests(
+        &mut self,
+        repository: &RepositoryRef,
+    ) -> Result<Vec<RemotePull>, ApiError> {
+        let slug = Self::slug(repository)?;
+        let pulls = self.api_pages(
+            &format!("repos/{slug}/pulls"),
+            &[("state", "open"), ("per_page", "100")],
+        )?;
+        pulls.iter().map(Self::remote_pull).collect()
+    }
+
     fn check_runs(
         &mut self,
         repository: &RepositoryRef,
@@ -1754,5 +1912,280 @@ mod tests {
         ] {
             assert_eq!(basic64(input.as_bytes()), expected);
         }
+    }
+
+    /// #526: `spawn_with_retry` retries only `ETXTBSY` and only while
+    /// its delay still fits the deadline. The injected spawn closure
+    /// is the production seam — `run_as`/`run_plain` hand it
+    /// `|| command.spawn()` — so the fabricated error stream
+    /// exercises the loop itself, not a copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_succeeds_after_a_transient_etxtbsy() {
+        let mut attempts = 0u32;
+        let mut child = spawn_with_retry(
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+                } else {
+                    Command::new("true").spawn()
+                }
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("a transient ETXTBSY must be retried through to success");
+        assert_eq!(attempts, 3, "two failures then the retried spawn");
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// A non-ETXTBSY spawn error is not retried: it surfaces on the
+    /// first attempt, and an ETXTBSY that outlives the retry budget
+    /// surfaces as the last spawn error — never swallowed, never
+    /// reclassified.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_surfaces_other_errors_and_a_spent_budget() {
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "ENOENT is not the retried transient");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap_err();
+        assert_eq!(
+            attempts,
+            ETXTBSY_RETRIES + 1,
+            "the initial spawn plus every granted retry"
+        );
+        assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    /// When the delay would cross the call's deadline no retry
+    /// fires — a retry may spend the budget, never extend it.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_with_retry_never_sleeps_past_the_deadline() {
+        let mut attempts = 0u32;
+        let err = spawn_with_retry(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            },
+            // A deadline closer than one retry delay.
+            Instant::now() + Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "no retry fits inside the deadline");
+        assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
+    }
+
+    /// #526 follow-up: the flush grace spends the call's own budget —
+    /// a reader that never reaches EOF is abandoned at the deadline,
+    /// not at the two-second cap, and a deadline already spent ends
+    /// the grace immediately. The shared anchor across the
+    /// spawn-and-wait composition is pinned below by
+    /// `spawn_retries_spend_the_wait_budget_under_the_same_deadline`.
+    #[test]
+    fn flush_readers_never_waits_past_the_call_deadline() {
+        let stuck: JoinHandle<()> = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let start = Instant::now();
+        flush_readers(&[&stuck], Instant::now());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "a spent deadline ends the grace immediately"
+        );
+
+        let stuck: JoinHandle<()> = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let start = Instant::now();
+        flush_readers(&[&stuck], Instant::now() + Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the grace ends at the deadline, not the two-second cap: {elapsed:?}"
+        );
+    }
+
+    /// INV-002: an exit the deadline already covers is not a
+    /// completed call — the spent budget leaves no drain window, so a
+    /// status observed after the anchor classifies the same as a
+    /// still-running child: `Unknown`, never an answer.
+    #[cfg(unix)]
+    #[test]
+    fn wait_bounded_reports_a_past_deadline_exit_as_unknown() {
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let result = GhCliApi::new().wait_bounded(child, Instant::now(), "test");
+        let Err(err) = result else {
+            panic!("a deadline already spent never presents an exit status")
+        };
+        assert!(
+            matches!(err, ApiError::Unknown { .. }),
+            "a deadline already spent never presents an exit status: {err:?}"
+        );
+    }
+
+    /// INV-001: a returned output is only an answer when both drains
+    /// observed EOF inside the budget. A descendant holding the
+    /// child's pipe open leaves the tail unproven — the call reports
+    /// `Unknown` rather than presenting the retained prefix as the
+    /// response, and detaches at the deadline instead of waiting out
+    /// the straggler.
+    #[cfg(unix)]
+    #[test]
+    fn wait_bounded_refuses_output_whose_stream_never_reached_eof() {
+        let child = Command::new("sh")
+            .args(["-c", "echo done; sleep 5 &"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let start = Instant::now();
+        let result = GhCliApi::new().wait_bounded(child, deadline, "test");
+        let Err(ApiError::Unknown { reason }) = result else {
+            panic!("an open stream leaves the output unproven")
+        };
+        assert!(
+            reason.contains("streams did not close"),
+            "the completeness gate rejects the unproven stream: {reason}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the unproven stream detaches at the deadline, not on EOF"
+        );
+    }
+
+    /// INV-001: a drained-past-cap stream is a retained prefix, not
+    /// the response — the overflow flag keeps the completeness gate
+    /// from presenting it as one, while the reader still consumed
+    /// the whole stream to EOF.
+    #[test]
+    fn spawn_drain_flags_bytes_drained_past_the_cap() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let eof = Arc::new(AtomicBool::new(false));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let reader = spawn_drain(
+            Some(std::io::Cursor::new(b"0123456789abcdef".to_vec())),
+            4,
+            &buf,
+            &eof,
+            &overflow,
+        );
+        reader.join().unwrap();
+        assert!(eof.load(Ordering::SeqCst), "the stream reached EOF");
+        assert!(
+            overflow.load(Ordering::SeqCst),
+            "bytes drained past the cap mark the capture a prefix"
+        );
+        assert_eq!(buffer_string(&buf), "0123", "only the cap is retained");
+    }
+
+    /// INV-001: the completeness gate rejects a cap-truncated stream
+    /// even when it reached EOF inside the deadline — a retained
+    /// prefix is never the call's answer. The explicit-cap seam keeps
+    /// the test inside the real `wait_bounded` path.
+    #[cfg(unix)]
+    #[test]
+    fn wait_bounded_refuses_output_drained_past_the_cap() {
+        let child = Command::new("sh")
+            .args(["-c", "echo 0123456789"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let result = GhCliApi::new().wait_bounded_with_cap(
+            child,
+            Instant::now() + Duration::from_secs(5),
+            "test",
+            4,
+        );
+        let Err(ApiError::Unknown { reason }) = result else {
+            panic!("a cap-truncated stream is a prefix, not the response")
+        };
+        assert!(
+            reason.contains("exceeded the capture cap"),
+            "the completeness gate rejects the truncated stream: {reason}"
+        );
+    }
+
+    /// INV-003: spawn retries spend the *same* call budget the wait
+    /// enforces — the deadline is anchored once, not re-anchored after
+    /// spawn success. The injected spawn consumes ~400ms of the call
+    /// before a child exists (two refused execves plus a slow
+    /// successful spawn — execve itself can take real time, and the
+    /// budget it spends is the call's, same as the retry delays); a
+    /// wait re-anchored at spawn success would return ~400ms past the
+    /// shared deadline. The deterministic counterpart to the
+    /// transport-level repro, which needed a held write fd released
+    /// mid-call — a scheduling race the injection seam removes.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_retries_spend_the_wait_budget_under_the_same_deadline() {
+        const DEADLINE_MS: u64 = 1000;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(DEADLINE_MS);
+        let mut attempts = 0u32;
+        let child = spawn_with_retry(
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+                } else {
+                    // A slow successful spawn — the budget execve
+                    // spends is the call's, same as the retry delays.
+                    std::thread::sleep(Duration::from_millis(350));
+                    Command::new("sh")
+                        .args(["-c", "sleep 30"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                }
+            },
+            deadline,
+        )
+        .expect("the retried spawn succeeds inside the deadline");
+        assert_eq!(attempts, 3, "two refused execves then the slow spawn");
+        let result = GhCliApi::new().wait_bounded(child, deadline, "test");
+        let elapsed = start.elapsed();
+        let Err(err) = result else {
+            panic!("the child is killed when the shared deadline lands")
+        };
+        assert!(
+            matches!(err, ApiError::Unknown { .. }),
+            "the child is killed when the shared deadline lands: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(DEADLINE_MS - 100),
+            "the wait ran to the shared deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(DEADLINE_MS + 200),
+            "a re-anchored wait would return ~400ms past the anchor: {elapsed:?}"
+        );
     }
 }

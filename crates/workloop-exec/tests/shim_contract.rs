@@ -44,6 +44,9 @@ fn tmp_root(tag: &str) -> PathBuf {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -67,6 +70,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -108,6 +114,7 @@ fn submit_and_admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         ),
         NOW,
@@ -1675,6 +1682,7 @@ fn a_v1_review_launch_mounts_the_workspace_read_only() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:7", eid.0),
                     work_id: w.clone(),
@@ -1868,6 +1876,7 @@ fn a_contained_assessment_binds_the_workspace_read_only() {
             })?;
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:check", check_eid.0),
                     work_id: check_work.clone(),

@@ -23,21 +23,24 @@ use workloop_config::{Installation, load_existing, load_or_create};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
-    CommitRevision, IssueId, IssueRef, RepositoryId, RepositoryRef, SourceSnapshot,
+    ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
+    RepositoryRef, SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
 use workloop_core::store::Store;
 use workloop_core::work::{WorkloopConfig, handle_command};
+use workloop_evidence_protocol::CommandKind;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 #[cfg(test)]
 use workloop_github::fixture::FixtureGithub;
 use workloop_store::retention::PlanBounds;
-use workloop_store::sqlite::SqliteStore;
+use workloop_store::sqlite::{SqliteStore, StoreProbe};
 
 #[derive(Parser)]
 #[command(
     name = "taisan",
     bin_name = "taisan",
+    version,
     about = "taisan work orchestration loop (slice 0)"
 )]
 struct Cli {
@@ -87,6 +90,8 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         contract_version: u32,
         /// `<repository-id>:<publication|source>`; repeatable, ≥ 1.
+        /// On a github host the id is the `owner/name` slug — never
+        /// the numeric repository id.
         #[arg(long = "repo", value_name = "ID:USE")]
         repo: Vec<String>,
         /// `<role>:<actor>:<credential-ref>`; repeatable, ≥ 1.
@@ -136,6 +141,73 @@ enum Commands {
         /// Verification command line; repeatable, space-separated.
         #[arg(long)]
         verification: Vec<String>,
+        /// Declared writable output area inside the verify workspace
+        /// (#672); repeatable, relative in-tree path. Each
+        /// verification command gets a fresh writable scratch bound
+        /// at each declared path while the tracked tree stays
+        /// read-only.
+        #[arg(long)]
+        verification_writable_path: Vec<String>,
+    },
+    /// Admit an already-open change request into bounded review/fix
+    /// convergence (#382): the spec fields mirror `submit`, and the
+    /// binding fields name the exact change request and the observed
+    /// head/base commits — the CLI never fabricates or resolves them.
+    /// A forked or non-exact binding is refused at admission; resolve
+    /// those shapes manually.
+    Adopt {
+        #[arg(long)]
+        intent: String,
+        /// `repo:number`; repeatable. Same paired `--issue-revision` /
+        /// `--issue-digest` rule as `submit`.
+        #[arg(long)]
+        issue: Vec<String>,
+        #[arg(long)]
+        issue_revision: Vec<String>,
+        #[arg(long)]
+        issue_digest: Vec<String>,
+        #[arg(long)]
+        constraint: Vec<String>,
+        /// Verification command line; repeatable, space-separated.
+        #[arg(long)]
+        verification: Vec<String>,
+        /// Declared writable output area inside the verify workspace
+        /// (#672); repeatable, relative in-tree path — same grammar
+        /// as `submit`.
+        #[arg(long)]
+        verification_writable_path: Vec<String>,
+        /// The change request's durable id in the bound repository —
+        /// the host's native id (for GitHub, the pull request's node
+        /// id `PR_…`), never its display number.
+        #[arg(long)]
+        change: String,
+        /// The change request's display number — presentation
+        /// metadata only, never identity.
+        #[arg(long)]
+        change_number: Option<u64>,
+        /// The branch the change request draws its head from, in the
+        /// bound repository.
+        #[arg(long)]
+        source_branch: String,
+        /// The branch the change request targets.
+        #[arg(long)]
+        target_branch: String,
+        /// The observed 40-hex head commit of the change request.
+        #[arg(long)]
+        head: String,
+        /// The recorded 40-hex fork point of head against the target
+        /// branch.
+        #[arg(long)]
+        base: String,
+        /// Approve this Work under the named invariant set instead of
+        /// the installation default (#688): the id must resolve
+        /// against the approved registry — the installation's
+        /// `worker_dispatch.invariant_set` plus its declared
+        /// `worker_dispatch.invariant_sets` — or admission refuses.
+        /// The flag selects among approved sets; it never weakens
+        /// what a stamped set requires.
+        #[arg(long)]
+        invariant_set: Option<String>,
     },
     Retry {
         #[command(flatten)]
@@ -148,6 +220,11 @@ enum Commands {
         target: WorkTarget,
         #[arg(long)]
         execution: String,
+        /// Operator instruction recorded on the Execution and carried,
+        /// one-shot, as a marked trailing constraints entry in the next
+        /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
+        #[arg(long)]
+        note: Option<String>,
     },
     Cancel {
         #[command(flatten)]
@@ -156,8 +233,13 @@ enum Commands {
         execution: Option<String>,
     },
     Acknowledge {
-        #[command(flatten)]
-        target: WorkTarget,
+        /// Omit `--work`/`--expected-version` to acknowledge an unbound
+        /// Attention (an `att:arm:` review-arm drop); when one is given
+        /// the other is required — the pair is the Work scope.
+        #[arg(long, requires = "expected_version")]
+        work: Option<String>,
+        #[arg(long, requires = "work")]
+        expected_version: Option<u64>,
         #[arg(long)]
         attention: String,
     },
@@ -190,7 +272,7 @@ enum Commands {
         #[arg(long)]
         resource: Vec<String>,
     },
-    /// Drive the eight-phase loop: one bounded pass with --once, one
+    /// Drive the nine-phase loop: one bounded pass with --once, one
     /// Work with --work, repeated until interrupted (or --ticks).
     Run {
         /// Run exactly one pass and exit.
@@ -411,6 +493,31 @@ fn parse_head(s: &str, repository: &RepositoryRef) -> Result<CommitRevision, Str
     CommitRevision::new(repository.clone(), s).map_err(|e| format!("head '{s}': {e}"))
 }
 
+/// The change-request ref `adopt` binds: `change` is the host's
+/// durable native id verbatim and `number` the explicitly supplied
+/// display number. A bare numeric `change` with no `number` is almost
+/// certainly the display number the host's observations never match —
+/// refuse it rather than record a binding that cannot converge.
+fn adopt_change_ref(
+    change: &str,
+    number: Option<u64>,
+    repository: &RepositoryRef,
+) -> Result<ChangeRequestRef, String> {
+    let change_request =
+        ChangeRequestId::new(change).map_err(|e| format!("change '{change}': {e}"))?;
+    if number.is_none() && change_request.as_str().bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "change '{change}' is a display number, not a durable change id; \
+             pass the host's native id to --change and the number to --change-number"
+        ));
+    }
+    Ok(ChangeRequestRef {
+        repository: repository.clone(),
+        change_request,
+        display_number: number,
+    })
+}
+
 fn parse_resource(
     s: &str,
     host: &workloop_core::identity::HostInstanceId,
@@ -569,6 +676,42 @@ fn run(cli: Cli) -> i32 {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Read-only evidence queries must never mint a store: `open`
+    // bootstraps a fresh `store_id`/`history_epoch` into any file
+    // whose stamp reads version 0 with no user tables — a missing
+    // path, an empty file, or a valid SQLite database whose tables
+    // were all dropped — and would return a successful empty export
+    // from a nonexistent installation. The regular-file check runs
+    // first so a FIFO or device node is refused without ever being
+    // opened; only a file that already is (or claims to be) a store —
+    // a nonzero stamp or a table-bearing version-0 archive — reaches
+    // `open`, which classifies it before any mutating pragma. A file
+    // the probe cannot read is refused as unreadable, never reported
+    // as absent.
+    if let Commands::Evidence { command } = &cli.command {
+        let kind = match command {
+            EvidenceCommands::Export { .. } => CommandKind::EvidenceExport,
+            EvidenceCommands::Artifact { .. } => CommandKind::EvidenceArtifact,
+        };
+        // `is_file` collapses a metadata failure to false; read the
+        // result explicitly so a path under an unstatable directory
+        // (EACCES, ELOOP, EIO) is refused as unreadable — present or
+        // absent cannot be proven, so it is never reported absent.
+        let probe = match std::fs::metadata(&db_abs) {
+            Ok(meta) if meta.is_file() => Some(SqliteStore::store_probe(&db_abs)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(StoreProbe::Unreadable),
+            _ => None,
+        };
+        match probe {
+            None | Some(StoreProbe::BootstrapEligible) => {
+                return evidence::missing_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Unreadable) => {
+                return evidence::unreadable_store(kind, &envelope::actor_label(&actor));
+            }
+            Some(StoreProbe::Existing) => {}
+        }
+    }
     let store = match SqliteStore::open(&db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),
@@ -620,6 +763,7 @@ fn run(cli: Cli) -> i32 {
             issue_digest,
             constraint,
             verification,
+            verification_writable_path,
         } => {
             if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
                 return usage(
@@ -655,6 +799,81 @@ fn run(cli: Cli) -> i32 {
                 sources,
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+                verification_writable_paths: verification_writable_path,
+            }))
+        }
+        Commands::Adopt {
+            intent,
+            issue,
+            issue_revision,
+            issue_digest,
+            constraint,
+            verification,
+            verification_writable_path,
+            change,
+            change_number,
+            source_branch,
+            target_branch,
+            head,
+            base,
+            invariant_set,
+        } => {
+            if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
+                return usage(
+                    "adopt",
+                    &format!(
+                        "each --issue needs a paired --issue-revision and --issue-digest \
+                         ({} issues, {} revisions, {} digests)",
+                        issue.len(),
+                        issue_revision.len(),
+                        issue_digest.len()
+                    ),
+                );
+            }
+            let host = &config.host.repository.host;
+            let sources = match issue
+                .iter()
+                .zip(&issue_revision)
+                .zip(&issue_digest)
+                .map(|((s, revision), digest)| {
+                    Ok(SourceSnapshot {
+                        issue: parse_issue(s, host)?,
+                        source_revision: revision.clone(),
+                        content_digest: digest.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+            {
+                Ok(s) => s,
+                Err(m) => return usage("adopt", &m),
+            };
+            let repository = &config.host.repository;
+            let change = match adopt_change_ref(&change, change_number, repository) {
+                Ok(r) => r,
+                Err(m) => return usage("adopt", &m),
+            };
+            let head = match parse_head(&head, repository) {
+                Ok(h) => h,
+                Err(m) => return usage("adopt", &m),
+            };
+            let base = match parse_head(&base, repository) {
+                Ok(b) => b,
+                Err(m) => return usage("adopt", &m),
+            };
+            mutation(request(CommandBody::Adopt {
+                intent,
+                sources,
+                constraints: constraint,
+                verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
+                verification_writable_paths: verification_writable_path,
+                invariant_set,
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch,
+                    target_branch,
+                    head,
+                    base,
+                }),
             }))
         }
         Commands::Retry {
@@ -665,23 +884,30 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             expected_execution_id: ExecutionId(expected_execution),
         })),
-        Commands::Resume { target, execution } => mutation(request(CommandBody::Resume {
+        Commands::Resume {
+            target,
+            execution,
+            note,
+        } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
+            note,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: execution.map(ExecutionId),
         })),
-        Commands::Acknowledge { target, attention } => {
-            mutation(request(CommandBody::Acknowledge {
-                work_id: WorkId(target.work),
-                expected_work_version: target.expected_version,
-                attention_id: attention,
-            }))
-        }
+        Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+        } => mutation(request(CommandBody::Acknowledge {
+            work_id: work.map(WorkId),
+            expected_work_version: expected_version,
+            attention_id: attention,
+        })),
         Commands::JudgeFindings {
             target,
             head,
@@ -858,6 +1084,16 @@ fn run(cli: Cli) -> i32 {
                     state_root.clone(),
                 )
             });
+            // The scheduling state the pass consults (#721) — deferral
+            // streaks and the attention rotation — lives here because
+            // `Pass` is rebuilt per tick: one run's passes share it so
+            // a starved phase escalates within the documented bound,
+            // and a restart re-derives it from the durable tick reports
+            // so the bound holds across processes too.
+            let mut schedule = run_loop::TickSchedule::resumed(&store).unwrap_or_else(|e| {
+                eprintln!("taisan: tick schedule resume: {e}");
+                run_loop::TickSchedule::default()
+            });
             let mut passes_done = 0u32;
             loop {
                 if shutdown_requested() {
@@ -872,6 +1108,7 @@ fn run(cli: Cli) -> i32 {
                         supervisor: supervisor.as_ref(),
                         host: &mut github,
                         state_root: &state_root,
+                        schedule: &mut schedule,
                     },
                     scope.as_ref(),
                     &mut clock,
@@ -1279,6 +1516,7 @@ fn run(cli: Cli) -> i32 {
                 repositories: &resolved.repositories,
                 task_constraints: &selector.task_constraints,
                 verification_argv: &selector.verification_argv,
+                verification_writable_paths: &selector.verification_writable_paths,
                 required_permissions: &selector.required_permissions,
                 settings_revision: Some(revision.as_str()),
                 cwd: &state_root,
@@ -1823,13 +2061,39 @@ fn parse_init_role(spec: &str) -> Result<InitRole, String> {
 }
 
 /// `<role>:<login>@<host-instance>/<repository-id>` — the observed
-/// identity pointers an operator read from the adapter.
-fn parse_init_observe(spec: &str) -> Result<InitObservation, String> {
+/// identity pointers an operator read from the adapter. Both sides of
+/// the separator may contain `/` (a path-bearing endpoint such as
+/// `https://ghe.example/api/v3`; the github backend's `owner/name`
+/// slug), so the boundary is the first `/` after an optional
+/// `scheme://` prefix whose left side canonicalizes to the declared
+/// endpoint and whose right side is a declared repository id. When no
+/// boundary is consistent the first-`/` split stands, so a genuinely
+/// mismatched observation still reaches the typed domain refusal.
+fn parse_init_observe(
+    spec: &str,
+    endpoint: &str,
+    repositories: &[InitRepository],
+) -> Result<InitObservation, String> {
     let error =
         || format!("--observe '{spec}': expected <role>:<login>@<host-instance>/<repository-id>");
     let (role, rest) = spec.split_once(':').ok_or_else(error)?;
     let (login, context) = rest.rsplit_once('@').ok_or_else(error)?;
-    let (host_instance, repository) = context.rsplit_once('/').ok_or_else(error)?;
+    let start = context.find("://").map(|i| i + 3).unwrap_or(0);
+    let declared_host = canonical_host_instance(endpoint);
+    let consistent = context
+        .match_indices('/')
+        .map(|(i, _)| i)
+        .filter(|i| *i >= start)
+        .find(|i| {
+            canonical_host_instance(&context[..*i]) == declared_host
+                && repositories
+                    .iter()
+                    .any(|repository| repository.id == context[*i + 1..])
+        });
+    let boundary = consistent.or_else(|| context[start..].find('/').map(|j| start + j));
+    let (host_instance, repository) = boundary
+        .map(|i| (&context[..i], &context[i + 1..]))
+        .ok_or_else(error)?;
     if role.is_empty() || login.is_empty() || host_instance.is_empty() || repository.is_empty() {
         return Err(error());
     }
@@ -1961,7 +2225,7 @@ fn run_init(cli: &Cli, args: InitArgs) -> i32 {
     let observations = match args
         .observe
         .iter()
-        .map(|spec| parse_init_observe(spec))
+        .map(|spec| parse_init_observe(spec, &args.endpoint, &repositories))
         .collect::<Result<Vec<_>, String>>()
     {
         Ok(observations) => observations,
@@ -2159,6 +2423,7 @@ fn build_supervisor(
     let verification = if verification_boundary.toolchain.is_some()
         || !verification_boundary.cache_paths.is_empty()
         || !verification_boundary.egress_allowlist.is_empty()
+        || !verification_boundary.dependency_mounts.is_empty()
     {
         Some(workloop_exec::handoff::VerificationSandbox {
             port: std::sync::Arc::new(PosixProcessControl),
@@ -2169,6 +2434,7 @@ fn build_supervisor(
             model_api_hosts: egress.model_api_hosts,
             egress_dir,
             relay_exe,
+            dependency_mounts: verification_boundary.dependency_mounts.clone(),
         })
     } else {
         None
@@ -2238,11 +2504,40 @@ fn build_supervisor(
     // (#379): `workloop_config` carries the section's validation outcome
     // so a malformed block fails only the paths that consume it. `run`
     // is that path — the bounded error surfaces here, never inside a
-    // store-backed command that never dispatches.
+    // store-backed command that never dispatches. The remote dispatch
+    // port is the production driver (#380): `ProtocolDriver` over
+    // `SshSessionFactory`, so a remote-bound request dispatches across
+    // the authenticated executor session — a session the endpoint
+    // refuses is the typed `Unavailable` verdict, never a silent
+    // local run (`docs/remote-executor.md` §7.1).
     let placement = config.placement.as_ref().map_err(Clone::clone)?;
+    let remote_port: std::sync::Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch> =
+        std::sync::Arc::new(workloop_exec::remote_driver::ProtocolDriver::new(
+            std::sync::Arc::new(workloop_executor::adapter::SshSessionFactory),
+        ));
+    // The remote-verification drive (#383): wired exactly when the
+    // placement policy pins verification remote and names an
+    // endpoint. Absent wiring under a remote pin keeps the recorded
+    // deferral — markers stand with no drive behind them.
+    let remote_verify = (placement.verification
+        == workloop_core::placement::PlacementTarget::Remote)
+        .then(|| placement.endpoint.clone())
+        .flatten()
+        .map(|endpoint| workloop_exec::remote_verify::RemoteVerifyDrive {
+            port: remote_port.clone(),
+            // The endpoint descriptor carries the limits an Invocation
+            // to the same endpoint would seal (contract §8, #670): one
+            // resolution path for both drives, so a remote verify can
+            // never run under bounds a remote request would refuse.
+            limits: endpoint.limits.clone(),
+            endpoint,
+            scratch_root: workloop_exec::request_v2::invocation_io_root(&workspace_root),
+            profile_id: isolation_profile.id.to_string(),
+        });
     Ok(Some(
         supervisor
             .with_sandbox_mask_roots(vec![state_root.to_path_buf(), workspace_root.clone()])
+            .with_remote_dispatch(remote_port)
             .with_handoff(workloop_exec::handoff::HandoffLayout {
                 repository,
                 workspace_root,
@@ -2257,6 +2552,7 @@ fn build_supervisor(
                     == workloop_core::placement::PlacementTarget::Remote)
                     .then(|| placement.endpoint.as_ref().map(|e| e.endpoint_id.clone()))
                     .flatten(),
+                remote_verify,
             }),
     ))
 }
@@ -2343,6 +2639,9 @@ mod tests {
             .collect(),
             lanes: Default::default(),
             required_checks: vec![],
+            invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2350,6 +2649,9 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
         }
     }
 
@@ -2369,6 +2671,7 @@ mod tests {
                     sources: vec![],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             now(),
@@ -2459,6 +2762,11 @@ mod tests {
         let settings = PassSettings {
             loop_config: Default::default(),
             retention: Default::default(),
+            reconcile: Ok(workloop_config::ReconcileSettings {
+                repositories: vec![repository()],
+                max_repositories_per_tick: 4,
+                max_pulls_per_repository: 16,
+            }),
             protected_paths: Vec::new(),
         };
         // Phase 1 retains issue snapshot bodies under
@@ -2481,6 +2789,7 @@ mod tests {
                 supervisor: None,
                 host,
                 state_root: state_root.as_path(),
+                schedule: &mut run_loop::TickSchedule::default(),
             },
             None,
             &mut now,
@@ -2612,6 +2921,7 @@ mod tests {
                 revision: 1,
                 items: vec!["no-todo".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec!["artifact_json".into(), "process_control".into()],
         });
         installation.verification_egress_allowlist = vec!["static.crates.io".into()];
@@ -2631,7 +2941,12 @@ mod tests {
         let set = dispatch.invariant_set.as_ref().expect("invariant set");
         assert_eq!(set.id, "invariants-1");
         assert_eq!(set.revision, 1);
-        assert_eq!(set.items, vec!["no-todo".to_string()]);
+        assert_eq!(
+            set.items,
+            vec![workloop_core::worker_v2::InvariantItem::Id(
+                "no-todo".into()
+            )]
+        );
         assert_eq!(dispatch.budget.max_turns, 8);
         assert_eq!(
             dispatch.capabilities,
@@ -2673,6 +2988,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = build_supervisor(&config(), &installation, &state_root)
@@ -2699,5 +3015,153 @@ mod tests {
             .expect("the v1 path under the harness profile also refuses");
         assert!(err.contains("sandbox primitive"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// The adopt binding's change identity is the host's durable native
+    /// id verbatim; the display number is explicit metadata supplied
+    /// through its own flag — never derived from the id.
+    #[test]
+    fn adopt_binds_the_native_change_id_with_an_explicit_display_number() {
+        let repo = repository();
+        let r = adopt_change_ref("PR_kwDOabc123", Some(559), &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "PR_kwDOabc123");
+        assert_eq!(r.display_number, Some(559));
+        // A bare number names the display, never the durable id —
+        // refused rather than recorded as a binding no observation or
+        // action can match.
+        let e = adopt_change_ref("559", None, &repo).unwrap_err();
+        assert!(e.contains("--change-number"), "{e}");
+        // Naming both flags explicitly is the escape hatch.
+        let r = adopt_change_ref("559", Some(559), &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "559");
+        assert_eq!(r.display_number, Some(559));
+        // A native id without a display number binds too — metadata is
+        // optional, identity is not.
+        let r = adopt_change_ref("cr-7", None, &repo).unwrap();
+        assert_eq!(r.change_request.as_str(), "cr-7");
+        assert_eq!(r.display_number, None);
+    }
+
+    /// The work-less ack path (#311 verdict fix): `--attention` alone
+    /// parses to the unbound `(None, None)` scope, and a half-specified
+    /// Work scope is a usage error before the command ever reaches the
+    /// store — the same all-or-nothing rule `decide_acknowledge`
+    /// enforces on the body.
+    #[test]
+    fn acknowledge_parses_the_unbound_scope_and_requires_the_work_pair() {
+        let cli = Cli::try_parse_from(["taisan", "acknowledge", "--attention", "att:arm:a:b:c"])
+            .expect("the work-less acknowledge parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert_eq!(work, None);
+        assert_eq!(expected_version, None);
+        assert_eq!(attention, "att:arm:a:b:c");
+
+        for args in [
+            ["taisan", "acknowledge", "--attention", "x", "--work", "w-1"],
+            [
+                "taisan",
+                "acknowledge",
+                "--attention",
+                "x",
+                "--expected-version",
+                "3",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "a half-specified Work scope is a usage error: {args:?}"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "taisan",
+            "acknowledge",
+            "--attention",
+            "x",
+            "--work",
+            "w-1",
+            "--expected-version",
+            "3",
+        ])
+        .expect("the paired Work scope parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            ..
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert_eq!(work.as_deref(), Some("w-1"));
+        assert_eq!(expected_version, Some(3));
+    }
+
+    /// The `--observe` separator is ambiguous when both sides may carry
+    /// `/` — a path-bearing endpoint (`https://ghe.example/api/v3`, a
+    /// spelling `canonical_host_instance` supports) on the left and the
+    /// `owner/name` slug on the right. The declared endpoint and
+    /// repository set pick the one consistent boundary; a mismatch
+    /// keeps the shape split so validation still names the domain
+    /// refusal.
+    #[test]
+    fn init_observe_splits_at_the_declared_boundary() {
+        let repositories = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| InitRepository {
+                    id: id.to_string(),
+                    display: None,
+                    use_: "publication".into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ghe = repositories(&["acme/tool"]);
+
+        // A path-bearing endpoint spelled with its scheme.
+        let observed = parse_init_observe(
+            "publication:me@https://ghe.example/api/v3/acme/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("the declared boundary splits");
+        assert_eq!(observed.host_instance, "https://ghe.example/api/v3");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // The same observation without a scheme.
+        let observed = parse_init_observe(
+            "publication:me@ghe.example/api/v3/acme/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("scheme-free spelling splits the same way");
+        assert_eq!(observed.host_instance, "ghe.example/api/v3");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // The plain github.com shape is unchanged.
+        let observed = parse_init_observe(
+            "publication:me@api.github.com/acme/tool",
+            "https://api.github.com",
+            &ghe,
+        )
+        .expect("github.com splits at the host boundary");
+        assert_eq!(observed.host_instance, "api.github.com");
+        assert_eq!(observed.repository, "acme/tool");
+
+        // An undeclared repository against a path-bearing endpoint
+        // keeps the shape split: validation, not the parser, reports
+        // `ghost/tool` as not declared.
+        let observed = parse_init_observe(
+            "publication:me@https://ghe.example/api/v3/ghost/tool",
+            "https://ghe.example/api/v3",
+            &ghe,
+        )
+        .expect("shape still parses for the typed refusal");
+        assert_eq!(observed.host_instance, "https://ghe.example");
+        assert_eq!(observed.repository, "api/v3/ghost/tool");
     }
 }

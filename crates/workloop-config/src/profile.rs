@@ -303,6 +303,8 @@ pub struct RecoverySection {
     pub no_progress_seconds: LimitInput,
     #[serde(default = "default_automatic_time_limit_seconds")]
     pub automatic_time_limit_seconds: LimitInput,
+    #[serde(default = "default_unavailable_retries")]
+    pub unavailable_retries: LimitInput,
 }
 
 impl Default for RecoverySection {
@@ -314,6 +316,7 @@ impl Default for RecoverySection {
             equivalent_failure_limit: default_equivalent_failure_limit(),
             no_progress_seconds: default_no_progress_seconds(),
             automatic_time_limit_seconds: default_automatic_time_limit_seconds(),
+            unavailable_retries: default_unavailable_retries(),
         }
     }
 }
@@ -487,6 +490,12 @@ pub struct IntakeSelectorSection {
     /// a grant. Treated as a set like `task_constraints`.
     #[serde(default)]
     pub required_permissions: Vec<String>,
+    /// The writable output areas every returned candidate's spec
+    /// declares (#672) — the request's `verification_writable_paths`,
+    /// relative in-tree paths under the verified tree's grammar.
+    /// Empty keeps the recorded read-only behavior.
+    #[serde(default)]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The resolved selector binding inside an [`IntakeSettings`] snapshot.
@@ -502,6 +511,10 @@ pub struct IntakeSelectorBinding {
     pub verification_argv: Vec<String>,
     /// The request's `required_permissions`, sorted and deduplicated.
     pub required_permissions: Vec<String>,
+    /// The request's `verification_writable_paths`, verbatim order
+    /// (#672). Absent pre-#672 snapshots stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The validated intake-settings snapshot: concrete values resolved
@@ -602,6 +615,9 @@ fn default_no_progress_seconds() -> LimitInput {
 }
 fn default_automatic_time_limit_seconds() -> LimitInput {
     LimitInput::Int(14400)
+}
+fn default_unavailable_retries() -> LimitInput {
+    LimitInput::Int(3)
 }
 fn default_sweep_interval_seconds() -> LimitInput {
     LimitInput::Int(3600)
@@ -869,7 +885,7 @@ impl Profile {
                      not a URL"
                 ));
             }
-            if !is_bare_host_name(entry) {
+            if !workloop_core::executor::is_bare_host_name(entry) {
                 return Err(format!(
                     "verification.egress.allowlist[{index}]: <redacted> must be a bare host name — \
                      labels of letters, digits, and hyphens separated by dots; never a wildcard, \
@@ -946,6 +962,10 @@ impl Profile {
             (
                 "recovery.automatic_time_limit_seconds",
                 &self.recovery.automatic_time_limit_seconds,
+            ),
+            (
+                "recovery.unavailable_retries",
+                &self.recovery.unavailable_retries,
             ),
         ] {
             checked_limit(key, value, Unlimited::Forbidden, Zero::Refused)?;
@@ -1141,26 +1161,6 @@ impl Profile {
     }
 }
 
-/// A bare host name for the egress allowlist: ASCII labels of
-/// letters, digits, and hyphens joined by dots, each label at most 63
-/// bytes and never hyphen-edged, the whole entry at most 253 bytes.
-/// A URL, port, path, wildcard, or any other punctuation never
-/// matches — the proxy resolves these entries as exact host names on
-/// the fixed CONNECT port, so a wildcard-like entry must be refused
-/// at the load boundary, never deferred to the proxy.
-pub(crate) fn is_bare_host_name(entry: &str) -> bool {
-    if entry.is_empty() || entry.len() > 253 {
-        return false;
-    }
-    entry.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
-}
-
 /// Resolve `[intake.selector]` into the binding every intake request
 /// carries. The section is optional as a whole, but a present section
 /// must be complete: `adapter` and `argv` are required, and the argv
@@ -1229,6 +1229,13 @@ fn resolve_intake_selector(
         MAX_PERMISSION_ITEMS,
         MAX_PERMISSION_BYTES,
     )?;
+    // #672: the writable-path declaration takes the shared grammar —
+    // a malformed entry is a profile refusal, never a silently
+    // normalized request member.
+    let verification_writable_paths = workloop_core::domain::validate_verification_writable_paths(
+        &section.verification_writable_paths,
+    )
+    .map_err(|e| format!("intake.selector.verification_writable_paths: {e}"))?;
     Ok(IntakeSelectorBinding {
         adapter: adapter.to_string(),
         selector_version: section.selector_version,
@@ -1237,6 +1244,7 @@ fn resolve_intake_selector(
         task_constraints,
         verification_argv,
         required_permissions,
+        verification_writable_paths,
     })
 }
 

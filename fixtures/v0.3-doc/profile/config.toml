@@ -11,26 +11,26 @@ contract_version = 1
 endpoint = "https://api.github.com"
 
 [[hosts.h1.repositories]]
-id = "123456789"
+id = "owner/reference-repository"
 use = "publication"
 
 [identity_evidence.discussion]
 host_instance = "github.com"
 login = "example-publisher"
 observed_unix_seconds = 1795180769
-repository = "123456789"
+repository = "owner/reference-repository"
 
 [identity_evidence.publication]
 host_instance = "github.com"
 login = "example-publisher"
 observed_unix_seconds = 1795180769
-repository = "123456789"
+repository = "owner/reference-repository"
 
 [identity_evidence.review]
 host_instance = "github.com"
 login = "example-reviewer"
 observed_unix_seconds = 1795180769
-repository = "123456789"
+repository = "owner/reference-repository"
 
 [installation]
 capacity_slots = 1

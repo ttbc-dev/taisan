@@ -36,6 +36,9 @@ fn config() -> WorkloopConfig {
     use workloop_core::identity::{ActorRole, AdapterId, HostCapability, RoleBinding};
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -56,6 +59,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -86,6 +92,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -280,6 +287,7 @@ fn submit_with_source(
                 sources: vec![source],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -612,6 +620,137 @@ fn an_operator_hold_is_never_released_automatically() {
     );
 }
 
+/// #713's counterpart to `an_operator_hold_is_never_released_automatically`:
+/// a pause that recorded `automatic_requeue` already authorized its
+/// continuation, so the scheduled intent fires without any operator
+/// Command — the firing guard distinguishes the two decision classes.
+#[test]
+fn an_automatic_requeue_pause_releases_the_scheduled_intent() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-auto-requeue");
+    pause(
+        &store,
+        &execution_id,
+        vec![RepairPrerequisite::AutomaticRequeue],
+    );
+    let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert!(scan.held.is_empty(), "{scan:?}");
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Queued,
+        "the authorized continuation releases the pause"
+    );
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Consumed
+    );
+}
+
+/// Record a `conflict_unresolvable` decision on the ledger — the shape
+/// `escalate_conflict` writes when it cannot move a held pause
+/// (work.rs `escalate_conflict`): the escalation lives on the ledger,
+/// never in the held Execution's `repair_prerequisites`.
+fn record_conflict_escalation(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+) -> EventSequence {
+    store
+        .transact(|tx| {
+            let usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: format!("rd-escalation-{seq}"),
+                    work_id: work_id.clone(),
+                    execution_id: Some(execution_id.clone()),
+                    classification: "conflict_unresolvable".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "test conflict escalation".into(),
+                    usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                    seq,
+                },
+            })?;
+            Ok(seq)
+        })
+        .unwrap()
+}
+
+/// A conflict escalation recorded on the decision ledger while an
+/// `automatic_requeue` pause is armed is an unresolved human-decision
+/// hold of the same class as `OperatorDecision` — it lives on the
+/// ledger because the held pause is never overwritten. Firing past it
+/// would re-stamp `enqueued_seq` and mask the escalation's Attention
+/// for the rest of its lifetime (an identical episode dedupes at
+/// ingest, so it could never re-arm). The scheduled `requeue` intent
+/// must hold, pending the operator's call (#713).
+#[test]
+fn a_recorded_conflict_escalation_holds_an_automatic_requeue() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-escalated");
+    pause(
+        &store,
+        &execution_id,
+        vec![RepairPrerequisite::AutomaticRequeue],
+    );
+    let escalation_seq = record_conflict_escalation(&store, &work_id, &execution_id);
+    let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 0);
+    assert_eq!(scan.requeued, 0);
+    assert!(
+        scan.held
+            .iter()
+            .any(|(id, reason)| id == &intent_id && reason == "conflict_escalated"),
+        "{scan:?}"
+    );
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Pending,
+        "the intent survives for the pass after the operator resolves the escalation"
+    );
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Paused,
+        "the escalation keeps the pause until an operator resolves it"
+    );
+    assert!(
+        execution(&store, &execution_id).enqueued_seq < escalation_seq,
+        "nothing re-stamped the queueing the escalation names"
+    );
+
+    // The hold is scoped to the current queueing exactly like the
+    // Attention derivation: a decision from an earlier queueing
+    // (`seq <= enqueued_seq`) belongs to an already-cleared hold and
+    // never blocks a fresh authorized requeue.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&execution_id)?.unwrap();
+            e.enqueued_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Paused,
+            })
+        })
+        .unwrap();
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Queued,
+        "an escalation from a prior queueing does not hold the requeue"
+    );
+}
+
 #[test]
 fn unmet_repair_prerequisites_hold_the_intent() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -621,6 +760,17 @@ fn unmet_repair_prerequisites_hold_the_intent() {
         &execution_id,
         vec![RepairPrerequisite::SpecReapproval],
     );
+    // SpecReapproval releases once the recorded gate is non-blocking
+    // (#703): hold it genuinely unmet with a `Changed` gate — the
+    // state a real spec-source move leaves behind.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.unwrap();
+            let expected = work.version;
+            work.source_gate = SourceGate::Changed;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
     let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
 
     let scan = consume(&store, NOW, None, None, 16);
@@ -1959,4 +2109,430 @@ fn corrupt_progress_surfaces_as_unknown_never_as_progress() {
     );
     let e = execution(&store, &e1);
     assert_eq!(e.state, ExecutionState::Ready, "never treated as death");
+}
+
+// ---- #592: a requeue intent's bound pin must still hold at dispatch ----
+
+fn change() -> ChangeRequestRef {
+    ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    }
+}
+
+/// The durable produce record a preserved workspace leaves: the done
+/// coding Invocation plus its acknowledged handoff naming the produced
+/// commit — the pin `verify_existing` compares the workspace's `HEAD`
+/// to.
+fn produced_workspace(store: &SqliteStore, w: &WorkId, e: &ExecutionId, inv: &str, produced: &str) {
+    let mut invocation = recorded_invocation(e, inv);
+    invocation.request_id = format!("{}:req:{}", e.0, inv);
+    let artifact_id = format!("{}/artifact.json", invocation.id.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id,
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: "base-pin".into(),
+                    produced: Some(produced.into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Record the opened change and its current head: the applied
+/// `open_change_request` intent, its `ChangeOpened` receipt, and the
+/// `ChangeHead` observation `current_target` reads.
+fn seed_change(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: format!("act-open-{}", work_id.0),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", work_id.0),
+                        target_branch: "main".into(),
+                        title: "seed".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: format!("act-open-{}", work_id.0),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change(),
+                            head: rev(head),
+                            source_branch: format!("work/{}", work_id.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change(),
+                        head: rev(head),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// Record only a fresh head observation for the already-opened change —
+/// the adapter's `ChangeHead` for a moved head.
+fn seed_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change(),
+                        head: rev(head),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// A paused successor Execution for the Work — the continuation the
+/// conflict-repair path mints while the predecessor's handoff record
+/// still carries the preserved workspace's pin. The schema allows
+/// many Executions per Work (`UNIQUE(work_id, ordinal)`; the
+/// one-nonterminal index caps only the live one), so the predecessor
+/// must be terminal before this row exists.
+fn paused_successor(store: &SqliteStore, w: &WorkId) -> ExecutionId {
+    store
+        .transact(|tx| {
+            let eid = ExecutionId(tx.alloc_id("e")?);
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertExecution {
+                execution: Execution {
+                    id: eid.clone(),
+                    work_id: w.clone(),
+                    ordinal: 1,
+                    state: ExecutionState::Paused,
+                    waiting_reason: None,
+                    desired_action: None,
+                    terminal_code: None,
+                    pause_reason: Some("test pause".into()),
+                    repair_prerequisites: vec![],
+                    outcome: None,
+                    enqueued_seq: seq,
+                    allowed_effects: AllowedEffects {
+                        workspace_write: true,
+                        host_write: true,
+                        network: false,
+                    },
+                    input: InvocationInput {
+                        input: serde_json::Value::Null,
+                        resume: false,
+                        next_execution_input: None,
+                        previous_execution_outcome: None,
+                    },
+                    budget: ExecutionBudget::default(),
+                    invocations_used: 0,
+                    review_rounds_used: 0,
+                    started_seq: None,
+                    started_unix_seconds: None,
+                    recovery_attempts_used: 0,
+                    recovery_deadline_unix_seconds: None,
+                    uncertain_since_unix_seconds: None,
+                    paused_since_unix_seconds: Some(NOW),
+                    paused_seconds_total: 0,
+                    next_role: Some(InvocationRole::Fix),
+                    resume_note: None,
+                },
+            })?;
+            Ok(eid)
+        })
+        .unwrap()
+}
+
+/// #592: a pending `requeue` intent outlives its validity window once
+/// the recorded head moves past the workspace's preserved pin — the
+/// invocation it would mint could only refuse `HEAD differs from the
+/// recorded pin`. The intent must be tombstoned on evaluation, not
+/// fired, and the drop must surface as a named Attention.
+#[test]
+fn a_requeue_intent_retires_when_its_bound_pin_moved() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-moved");
+    produced_workspace(&store, &w, &e, "inv-coding", "produced-pin");
+    seed_change(&store, &w, "produced-pin");
+    pause(&store, &e, vec![]);
+    let intent_id = schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    // Operator cleanup + later progress moved the recorded head past
+    // the produced commit the preserved workspace sits at.
+    seed_head(&store, &w, "moved-head");
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 0, "a stale intent never fires");
+    assert_eq!(scan.retired, 1);
+    let row = intent(&store, &intent_id);
+    assert_eq!(row.state, RecoveryIntentState::Retired);
+    assert_eq!(
+        row.retirement_reason.as_deref(),
+        Some("bound_pin_moved"),
+        "the tombstone records why the intent can never fire"
+    );
+    assert!(row.retirement_generation.is_some());
+    assert_eq!(
+        execution(&store, &e).state,
+        ExecutionState::Paused,
+        "no doomed invocation is minted — the Execution stays paused"
+    );
+    // The decision ledger carries the named classification the
+    // Attention derivation reads.
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions.iter().any(|d| d.classification == "requeue_pin_moved"
+            && d.execution_id.as_ref() == Some(&e)),
+        "the drop is recorded on the decision ledger"
+    );
+    let items = match store.transact(|tx| attention(tx, Some(&w), NOW)).unwrap() {
+        QueryResult::Found { value, .. } => value,
+        other => panic!("expected found, got {other:?}"),
+    };
+    assert!(
+        items.iter().any(|a| a.reason == "requeue_pin_moved"),
+        "the dropped recovery surfaces as a named Attention"
+    );
+}
+
+/// The other half of #592: while the recorded head still equals the
+/// workspace's produced pin the intent fires and requeues exactly as
+/// before.
+#[test]
+fn a_requeue_intent_fires_while_its_bound_pin_holds() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-held");
+    produced_workspace(&store, &w, &e, "inv-coding", "produced-pin");
+    seed_change(&store, &w, "produced-pin");
+    pause(&store, &e, vec![]);
+    let intent_id = schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Consumed
+    );
+    assert_eq!(execution(&store, &e).state, ExecutionState::Queued);
+}
+
+/// When the Execution chained invocations, the preserved workspace
+/// sits at the NEWEST acknowledged produced commit — an earlier
+/// invocation's handoff must not be mistaken for the pin. The scan is
+/// Work-wide, the same selection dispatch binds: the schema allows
+/// many Executions per Work (`UNIQUE(work_id, ordinal)`; the
+/// one-nonterminal index caps only the live one), so a sibling
+/// Execution's record is pin-bearing evidence too — the next test
+/// exercises exactly that case.
+#[test]
+fn a_requeue_intent_binds_the_newest_produced_pin() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-scope");
+    produced_workspace(&store, &w, &e, "inv-a", "old-pin");
+    produced_workspace(&store, &w, &e, "inv-b", "new-pin");
+    seed_change(&store, &w, "new-pin");
+    pause(&store, &e, vec![]);
+    schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(
+        scan.consumed, 1,
+        "the newest acknowledged produced commit is the workspace pin"
+    );
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(execution(&store, &e).state, ExecutionState::Queued);
+}
+
+/// The dispatch-time pin is derived Work-wide
+/// (`latest_acknowledged_handoff` spans every Execution's handoffs), so
+/// a successor Execution that continues a predecessor's preserved
+/// workspace binds the predecessor's record. A requeue intent on the
+/// successor must retire when the recorded head moved past that pin —
+/// an execution-scoped scan would see no handoff of its own and fire
+/// into the guaranteed refusal #592 removes.
+#[test]
+fn a_requeue_intent_retires_when_a_sibling_execution_carries_the_pin() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e1) = submit(&store, "k-pin-sibling");
+    produced_workspace(&store, &w, &e1, "inv-coding", "produced-pin");
+    seed_change(&store, &w, "produced-pin");
+    set_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
+    let e2 = paused_successor(&store, &w);
+    let intent_id = schedule(&store, &w, Some(&e2), "requeue", NOW);
+
+    // The recorded head moved past the pin the predecessor's handoff
+    // carries — the surface the successor's dispatch would bind.
+    seed_head(&store, &w, "moved-head");
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 0, "a stale intent never fires");
+    assert_eq!(scan.retired, 1);
+    let row = intent(&store, &intent_id);
+    assert_eq!(row.state, RecoveryIntentState::Retired);
+    assert_eq!(row.retirement_reason.as_deref(), Some("bound_pin_moved"));
+    assert_eq!(
+        execution(&store, &e2).state,
+        ExecutionState::Paused,
+        "no doomed invocation is minted — the Execution stays paused"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions.iter().any(
+            |d| d.classification == "requeue_pin_moved" && d.execution_id.as_ref() == Some(&e2)
+        ),
+        "the drop is recorded on the decision ledger"
+    );
+}
+
+/// The symmetric arm of the sibling-pin case: while the recorded head
+/// still equals the pin the predecessor's handoff carries, the
+/// successor's requeue intent fires and requeues — the Work-wide scan
+/// must not over-retire on a sibling's record either.
+#[test]
+fn a_requeue_intent_fires_when_a_siblings_pin_still_holds() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e1) = submit(&store, "k-pin-sibling-holds");
+    produced_workspace(&store, &w, &e1, "inv-coding", "produced-pin");
+    seed_change(&store, &w, "produced-pin");
+    set_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
+    let e2 = paused_successor(&store, &w);
+    let intent_id = schedule(&store, &w, Some(&e2), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Consumed
+    );
+    assert_eq!(execution(&store, &e2).state, ExecutionState::Queued);
+}
+
+/// With no acknowledged produced handoff the durable record cannot
+/// name the pin — the check must abstain, not retire.
+#[test]
+fn a_requeue_intent_fires_without_an_acknowledged_handoff() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-nohandoff");
+    seed_change(&store, &w, "recorded-head");
+    pause(&store, &e, vec![]);
+    schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(execution(&store, &e).state, ExecutionState::Queued);
+}
+
+/// With no opened change the durable record cannot name the recorded
+/// head — the check must abstain, not retire.
+#[test]
+fn a_requeue_intent_fires_without_a_recorded_diff_target() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-notarget");
+    produced_workspace(&store, &w, &e, "inv-coding", "produced-pin");
+    pause(&store, &e, vec![]);
+    schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(execution(&store, &e).state, ExecutionState::Queued);
+}
+
+/// A handoff row that never reached `Acknowledged` does not name the
+/// workspace pin either — the durable record proves nothing about the
+/// checkout, so the intent fires.
+#[test]
+fn a_requeue_intent_fires_with_an_unacknowledged_handoff() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w, e) = submit(&store, "k-pin-unack");
+    let invocation = recorded_invocation(&e, "inv-coding");
+    let artifact_id = format!("{}/artifact.json", invocation.id.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id,
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: "base-pin".into(),
+                    produced: Some("produced-pin".into()),
+                    manifest_digest: None,
+                    state: HandoffState::Imported,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    seed_change(&store, &w, "moved-head");
+    pause(&store, &e, vec![]);
+    schedule(&store, &w, Some(&e), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(execution(&store, &e).state, ExecutionState::Queued);
 }

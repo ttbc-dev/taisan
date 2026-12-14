@@ -1336,6 +1336,539 @@ pub fn collection_digest(entries: &[CollectionEntry]) -> Result<String, Envelope
 }
 
 // ---------------------------------------------------------------------
+// Supervisor-authorized verification (contract §6, #383): the verify
+// task the coordinator stages as the `request` item of a `verify/*`
+// request, and the evidence the endpoint's verifier executable
+// collects under `verification.json`. Neither is a Worker message —
+// the verifier is a distinct endpoint-configured binary, and the
+// evidence only ever answers the supervisor's own task spec.
+// ---------------------------------------------------------------------
+
+/// The staged verification task body (`taisan.executor.verify-task/1`).
+pub const VERIFY_TASK_V1_FORMAT: &str = "taisan.executor.verify-task/1";
+
+/// The collected verification evidence body
+/// (`taisan.executor.verify-result/1`).
+pub const VERIFY_RESULT_V1_FORMAT: &str = "taisan.executor.verify-result/1";
+
+/// Canonical body bound for a staged verify task.
+pub const MAX_VERIFY_TASK_BYTES: u64 = 256 * 1024;
+/// Canonical body bound for collected verification evidence — one
+/// documented bound rule, producer and consumer alike: the endpoint
+/// verifier bounds the body it writes to this limit (retained
+/// `output_tail` windows are the slack, trimmed to fit), and the
+/// collection parses with it. The negotiated `output_cap` bounds each
+/// command's capture, never the collected body.
+pub const MAX_VERIFY_RESULT_BYTES: u64 = 1024 * 1024;
+/// The declared command set bound — one slot per requirement.
+pub const MAX_VERIFY_COMMANDS: usize = 64;
+/// One argv's element bound.
+pub const MAX_VERIFY_ARGV_LEN: usize = 64;
+/// One argv element's byte bound.
+pub const MAX_VERIFY_ARGV_STRING: usize = 4096;
+/// One egress host entry's byte bound.
+pub const MAX_VERIFY_HOST_LEN: usize = 253;
+
+/// A bare host name for an egress allowlist or a declared host set:
+/// ASCII labels of letters, digits, and hyphens joined by dots, each
+/// label at most 63 bytes and never hyphen-edged, the whole entry at
+/// most 253 bytes. A URL, port, path, wildcard, or any other
+/// punctuation never matches — the CONNECT proxy resolves these
+/// entries as exact host names on the fixed port, so a wildcard-like
+/// entry must be refused at the load boundary, never deferred to the
+/// proxy as an entry that can only match nothing.
+pub fn is_bare_host_name(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > MAX_VERIFY_HOST_LEN {
+        return false;
+    }
+    entry.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+pub const VERIFY_TASK_DIGEST_TAG: &[u8] = b"taisan.executor.verify-task.v1\0";
+pub const VERIFY_COMMAND_SET_DIGEST_TAG: &[u8] = b"taisan.executor.verify-command-set.v1\0";
+pub const VERIFY_ARGV_DIGEST_TAG: &[u8] = b"taisan.executor.verify-argv.v1\0";
+pub const VERIFY_ENV_DIGEST_TAG: &[u8] = b"taisan.executor.verify-env.v1\0";
+pub const VERIFY_RESULT_SET_DIGEST_TAG: &[u8] = b"taisan.executor.verify-result-set.v1\0";
+
+/// The environment descriptor a verify task declares: the endpoint
+/// profile the run must answer to and the effective egress host set
+/// the request granted. Toolchain and cache provisioning is
+/// endpoint-side configuration — the task declares requirements only,
+/// and a host that cannot provision them refuses explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyTaskEnvironment {
+    /// The approved isolation profile id the verification binds —
+    /// the endpoint refuses a task naming another profile.
+    pub profile_id: String,
+    /// The effective egress host set: the installation allowlist ∪
+    /// the request's declared hosts, normalized and sorted. The
+    /// endpoint refuses a host outside its own configured allowlist.
+    pub egress_hosts: Vec<String>,
+    /// The spec's declared writable output areas (#672): normalized
+    /// relative in-tree paths each command's sandbox binds a fresh
+    /// supervisor-created directory over. Empty — and omitted on the
+    /// wire — for every task minted before the declaration existed;
+    /// an endpoint that predates the member refuses the closed member
+    /// set instead of silently running the recorded read-only plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
+}
+
+/// Per-command bounds the verify task carries: the dispatch-profile
+/// timeout and the output cap — the same §14.5 bounds the local
+/// runner applies, sealed into the task so a restart can never
+/// re-bound an in-flight run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyBounds {
+    /// Per-command wall-clock bound in milliseconds; each command's
+    /// process group is killed when it spends its bound.
+    pub per_command_timeout_ms: u64,
+    /// Captured-output byte bound per command — the bounded tail the
+    /// evidence reports, never the whole stream.
+    pub output_cap_bytes: u64,
+}
+
+/// `taisan.executor.verify-task/1`: the supervisor-authorized
+/// verification task staged as the `request` item of a `verify/*`
+/// request. Binds the verification identity, the artifact's exact
+/// repository and produced commit, the declared command set (index =
+/// requirement slot), the declared environment, and the per-command
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyTaskV1 {
+    pub format_version: String,
+    /// The wire request identity — `verify/<artifact_id>[/<attempt>]`.
+    /// The endpoint's durable request record answers to it; a
+    /// replayed prepare must name the identical content.
+    pub verification_id: String,
+    pub artifact_id: String,
+    pub repository: HandoffRepository,
+    /// The recorded base revision `produced` descends from; empty when
+    /// the handoff recorded no base.
+    pub base_commit: String,
+    /// 40 lowercase hex — the exact imported produced commit every
+    /// per-command worktree is built from.
+    pub produced_commit: String,
+    /// The declared command set; index i is requirement
+    /// `verification_argv[i]`.
+    pub argv: Vec<Vec<String>>,
+    pub environment: VerifyTaskEnvironment,
+    pub bounds: VerifyBounds,
+}
+
+impl VerifyTaskV1 {
+    /// Canonical bytes of the staged task — the `request` item body
+    /// and the command `request_digest` input.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
+        executor_canonical_json(&serde_json::to_value(self).expect("verify task serializes"))
+    }
+
+    /// The tagged digest of the canonical task body — the request
+    /// digest every verification command binds.
+    pub fn digest(&self) -> Result<String, EnvelopeError> {
+        Ok(tagged_sha256(
+            VERIFY_TASK_DIGEST_TAG,
+            &self.to_canonical_bytes()?,
+        ))
+    }
+
+    /// Parse a staged task body: bound first, strict JSON, exact
+    /// format, closed member sets, then the shape rules.
+    pub fn parse(raw: &[u8]) -> Result<Self, EnvelopeError> {
+        check_bound(raw, MAX_VERIFY_TASK_BYTES)?;
+        let value = strict_json(raw)?;
+        let declared = declared_format(&value);
+        if declared != VERIFY_TASK_V1_FORMAT {
+            return Err(EnvelopeError::VersionUnknown { declared });
+        }
+        let task: Self = serde_json::from_value(value).map_err(|e| EnvelopeError::Malformed {
+            detail: format!("verify task malformed: {e}"),
+        })?;
+        task.validate()?;
+        Ok(task)
+    }
+
+    /// The internal rules: identity lengths, commit hex shapes, the
+    /// command-set and argv bounds, the sorted egress set, and finite
+    /// bounds — refused, never normalized.
+    pub fn validate(&self) -> Result<(), EnvelopeError> {
+        let invalid = |detail: String| EnvelopeError::Invalid {
+            reason: "verify_task.invalid",
+            detail,
+        };
+        if self.verification_id.is_empty() || self.verification_id.len() > 256 {
+            return Err(invalid("verification_id is absent or overlong".into()));
+        }
+        if self.artifact_id.is_empty() || self.artifact_id.len() > 256 {
+            return Err(invalid("artifact_id is absent or overlong".into()));
+        }
+        if self.repository.host.is_empty() || self.repository.repository.is_empty() {
+            return Err(invalid("repository identity is absent".into()));
+        }
+        if !self.base_commit.is_empty() && !is_hex40(&self.base_commit) {
+            return Err(invalid("base_commit is not 40 lowercase hex".into()));
+        }
+        if !is_hex40(&self.produced_commit) {
+            return Err(invalid("produced_commit is not 40 lowercase hex".into()));
+        }
+        if self.argv.is_empty() || self.argv.len() > MAX_VERIFY_COMMANDS {
+            return Err(invalid(format!(
+                "command set must be 1..={MAX_VERIFY_COMMANDS} entries"
+            )));
+        }
+        for argv in &self.argv {
+            if argv.is_empty() || argv.len() > MAX_VERIFY_ARGV_LEN {
+                return Err(invalid(format!(
+                    "argv must be 1..={MAX_VERIFY_ARGV_LEN} elements"
+                )));
+            }
+            for arg in argv {
+                if arg.is_empty() || arg.len() > MAX_VERIFY_ARGV_STRING {
+                    return Err(invalid(format!(
+                        "argv element is empty or over {MAX_VERIFY_ARGV_STRING} bytes"
+                    )));
+                }
+            }
+        }
+        if self.environment.profile_id.is_empty() {
+            return Err(invalid("environment.profile_id is absent".into()));
+        }
+        for (i, host) in self.environment.egress_hosts.iter().enumerate() {
+            if host.is_empty() || host.len() > MAX_VERIFY_HOST_LEN || host != &host.to_lowercase() {
+                return Err(invalid(format!(
+                    "egress host {i} is empty, overlong, or not lowercase"
+                )));
+            }
+            if i > 0 && self.environment.egress_hosts[i - 1].as_str() >= host.as_str() {
+                return Err(invalid(
+                    "egress hosts are not sorted and deduplicated".into(),
+                ));
+            }
+        }
+        // The #672 writable-path declaration travels the closed member
+        // set — a malformed element is a malformed task, refused on the
+        // same grammar the admission bound applied.
+        crate::domain::validate_verification_writable_paths(&self.environment.writable_paths)
+            .map_err(|e| invalid(format!("environment.writable_paths: {e}")))?;
+        if self.bounds.per_command_timeout_ms == 0 || self.bounds.output_cap_bytes == 0 {
+            return Err(invalid("bounds must be finite and nonzero".into()));
+        }
+        Ok(())
+    }
+}
+
+/// The environment descriptor the evidence reports: the enforcement
+/// actually applied plus the provisioned environment's measured
+/// identity — toolchain and cache digests the endpoint computed at
+/// run time. The coordinator validates the declared fields against
+/// the task and records `environment_digest` verbatim — it never
+/// recomputes endpoint provisioning policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyEnvironmentReport {
+    /// The isolation profile the run bound — must equal the task's
+    /// declared `profile_id`.
+    pub profile_id: String,
+    /// The enforcement actually applied: `contained` when the profile
+    /// carried a sandbox primitive, `hygiene` for the recorded
+    /// no-sandbox baseline — never silently downgraded with declared
+    /// egress hosts.
+    pub enforcement: String,
+    /// The egress host set enforced — must equal the task's declared
+    /// set exactly.
+    pub egress_hosts: Vec<String>,
+    /// The provisioned toolchain digest, or `null` when the endpoint
+    /// provisions none.
+    pub toolchain_digest: Option<String>,
+    /// The provisioned cache digests, in configured order.
+    pub cache_digests: Vec<String>,
+    /// The writable output areas actually bound for the run (#672) —
+    /// must equal the task's declared set exactly; the collector's
+    /// declared-vs-reported comparison turns a drifted environment
+    /// into refused evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
+    /// The installation-owned dependency mounts the run resolved
+    /// (#672): which in-tree path each mounted, the key file it was
+    /// selected by, and the provisioned subtree's measured digest —
+    /// the applied dependency identity the evidence binds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_mounts: Vec<VerifyDependencyMountReport>,
+}
+
+/// One applied dependency mount in the environment report (#672).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyDependencyMountReport {
+    /// The in-tree relative path the provisioned subtree was bound at.
+    pub tree_path: String,
+    /// The in-tree file whose content digest selected the provision.
+    pub key_file: String,
+    /// SHA-256 over the workspace's `key_file` bytes.
+    pub key_sha256: String,
+    /// `verification_path_digest` over the mounted subtree — the
+    /// measured identity of what the command read.
+    pub content_digest: String,
+}
+
+/// One command's bounded evidence: the argv binding, the honest
+/// outcome, the exit/signal surface, elapsed time, and the bounded
+/// output tail with its true byte count and digest — truncation is
+/// recorded, never silent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyCommandEvidence {
+    /// `verify_argv_digest` over `argv` — re-checked at parse.
+    pub argv_digest: String,
+    /// The declared argv verbatim — bound-checked against the digest
+    /// and the coordinator's own command set.
+    pub argv: Vec<String>,
+    /// `pass` | `fail` | `inconclusive` | `unavailable` — the closed
+    /// outcome set. `unavailable` names an operational failure on the
+    /// endpoint: the machinery could not run the command (spawn
+    /// failure, typed pre-launch refusal, or relay-reported
+    /// infrastructure fault). It is honest non-evidence, never a
+    /// verdict — the collector records it under the typed
+    /// operational marker, and a forged `unavailable` can only
+    /// *downgrade* a slot, never fabricate a proof (#602 Stage C).
+    pub outcome: String,
+    /// Bounded refusal/timeout detail — never carries host content
+    /// the command could not produce.
+    pub detail: String,
+    /// The exit code when the process exited; absent on signal or a
+    /// never-spawned command.
+    pub exit_code: Option<i64>,
+    /// The signal number when the process was killed.
+    pub signal: Option<i64>,
+    pub elapsed_ms: u64,
+    /// The total bytes the command emitted — honest even when the
+    /// retained tail is shorter.
+    pub output_bytes: u64,
+    /// `item_content_digest` over `output_tail`'s captured bytes.
+    pub output_digest: String,
+    /// The bounded captured tail — the same trailing-window rule the
+    /// local runner records.
+    pub output_tail: String,
+}
+
+/// `taisan.executor.verify-result/1`: the supervisor-authorized
+/// verification evidence the endpoint's verifier collects under
+/// `verification.json` (contract §6). Binds the verification
+/// identity, the exact artifact and produced commit, the command-set
+/// digest, the reported environment descriptor, and per-command
+/// bounded results. Written incrementally — one atomic update per
+/// finished command — so an interrupted run still yields honest
+/// partial evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyResultV1 {
+    pub format_version: String,
+    /// Must equal the request's wire identity — a foreign or stale
+    /// verification id is rejected at collection.
+    pub verification_id: String,
+    pub artifact_id: String,
+    pub repository: HandoffRepository,
+    /// 40 lowercase hex — must equal the task's produced commit.
+    pub produced_commit: String,
+    /// `verify_command_set_digest` over the declared command set.
+    pub command_set_digest: String,
+    pub environment: VerifyEnvironmentReport,
+    /// `verify_environment_digest` over the reported descriptor and
+    /// the binding context — re-checked at parse.
+    pub environment_digest: String,
+    /// `complete` — every declared command finished; `interrupted` —
+    /// the run stopped early (deadline or durable stop intent);
+    /// `refused` — the environment or task refused before/without
+    /// running the full set.
+    pub status: String,
+    /// The bounded refusal or interruption reason when `status` is
+    /// not `complete`.
+    pub refusal_reason: Option<String>,
+    /// Per-command evidence; index i covers `verification_argv[i]`.
+    /// A partial run carries results only for finished commands.
+    pub results: Vec<VerifyCommandEvidence>,
+    /// `verify_result_set_digest` over `results` — the bound the
+    /// collection validates before any result is read.
+    pub result_set_digest: String,
+}
+
+impl VerifyResultV1 {
+    /// Canonical bytes of the evidence — the `verification.json`
+    /// member body.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
+        executor_canonical_json(&serde_json::to_value(self).expect("verify result serializes"))
+    }
+
+    /// Parse a collected evidence body: bound first, strict JSON,
+    /// exact format, closed member sets, then shape and
+    /// self-consistency — the digests cover the body they travel
+    /// with, so a tampered member fails parse, not policy.
+    pub fn parse(raw: &[u8], max_results: u64) -> Result<Self, EnvelopeError> {
+        check_bound(raw, MAX_VERIFY_RESULT_BYTES)?;
+        let value = strict_json(raw)?;
+        let declared = declared_format(&value);
+        if declared != VERIFY_RESULT_V1_FORMAT {
+            return Err(EnvelopeError::VersionUnknown { declared });
+        }
+        let result: Self = serde_json::from_value(value).map_err(|e| EnvelopeError::Malformed {
+            detail: format!("verify result malformed: {e}"),
+        })?;
+        result.validate(max_results)?;
+        Ok(result)
+    }
+
+    /// The internal rules plus the self-digest checks: hex shapes,
+    /// closed status/outcome sets, per-argv digest consistency,
+    /// `environment_digest` and `result_set_digest` covering what
+    /// they claim — a forged field is a parse refusal.
+    pub fn validate(&self, max_results: u64) -> Result<(), EnvelopeError> {
+        let invalid = |detail: String| EnvelopeError::Invalid {
+            reason: "verify_result.invalid",
+            detail,
+        };
+        if self.verification_id.is_empty() || self.verification_id.len() > 256 {
+            return Err(invalid("verification_id is absent or overlong".into()));
+        }
+        if self.artifact_id.is_empty() || self.artifact_id.len() > 256 {
+            return Err(invalid("artifact_id is absent or overlong".into()));
+        }
+        if !is_hex40(&self.produced_commit) {
+            return Err(invalid("produced_commit is not 40 lowercase hex".into()));
+        }
+        if !is_hex64(&self.command_set_digest)
+            || !is_hex64(&self.environment_digest)
+            || !is_hex64(&self.result_set_digest)
+        {
+            return Err(invalid("a digest member is not 64 lowercase hex".into()));
+        }
+        if !matches!(self.status.as_str(), "complete" | "interrupted" | "refused") {
+            return Err(invalid(format!(
+                "status {:?} is outside the closed set",
+                self.status
+            )));
+        }
+        if self.results.len() as u64 > max_results {
+            return Err(invalid(format!(
+                "{} results exceed the bound {max_results}",
+                self.results.len()
+            )));
+        }
+        for entry in &self.results {
+            if !is_hex64(&entry.argv_digest) || !is_hex64(&entry.output_digest) {
+                return Err(invalid("a member digest is not 64 lowercase hex".into()));
+            }
+            if entry.argv_digest != verify_argv_digest(&entry.argv)? {
+                return Err(EnvelopeError::DigestMismatch {
+                    member: "argv_digest",
+                });
+            }
+            if !matches!(
+                entry.outcome.as_str(),
+                "pass" | "fail" | "inconclusive" | "unavailable"
+            ) {
+                return Err(invalid(format!(
+                    "outcome {:?} is outside the closed set",
+                    entry.outcome
+                )));
+            }
+            if entry.exit_code.is_some() && entry.signal.is_some() {
+                return Err(invalid(
+                    "exit_code and signal are mutually exclusive".into(),
+                ));
+            }
+            if entry.detail.chars().count() > MAX_DIAGNOSTIC_CHARS {
+                return Err(invalid("detail exceeds the diagnostic bound".into()));
+            }
+            let tail_bytes = entry.output_tail.len() as u64;
+            if tail_bytes > entry.output_bytes {
+                return Err(invalid(
+                    "output_tail exceeds the declared byte count".into(),
+                ));
+            }
+            if entry.output_digest != item_content_digest(entry.output_tail.as_bytes()) {
+                return Err(EnvelopeError::DigestMismatch {
+                    member: "output_digest",
+                });
+            }
+        }
+        if self.environment_digest
+            != verify_environment_digest(
+                &self.environment,
+                &self.artifact_id,
+                &self.produced_commit,
+                &self.command_set_digest,
+                &self.verification_id,
+            )?
+        {
+            return Err(EnvelopeError::DigestMismatch {
+                member: "environment_digest",
+            });
+        }
+        if self.result_set_digest != verify_result_set_digest(&self.results)? {
+            return Err(EnvelopeError::DigestMismatch {
+                member: "result_set_digest",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Digest over one declared argv — the per-command binding the
+/// evidence and the coordinator's own command set both check.
+pub fn verify_argv_digest(argv: &[String]) -> Result<String, EnvelopeError> {
+    let canonical = executor_canonical_json(&serde_json::json!(argv))?;
+    Ok(tagged_sha256(VERIFY_ARGV_DIGEST_TAG, &canonical))
+}
+
+/// Digest over the whole declared command set — the `command_set_digest`
+/// the contract's remote-verification evidence binds (contract §6).
+pub fn verify_command_set_digest(argv_set: &[Vec<String>]) -> Result<String, EnvelopeError> {
+    let canonical = executor_canonical_json(&serde_json::json!(argv_set))?;
+    Ok(tagged_sha256(VERIFY_COMMAND_SET_DIGEST_TAG, &canonical))
+}
+
+/// The remote verification environment identity: tagged SHA-256 over
+/// the reported descriptor plus the binding context — artifact,
+/// produced commit, command-set digest, and the verification
+/// identity the run answered to. The remote marker is therefore a
+/// real digest of what ran, never a fabricated environment.
+pub fn verify_environment_digest(
+    environment: &VerifyEnvironmentReport,
+    artifact_id: &str,
+    produced_commit: &str,
+    command_set_digest: &str,
+    verification_id: &str,
+) -> Result<String, EnvelopeError> {
+    let canonical = executor_canonical_json(&serde_json::json!({
+        "environment": environment,
+        "artifact_id": artifact_id,
+        "produced_commit": produced_commit,
+        "command_set_digest": command_set_digest,
+        "verification_id": verification_id,
+    }))?;
+    Ok(tagged_sha256(VERIFY_ENV_DIGEST_TAG, &canonical))
+}
+
+/// Digest over the per-command result list — the `result_set_digest`
+/// the contract's remote-verification evidence binds (contract §6).
+pub fn verify_result_set_digest(
+    results: &[VerifyCommandEvidence],
+) -> Result<String, EnvelopeError> {
+    let canonical =
+        executor_canonical_json(&serde_json::to_value(results).expect("results serialize"))?;
+    Ok(tagged_sha256(VERIFY_RESULT_SET_DIGEST_TAG, &canonical))
+}
+
+// ---------------------------------------------------------------------
 // Wire framing (contract §4): one fixed-width unsigned 32-bit
 // big-endian length before each body. The receiver checks the length
 // against the class bound before allocating or parsing the body.
@@ -1386,6 +1919,22 @@ pub struct ExecutorLimits {
     pub max_output_bytes: u64,
     pub max_item_count: u64,
     pub operation_timeout_ms: u64,
+}
+
+impl Default for ExecutorLimits {
+    /// The documented installation defaults (contract §8): the values
+    /// every request bound before per-endpoint `limits` configuration
+    /// existed ran under — an absent `limits` on a retained record or
+    /// an absent `limits` table in configuration both resolve here, so
+    /// neither replay nor reload silently changes an established bound.
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 16 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        }
+    }
 }
 
 /// The complete immutable first binding for one remote request
@@ -1602,6 +2151,114 @@ pub struct ExecutorReconcile {
     pub next_attempt_unix_ms: i64,
     /// Compare-and-set sequence; `0` on a row not yet committed.
     pub updated_seq: i64,
+    /// The request's reconcile work is done: a bound-incarnation
+    /// terminal receipt was adopted while the Invocation stood
+    /// resolved, so no reconcile pass ever reads its
+    /// `executor_operations` rows again (#733 — the per-pass
+    /// full-body ledger load is what this flag exists to skip). A
+    /// later fence write clears it: a fenced request owes the
+    /// at-least-once `RemoteFence` fact repair every pass.
+    /// `#[serde(default)]` keeps cursors serialized before the
+    /// column existed loadable.
+    #[serde(default)]
+    pub settled: bool,
+}
+
+/// The `phase` vocabulary a [`VerificationRunRecord`] may carry —
+/// monotonic, closed. `bound` → `prepared` → `started` → `stopping` →
+/// `collected` → `acknowledged` is the forward path; `refused`
+/// (the endpoint answered a terminal refusal) and `lost` (the bound
+/// incarnation is gone — a fresh attempt may be minted) are terminal.
+/// A phase outside the closed set fails closed at the write gate.
+pub const VERIFICATION_RUN_PHASES: &[&str] = &[
+    "bound",
+    "prepared",
+    "started",
+    "stopping",
+    "collected",
+    "acknowledged",
+    "refused",
+    "lost",
+];
+
+/// The durable coordinator-side record of one supervisor-authorized
+/// remote verification attempt (#383). `executor_bindings` cannot
+/// carry it — its `request_id` references `invocation_requests`, and
+/// a verification operation is not an invocation request — so the
+/// verification drive keeps its own persist-before-effect record.
+/// Commands are deterministic functions of this row (identity,
+/// incarnation, digests, deadline, task), so the endpoint's replay
+/// fence answers a re-issued operation byte-for-byte; the row stores
+/// only the milestone state a crashed drive resumes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRunRecord {
+    /// The wire request identity — `verify/<artifact_id>` for the
+    /// first attempt, `verify/<artifact_id>/<n>` once an earlier
+    /// attempt was lost. Also the verify task's `verification_id`.
+    pub verification_id: String,
+    pub artifact_id: String,
+    /// The bound endpoint + session identity, recorded at bind time —
+    /// a resume under a different incarnation marks the run `lost`
+    /// rather than adopting foreign evidence.
+    pub endpoint_id: String,
+    pub bound_incarnation_id: String,
+    pub endpoint_identity_digest: String,
+    pub protocol_version: String,
+    pub capabilities_digest: String,
+    /// The launch-configuration and verify-task digests every minted
+    /// command binds — replayed commands keep the sealed run shape.
+    pub launch_config_digest: String,
+    pub request_digest: String,
+    /// The absolute deadline (unix seconds) the run's launch config
+    /// binds — a restart can never refund runtime.
+    pub deadline_unix_seconds: i64,
+    /// One of [`VERIFICATION_RUN_PHASES`].
+    pub phase: String,
+    /// Durable stop intent: once set the drive only issues
+    /// `request_stop`/`observe`/`collect` — a restart can never
+    /// un-request the stop.
+    pub stop_intent: bool,
+    /// The canonical `collected` receipt body the coordinator's
+    /// results derive from — durable before `VerificationResult`
+    /// rows are recorded, so a crash between collect and record
+    /// re-derives from this evidence, not a re-collection.
+    pub collection_body: Option<Vec<u8>>,
+    pub collection_digest: Option<String>,
+    /// Bounded detail for `refused`/`lost` phases.
+    pub detail: Option<String>,
+    /// Compare-and-set sequence; `0` on a row not yet committed.
+    pub updated_seq: i64,
+}
+
+/// The remote verification attempt bound (#383): the drive mints at
+/// most this many run records per artifact — the pending/retryable/
+/// exhausted classes the lane's proof classifier reads (#602) are
+/// defined over it.
+pub const MAX_VERIFY_ATTEMPTS: usize = 3;
+
+impl VerificationRunRecord {
+    /// Whether the run's phase is terminal — no further command the
+    /// drive could issue would advance it. `bound`/`prepared`/
+    /// `started`/`stopping`/`collected` are live (collection and
+    /// result derivation may still be outstanding);
+    /// `acknowledged`/`refused`/`lost` have settled (a `lost` run's
+    /// slot may be re-minted, but the row itself is terminal).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "acknowledged" | "refused" | "lost")
+    }
+
+    /// Whether a `refused` run's recorded detail marks the refusal
+    /// deterministic — re-minting would re-derive the identical
+    /// request, so the attempt bound treats it as spent immediately
+    /// rather than after `MAX_VERIFY_ATTEMPTS`.
+    pub fn deterministic_refusal(&self) -> bool {
+        self.detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .and_then(|v| v.get("deterministic_refusal").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1657,6 +2314,46 @@ pub fn transfer_id_is_valid(id: &str) -> bool {
         && !id.contains(['/', '\\', '\0'])
         && id != "."
         && id != ".."
+}
+
+/// The deterministic collection identity one request's durable
+/// collection record carries — `col-<digest>`, derivable by either
+/// peer from the request id alone so the same token names the same
+/// collection on both sides of the wire.
+pub fn derived_collection_id(request_id: &str) -> String {
+    format!(
+        "col-{}",
+        &crate::domain::sha256_hex("taisan.executor.collection-id.v1", request_id.as_bytes())[..16]
+    )
+}
+
+/// The collection identity a request's input transfer binds: the
+/// request id itself when it is already a safe token — every worker
+/// request id is, so the worker wire is byte-identical — else the
+/// deterministic derived token. A `verify/...` request id carries
+/// `/`, outside the transfer-id grammar, so both peers derive the
+/// identical bound token rather than refuse the request identity.
+pub fn request_collection_id(request_id: &str) -> String {
+    if transfer_id_is_valid(request_id) {
+        request_id.to_string()
+    } else {
+        derived_collection_id(request_id)
+    }
+}
+
+/// The deterministic transfer session id for a request's input
+/// closure: `tr-in-` over the request-bound collection token — the
+/// request id itself for worker requests, the derived token for
+/// request identities outside the transfer-id grammar.
+pub fn input_transfer_id(request_id: &str) -> String {
+    format!("tr-in-{}", request_collection_id(request_id))
+}
+
+/// The deterministic transfer session id the endpoint declares for a
+/// request's output collection — the same derivation the
+/// coordinator's transfer-store lookup applies.
+pub fn output_transfer_id(request_id: &str) -> String {
+    format!("tr-out-{}", request_collection_id(request_id))
 }
 
 /// One declared transfer item (contract §6): the stable identity,

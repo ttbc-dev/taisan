@@ -38,13 +38,17 @@
 //!   [`crate::api::GitHubApi`] operation can merge; `succeeded` turns
 //!   on evidence, never on a merge.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use workloop_core::domain::{ExecutionId, WorkId, canonical_json, new_id, sha256_hex};
+use workloop_core::coverage::{CoverageReport, ScanBounds};
+use workloop_core::domain::{
+    ExecutionId, ExecutionState, WorkId, canonical_json, new_id, sha256_hex,
+};
 use workloop_core::identity::{
-    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, HostActorId,
-    HostActorRef, HostCapability, HostInstanceId, RepositoryRef, canonical_host_instance,
+    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef,
+    canonical_host_instance,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -58,7 +62,9 @@ use workloop_core::observation::{
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 
 use crate::api::{
     ApiError, GitHubApi, PullState, RemoteMergeability, RemotePull, RemoteReview,
@@ -80,8 +86,8 @@ enum ProbeCredential {
 }
 use crate::fixture::{
     AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
-    SourceRefreshReport, clear_outbox_hold, declared_sources, hold_deferred_outbox,
-    latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
+    SourceRefreshReport, change_currently_closed, clear_outbox_hold, declared_sources,
+    hold_deferred_outbox, latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
     latest_recorded_merge_check, latest_recorded_mergeability, record_outbox_hold,
     recorded_change_pairs,
 };
@@ -915,10 +921,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work.binding.repository,
                     work.binding.adapter,
                     work.binding.contract_version,
+                    work.change_binding.map(|b| b.source_branch),
                 )
             }))
         })?;
-        let Some((bound_repository, bound_adapter, bound_contract)) = bound else {
+        let Some((bound_repository, bound_adapter, bound_contract, bound_source_branch)) = bound
+        else {
             return Err(StoreError::ConstraintConflict {
                 detail: "work binding missing".into(),
             });
@@ -1007,6 +1015,41 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 );
             }
         };
+        // A pull the host closed without merge is dead history for the
+        // lane: record the close so the bound open stage's satisfaction
+        // re-derives from live evidence (#578). A merged pull is the
+        // landed terminal the merge pass owns — never a close — and an
+        // open pull is the live lane the rest of this refresh reads.
+        if pull.state == PullState::Closed && !pull.merged {
+            self.poll_ingest(
+                store,
+                config,
+                Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Host {
+                            host: change.repository.host.clone(),
+                        },
+                        source: "github.poll".into(),
+                        event_id: format!(
+                            "closed:{}:{}:{change}#{epoch}",
+                            work_id.0.as_str(),
+                            execution_id
+                                .as_ref()
+                                .map(|id| id.0.as_str())
+                                .unwrap_or("none"),
+                        ),
+                    }),
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: execution_id.clone(),
+                    fact: ObservationFact::ChangeClosed {
+                        change: change.clone(),
+                    },
+                    observed_unix_seconds: now_unix_seconds,
+                },
+                now_unix_seconds,
+            )?;
+            return Ok(());
+        }
         let head = CommitRevision::new(change.repository.clone(), pull.head_sha)
             .map_err(|detail| StoreError::Internal { detail })?;
         let work_label = work_id.0.as_str();
@@ -1184,6 +1227,72 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 );
             }
         }
+        // An adopted Work republishes on the change's own source
+        // branch (#382): the push guard's `expected_prior` needs the
+        // branch's freshest observed position, so the refresh records
+        // its state alongside the target branch's.
+        if let Some(source_branch) = &bound_source_branch
+            && source_branch != &pull.target_branch
+        {
+            match self.client.read_branch(&change.repository, source_branch) {
+                Ok(remote_head) => {
+                    let state = match remote_head {
+                        Some(object) => {
+                            let revision = CommitRevision::new(change.repository.clone(), object)
+                                .map_err(|detail| StoreError::Internal { detail })?;
+                            BranchState::At { revision }
+                        }
+                        None => BranchState::Absent,
+                    };
+                    self.poll_ingest(
+                        store,
+                        config,
+                        host_obs(
+                            ObservationFact::BranchState {
+                                repository: change.repository.clone(),
+                                branch: source_branch.clone(),
+                                state,
+                            },
+                            format!(
+                                "branch:{work_label}:{exec_label}:{}:{}#{epoch}",
+                                change.repository, source_branch
+                            ),
+                            now_unix_seconds,
+                        ),
+                        now_unix_seconds,
+                    )?;
+                }
+                Err(_) => {
+                    self.poll_ingest(
+                        store,
+                        config,
+                        host_obs(
+                            ObservationFact::HostRead {
+                                subject: ReadSubject::Head {
+                                    repository: change.repository.clone(),
+                                    branch: source_branch.clone(),
+                                },
+                                revision: None,
+                                subject_version: 0,
+                                actor: HostActorRef {
+                                    host: change.repository.host.clone(),
+                                    actor: HostActorId::trusted("github.poll"),
+                                },
+                                completeness: Completeness::Unavailable {
+                                    reason: "source branch read failed".into(),
+                                },
+                            },
+                            format!(
+                                "branch-read:{work_label}:{exec_label}:{}:{}#{epoch}",
+                                change.repository, source_branch
+                            ),
+                            now_unix_seconds,
+                        ),
+                        now_unix_seconds,
+                    )?;
+                }
+            }
+        }
         // Reviews keep the commit they examined — a review of the
         // superseded head stays bound to it, and the round it seals
         // carries the findings read from the host. The empty stream
@@ -1298,20 +1407,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// transport's own login; a slot that cannot resolve probes
     /// nothing, so the report records `unknown` rather than an
     /// authorization the adapter cannot prove.
-    fn capability_probe_credential(&self, config: &WorkloopConfig) -> ProbeCredential {
+    fn capability_probe_credential(
+        &self,
+        credential_ref: Option<&CredentialRef>,
+    ) -> ProbeCredential {
         let Some(providers) = &self.credentials else {
             return ProbeCredential::Ambient;
         };
-        let reference = config
-            .host
-            .actors
-            .iter()
-            .find(|binding| binding.role == ActorRole::Publication)
-            .map(|binding| binding.credential_ref.clone());
-        match reference.as_ref() {
+        match credential_ref {
             None => ProbeCredential::Ambient,
             Some(r) if r.as_str() == "default" => ProbeCredential::Ambient,
-            Some(_) => match resolve_credential(reference.as_ref(), &**providers) {
+            Some(r) => match resolve_credential(Some(r), &**providers) {
                 Ok(resolved) => ProbeCredential::Resolved(resolved),
                 Err(_) => ProbeCredential::Unresolvable,
             },
@@ -1326,25 +1432,103 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// read that fails records `unknown` for every entry: unconfirmed
     /// is never granted. The report is re-emitted only when its content
     /// changes, so an unchanged credential costs no durable rows.
+    ///
+    /// An unscoped pass issues the host's complete declaration. A
+    /// scoped (`run --work`) pass issues a bounded report instead
+    /// (#454): the probe reads the scoped Work's bound repository under
+    /// its bound publication credential, and an entry is refreshed
+    /// only when the capability sits in the Work's required set —
+    /// every other entry repeats the previous report's row verbatim,
+    /// so the bounded report can neither widen authorization beyond
+    /// the scope's granted set nor, when its probe cannot prove the
+    /// bound credential, poison entries a stronger report recorded.
+    /// A scope whose frozen publication binding no longer matches the
+    /// configured one emits nothing: stale-generation evidence never
+    /// speaks for the current binding. The observation carries the
+    /// scoped Work as subject, bounding Core's `capability_held`
+    /// re-drive to it — the diagnostic pass mints no intents for
+    /// out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         now_unix_seconds: i64,
+        scope: Option<&WorkId>,
     ) -> Result<(), StoreError> {
-        let host = config.host.repository.host.clone();
+        // The scoped pass's probe subject: the Work's own binding —
+        // its repository, publication credential, and required
+        // capability set — is what the scope bounds the probe to. A
+        // scope naming no servable Work — absent, bound to a host
+        // this transport does not serve, or frozen onto a publication
+        // binding the config no longer binds — emits nothing: the
+        // `work_bound_to_config` rule the source reads apply, plus
+        // the report's own host-global rule that stale-generation
+        // evidence never speaks for the current binding.
+        let scoped_work = match scope {
+            Some(work_id) => {
+                let work = store.transact(|tx| tx.work(work_id))?;
+                let served = work.as_ref().is_some_and(|work| {
+                    work.binding.adapter == config.host.adapter
+                        && work.binding.repository == config.host.repository
+                        && work.binding.contract_version == config.host.contract_version
+                        && self
+                            .bound_host
+                            .as_ref()
+                            .is_none_or(|bound| *bound == work.binding.repository.host)
+                        // The bounded report is host-global evidence
+                        // about this installation's publish path: a
+                        // Work whose frozen publication binding no
+                        // longer matches the configured one — a
+                        // credential rotation since acceptance — is
+                        // not served by this binding, and its probe
+                        // must not flip host-wide state for Works on
+                        // the current binding.
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Publication)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Publication)
+                });
+                if !served {
+                    return Ok(());
+                }
+                work
+            }
+            None => None,
+        };
+        let (host, repository, publication) = match &scoped_work {
+            Some(work) => (
+                work.binding.repository.host.clone(),
+                work.binding.repository.clone(),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Publication),
+            ),
+            None => (
+                config.host.repository.host.clone(),
+                config.host.repository.clone(),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Publication),
+            ),
+        };
         // Authorization is probed under the credential that owns the
         // publish path — the publication role's bound slot — never the
         // ambient login or a credential a previous intent left bound.
         // `default` is the ambient slot; an unresolvable slot reports
         // `unknown` for every entry: unconfirmed is never granted.
-        let bound_actor = config
-            .host
-            .actors
-            .iter()
-            .find(|binding| binding.role == ActorRole::Publication)
-            .map(|binding| binding.actor.clone());
-        let permissions = match self.capability_probe_credential(config) {
+        let bound_actor = publication.map(|binding| binding.actor.clone());
+        let permissions = match self
+            .capability_probe_credential(publication.map(|binding| &binding.credential_ref))
+        {
             ProbeCredential::Resolved(credential) => {
                 // The authorization axis is the bound publication
                 // actor's rights: the resolved credential must
@@ -1355,7 +1539,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 match (bound_actor, proven) {
                     (Some(bound), Some(actor)) if actor == bound => {
                         self.client.set_credential(Some(credential));
-                        self.client.read_permissions(&config.host.repository).ok()
+                        self.client.read_permissions(&repository).ok()
                     }
                     _ => None,
                 }
@@ -1372,13 +1556,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 self.client.set_credential(None);
                 let proven = self.client.viewer().ok().flatten().and_then(|login| {
                     HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: config.host.repository.host.clone(),
+                        host: host.clone(),
                         actor,
                     })
                 });
                 match (bound_actor, proven) {
                     (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.read_permissions(&config.host.repository).ok()
+                        self.client.read_permissions(&repository).ok()
                     }
                     _ => None,
                 }
@@ -1389,25 +1573,98 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass: source and issue reads after the report run under the
         // ambient identity, exactly as before the probe.
         self.client.set_credential(None);
+        let latest = latest_capability_entries(store, &host)?;
+        // A scoped pass whose probe could not prove the bound
+        // credential is a no-op over an existing report: every merged
+        // entry would carry or synthesize nothing the pass confirmed,
+        // and recording it or re-driving waiters on it would release
+        // parked publishes on carried grants the pass never proved —
+        // a revoked credential's stale `authorized` kept current by
+        // verbatim carry. An empty ledger still gets the honest
+        // `unknown` synthesis the unscoped failure path records; a
+        // partial ledger (a capability first declared after the last
+        // report) defers that synthesis to the next proving pass.
+        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+            return Ok(());
+        }
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
-            .map(|capability| CapabilityEntry {
-                capability: *capability,
-                support: if Self::implements(*capability) {
-                    CapabilityState::Supported
-                } else {
-                    CapabilityState::Denied
-                },
-                authorization: capability_authorization(*capability, permissions),
+            .map(|capability| {
+                // The scope's granted set is the Work's required
+                // capability set: under a scope only those entries
+                // take the fresh probed declaration; every other
+                // entry repeats the previous report's row verbatim —
+                // `support` included — so the bounded report cannot
+                // widen authorization beyond the scope's grant, and a
+                // carried grant can never become usable through a
+                // support bit a pass neither owns nor probed. A probe
+                // that could not prove the bound credential writes
+                // back exactly what it read: the in-scope entry
+                // carries the previous row verbatim too — `support`
+                // included — so the failed probe can neither promote
+                // a carried grant through a fresh support bit nor
+                // downgrade what a stronger report recorded.
+                let scoped_refresh = scoped_work
+                    .as_ref()
+                    .is_none_or(|work| work.binding.required_capabilities.contains(capability));
+                let carries_previous =
+                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                if carries_previous
+                    && let Some(previous) = latest
+                        .as_ref()
+                        .and_then(|entries| entries.iter().find(|e| e.capability == *capability))
+                {
+                    return previous.clone();
+                }
+                CapabilityEntry {
+                    capability: *capability,
+                    support: if Self::implements(*capability) {
+                        CapabilityState::Supported
+                    } else {
+                        CapabilityState::Denied
+                    },
+                    authorization: if permissions.is_some() && scoped_refresh {
+                        capability_authorization(*capability, permissions)
+                    } else if scoped_work.is_some() {
+                        latest
+                            .as_ref()
+                            .and_then(|entries| {
+                                entries.iter().find(|e| e.capability == *capability)
+                            })
+                            .map(|entry| entry.authorization)
+                            .unwrap_or(CapabilityState::Unknown)
+                    } else {
+                        capability_authorization(*capability, permissions)
+                    },
+                }
             })
             .collect();
         capabilities.sort_by_key(|entry| entry.capability);
-        let latest = latest_capability_entries(store, &host)?;
         if latest
             .as_ref()
             .is_some_and(|entries| same_capability_set(entries, &capabilities))
         {
+            // An unchanged report costs no durable row — but the pass
+            // still owes the `capability_held` re-drive the suppressed
+            // ingest would have run: the sweep is the only event that
+            // releases a parked publish chain, and a Work whose merged
+            // report repeats the latest (an earlier bounded report
+            // already recorded its grant) would otherwise stay parked
+            // behind an authorized ledger forever. The re-drive takes
+            // the suppressed observation's bound: the scoped Work for
+            // a bounded pass, host-wide for an unscoped one. A pass
+            // that proved nothing re-drives nothing: the released rows
+            // are always ones this pass freshly confirmed.
+            if permissions.is_some() {
+                workloop_core::work::reassess_capability_waiters(
+                    store,
+                    config,
+                    &host,
+                    scoped_work.as_ref().map(|work| &work.id),
+                    now_unix_seconds,
+                )?;
+            }
             return Ok(());
         }
         self.ingest(
@@ -1415,7 +1672,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             config,
             Observation {
                 delivery: None,
-                subject_work_id: None,
+                subject_work_id: scoped_work.map(|work| work.id),
                 subject_execution_id: None,
                 fact: ObservationFact::CapabilityReport { host, capabilities },
                 observed_unix_seconds: now_unix_seconds,
@@ -1423,6 +1680,55 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds,
         )?;
         Ok(())
+    }
+
+    /// The §6 coverage pass (`docs/review-arming.md`): enumerate the
+    /// open pull requests of each configured repository and let Core
+    /// classify each `(change, head)`, emit bounded arm requests, and
+    /// record the per-head coverage row. Read-only toward the host —
+    /// the enumeration is the only remote read and nothing writes to
+    /// a pull. A repository the transport cannot enumerate is held
+    /// for a later pass with the recorded reason.
+    pub fn reconcile_review_coverage(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        repositories: &[RepositoryRef],
+        bounds: &ScanBounds,
+    ) -> Result<CoverageReport, StoreError> {
+        // Host-level reads are ambient work — the same rule
+        // `refresh_sources` applies: no intent's bound credential
+        // leaks into the enumeration, and the pass's tick deadline
+        // bounds the one remote call the scan makes.
+        self.client.set_credential(None);
+        if let Some(d) = deadline {
+            let now = clock();
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            self.client
+                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
+        }
+        crate::coverage::reconcile_review_coverage(
+            store,
+            config,
+            repositories,
+            bounds,
+            clock,
+            deadline,
+            &mut |repository| {
+                let pulls = self
+                    .client
+                    .list_open_pull_requests(repository)
+                    .map_err(|error| StoreError::Internal {
+                        detail: format!("open-pull enumeration: {}", api_reason(&error)),
+                    })?;
+                Ok(pulls
+                    .iter()
+                    .filter_map(|pull| crate::coverage::observed_pull(repository, pull))
+                    .collect())
+            },
+        )
     }
 
     pub fn refresh_sources(
@@ -1448,15 +1754,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             self.client
                 .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
         }
-        // A scoped (`run --work`) pass is diagnostic: the CapabilityReport
-        // ingest re-drives `maybe_publish` for every Waiting execution on
-        // this host, so emitting it here would record publish intents for
-        // Works outside the scope. The scoped work's own chain still
-        // advances through its own ingest events; the unscoped driver owns
-        // the host-wide capability redrive.
-        if scope.is_none() {
-            self.report_capabilities(store, config, now)?;
-        }
+        // Every pass issues the capability report it can honestly
+        // emit. The unscoped pass owns the host's complete
+        // declaration; a scoped (`run --work`) pass issues a bounded
+        // report carrying the scoped Work as subject, so the
+        // ingest's `capability_held` re-drive touches only that
+        // Work's lane and a scoped-only installation recovers a
+        // poisoned ledger without an unscoped pass (#454).
+        self.report_capabilities(store, config, now, scope)?;
+        let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             if !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)? {
                 continue;
@@ -1504,6 +1810,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                // The read itself still happened: the recorded gate
+                // re-derives on it after the pass (below). No new fact
+                // is ingested — the reread stays a no-op for the log.
+                deduped.insert(work_id);
                 report.unchanged += 1;
                 continue;
             }
@@ -1526,6 +1836,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             )?;
             report.ingested += 1;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         for (work_id, change) in attributed_change_pairs(store, scope)? {
             let key = format!("{}:{change}", work_id.0);
             if let Some(d) = deadline
@@ -1766,6 +2083,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }
                     };
                     if !pull.merged {
+                        // A closed-unmerged pull retires the bound open
+                        // stage the same way the bound-change refresh
+                        // reports it (#578). The durable check record
+                        // still advances the ordering key.
+                        if pull.state == PullState::Closed {
+                            self.poll_ingest(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: Some(DeliveryId {
+                                        scope: DeliveryScope::Host {
+                                            host: change.repository.host.clone(),
+                                        },
+                                        source: "github.merge".into(),
+                                        event_id: format!(
+                                            "merge-closed:{}:{change}#{check_epoch}",
+                                            work_id.0.as_str(),
+                                        ),
+                                    }),
+                                    subject_work_id: Some(work_id.clone()),
+                                    subject_execution_id: None,
+                                    fact: ObservationFact::ChangeClosed {
+                                        change: change.clone(),
+                                    },
+                                    observed_unix_seconds: now,
+                                },
+                                now,
+                            )?;
+                        }
                         // The durable check record is the ordering key
                         // the next pass sorts on; without it the same
                         // leading pairs would be re-read every pass and
@@ -2529,6 +2875,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     terminal = true;
                                 }
                                 Ok(false) => {
+                                    // The reconciliation's fresh read
+                                    // lands before the settle: a
+                                    // receipt-driven re-issue guards on
+                                    // the observed position, never the
+                                    // record's older one (#455).
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(ObservationFact::BranchState {
+                                            repository: intent.repository.clone(),
+                                            branch: branch.clone(),
+                                            state: BranchState::At {
+                                                revision: CommitRevision::new(
+                                                    intent.repository.clone(),
+                                                    head.clone(),
+                                                )
+                                                .map_err(|detail| StoreError::Internal {
+                                                    detail,
+                                                })?,
+                                            },
+                                        }),
+                                        now_unix_seconds,
+                                    )?;
                                     record(
                                         self,
                                         HostActionStatus::Failed {
@@ -2546,6 +2915,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 Err(_) => {}
                             },
                             None => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state: BranchState::Absent,
+                                    }),
+                                    now_unix_seconds,
+                                )?;
                                 record(
                                     self,
                                     HostActionStatus::Failed {
@@ -3020,6 +3399,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let Some(execution) = execution else {
             return Ok(AttemptOutcome::Skipped("missing_execution"));
         };
+        // A `pending` intent whose owning Execution is `stopping` or
+        // `uncertain` is stranded in the cancel→settle or repair-stop
+        // window — the parent is non-live and can no longer stand
+        // behind the write, so the pass records a skip and holds the
+        // row `pending` rather than firing it (#453).
+        if matches!(
+            execution.state,
+            ExecutionState::Stopping | ExecutionState::Uncertain
+        ) {
+            return Ok(AttemptOutcome::Skipped("execution_not_live"));
+        }
+        // A `pending` intent whose owning Execution is already terminal
+        // is a dead letter: the drain's grant keys the Work's latest
+        // Execution, so firing it would land a dead Execution's write
+        // under whatever identity that row carries (#576). The gate
+        // tombstones it inside a status-re-checked transaction instead
+        // of skipping it — a stranded durable row stays dead forever,
+        // the write is recorded, and a receipt that landed since the
+        // snapshot read is never clobbered.
+        if gate_intent_write(store, &work_id, &intent.action_id, false)? == IntentWriteGate::Resolve
+        {
+            return Ok(AttemptOutcome::Attempted);
+        }
         if !execution.allowed_effects.host_write {
             return Ok(AttemptOutcome::Skipped("host_write_denied"));
         }
@@ -3163,6 +3565,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 produced,
                 expected_prior,
             } => {
+                // The attempt mark commits before the remote mutation:
+                // a crash past this point leaves `unknown`, never a
+                // `pending` intent a terminal decision could retire
+                // while its write may have landed (#576).
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
                 let expected = expected_prior.as_ref().map(|prior| prior.object.as_str());
                 match self
                     .client
@@ -3257,39 +3668,159 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Refused { reason }) if reason == "stale_head" => {
-                        // The fresh position is recorded before the
+                    Err(ApiError::Refused { reason }) => {
+                        // The fresh position is recorded before every
                         // refusal receipt — a receipt-driven re-issue
-                        // derives its guard from the observed remote.
-                        if let Ok(actual) = self.client.read_branch(&intent.repository, branch) {
-                            let state = match &actual {
-                                Some(head) => BranchState::At {
-                                    revision: CommitRevision::new(
-                                        intent.repository.clone(),
-                                        head.clone(),
-                                    )
-                                    .map_err(|detail| StoreError::Internal { detail })?,
-                                },
-                                None => BranchState::Absent,
-                            };
-                            self.ingest(
-                                store,
-                                config,
-                                obs(ObservationFact::BranchState {
-                                    repository: intent.repository.clone(),
-                                    branch: branch.clone(),
-                                    state,
-                                }),
-                                now,
-                            )?;
+                        // derives its guard from the observed remote,
+                        // never the position the refused intent bound
+                        // (#455).
+                        match self.client.read_branch(&intent.repository, branch) {
+                            Ok(actual) => {
+                                let state = match &actual {
+                                    Some(head) => BranchState::At {
+                                        revision: CommitRevision::new(
+                                            intent.repository.clone(),
+                                            head.clone(),
+                                        )
+                                        .map_err(|detail| StoreError::Internal { detail })?,
+                                    },
+                                    None => BranchState::Absent,
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state,
+                                    }),
+                                    now,
+                                )?;
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // A `stale_head` refusal with no fresh record
+                            // must not mint the curable receipt — the free
+                            // re-issue would bind the guard that just failed
+                            // and buy the identical refusal forever. The
+                            // read's own verdict is reported instead:
+                            // `unknown` keeps the intent outstanding for
+                            // reconcile (bounded re-reads, no charge); a
+                            // definite read refusal stays `failed` under its
+                            // deterministic reason (#717 review).
+                            Err(read_error) if reason == "stale_head" => {
+                                let status = match read_error {
+                                    ApiError::Unknown {
+                                        reason: read_reason,
+                                    } => HostActionStatus::Unknown {
+                                        reason: format!(
+                                            "{read_reason} (stale_head: fresh position unobserved)"
+                                        ),
+                                    },
+                                    ApiError::Refused {
+                                        reason: read_reason,
+                                    } => HostActionStatus::Failed {
+                                        reason: format!(
+                                            "{read_reason} (stale_head: fresh position unobserved)"
+                                        ),
+                                    },
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(intent.action_id, status, vec![])),
+                                    now,
+                                )?;
+                            }
+                            Err(_) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
                         }
+                    }
+                    Err(ApiError::Unknown { reason }) => {
                         self.ingest(
                             store,
                             config,
                             obs(result(
                                 intent.action_id,
-                                HostActionStatus::Failed { reason },
+                                HostActionStatus::Unknown { reason },
                                 vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::OpenChangeRequest {
+                source_branch,
+                target_branch,
+                title,
+                body,
+            } => {
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self.client.open_pull(
+                    &intent.repository,
+                    source_branch,
+                    target_branch,
+                    title,
+                    body,
+                ) {
+                    Ok(pull) => {
+                        let change = ChangeRequestRef {
+                            repository: intent.repository.clone(),
+                            change_request: ChangeRequestId::trusted(pull.id.clone()),
+                            display_number: Some(pull.display_number),
+                        };
+                        let head = CommitRevision::new(intent.repository.clone(), pull.head_sha)
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                        self.applied.push(format!(
+                            "open_change:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        // The host's stored state for the opened change —
+                        // a fresh read of what the write created.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(ObservationFact::ChangeHead {
+                                change: change.clone(),
+                                head: head.clone(),
+                            }),
+                            now,
+                        )?;
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ChangeOpened {
+                                    change,
+                                    head,
+                                    source_branch: source_branch.clone(),
+                                    target_branch: target_branch.clone(),
+                                }],
                             )),
                             now,
                         )?;
@@ -3320,82 +3851,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
-            HostAction::OpenChangeRequest {
-                source_branch,
-                target_branch,
-                title,
-                body,
-            } => match self.client.open_pull(
-                &intent.repository,
-                source_branch,
-                target_branch,
-                title,
-                body,
-            ) {
-                Ok(pull) => {
-                    let change = ChangeRequestRef {
-                        repository: intent.repository.clone(),
-                        change_request: ChangeRequestId::trusted(pull.id.clone()),
-                        display_number: Some(pull.display_number),
-                    };
-                    let head = CommitRevision::new(intent.repository.clone(), pull.head_sha)
-                        .map_err(|detail| StoreError::Internal { detail })?;
-                    self.applied.push(format!(
-                        "open_change:{}:{}",
-                        intent.repository, change.change_request
-                    ));
-                    // The host's stored state for the opened change —
-                    // a fresh read of what the write created.
-                    self.ingest(
-                        store,
-                        config,
-                        obs(ObservationFact::ChangeHead {
-                            change: change.clone(),
-                            head: head.clone(),
-                        }),
-                        now,
-                    )?;
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Applied,
-                            vec![NormalizedEffectFact::ChangeOpened {
-                                change,
-                                head,
-                                source_branch: source_branch.clone(),
-                                target_branch: target_branch.clone(),
-                            }],
-                        )),
-                        now,
-                    )?;
-                }
-                Err(ApiError::Refused { reason }) => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Failed { reason },
-                            vec![],
-                        )),
-                        now,
-                    )?;
-                }
-                Err(ApiError::Unknown { reason }) => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(result(
-                            intent.action_id,
-                            HostActionStatus::Unknown { reason },
-                            vec![],
-                        )),
-                        now,
-                    )?;
-                }
-            },
             HostAction::UpdateChangeRequest {
                 change,
                 expected_head,
@@ -3457,6 +3912,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }),
                         now,
                     )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 match self.client.update_pull(
@@ -3575,6 +4035,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }),
                         now,
                     )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
                     return Ok(AttemptOutcome::Attempted);
                 }
                 match self.client.comment_on_pull(
@@ -3805,6 +4270,33 @@ fn attribute_change(
     change: &ChangeRequestRef,
 ) -> Result<Option<(WorkId, Option<ExecutionId>)>, StoreError> {
     store.transact(|tx| {
+        // An adoption binding is the coordinator-authorized attribution:
+        // recorded before any intent or observation exists (#382). The
+        // same change can carry several bindings — admission refuses
+        // re-adoption only while a *live* Work owns the change, so a
+        // terminal Work's binding survives beside a later adopter's.
+        // The live owner wins; with no live owner the newest binding
+        // is the freshest authority.
+        let live: Vec<WorkId> = tx
+            .nonterminal_executions()?
+            .iter()
+            .map(|execution| execution.work_id.clone())
+            .collect();
+        if let Some(work) = tx
+            .works()?
+            .into_iter()
+            .filter(
+                |work| matches!(&work.change_binding, Some(binding) if binding.change == *change),
+            )
+            .max_by_key(|work| (live.contains(&work.id), work.created_seq))
+        {
+            let execution = tx
+                .executions_for_work(&work.id)?
+                .into_iter()
+                .max_by_key(|execution| execution.ordinal)
+                .map(|execution| execution.id);
+            return Ok(Some((work.id.clone(), execution)));
+        }
         for intent in tx.action_intents()? {
             let carried = matches!(
                 &intent.action,
@@ -3835,7 +4327,7 @@ fn attribute_change(
                 return Ok(Some((intent.work_id.clone(), execution)));
             }
         }
-        for observation in tx.all_observations()? {
+        for observation in tx.observations_for_change(change)? {
             if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
                 && c == change
                 && let Some(work_id) = observation.subject_work_id
@@ -3905,7 +4397,11 @@ fn latest_capability_entries(
 ) -> Result<Option<Vec<CapabilityEntry>>, StoreError> {
     store.transact(|tx| {
         let mut latest: Option<(i64, usize, Vec<CapabilityEntry>)> = None;
-        for (index, o) in tx.all_observations()?.iter().enumerate() {
+        for (index, o) in tx
+            .observations_of_kind("capability_report")?
+            .iter()
+            .enumerate()
+        {
             if let ObservationFact::CapabilityReport {
                 host: report_host,
                 capabilities,
@@ -4004,6 +4500,14 @@ fn poll_fact_is_new(
                     if r == repository && b == branch)
             });
             Ok(!latest.is_some_and(same))
+        }
+        // Lifecycle dedupe is work-scoped, never execution-scoped: a
+        // close re-reported after a reopen is new evidence, while a
+        // steady closed pull emits once. The live-head reads the
+        // reopen carries may ride another execution's refresh, so the
+        // check scans every observation for the work (#578).
+        ObservationFact::ChangeClosed { change } => {
+            Ok(!change_currently_closed(store, work_id, change)?)
         }
         ObservationFact::HostRead { subject, .. } => {
             let latest = observations.iter().rev().find(
@@ -4131,6 +4635,15 @@ fn attributed_change_pairs(
             (work_id.clone(), change.clone()),
         );
     };
+    // An adoption binding is the coordinator-authorized attribution:
+    // it exists before any intent or observation does (#382).
+    for work in store.transact(|tx| tx.works())? {
+        if let Some(binding) = &work.change_binding
+            && scope.is_none_or(|scoped| scoped == &work.id)
+        {
+            note(&work.id, &binding.change);
+        }
+    }
     for intent in store.transact(|tx| tx.action_intents())? {
         if let Some(work_id) = scope
             && intent.work_id != *work_id

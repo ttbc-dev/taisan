@@ -35,7 +35,9 @@ use workloop_core::observation::{
     BranchState, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact, RefRelation,
 };
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+};
 
 /// One project (repository) on this host instance: an independent
 /// numbering, branch, and merge-request namespace.
@@ -243,13 +245,24 @@ impl GitlabFixture {
             )
         };
 
+        // The attempt mark commits before the remote mutation — the
+        // same admission gate `FixtureGithub` and the production
+        // adapter run (#576). A fault past this point leaves
+        // `unknown`, never a `pending` intent a terminal decision could
+        // retire while its write may have landed; a `pending` intent
+        // under a terminal Execution is tombstoned instead.
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
+            return Ok(());
+        }
+
         match &intent.action {
             HostAction::PushRef {
                 branch,
                 produced,
                 expected_prior,
             } => {
-                // The same fast-forward guard the GitHub fixture
+                // The same guarded move the GitHub fixture
                 // models: a moved remote ref refuses the write.
                 let actual = self
                     .projects

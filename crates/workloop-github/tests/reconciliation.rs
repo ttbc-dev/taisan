@@ -16,6 +16,7 @@ use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_github::fixture::{CredentialBook, FixtureGithub};
+use workloop_github::sparse_fixture::SparseHost;
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -62,6 +63,9 @@ fn role_binding(role: ActorRole, slug: &str, credential_ref: &str) -> RoleBindin
 fn config_with(repository: &RepositoryRef, actors: Vec<RoleBinding>) -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repository.clone(),
@@ -78,6 +82,9 @@ fn config_with(repository: &RepositoryRef, actors: Vec<RoleBinding>) -> Workloop
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -115,6 +122,7 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> WorkId {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -178,11 +186,12 @@ fn intent(store: &SqliteStore, action_id: &str) -> HostActionIntent {
 }
 
 /// AC: the worker is killed between the remote write landing and its
-/// receipt being persisted — the durable record keeps the intent
-/// `pending` while the remote already shows the effect. Recovery must
-/// reread the host facts and settle each intent from the observed
-/// evidence; replaying the effect to learn its outcome is never
-/// allowed.
+/// receipt being persisted — the durable attempt mark keeps the intent
+/// `unknown{attempt_started}` while the remote already shows the
+/// effect, never `pending` with a possibly-landed write (#576).
+/// Recovery must reread the host facts and settle each intent from the
+/// observed evidence; replaying the effect to learn its outcome is
+/// never allowed.
 #[test]
 fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     let dir =
@@ -193,8 +202,8 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     let config = config();
     let mut gh = FixtureGithub::new();
 
-    // Process 1: the drain attempts the first intent and dies right
-    // after the remote write — before the receipt can persist.
+    // Process 1: the drain marks the first intent's attempt, the remote
+    // write lands, and the worker dies before the receipt can persist.
     let (push_id, open_id) = {
         let store = SqliteStore::open(&db, 1).unwrap();
         let work_id = submit(&store, &config, "u35-lost");
@@ -221,8 +230,11 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
         gh.apply_outbox(&store, &config, NOW).unwrap();
         assert_eq!(
             intent(&store, &push_id).status,
-            HostActionStatus::Pending,
-            "the receipt died with the worker — the intent never settled"
+            HostActionStatus::Unknown {
+                reason: "attempt_started".into()
+            },
+            "the receipt died with the worker — the attempt mark keeps \
+             the possibly-landed write reconcilable, never pending"
         );
         assert_eq!(
             intent(&store, &open_id).status,
@@ -240,14 +252,17 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
 
     // Restart: the store reopens and the durable records survive —
     // the remote, a different process, kept the landed effect. The
-    // new drain's pre-write read adopts the landed push rather than
-    // pushing again, then the worker dies the same way on the open:
-    // its remote write lands and the receipt is lost.
+    // write drain only fires `pending` intents: the marked push is
+    // never re-attempted (its landed effect is adopted by the
+    // reconcile pass below), while the pending open is marked and its
+    // write lands before the second kill drops the receipt.
     let store = SqliteStore::open(&db, 1).unwrap();
     assert_eq!(
         intent(&store, &push_id).status,
-        HostActionStatus::Pending,
-        "the lost receipt survives the restart as outstanding"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "the lost receipt survives the restart as reconcilable-unknown"
     );
     assert_eq!(intent(&store, &open_id).status, HostActionStatus::Pending);
 
@@ -255,13 +270,17 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
     gh.apply_outbox(&store, &config, NOW).unwrap();
     assert_eq!(
         intent(&store, &push_id).status,
-        HostActionStatus::Applied,
-        "the pre-write read adopted the landed push — no second push"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "a marked intent is never re-fired by the write drain"
     );
     assert_eq!(
         intent(&store, &open_id).status,
-        HostActionStatus::Pending,
-        "the open's receipt died with the worker"
+        HostActionStatus::Unknown {
+            reason: "attempt_started".into()
+        },
+        "the open's receipt died with the worker — marked, not pending"
     );
     assert_eq!(
         gh.applied().len(),
@@ -270,10 +289,14 @@ fn kill_between_apply_and_receipt_settles_from_the_host_read_not_a_replay() {
         gh.applied()
     );
 
-    // Recovery settles the open intent through the host read alone:
-    // the reconcile pass replays nothing.
+    // Recovery settles both intents through the host read alone: the
+    // reconcile pass replays nothing.
     let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
-    assert_eq!(report.applied, 1, "the open intent settles from the read");
+    assert_eq!(
+        report.applied, 2,
+        "the marked push and open settle from the read"
+    );
+    assert_eq!(intent(&store, &push_id).status, HostActionStatus::Applied);
     assert_eq!(intent(&store, &open_id).status, HostActionStatus::Applied);
     match &intent(&store, &open_id).effects[..] {
         [
@@ -1126,6 +1149,273 @@ fn ancestor_push_reconciles_from_the_bound_actor_not_the_last_ref_mover() {
             assert_eq!(*relation, RefRelation::Ancestor);
         }
         other => panic!("push receipt missing RefPublished: {other:?}"),
+    }
+}
+
+/// The lease is the whole write policy (#570): a guarded push may move
+/// the ref to a produced head that does not descend from the recorded
+/// prior. The remote's commit ancestry is declared fact — the write
+/// must not invent a `produced → prior` link — so a re-based republish
+/// reconciles the displaced head `Absent`, never `Ancestor`.
+#[test]
+fn a_rebased_republish_fabricates_no_ancestry_for_the_displaced_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-rebased-republish");
+    let mut gh = FixtureGithub::new();
+
+    // The original push landed head-old; its receipt was lost.
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    // The re-based republish moves the ref under the lease: head-new
+    // is not a descendant of head-old — no ancestry was declared.
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        gh.remote_head(&repo(), "work/w"),
+        Some("head-new".to_string()),
+        "the lease carried the re-based head"
+    );
+
+    // The displaced push does not reconcile: head-new does not
+    // contain head-old — the write invented no ancestry for it.
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(report.applied, 0, "no ancestor relation was fabricated");
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        },
+    );
+}
+
+/// The mirror of the rebased case: when the produced head genuinely
+/// descends from the recorded prior, the test declares that ancestry —
+/// the write carries it, and the displaced push still reconciles
+/// `Ancestor`.
+#[test]
+fn declared_ancestry_still_reconciles_a_superseded_push_as_ancestor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-declared-ancestor");
+    let mut gh = FixtureGithub::new();
+
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    // A fast-forward republish: the test declares head-new's real
+    // parentage — the push itself records none.
+    gh.set_parent("head-new", "head-old");
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        report.applied, 1,
+        "declared ancestry proves the push landed"
+    );
+    let settled = intent(&store, &push_id);
+    assert_eq!(settled.status, HostActionStatus::Applied);
+    match &settled.effects[..] {
+        [
+            NormalizedEffectFact::RefPublished {
+                produced,
+                observed,
+                relation,
+                ..
+            },
+        ] => {
+            assert_eq!(*produced, rev("head-old"));
+            assert_eq!(*observed, rev("head-new"));
+            assert_eq!(*relation, RefRelation::Ancestor);
+        }
+        other => panic!("push receipt missing RefPublished: {other:?}"),
+    }
+}
+
+/// The same non-edge guarantee on the second independent remote model:
+/// `SparseHost`'s guarded write moves the ref only, so a re-based
+/// republish reconciles the displaced head `Absent`, never `Ancestor`.
+#[test]
+fn a_sparse_host_rebased_republish_fabricates_no_ancestry() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-sparse-rebased-republish");
+    let mut gh = SparseHost::new();
+
+    gh.set_branch(&repo(), "work/w", "head-old", &publisher());
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-old"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+
+    insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: Some(rev("head-old")),
+        },
+    );
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        gh.remote_head(&repo(), "work/w"),
+        Some("head-new".to_string()),
+        "the lease carried the re-based head"
+    );
+
+    let report = gh.reconcile_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(report.applied, 0, "no ancestor relation was fabricated");
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        },
+    );
+    // The reconcile's fresh read lands before the settle receipt
+    // (#455): a receipt-driven re-issue guards on the observed
+    // position, never the record's older one.
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w" && revision.object == "head-new"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the fresh read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
+}
+
+/// #455: a forced-failure push on `SparseHost` surfaces the branch's
+/// `Absent` position before the refusal receipt — parity with the
+/// slice-0 fixture so a receipt-driven re-issue binds `Absent` as its
+/// `expected_prior`.
+#[test]
+fn a_sparse_host_refused_push_surfaces_the_absent_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "u35-sparse-refused-push");
+    let mut gh = SparseHost::new();
+
+    // The remote never held the branch; the write is refused.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-new"),
+            expected_prior: None,
+        },
+    );
+    gh.force_failure("push_ref", "git push: ! [remote rejected] work/w");
+    gh.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent(&store, &push_id).status,
+        HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/w".into()
+        },
+    );
+
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the absent read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
     }
 }
 

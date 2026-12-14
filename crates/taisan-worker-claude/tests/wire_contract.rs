@@ -14,7 +14,8 @@ use std::{
 
 use serde_json::{Value, json};
 use workloop_core::{
-    domain::{InvocationRole, canonical_json},
+    domain::{InvocationRole, canonical_json, sha256_hex},
+    executor::{REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
         ReportBinding, ReportClassification, WorkerDeclarationV1, WorkerRequestV2, classify_report,
         request_v2_digest,
@@ -46,7 +47,8 @@ fn tmp(name: &str) -> PathBuf {
 ///   FAKE_HANG       sleep N seconds before doing anything else
 ///   FAKE_FLOOD      bytes of stdout noise to emit before events
 ///   FAKE_WRITE      relative file path to create inside the workspace
-///   FAKE_COMMIT     when set, `git add -A && git commit` inside cwd
+///   FAKE_COMMIT     when set, run the real `produce-commit` helper
+///                   (`<shim> produce-commit`) inside cwd
 ///   FAKE_SYMLINK    target a planted `artifact.json` symlink points to
 ///   FAKE_PROMPT_CAPTURE  file that receives the `-p` prompt text
 ///   FAKE_ARGV_CAPTURE  file that receives the runtime argv, one per line
@@ -60,7 +62,9 @@ fn fake_runtime(dir: &Path) -> PathBuf {
     let tmp = dir.join("fake-claude.tmp");
     fs::write(
         &tmp,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
+FAKE_SHIM="{}"
 for a in "$@"; do
   if [ "$a" = "--version" ]; then
     if [ -n "$FAKE_VERSION_ORPHAN" ]; then sleep "$FAKE_VERSION_ORPHAN" & fi
@@ -78,15 +82,16 @@ if [ -n "$FAKE_HANG" ]; then sleep "$FAKE_HANG"; fi
 if [ -n "$FAKE_FLOOD" ]; then yes 'flood line' | head -c "$FAKE_FLOOD"; fi
 if [ -n "$FAKE_WRITE" ]; then printf 'fake output\n' > "$FAKE_WRITE"; fi
 if [ -n "$FAKE_COMMIT" ]; then
-  git add -A >/dev/null 2>&1
-  git -c user.email=fake@test -c user.name=fake commit -qm fake >/dev/null 2>&1
+  "$FAKE_SHIM" produce-commit -m fake >/dev/null 2>&1
 fi
 if [ -n "$FAKE_SYMLINK" ]; then ln -sf "$FAKE_SYMLINK" artifact.json; fi
 if [ -n "$FAKE_STDERR" ]; then printf '%s\n' "$FAKE_STDERR" >&2; fi
 if [ -n "$FAKE_EVENTS" ]; then cat "$FAKE_EVENTS"; fi
 if [ -n "$FAKE_POST_HANG" ]; then sleep "$FAKE_POST_HANG"; fi
-exit "${FAKE_EXIT:-0}"
+exit "${{FAKE_EXIT:-0}}"
 "#,
+            shim()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -275,12 +280,25 @@ fn report(out: &Path) -> Value {
 /// The supervisor-side classification: the report must validate as a
 /// real `taisan.worker.report/2` for this exact request.
 fn classified(out: &Path, request: &Value) -> ReportClassification {
+    classified_with_set(out, request, None)
+}
+
+/// The same classification with the approved invariant set resolved —
+/// the supervisor's collect path always resolves the staged set for
+/// an `invariant_check` before classifying, so judgment statuses
+/// verify against it rather than the worker's word.
+fn classified_with_set(
+    out: &Path,
+    request: &Value,
+    invariant_set: Option<&[String]>,
+) -> ReportClassification {
     let bytes = fs::read(out.join("report.json")).expect("report.json must exist");
     let binding = ReportBinding {
         request_id: request["request_id"].as_str().unwrap(),
         invocation_id: request["invocation_id"].as_str().unwrap(),
         request_digest: request["request_digest"].as_str().unwrap(),
         role: serde_json::from_value::<InvocationRole>(request["role"].clone()).unwrap(),
+        invariant_set,
     };
     classify_report(
         &bytes,
@@ -330,6 +348,42 @@ fn describe_emits_valid_declaration() {
     );
     let typed = WorkerRequestV2::parse(&canonical_json(&req)).unwrap();
     decl.negotiate_v2(&typed).expect("negotiation must pass");
+}
+
+#[test]
+fn adapter_flag_selects_the_same_claude_adapter() {
+    // `--adapter claude` spelled explicitly must produce the identical
+    // declaration the default selection produces — the flag selects a
+    // registry entry, it does not reshape behavior.
+    let dir = tmp("adapter-claude");
+    let fake = fake_runtime(&dir);
+    let out = Command::new(shim())
+        .args(["--adapter", "claude", "--runtime"])
+        .arg(&fake)
+        .arg("describe")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "describe failed: {:?}", out.stderr);
+    let decl = WorkerDeclarationV1::parse(&out.stdout).expect("declaration must parse");
+    assert_eq!(decl.adapter, "taisan-worker-claude");
+    assert_eq!(decl.runtime.product, "claude-code");
+    assert_eq!(decl.runtime.version, "fake-claude 9.9.9");
+}
+
+#[test]
+fn unknown_adapter_is_refused_at_flag_parse() {
+    // The adapter registry is closed like every other invocation
+    // flag: a mistyped name exits non-zero before any probe or launch.
+    let dir = tmp("adapter-bogus");
+    let fake = fake_runtime(&dir);
+    let out = Command::new(shim())
+        .args(["--adapter", "bogus", "--runtime"])
+        .arg(&fake)
+        .arg("describe")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "no declaration on refusal");
 }
 
 #[test]
@@ -1223,7 +1277,7 @@ fn invariant_check_violation_reports_negative() {
     assert_eq!(r["reason"]["code"], "invariant_violated");
     assert_eq!(r["invariant_items"][1]["verdict"], "violates");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
         ReportClassification::Negative
     ));
 }
@@ -1267,9 +1321,181 @@ fn invariant_check_conforms_is_success() {
     let r = report(&out_dir);
     assert_eq!(r["status"], "success");
     assert!(matches!(
-        classified(&out_dir, &req),
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into()])),
         ReportClassification::Success
     ));
+}
+
+/// #660: a completed assessment pass whose items the runtime could
+/// not prove reports the `inconclusive`/`completed` class — never
+/// `success` (unproven is not a positive claim) and never `failed`
+/// (the evaluation itself ran under contract).
+#[test]
+fn invariant_check_inconclusive_reports_unproven() {
+    let dir = tmp("inv-inc");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-b\",\"verdict\":\"inconclusive\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-inc",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "inconclusive");
+    assert_eq!(r["reason"]["code"], "completed");
+    assert!(matches!(
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+        ReportClassification::Unproven
+    ));
+}
+
+/// #660 batch D (M04): the shim cross-checks the runtime's claimed
+/// coverage against the staged approved set. A member set that does
+/// not exactly cover the staged items is a member-contract violation
+/// — the report is the typed `failed`/`internal_error` claim, never
+/// a completed judgment (`success`/`inconclusive`/`negative`) a gate
+/// could read as verified coverage. The claims still ride the body
+/// as recorded evidence.
+#[test]
+fn invariant_check_partial_coverage_is_a_typed_failure() {
+    let dir = tmp("inv-partial");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // The runtime judged only `inv-a`; `inv-b` is never claimed.
+    let block = "```taisan-result\n{\"invariant_items\":[{\"id\":\"inv-a\",\"verdict\":\"conforms\"}]}\n```";
+    let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": ["inv-a", "inv-b"],
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "inv-partial",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[("FAKE_EVENTS", events.to_str().unwrap())],
+    );
+    assert!(out.status.success());
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["reason"]["code"], "internal_error");
+    assert_eq!(
+        r["invariant_items"][0]["id"], "inv-a",
+        "the partial claim stays recorded evidence"
+    );
+    assert!(matches!(
+        classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+        ReportClassification::Failure { .. }
+    ));
+}
+
+/// The same cross-check refuses an off-set or duplicated claim set —
+/// including one carrying a `violates` member, which must never
+/// reach the wire as a `negative` judgment the coordinator could
+/// pause on as confirmed evidence.
+#[test]
+fn invariant_check_off_set_claims_are_a_typed_failure() {
+    for (tag, items) in [
+        (
+            "inv-unknown",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"bogus\",\"verdict\":\"conforms\"}]",
+        ),
+        (
+            "inv-dup",
+            "[{\"id\":\"inv-a\",\"verdict\":\"conforms\"},{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+        // A violation inside partial coverage is diagnostic only —
+        // never the `negative` claim.
+        (
+            "inv-partial-viol",
+            "[{\"id\":\"inv-a\",\"verdict\":\"violates\"}]",
+        ),
+    ] {
+        let dir = tmp(tag);
+        let fake = fake_runtime(&dir);
+        let ws = workspace(&dir);
+        let block = format!("```taisan-result\n{{\"invariant_items\":{items}}}\n```");
+        let events = events_file(&dir, &format!("assessed\n\n{block}"), json!({}));
+        let req = request_json(
+            "invariant_check",
+            json!({
+                "kind": "invariant_check",
+                "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+                "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+            }),
+            &ws,
+            true,
+        );
+        let set = canonical_json(&json!({
+            "format": "taisan.invariant-set/1",
+            "id": "set-1",
+            "revision": 2,
+            "items": ["inv-a", "inv-b"],
+        }));
+        let (request_path, _, out_dir) = dispatch(
+            tag,
+            &req,
+            &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+        );
+        let out = run_shim(
+            &fake,
+            &request_path,
+            &out_dir,
+            &ws,
+            &[("FAKE_EVENTS", events.to_str().unwrap())],
+        );
+        assert!(out.status.success(), "{tag}");
+        let r = report(&out_dir);
+        assert_eq!(r["status"], "failed", "{tag}");
+        assert_eq!(r["reason"]["code"], "internal_error", "{tag}");
+        assert!(matches!(
+            classified_with_set(&out_dir, &req, Some(&["inv-a".into(), "inv-b".into()])),
+            ReportClassification::Failure { .. }
+        ));
+    }
 }
 
 #[test]
@@ -2434,9 +2660,12 @@ fn version_probe_is_bounded_when_a_descendant_holds_the_pipe() {
 }
 
 #[test]
-fn writer_role_grants_local_only_git_tools() {
-    // `Bash(git *)` would admit push/fetch/remote/config; the
-    // allowlist must enumerate local subcommands only.
+fn writer_role_grants_produce_commit_and_read_only_git_tools() {
+    // The one write path is the shim's own `produce-commit`
+    // subcommand, spelled by absolute path; `Bash(git *)` would admit
+    // push/fetch/remote/config, and every other git write argv
+    // (commit/add/merge/…) is denied so the helper is the only way to
+    // produce a commit.
     let dir = tmp("git-allow");
     let fake = fake_runtime(&dir);
     let ws = workspace(&dir);
@@ -2458,23 +2687,304 @@ fn writer_role_grants_local_only_git_tools() {
     );
     assert!(out.status.success(), "{:?}", out.stderr);
     let argv = fs::read_to_string(&capture).unwrap();
-    assert!(argv.contains("Bash(git commit:*)"), "{argv}");
-    assert!(argv.contains("Bash(git status:*)"), "{argv}");
+    // The helper rule spells the shim's resolved absolute path —
+    // assert the command shape, not the host-specific spelling.
+    assert!(argv.contains(" produce-commit:*)"), "{argv}");
+    assert!(argv.contains(" produce-commit)"), "{argv}");
+    for granted in [
+        "blame",
+        "cat-file",
+        "describe",
+        "diff",
+        "for-each-ref",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "status",
+    ] {
+        assert!(
+            argv.contains(&format!("Bash(git {granted}:*)")),
+            "git {granted} must stay inspectable: {argv}"
+        );
+    }
     for denied in [
         "*",
-        "push",
-        "fetch",
-        "pull",
-        "remote",
+        "add",
+        "apply",
+        "branch",
+        "checkout",
+        "cherry-pick",
+        "clean",
         "clone",
+        "commit",
         "config",
+        "fetch",
+        "merge",
+        "mv",
+        "pull",
+        "push",
+        "rebase",
+        "remote",
+        "reset",
+        "restore",
+        "revert",
+        "rm",
+        "stash",
         "submodule",
+        "switch",
+        "tag",
+        "worktree",
     ] {
         assert!(
             !argv.contains(&format!("Bash(git {denied}")),
             "git {denied} must not be granted: {argv}"
         );
     }
+}
+
+/// Run the shim's `produce-commit` subcommand in `cwd`.
+fn produce_commit(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(shim())
+        .arg("produce-commit")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn produce_commit_commits_the_whole_worktree() {
+    let dir = tmp("pc-commit");
+    let ws = workspace(&dir);
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::write(ws.join("sub/new.rs"), "fn new() {}\n").unwrap();
+    fs::write(ws.join("file.txt"), "base\nchanged\n").unwrap();
+
+    // A default-message commit from a subdirectory still sweeps the
+    // whole worktree.
+    let out = produce_commit(&ws.join("sub"), &[]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        git(&ws, &["log", "-1", "--format=%s"]),
+        "workloop produced changes"
+    );
+    assert!(
+        git(&ws, &["status", "--porcelain"]).is_empty(),
+        "clean after produce-commit"
+    );
+
+    // A second run with nothing staged refuses loudly.
+    let out = produce_commit(&ws, &[]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing to commit"),
+        "{:?}",
+        out.stderr
+    );
+
+    // `-m` carries the writer's message.
+    fs::write(ws.join("second.txt"), "two\n").unwrap();
+    let out = produce_commit(&ws, &["-m", "add second file"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(git(&ws, &["log", "-1", "--format=%s"]), "add second file");
+}
+
+#[test]
+fn produce_commit_refuses_outside_a_worktree() {
+    let dir = tmp("pc-noworktree");
+    let out = produce_commit(&dir, &[]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not inside a git worktree"),
+        "{:?}",
+        out.stderr
+    );
+}
+
+#[test]
+fn produce_commit_rejects_unbounded_args() {
+    let dir = tmp("pc-badargs");
+    let ws = workspace(&dir);
+    for args in [
+        // Only --abort or a 40-lowerhex revision may follow `merge`.
+        ["merge", "origin/main"].as_slice(),
+        ["merge", "-s", "ours"].as_slice(),
+        ["merge"].as_slice(),
+        // Path operands never carry option shapes.
+        ["rm", "--cached", "file.txt"].as_slice(),
+        ["mv", "file.txt"].as_slice(),
+        ["mv", "-f", "file.txt", "g.txt"].as_slice(),
+        // An unknown word is not a commit message.
+        ["commit", "-m", "x"].as_slice(),
+    ] {
+        let out = produce_commit(&ws, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "produce-commit {args:?} must be a usage refusal"
+        );
+    }
+}
+
+#[test]
+fn produce_commit_merge_then_conclude() {
+    let dir = tmp("pc-merge");
+    let ws = workspace(&dir);
+    let default_branch = git(&ws, &["symbolic-ref", "--short", "HEAD"]);
+    git(&ws, &["checkout", "-qb", "side"]);
+    fs::write(ws.join("file.txt"), "side\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "side"]);
+    let side = git(&ws, &["rev-parse", "HEAD"]);
+    git(&ws, &["checkout", "-q", &default_branch]);
+    fs::write(ws.join("other.txt"), "other\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "other"]);
+
+    let out = produce_commit(&ws, &["merge", &side]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(git(&ws, &["rev-parse", "HEAD^2"]), side, "merge concluded");
+
+    // `--abort` after a conflicting merge restores the pre-merge head.
+    git(&ws, &["checkout", "-qb", "conflict-side"]);
+    fs::write(ws.join("file.txt"), "conflict\n").unwrap();
+    git(&ws, &["commit", "-qam", "conflict"]);
+    let conflicting = git(&ws, &["rev-parse", "HEAD"]);
+    git(&ws, &["checkout", "-q", &default_branch]);
+    fs::write(ws.join("file.txt"), "mainline\n").unwrap();
+    git(&ws, &["commit", "-qam", "mainline"]);
+    let pre_merge = git(&ws, &["rev-parse", "HEAD"]);
+    let out = produce_commit(&ws, &["merge", &conflicting]);
+    assert!(!out.status.success(), "conflicted merge exits nonzero");
+    let out = produce_commit(&ws, &["merge", "--abort"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), pre_merge);
+
+    // The writer's resolve loop: merge again, settle the conflicted
+    // file by editing it, then a plain produce-commit concludes the
+    // merge even though the staged resolution must pass the
+    // nothing-to-commit check via MERGE_HEAD.
+    let out = produce_commit(&ws, &["merge", &conflicting]);
+    assert!(!out.status.success());
+    fs::write(ws.join("file.txt"), "resolved\n").unwrap();
+    let out = produce_commit(&ws, &["-m", "resolve the conflict"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD^2"]),
+        conflicting,
+        "produce-commit concluded the merge"
+    );
+}
+
+#[test]
+fn produce_commit_rm_and_mv() {
+    let dir = tmp("pc-rmmv");
+    let ws = workspace(&dir);
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::write(ws.join("sub/gone.txt"), "gone\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "add files"]);
+
+    let out = produce_commit(&ws.join("sub"), &["rm", "gone.txt"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(!ws.join("sub/gone.txt").exists());
+    assert!(
+        git(&ws, &["status", "--porcelain"]).contains("D  sub/gone.txt"),
+        "deletion staged"
+    );
+
+    let out = produce_commit(&ws, &["mv", "file.txt", "renamed.txt"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(ws.join("renamed.txt").exists());
+    assert!(!ws.join("file.txt").exists());
+}
+
+#[test]
+fn writer_prompt_instructs_produce_commit() {
+    let dir = tmp("prompt-pc");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(&dir, "done", json!({}));
+    let capture = dir.join("prompt.txt");
+    let req = request_json(
+        "coding",
+        json!({"kind": "coding", "goal": goal_ref(), "issues": [],
+               "constraints": [], "verification_argv": []}),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("prompt-pc", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let prompt = fs::read_to_string(&capture).unwrap();
+    // The prompt names the exact helper invocation — the shim's
+    // absolute path plus the subcommand — and closes the `git commit`
+    // spellings the model habitually tries.
+    assert!(prompt.contains("produce-commit"), "{prompt}");
+    assert!(prompt.contains("the ONLY way to commit"), "{prompt}");
+    assert!(prompt.contains("never push"), "{prompt}");
+}
+
+#[test]
+fn conflict_fix_prompt_routes_merge_through_produce_commit() {
+    let dir = tmp("prompt-conflict");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(&dir, "done", json!({}));
+    let capture = dir.join("prompt.txt");
+    let target = hex(0x21);
+    let req = request_json(
+        "fix",
+        json!({
+            "kind": "fix",
+            "goal": goal_ref(),
+            "issues": [],
+            "predecessor": {"artifact_id": "art-1", "manifest_digest": hex(0x14), "produced": hex(0x15)},
+            "origin": {
+                "kind": "conflict",
+                "change": "chg-1",
+                "source_revision": hex(0x15),
+                "target_revision": target,
+                "paths": ["src/a.rs"],
+            },
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("prompt-conflict", &req, &[("goal.md", "Merge it.\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains(&format!("produce-commit merge {target}")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("src/a.rs"), "{prompt}");
 }
 
 #[test]
@@ -2522,4 +3032,574 @@ fn reader_role_grants_no_git_bash_tool() {
         "reader must get no Bash tool: {argv}"
     );
     assert!(!argv.contains("--allowedTools"), "{argv}");
+}
+
+#[test]
+fn a_remote_invocation_produces_the_handoff_manifest() {
+    let dir = tmp("remote-handoff");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let init_head = git(&ws, &["rev-parse", "HEAD"]);
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-handoff", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries the manifest itself — the runtime's
+    // own commit is its parent, the launch's init head the grandparent.
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD~2"]),
+        init_head,
+        "produced = runtime commit + manifest sweep"
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
+        "artifact.json",
+        "the produced commit carries the declared output"
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "produced.txt"]),
+        "produced.txt"
+    );
+
+    // The report's head claim names the commit collection promotes —
+    // like-for-like with the claim check, not the runtime's own head.
+    let r = report(&out_dir);
+    assert_eq!(r["claimed_head"].as_str().unwrap(), produced);
+    assert_eq!(
+        r["continuation"]["workspace_commit"].as_str().unwrap(),
+        produced
+    );
+    assert!(matches!(
+        classified(&out_dir, &req),
+        ReportClassification::Success
+    ));
+
+    // `out/handoff.json` names the produced commit and the descriptor
+    // set the produced tree carries.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    assert_eq!(handoff.format_version, REMOTE_HANDOFF_V1_FORMAT);
+    assert_eq!(handoff.request_id, req["request_id"]);
+    assert_eq!(handoff.invocation_id, req["invocation_id"]);
+    assert_eq!(handoff.base_commit, req["base"]["object"]);
+    assert_eq!(handoff.produced_commit, produced);
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+    assert_eq!(artifact.bytes, manifest_bytes.len() as u64);
+}
+
+/// Under managed custody the declared `verification_argv` defers to
+/// the supervisor verification stage — the custody sandbox holds no
+/// toolchain, so a shim-side run could only claim exit-127 results
+/// (#699). The report claims no checks and the run's verdict comes
+/// from the runtime outcome alone: a check argv that would have
+/// failed in-sandbox does not turn the report negative.
+#[test]
+fn a_marked_invocation_defers_the_declared_checks() {
+    let dir = tmp("remote-defer-checks");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            // Would exit 3 if the shim ran it — under custody it is
+            // never exec'd here.
+            "verification_argv": [["sh", "-c", "exit 3"]],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-defer-checks", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+    let r = report(&out_dir);
+    assert_eq!(
+        r["claimed_checks"].as_array().unwrap().len(),
+        0,
+        "custody claims no worker-side checks: {r}"
+    );
+    assert_eq!(
+        r["status"].as_str().unwrap(),
+        "success",
+        "the deferred check cannot mark the run negative: {r}"
+    );
+}
+
+/// Remote custody puts the produced commit's bound manifest in the
+/// tree, so a successor's checkout holds the *predecessor's* manifest
+/// as tracked bytes. That tracked file is superseded shim evidence,
+/// not repository content: the produced commit must carry this
+/// invocation's own bound manifest — a foreign manifest left in place
+/// could never become `Present` for the collection.
+#[test]
+fn a_remote_invocation_supersedes_a_predecessor_manifest() {
+    let dir = tmp("remote-supersede");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // The predecessor's produced state: a bound
+    // `taisan.worker.artifact/1` manifest naming another invocation,
+    // committed as tracked workspace content.
+    let predecessor = serde_json::to_string(&json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "other-worker",
+        "request_id": "e-0:inv:0",
+        "invocation_id": "inv-prev",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    }))
+    .unwrap();
+    fs::write(ws.join("artifact.json"), &predecessor).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "predecessor produced"]);
+
+    let events = events_file(
+        &dir,
+        "repaired\n\n```taisan-result\n{\"notes\":\"fixed\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-supersede", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "repair.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries this invocation's bound manifest —
+    // never the predecessor's tracked bytes.
+    let produced_blob = git(&ws, &["show", "HEAD:artifact.json"]);
+    let produced_manifest: Value =
+        serde_json::from_str(&produced_blob).expect("produced artifact.json parses");
+    assert_eq!(
+        produced_manifest["format_version"].as_str(),
+        Some("taisan.worker.artifact/1")
+    );
+    assert_eq!(
+        produced_manifest["invocation_id"].as_str(),
+        Some("inv-1"),
+        "the produced manifest binds this invocation: {produced_blob}"
+    );
+    assert_eq!(produced_manifest["request_id"].as_str(), Some("e-1:inv:1"),);
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", "HEAD~2", "HEAD"]),
+        "M\tartifact.json\nA\trepair.txt",
+        "the produced delta is the runtime's repair plus the manifest supersede"
+    );
+
+    // The handoff descriptor digests the produced bytes.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+}
+
+/// The remote supersede is scoped to manifest-shaped debris: a
+/// tracked `artifact.json` holding any other bytes is repository
+/// content the shim never rewrites — the same collision the local
+/// path reports `Unfulfillable`.
+#[test]
+fn a_remote_invocation_never_rewrites_tracked_non_manifest_artifact() {
+    let dir = tmp("remote-tracked-content");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-tracked", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "real repository content",
+        "tracked non-manifest content is never rewritten"
+    );
+}
+
+/// Without the remote marker even a manifest-shaped tracked
+/// `artifact.json` is repository content: the supersede is a
+/// remote-custody rule for predecessor produced commits, and a local
+/// launch must keep the unconditional tracked refusal.
+#[test]
+fn a_local_invocation_never_supersedes_a_tracked_manifest() {
+    let dir = tmp("local-tracked-manifest");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let tracked = serde_json::to_string(&json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "other-worker",
+        "request_id": "e-0:inv:0",
+        "invocation_id": "inv-prev",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    }))
+    .unwrap();
+    fs::write(ws.join("artifact.json"), &tracked).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "repo ships a manifest-shaped file"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("local-tracked", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        tracked.trim_end(),
+        "a local launch never rewrites tracked content"
+    );
+}
+
+/// A managed repository may ignore `artifact.json`; the produced
+/// commit still must carry the declared manifest — the handoff's
+/// descriptor is checked against the produced blob, never the
+/// workspace file, so an ignored slot could never resolve. The sweep
+/// stages the slot by force: `.gitignore` decides repository content,
+/// never evidence.
+#[test]
+fn a_remote_invocation_commits_an_ignored_manifest() {
+    let dir = tmp("remote-ignored-manifest");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join(".gitignore"), "artifact.json\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "ignore the manifest slot"]);
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-ignored-manifest", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit carries the ignored manifest — the
+    // descriptor the handoff declares resolves to this invocation's
+    // bound bytes, never Missing.
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        String::from_utf8_lossy(&manifest_bytes).trim_end(),
+        "the produced blob is the bound manifest despite .gitignore"
+    );
+    let produced_manifest: Value =
+        serde_json::from_slice(&manifest_bytes).expect("manifest parses");
+    assert_eq!(produced_manifest["invocation_id"].as_str(), Some("inv-1"));
+
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    let artifact = handoff
+        .artifacts
+        .iter()
+        .find(|a| a.path == "artifact.json")
+        .expect("the manifest descriptor is declared");
+    assert_eq!(
+        artifact.claimed_sha256,
+        sha256_hex("artifact-v1", &manifest_bytes)
+    );
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "produced.txt"]),
+        "produced.txt"
+    );
+}
+
+/// The force-stage gate shares the descriptor's regular-file rule:
+/// a tracked symlink at `artifact.json` is repository content —
+/// never rewritten, never force-added as a regular blob, and never
+/// declared by the handoff. The produced commit keeps the link
+/// itself (mode 120000), so collection's per-artifact verdict is
+/// `Missing`, exactly like the local tracked-collision path.
+#[test]
+fn a_remote_invocation_never_force_adds_a_symlinked_slot() {
+    let dir = tmp("remote-symlink-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    std::os::unix::fs::symlink("target/manifest.json", ws.join("artifact.json")).unwrap();
+    git(&ws, &["add", "-A"]);
+    git(
+        &ws,
+        &["commit", "-qm", "repo ships an artifact.json symlink"],
+    );
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-symlink-slot", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit still carries the symlink — the shim's
+    // sweep neither rewrites it nor stages it as a regular blob.
+    let entry = git(&ws, &["ls-tree", "HEAD", "artifact.json"]);
+    assert!(
+        entry.starts_with("120000"),
+        "artifact.json stays a link in the produced tree: {entry}"
+    );
+
+    // No descriptor names the slot — nothing claims bytes that are
+    // not the bound manifest.
+    let handoff: RemoteHandoffV1 = serde_json::from_slice(
+        &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
+    )
+    .expect("handoff.json parses as taisan.remote.handoff/1");
+    assert!(
+        handoff.artifacts.iter().all(|a| a.path != "artifact.json"),
+        "a non-regular slot is never declared: {:?}",
+        handoff.artifacts
+    );
+}
+
+#[test]
+fn a_remote_read_only_invocation_writes_no_handoff() {
+    let dir = tmp("remote-readonly");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let head = git(&ws, &["rev-parse", "HEAD"]);
+    let events = events_file(
+        &dir,
+        "checked\n\n```taisan-result\n{\"invariant_items\":[]}\n```",
+        json!({}),
+    );
+    let set = canonical_json(&json!({
+        "format": "taisan.invariant-set/1",
+        "id": "set-1",
+        "revision": 2,
+        "items": [],
+    }));
+    let req = request_json(
+        "invariant_check",
+        json!({
+            "kind": "invariant_check",
+            "artifact": {"artifact_id": "art-1", "manifest_digest": hex(0x11), "produced": hex(0x12)},
+            "invariant_set": {"id": "set-1", "revision": 2, "digest": hex(0x13)},
+        }),
+        &ws,
+        true,
+    );
+    let (request_path, _, out_dir) = dispatch(
+        "remote-readonly",
+        &req,
+        &[("invariant-set.json", std::str::from_utf8(&set).unwrap())],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD"]),
+        head,
+        "a read-only run never sweeps a commit"
+    );
+    assert!(
+        !out_dir.join("handoff.json").exists(),
+        "a read-only run declares no produced custody"
+    );
+    assert!(report(&out_dir)["claimed_head"].is_null());
 }

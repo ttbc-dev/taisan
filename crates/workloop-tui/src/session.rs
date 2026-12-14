@@ -317,6 +317,9 @@ impl<'a, S: Store> TuiSession<'a, S> {
                     .current_execution_id
                     .clone()
                     .ok_or("no current execution to resume")?,
+                // The TUI resume carries no operator note; `--note` is
+                // a CLI flag only (#704).
+                note: None,
             },
             Action::Cancel => CommandBody::Cancel {
                 work_id,
@@ -333,8 +336,8 @@ impl<'a, S: Store> TuiSession<'a, S> {
                     .ok_or("no observed change head to release against")?,
             },
             Action::Acknowledge { attention_id } => CommandBody::Acknowledge {
-                work_id,
-                expected_work_version,
+                work_id: Some(work_id),
+                expected_work_version: Some(expected_work_version),
                 attention_id: attention_id.clone(),
             },
         };

@@ -127,6 +127,8 @@ pub struct SelectionPolicy {
     pub task_constraints: BTreeSet<String>,
     /// Verification requirements attached to every task input.
     pub verification_argv: Vec<String>,
+    /// Writable output areas every task input's spec declares (#672).
+    pub verification_writable_paths: Vec<String>,
     /// Permissions the resulting Work will need — declared on the
     /// proposal, never expanded beyond this list.
     pub required_permissions: BTreeSet<String>,
@@ -148,6 +150,9 @@ pub struct TaskInput {
     pub intent: String,
     pub constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// The spec's declared writable output areas (#672) — verbatim
+    /// from the policy.
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// Where a proposal came from. Provenance is bookkeeping — carried for
@@ -375,6 +380,7 @@ fn proposal(
         intent: fact.title.clone(),
         constraints: policy.task_constraints.iter().cloned().collect(),
         verification_argv: policy.verification_argv.clone(),
+        verification_writable_paths: policy.verification_writable_paths.clone(),
     };
     let source = SourceBinding {
         issue: fact.issue.clone(),
@@ -465,7 +471,7 @@ fn semantic_payload(
     task: &TaskInput,
     required_permissions: &[String],
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": PROPOSAL_TAG,
         "selector": selector,
         "selector_version": selector_version,
@@ -485,7 +491,16 @@ fn semantic_payload(
             "verification_argv": task.verification_argv,
         },
         "required_permissions": required_permissions,
-    })
+    });
+    // #672: the declaration joins proposal identity only when it is
+    // present — a task that declares nothing keeps the exact key
+    // recipe proposals minted before the member existed, so an
+    // upgrade replays them instead of re-admitting.
+    if !task.verification_writable_paths.is_empty() {
+        value["task"]["verification_writable_paths"] =
+            serde_json::json!(task.verification_writable_paths);
+    }
+    value
 }
 
 #[cfg(test)]

@@ -10,18 +10,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use workloop_core::domain::sha256_hex;
+use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
 use workloop_core::executor::{
-    EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorCommandV1, ExecutorIdentity, ExecutorReceiptV1,
-    OperationKind, endpoint_identity_digest, executor_canonical_json, launch_config_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1,
+    ExecutorIdentity, ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1,
+    collection_digest, endpoint_identity_digest, executor_canonical_json, item_content_digest,
+    launch_config_digest,
 };
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::ProbeOutcome;
+use workloop_core::provenance::{SelfEffectAuthority, checkpoint_effect_digest};
+use workloop_core::worker_v2::{
+    GoalRef, RequestBase, RequestBudget, RequiredCapabilities, SpecRef, TaskBody,
+    WORKER_REQUEST_V2_FORMAT, WireRepository, WorkerRequestV2, WorkspaceGrant,
+};
 use workloop_exec::adapter::WorkerDeclaration;
 use workloop_exec::scripted::{ScriptedProcessControl, SpawnPlan};
+use workloop_exec::self_effect;
 use workloop_executor::adapter::RemoteExecutor;
+use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
-use workloop_executor::runner::item_digest;
 use workloop_executor::service::ExecutorService;
 use workloop_executor::state::EndpointState;
 
@@ -110,6 +118,8 @@ fn endpoint_config(dir: &Path) -> EndpointConfig {
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        verification: None,
+        worker_model_api_hosts: Vec::new(),
     }
 }
 
@@ -135,6 +145,30 @@ fn fixture(name: &str) -> Fixture {
     let dir = test_dir(name);
     write_credentials(&dir);
     let config = endpoint_config(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
+
+/// A fixture endpoint carrying a worker model-API egress allowlist —
+/// the §7 governance surface (`worker_model_egress` capability +
+/// the prepare-time subset gate).
+fn egress_fixture(name: &str, hosts: &[&str]) -> Fixture {
+    let dir = test_dir(name);
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.worker_model_api_hosts = hosts.iter().map(|s| s.to_string()).collect();
     let port = ScriptedProcessControl::new();
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
@@ -227,7 +261,7 @@ fn prepare_payload(launch_config: &serde_json::Value) -> serde_json::Value {
                 "item_id": "request",
                 "dest": "request",
                 "path": "",
-                "digest": item_digest(&body),
+                "digest": item_content_digest(&body),
                 "bytes": body.len(),
                 "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
             },
@@ -235,7 +269,7 @@ fn prepare_payload(launch_config: &serde_json::Value) -> serde_json::Value {
                 "item_id": "input-1",
                 "dest": "input",
                 "path": "inputs/seed.txt",
-                "digest": item_digest(b"seed"),
+                "digest": item_content_digest(b"seed"),
                 "bytes": 4,
                 "data_b64": workloop_executor::auth::base64_nopad_encode(b"seed"),
             }
@@ -298,6 +332,17 @@ fn start(service: &ExecutorService, op: &str, deadline: i64) -> ExecutorReceiptV
 // ---------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------
+
+/// The wire item digest is pinned to the contract §6 tag: fixtures that
+/// build digests through the same function on both sides stay green even
+/// if the tag drifts, so the `\0`-terminated convention is pinned here.
+#[test]
+fn wire_item_digest_matches_the_contract_tag() {
+    assert_eq!(
+        item_content_digest(b"seed"),
+        "91ae14cf9e9a6874edd62e56b6717907035547ce1e62781ff47d077e73c48775"
+    );
+}
 
 #[test]
 fn full_lifecycle_over_one_session() {
@@ -369,7 +414,7 @@ fn full_lifecycle_over_one_session() {
         .as_str()
         .unwrap()
         .to_string();
-    let collection_digest = receipt.result["collection_digest"]
+    let declared_collection_digest = receipt.result["collection_digest"]
         .as_str()
         .unwrap()
         .to_string();
@@ -382,11 +427,34 @@ fn full_lifecycle_over_one_session() {
     assert!(item_ids.contains(&"report.json"));
     assert!(item_ids.contains(&"runtime.log"));
 
+    // The collection digests re-derive from the wire items exactly as
+    // the coordinator's materialize step re-verifies them — a divergent
+    // tag convention must fail here, not at a real endpoint.
+    let mut entries: Vec<CollectionEntry> = Vec::new();
+    for item in receipt.result["items"].as_array().unwrap() {
+        let body = workloop_executor::auth::base64_nopad_decode(item["data_b64"].as_str().unwrap())
+            .expect("item body decodes");
+        let digest = item_content_digest(&body);
+        assert_eq!(item["bytes"].as_u64().unwrap(), body.len() as u64);
+        assert_eq!(item["content_digest"].as_str().unwrap(), digest);
+        entries.push(CollectionEntry {
+            item_id: item["item_id"].as_str().unwrap().to_string(),
+            bytes: body.len() as u64,
+            content_digest: digest,
+            source: item["source"].as_str().unwrap_or("worker").to_string(),
+        });
+    }
+    entries.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    assert_eq!(
+        collection_digest(&entries).expect("collection digest"),
+        declared_collection_digest
+    );
+
     let receipt = issue(
         &fx.service,
         "op-ack",
         OperationKind::Acknowledge,
-        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+        json!({"collection_id": collection_id, "collection_digest": declared_collection_digest}),
     )
     .expect("acknowledge");
     assert_eq!(receipt.result["status"], "acknowledged");
@@ -512,6 +580,95 @@ fn concurrent_invocation_refuses_the_single_slot() {
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "limit_exceeded");
     assert_eq!(fx.port.spawn_calls(), 1);
+}
+
+/// A `refused:limit_exceeded` start answer is the slot's transient
+/// busy status (docs/remote-executor.md §2.3), never the operation's
+/// verdict: it is not sealed on the operation, the request record
+/// stays `prepared`, and replaying the same command re-runs
+/// admission — the start admits once the slot frees, where a stored
+/// busy answer could only ever replay `refused`.
+#[test]
+fn a_busy_start_answer_is_transient_and_re_admitted() {
+    let fx = fixture("busy-start");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // A second request prepares fine; its start meets the taken slot.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&fx.service)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // The busy answer was never sealed: the operation stands
+    // unanswered and the staged launch is retained — the record stays
+    // `prepared` for the admission a replay re-runs.
+    let op = fx
+        .state
+        .operation("e-9:inv:9", "op-start-2")
+        .expect("read")
+        .expect("op record");
+    assert!(
+        op.receipt_body_b64.is_none(),
+        "a transient answer is never stored"
+    );
+    let record = fx
+        .state
+        .request("e-9:inv:9")
+        .expect("read")
+        .expect("record");
+    assert_eq!(record.state, "prepared");
+
+    // While the slot stays taken, the identical command re-derives
+    // the busy answer — admission runs, not a receipt lookup.
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 1);
+
+    // Once the slot frees, the same bytes admit.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_command(&fx.service, &start2).expect("receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the replayed start re-ran admission and admitted"
+    );
 }
 
 #[test]
@@ -759,6 +916,235 @@ fn read_only_grant_without_containment_is_refused() {
     assert_eq!(receipt.result["reason"], "capability_missing");
 }
 
+// ---------------------------------------------------------------------
+// §7 worker boundary: model-API egress governance + provider staging
+// ---------------------------------------------------------------------
+
+/// The `worker_model_egress` capability is honest: declared only when
+/// the endpoint configures a model-API allowlist AND the profile can
+/// contain the proxy mount — an empty allowlist denies every Worker
+/// egress declaration, and an allowlisted but uncontained endpoint
+/// still cannot claim the grant.
+#[test]
+fn worker_model_egress_capability_is_honest() {
+    let fx = fixture("egress-honesty-off");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "no allowlist, no egress capability"
+    );
+    // The fixture profile carries no sandbox primitive: the allowlist
+    // alone can never produce the proxy-mounted grant the capability
+    // names, so it stays undeclared.
+    let fx = egress_fixture("egress-honesty-on", &["api.model.example"]);
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "an uncontained endpoint never claims worker egress"
+    );
+}
+
+/// The `verify_writable_paths` capability (#672) is honest on the
+/// same rule the rest of the contained set follows: it declares only
+/// when the endpoint configures a verification section AND the
+/// profile carries a sandbox primitive — an uncontained endpoint can
+/// never produce the per-command writable binds the capability names,
+/// so a task carrying the declaration refuses at negotiation instead
+/// of silently running read-only.
+#[test]
+fn verify_writable_paths_capability_is_honest() {
+    // No [verification] section — the capability stays undeclared even
+    // though the profile is the fixture one.
+    let fx = fixture("verify-wp-cap-off");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "no verification section, no writable-path capability"
+    );
+    // [verification] configured but the fixture profile carries no
+    // sandbox primitive — the grant is unenforceable, undeclared.
+    let dir = test_dir("verify-wp-cap-uncontained");
+    write_credentials(&dir);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    assert!(
+        !service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "an uncontained endpoint never claims writable verification"
+    );
+    // [verification] + the default bwrap profile — the capability
+    // declares.
+    let dir = test_dir("verify-wp-cap-on");
+    write_credentials(&dir);
+    let mut config = verify_endpoint_config(&dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    let (service, _port, _state) = verify_fixture(&dir, config);
+    assert!(
+        service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "verify_writable_paths"),
+        "a contained verifying endpoint declares the capability"
+    );
+}
+
+/// A malformed worker model-API allowlist fails config validation at
+/// boot — the endpoint never runs a gate whose own rule set it could
+/// not parse (bare lowercase hosts, sorted and deduplicated).
+#[test]
+fn a_malformed_worker_model_api_allowlist_fails_boot() {
+    let dir = test_dir("worker-egress-bad-allowlist");
+    write_credentials(&dir);
+    // Entries the CONNECT proxy could only ever deny — a port, a
+    // scheme, a path, a wildcard, an unsorted set — refuse at the load
+    // boundary, never as allowlist members that can match nothing.
+    for hosts in [
+        vec!["api.example:443"],
+        vec!["https://api.example"],
+        vec!["api.example/path"],
+        vec!["*.api.example"],
+        vec!["b.example", "a.example"],
+    ] {
+        let mut config = endpoint_config(&dir);
+        config.worker_model_api_hosts = hosts.iter().map(|s| s.to_string()).collect();
+        let port = ScriptedProcessControl::new();
+        match ExecutorService::boot_with_port(config, Arc::new(port)) {
+            Err(e) => assert!(
+                e.contains("worker model-API host"),
+                "unexpected error for {hosts:?}: {e}"
+            ),
+            Ok(_) => panic!("allowlist {hosts:?} must refuse boot"),
+        }
+    }
+}
+
+/// A worker launch's declared model-API hosts must live inside the
+/// endpoint's configured allowlist — an unlisted host refuses the
+/// whole request at prepare, never degrades to a no-egress launch.
+#[test]
+fn a_worker_launch_refuses_unlisted_model_api_hosts() {
+    let fx = egress_fixture("worker-egress-unlisted", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["unlisted.example"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// An allowlisted declaration still refuses on an uncontained
+/// endpoint: the egress grant is a containment mechanism, so the
+/// subset gate passing cannot produce a launch — the prepare answers
+/// `capability_missing`, and `worker_model_egress` is absent from the
+/// honest capability set.
+#[test]
+fn a_worker_launch_inside_the_allowlist_still_refuses_uncontained() {
+    let fx = egress_fixture("worker-egress-ok", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["api.model.example"]);
+    config["required_capabilities"] = json!(["worker_model_egress"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "worker_model_egress"),
+        "an uncontained endpoint never claims worker egress"
+    );
+}
+
+/// A non-string `model_api_hosts` element is a malformed declaration,
+/// not a narrowed one — the prepare refuses `input_invalid` instead of
+/// silently dropping the element the endpoint was asked to enforce.
+#[test]
+fn a_worker_launch_refuses_a_non_string_model_api_host() {
+    let fx = egress_fixture("worker-egress-non-string", &["api.model.example"]);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["model_api_hosts"] = json!(["api.model.example", 7]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// Declared model-API egress requires containment: on an endpoint
+/// whose profile carries no sandbox primitive a launch naming hosts
+/// refuses at prepare `capability_missing` — the proxy mount is a
+/// containment mechanism, never an uncontained grant, so the refusal
+/// lands before any input is staged.
+#[test]
+fn model_api_egress_without_containment_refuses_at_prepare() {
+    let fx = egress_fixture("worker-egress-uncontained", &["api.model.example"]);
+    let deadline = now_seconds() + 3600;
+    let mut config = launch_config(deadline);
+    config["model_api_hosts"] = json!(["api.model.example"]);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A `provider`-destined prepare item stages at the fixed
+/// `provider-config` name — the declared path is never consulted, and
+/// at most one such item may cross.
+#[test]
+fn a_provider_item_stages_at_the_fixed_name() {
+    let fx = fixture("provider-stage");
+    let config = launch_config(now_seconds() + 3600);
+    let mut payload = prepare_payload(&config);
+    let doc = br#"{"format_version":"taisan.worker.bindings/1","model":"model-a"}"#;
+    payload["items"].as_array_mut().unwrap().push(json!({
+        "item_id": "provider-config",
+        "dest": "provider",
+        "path": "anything/at/all",
+        "digest": item_content_digest(doc),
+        "bytes": doc.len(),
+        "data_b64": workloop_executor::auth::base64_nopad_encode(doc),
+    }));
+    let receipt =
+        issue(&fx.service, "op-prepare", OperationKind::Prepare, payload).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        std::fs::read(
+            fx.state
+                .request_path(REQUEST_ID)
+                .join("prepared/provider-config")
+        )
+        .expect("provider contract staged at the fixed name"),
+        doc
+    );
+}
+
 #[test]
 fn foreign_endpoint_identity_is_refused() {
     let fx = fixture("identity");
@@ -997,14 +1383,133 @@ fn an_overbound_output_member_is_refused_and_reclaimed() {
     assert!(!request_dir.join("out").exists());
 }
 
+/// An over-bound gather's refusal is durable (#650): the reclaimed
+/// `out/` cannot be re-gathered, so a replayed collect or a
+/// chunked-pull `declare` must re-derive `limit_exceeded` — never
+/// `collection_incomplete` — from the tombstone the refusal left.
+#[test]
+fn an_overbound_reclaim_replays_limit_exceeded() {
+    let fx = fixture("output-bound-replay");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(!request_dir.join("out").exists());
+
+    // A fresh collect — new op id, same verdict: the reclaimed tree
+    // is a produced-but-undeliverable output, never an absent one.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect again");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // The pull's `declare` re-derives the same verdict — the
+    // coordinator seals `limit_exceeded` and pauses for repair
+    // instead of misclassifying the collection as absent.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
 #[test]
 fn produced_output_shares_the_endpoint_storage_bound() {
-    let dir = test_dir("state-bound");
+    // #670's prepare boundary refuses a declared output bound that can
+    // never fit beside the request's own final staged bytes, so the
+    // fixture seals a small `max_output_bytes` that prepares — and a
+    // produced body that overruns the effective
+    // `min(max_output_bytes, max_state_bytes - staged)` bound the
+    // collect path still derives.
+    let fx = fixture_with_state_bound("state-bound", 8192);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+
+    let deadline = now_seconds() + 3600;
+    let mut config = launch_config(deadline);
+    config["limits"]["max_output_bytes"] = json!(2048);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(request_dir.join("out/report.json"), vec![b'x'; 4096]).expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
+/// A fixture whose endpoint storage bound is `bound` bytes.
+fn fixture_with_state_bound(name: &str, bound: u64) -> Fixture {
+    let dir = test_dir(name);
     write_credentials(&dir);
     let mut config = endpoint_config(&dir);
-    // Small enough that a modest produced body overruns it while
-    // staying under the launch's max_output_bytes.
-    config.max_state_bytes = 4096;
+    config.max_state_bytes = bound;
     let port = ScriptedProcessControl::new();
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
@@ -1013,19 +1518,137 @@ fn produced_output_shares_the_endpoint_storage_bound() {
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
     let state = EndpointState::open(dir.join("state")).expect("state");
-    let request_dir = state.request_path(REQUEST_ID);
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
 
+/// #670 — the endpoint storage bound covers the produced output a
+/// request retains beside its staged input (`gather_collection`
+/// clamps to `min(max_output_bytes, max_state - staged)`). A request
+/// whose sealed output bound cannot fit beside its own — now final —
+/// input bytes can never honor its limits, so `prepare` refuses it
+/// before any request record, prepared tree, or process exists. The
+/// boundary reads the actual staged input bytes plus the declared
+/// output bound — saturating, never wrapping.
+#[test]
+fn an_output_bound_that_cannot_fit_beside_its_input_refuses_at_prepare() {
+    // The launch's 1 MiB output bound plus any nonzero staged input
+    // overruns a 1 MiB endpoint bound.
+    let fx = fixture_with_state_bound("prepare-bound", 1024 * 1024);
+    let receipt = prepare(&fx.service, "op-prepare", now_seconds() + 3600);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    // The refusal predates every effect: no durable request record,
+    // no staged tree, no Worker ever spawns.
+    assert!(
+        fx.state.request(REQUEST_ID).unwrap().is_none(),
+        "a refused prepare commits no request record"
+    );
+    assert!(!fx.state.request_path(REQUEST_ID).join("prepared").exists());
+    assert_eq!(fx.port.spawn_calls(), 0, "a refused prepare never spawns");
+}
+
+/// The same boundary admits a request whose declared output bound
+/// fits beside its staged input — the check refuses only what the
+/// endpoint could never honor, never a configuration that was always
+/// valid (#670).
+#[test]
+fn an_output_bound_that_fits_beside_its_input_prepares() {
+    // 1 MiB output bound + the small staged set fits under
+    // 1 MiB + 64 KiB.
+    let fx = fixture_with_state_bound("prepare-bound-fits", 1024 * 1024 + 64 * 1024);
+    let receipt = prepare(&fx.service, "op-prepare", now_seconds() + 3600);
+    assert_eq!(
+        receipt.result["status"], "prepared",
+        "prepare refused: {}",
+        receipt.result
+    );
+}
+
+/// The chunked-input path crosses the same boundary at `finalize` —
+/// the single stage-and-commit seam — so an over-capacity declaration
+/// is refused there identically, never deferred to a paid run (#670).
+#[test]
+fn a_chunked_prepare_refuses_the_same_capacity_mismatch_at_finalize() {
+    let fx = fixture_with_state_bound("prepare-bound-chunked", 1024 * 1024);
     let deadline = now_seconds() + 3600;
-    let _ = prepare(&service, "op-prepare", deadline);
-    port.push_plan(SpawnPlan::Resident);
-    let _ = start(&service, "op-start", deadline);
+    let config = launch_config(deadline);
+    let request = request_body();
+    let input = b"chunked-input".to_vec();
+    let manifest = test_manifest(
+        "tr-in-bound",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-seed.txt", "input/seed.txt", &input),
+        ],
+    );
+    let receipt = send_declare(&fx.service, "op-declare", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    for (item_id, _, body) in [
+        ("request", "", request.as_slice()),
+        ("input-seed.txt", "", input.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        fx.state.request(REQUEST_ID).unwrap().is_none(),
+        "a refused finalize commits no request record"
+    );
+    assert_eq!(fx.port.spawn_calls(), 0, "a refused finalize never spawns");
+}
+
+/// #670 D6 — an over-bound gather's refusal tombstones durable
+/// diagnostic identity before `out/` is reclaimed: the request and
+/// Invocation ids, the over-bound member, and the measured size
+/// against the applied bound — so the verdict a replay re-derives is
+/// attributable, never just a bare detail string. A whitelist member
+/// over-bound never reached the manifest, so the tombstone claims no
+/// commits.
+#[test]
+fn an_overbound_refusal_tombstones_the_verdict_identity() {
+    let fx = fixture("overbound-tombstone");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
     std::fs::create_dir_all(request_dir.join("out")).expect("out");
-    std::fs::write(request_dir.join("out/report.json"), vec![b'x'; 4096]).expect("report");
-    let receipt = issue(&service, "op-stop", OperationKind::RequestStop, json!({})).expect("stop");
-    assert_eq!(receipt.result["status"], "stopped");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
 
     let receipt = issue(
-        &service,
+        &fx.service,
         "op-collect",
         OperationKind::Collect,
         json!({"stop_proof_receipt": receipt.receipt_digest}),
@@ -1033,6 +1656,547 @@ fn produced_output_shares_the_endpoint_storage_bound() {
     .expect("collect");
     assert_eq!(receipt.result["status"], "incomplete");
     assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    let marker: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(request_dir.join("collection-over-bound")).expect("tombstone"),
+    )
+    .expect("tombstone parses");
+    assert_eq!(
+        marker["format_version"],
+        "taisan.executor.collection-over-bound/1"
+    );
+    assert_eq!(marker["request_id"], REQUEST_ID);
+    assert_eq!(marker["invocation_id"], INVOCATION_ID);
+    assert_eq!(marker["member"], "report.json");
+    assert_eq!(marker["member_bytes"], 2 * 1024 * 1024);
+    // The launch's sealed output bound — the endpoint storage bound
+    // never tightened it for this request.
+    assert_eq!(marker["output_bound_bytes"], 1024 * 1024);
+    assert_eq!(marker["remaining_bound_bytes"], 1024 * 1024);
+    assert!(marker.get("claimed_base_commit").is_none());
+    assert!(marker.get("claimed_produced_commit").is_none());
+    assert!(!request_dir.join("out").exists());
+}
+
+/// #670 D6 — the tombstone persists *before* `out/` reclaims: when
+/// the marker write cannot land, the produced tree stays in place and
+/// every later collect re-derives the identical `limit_exceeded`
+/// verdict — a lost marker can never degrade the permanent refusal
+/// into `collection_incomplete` over a stripped tree. Once writes
+/// land again the next collect tombstones first and only then
+/// reclaims, and the verdict keeps replaying.
+#[test]
+#[cfg(unix)]
+fn an_overbound_verdict_survives_a_failed_tombstone_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("overbound-tombstone-write-fail");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    let proof = receipt.receipt_digest.clone();
+
+    // The request dir cannot accept the marker — the verdict is
+    // returned anyway and `out/` is deliberately retained.
+    let original = std::fs::metadata(&request_dir).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o500);
+    std::fs::set_permissions(&request_dir, read_only).unwrap();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        request_dir.join("out/report.json").exists(),
+        "a lost tombstone write never reclaims the produced tree"
+    );
+    assert!(!request_dir.join("collection-over-bound").exists());
+
+    // Writes land again: the next collect re-derives the identical
+    // verdict, tombstones it, and only then reclaims.
+    std::fs::set_permissions(&request_dir, original).unwrap();
+    let receipt = issue(
+        &fx.service,
+        "op-collect-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect again");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(request_dir.join("collection-over-bound").exists());
+    assert!(!request_dir.join("out").exists());
+}
+
+/// #670 D6 — when the manifest parsed far enough to name commits,
+/// the tombstone records them under `claimed_*`: the worker's own
+/// declaration, never the verified artifact identity the custody
+/// check would have produced — that check never ran. The bundle
+/// body's measured size and the remaining bound sit beside them so
+/// the refusal is attributable end to end.
+#[test]
+fn an_overbound_bundle_refusal_tombstones_the_claimed_commits() {
+    let dir = test_dir("overbound-commits");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    // Report and handoff fit an 8 KiB output bound; the produced
+    // object closure cannot.
+    config["limits"]["max_output_bytes"] = json!(8192);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": [
+            {
+                "item_id": "request",
+                "dest": "request",
+                "path": "",
+                "digest": item_content_digest(&body),
+                "bytes": body.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+            },
+            {
+                "item_id": "source-bundle",
+                "dest": "workspace",
+                "path": "source.bundle",
+                "digest": item_content_digest(&bundle),
+                "bytes": bundle.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+            },
+        ],
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The worker's produced tree: a large incompressible blob on the
+    // managed branch — the produced commit the manifest will claim.
+    // Chained content digests give deterministic but uncompressible
+    // bytes, so the object bundle stays over the 8 KiB bound.
+    let ws = request_dir.join("workspace");
+    let mut blob = Vec::new();
+    let mut counter = 0u64;
+    while blob.len() < 48 * 1024 {
+        let hex = item_content_digest(&counter.to_le_bytes());
+        for pair in hex.as_bytes().chunks(2) {
+            blob.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        counter += 1;
+    }
+    std::fs::write(ws.join("big.bin"), &blob).expect("blob");
+    git(&ws, &["config", "user.email", "fixture@example"]);
+    git(&ws, &["config", "user.name", "fixture"]);
+    git(&ws, &["checkout", "-B", "work/w-fixture"]);
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-qm", "produced"]);
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        b"{\"status\":\"success\"}",
+    )
+    .expect("report");
+    let handoff = json!({
+        "format_version": "taisan.remote.handoff/1",
+        "request_id": REQUEST_ID,
+        "invocation_id": INVOCATION_ID,
+        "repository": {"host": "fixture", "repository": "repo"},
+        "base_commit": base,
+        "produced_commit": produced,
+        "artifacts": []
+    });
+    std::fs::write(
+        request_dir.join("out/handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .expect("handoff");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    let marker: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(request_dir.join("collection-over-bound")).expect("tombstone"),
+    )
+    .expect("tombstone parses");
+    assert_eq!(marker["member"], "objects.bundle");
+    assert_eq!(marker["claimed_base_commit"], base);
+    assert_eq!(marker["claimed_produced_commit"], produced);
+    assert!(
+        marker["member_bytes"].as_u64().unwrap()
+            > marker["remaining_bound_bytes"].as_u64().unwrap(),
+        "the tombstone records the measured body over the remaining bound"
+    );
+    assert!(!request_dir.join("out").exists());
+}
+
+/// The chunked-output pull (#650, contract §6): a collection past
+/// the inline collect budget cannot ride a receipt, but the same
+/// durable record serves it — `declare` commits the collection and
+/// names its manifest, `chunk` legs pull bounded slices under the
+/// declared coordinates, and `finalize` seals the same collection a
+/// bare `collect` would have.
+#[test]
+fn a_collection_over_the_inline_bound_serves_by_chunked_pull() {
+    let fx = fixture("collect-pull");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    // Past the 737,280-byte inline collect budget, under the launch's
+    // 1 MiB output bound — the inv-40 class: producible, retained,
+    // but too large for any receipt.
+    let report: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    let log = b"log tail\n".to_vec();
+    std::fs::write(request_dir.join("out/report.json"), &report).expect("report");
+    std::fs::write(request_dir.join("out/runtime.log"), &log).expect("log");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    // The inline path still refuses — the collection's own bound
+    // never moved; the pull path exists to serve it.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-inline",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // `declare` commits the durable collection and answers the
+    // manifest its retained bodies serve under.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    assert_eq!(
+        manifest["transfer_id"],
+        json!(format!("tr-out-{REQUEST_ID}"))
+    );
+    let transfer_id = manifest["transfer_id"].as_str().unwrap().to_string();
+    let collection_id = manifest["collection_id"].as_str().unwrap().to_string();
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+    let items = manifest["items"].as_array().unwrap();
+    let declared_report = items
+        .iter()
+        .find(|i| i["item_id"] == json!("report.json"))
+        .expect("report declared");
+    assert_eq!(declared_report["bytes"], json!(report.len() as u64));
+    assert_eq!(
+        declared_report["digest"],
+        json!(item_content_digest(&report))
+    );
+    let declared_log = items
+        .iter()
+        .find(|i| i["item_id"] == json!("runtime.log"))
+        .expect("log declared");
+    assert_eq!(declared_log["bytes"], json!(log.len() as u64));
+
+    // Pull every declared item — the report needs several chunk legs
+    // under the manifest's bound, the log fits one.
+    let mut legs = 0;
+    for (item_id, body) in [("report.json", &report), ("runtime.log", &log)] {
+        let mut offset = 0u64;
+        while offset < body.len() as u64 {
+            let want = (body.len() as u64 - offset).min(chunk_size);
+            let receipt = issue(
+                &fx.service,
+                &format!("op-collect-chunk-{legs}"),
+                OperationKind::Collect,
+                json!({
+                    "stop_proof_receipt": proof,
+                    "transfer": {
+                        "phase": "chunk",
+                        "transfer_id": transfer_id,
+                        "collection_id": collection_id,
+                        "item_id": item_id,
+                        "offset": offset,
+                        "bytes": want,
+                    }
+                }),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+            let served = workloop_executor::auth::base64_nopad_decode(
+                receipt.result["data_b64"].as_str().unwrap(),
+            )
+            .expect("chunk body decodes");
+            let end = offset as usize + want as usize;
+            assert_eq!(served, body[offset as usize..end].to_vec());
+            let chunk = &receipt.result["chunk"];
+            assert_eq!(chunk["item_id"], json!(item_id));
+            assert_eq!(chunk["offset"], json!(offset));
+            assert_eq!(chunk["bytes"], json!(served.len() as u64));
+            assert_eq!(
+                chunk["chunk_digest"],
+                json!(workloop_core::executor::chunk_body_digest(&served))
+            );
+            offset += served.len() as u64;
+            legs += 1;
+        }
+    }
+    assert!(legs > 1, "the pull took multiple chunk legs: {legs}");
+
+    // `finalize` seals the collection — descriptors only, no bodies:
+    // the coordinator already holds them under its transfer store.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-finalize",
+        OperationKind::Collect,
+        json!({
+            "stop_proof_receipt": proof,
+            "transfer": {"phase": "finalize", "manifest": manifest}
+        }),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "collected");
+    assert_eq!(receipt.result["collection_id"], json!(collection_id));
+    let mut entries: Vec<CollectionEntry> = Vec::new();
+    for item in receipt.result["items"].as_array().unwrap() {
+        assert!(
+            item.get("data_b64").is_none(),
+            "a finalize seal carries no inline body"
+        );
+        entries.push(CollectionEntry {
+            item_id: item["item_id"].as_str().unwrap().to_string(),
+            bytes: item["bytes"].as_u64().unwrap(),
+            content_digest: item["content_digest"].as_str().unwrap().to_string(),
+            source: item["source"].as_str().unwrap().to_string(),
+        });
+    }
+    assert_eq!(
+        receipt.result["collection_digest"],
+        json!(collection_digest(&entries).unwrap())
+    );
+
+    // A re-issued declare replays the sealed record's manifest
+    // byte-identically — the collection is already durable.
+    let receipt = issue(
+        &fx.service,
+        "op-collect-declare-again",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare replay");
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["manifest"], manifest);
+}
+
+/// Every pull coordinate is checked against the manifest the durable
+/// record re-derives (#650): a foreign transfer or collection
+/// conflicts, an undeclared item or out-of-range slice is
+/// `collection_invalid`, a malformed phase or payload is
+/// `input_invalid` under `invalid`, and a finalize manifest the
+/// record does not re-derive can never seal it.
+#[test]
+fn collect_transfer_legs_refuse_foreign_coordinates() {
+    let fx = fixture("collect-pull-refusals");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(request_dir.join("out/report.json"), b"{}").expect("report");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let collect = |op: &str, transfer: serde_json::Value| {
+        issue(
+            &fx.service,
+            op,
+            OperationKind::Collect,
+            json!({"stop_proof_receipt": proof, "transfer": transfer}),
+        )
+        .expect("receipt")
+    };
+
+    // An unknown phase and a chunk missing its coordinates are
+    // malformed ops — `input_invalid` under `invalid` (collect's
+    // closed vocabulary has no `refused`), never dispatched.
+    let receipt = collect("op-bad-phase", json!({"phase": "peek"}));
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    let receipt = collect("op-bare-chunk", json!({"phase": "chunk"}));
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+
+    let receipt = collect("op-declare", json!({"phase": "declare"}));
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    let transfer_id = manifest["transfer_id"].as_str().unwrap().to_string();
+    let collection_id = manifest["collection_id"].as_str().unwrap().to_string();
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+    let chunk = |op: &str, item_id: &str, offset: u64, bytes: u64| {
+        collect(
+            op,
+            json!({
+                "phase": "chunk",
+                "transfer_id": transfer_id,
+                "collection_id": collection_id,
+                "item_id": item_id,
+                "offset": offset,
+                "bytes": bytes,
+            }),
+        )
+    };
+
+    // A foreign transfer id or collection id names a different
+    // session — the endpoint's replay vocabulary, not an invalid op.
+    let receipt = collect(
+        "op-chunk-foreign-tr",
+        json!({
+            "phase": "chunk",
+            "transfer_id": "tr-out-foreign",
+            "collection_id": collection_id,
+            "item_id": "report.json",
+            "offset": 0,
+            "bytes": 2,
+        }),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+    let receipt = collect(
+        "op-chunk-foreign-col",
+        json!({
+            "phase": "chunk",
+            "transfer_id": transfer_id,
+            "collection_id": "col-foreign",
+            "item_id": "report.json",
+            "offset": 0,
+            "bytes": 2,
+        }),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+
+    // An undeclared item, a slice over the declared end, a zero
+    // request, and a request over the manifest's chunk bound are all
+    // `collection_invalid` — the endpoint may serve fewer bytes than
+    // asked, never more.
+    let receipt = chunk("op-chunk-undeclared", "nope.bin", 0, 1);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-over-end", "report.json", 1, 2);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-zero", "report.json", 0, 0);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let receipt = chunk("op-chunk-over-size", "report.json", 0, chunk_size + 1);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+
+    // A finalize manifest the durable record does not re-derive
+    // byte-identically conflicts — never seals a different set.
+    let mut foreign = manifest.clone();
+    foreign["chunk_size"] = json!(chunk_size + 1);
+    let receipt = collect(
+        "op-finalize-foreign",
+        json!({"phase": "finalize", "manifest": foreign}),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+
+    // A finalize member that is not a manifest at all is malformed.
+    let receipt = collect(
+        "op-finalize-bad",
+        json!({"phase": "finalize", "manifest": {"no": "fields"}}),
+    );
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "input_invalid");
 }
 
 #[test]
@@ -1126,9 +2290,10 @@ fn credential_delivery_stages_and_binds() {
     let mut adapter =
         RemoteExecutor::connect(client, &coordinator_binding(), now_ms()).expect("session");
 
-    // A launch requiring the staged credential.
+    // A prepared request the credential binds to — staging is bound
+    // to the launch-config digest, independent of the mount flag.
     let mut config_json = launch_config(now_seconds() + 3600);
-    config_json["runtime_auth_mount"] = json!(true);
+    config_json["runtime_auth_mount"] = json!(false);
     let receipt = adapter
         .issue(
             "op-prepare",
@@ -1173,6 +2338,229 @@ fn credential_delivery_stages_and_binds() {
 
     drop(adapter);
     served.join().expect("session ended").expect("stream");
+}
+
+/// An uncontained endpoint refuses `runtime_auth_mount` at prepare —
+/// the mount is a containment mechanism the profile cannot provide —
+/// and never advertises `runtime_auth_delivery` in its honest
+/// capability set.
+#[test]
+fn an_uncontained_endpoint_refuses_runtime_auth_at_prepare() {
+    let fx = fixture("uncontained-runtime-auth");
+    assert!(
+        !fx.service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "runtime_auth_delivery"),
+        "an uncontained endpoint never claims runtime-auth delivery"
+    );
+    let mut config = launch_config(now_seconds() + 3600);
+    config["runtime_auth_mount"] = json!(true);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// The staged `runtime-auth` file's retention ends with the terminal
+/// answer, not with a stop proof that requires a process record: a
+/// refused start, a proven-not-started start, and a `prepared` record
+/// whose bound deadline has passed each drop the file.
+#[test]
+fn staged_credentials_are_removed_after_start_refusal_or_prepare_expiry() {
+    // (a) A refused start — the durable answer is terminal for the
+    // request, so the staged secret's retention ends with it.
+    let fx = fixture("cred-refused-start");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    assert!(staged.is_file(), "the credential is staged");
+
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": "prep-wrong",
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert!(
+        !staged.exists(),
+        "a refused start releases the staged credential"
+    );
+
+    // (b) A start that can prove no process exists releases the same
+    // way — here a staged provider contract the launch's re-validation
+    // refuses, a `known_not_started` independent of the deadline sweep.
+    let fx = fixture("cred-not-started");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let mut payload = prepare_payload(&config);
+    let doc = b"not-a-bindings-document";
+    payload["items"].as_array_mut().unwrap().push(json!({
+        "item_id": "provider-config",
+        "dest": "provider",
+        "path": "provider-config",
+        "digest": item_content_digest(doc),
+        "bytes": doc.len(),
+        "data_b64": workloop_executor::auth::base64_nopad_encode(doc),
+    }));
+    let receipt =
+        issue(&fx.service, "op-prepare", OperationKind::Prepare, payload).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    let receipt = issue(
+        &fx.service,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert!(
+        !staged.exists(),
+        "a proven-not-started answer releases the staged credential"
+    );
+
+    // (c) A `prepared` request whose bound deadline has passed can
+    // never launch — the sweep's next pass drops the staged secret
+    // without waiting on an acknowledgement that may never arrive.
+    let fx = fixture("cred-prepared-expiry");
+    let deadline = now_seconds() + 2;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = fx.state.request_path(REQUEST_ID).join("runtime-auth");
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Any incoming op ticks the deadline sweep.
+    let _ = issue(&fx.service, "op-observe", OperationKind::Observe, json!({}));
+    assert!(
+        !staged.exists(),
+        "an expired prepared request's staged credential is swept"
+    );
+}
+
+/// A `prepared` record bound to a dead incarnation reaches the same
+/// removal point as a live-bound one: the incarnation filter must not
+/// strand its staged credential — a new incarnation cannot adopt a
+/// bound request, so after a restart the deadline sweep is the only
+/// removal path the file has.
+#[test]
+fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential() {
+    let dir = test_dir("cred-dead-incarnation");
+    write_credentials(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service boots");
+    let incarnation_a = service_a.incarnation().to_string();
+
+    let deadline = now_seconds() + 3;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &service_a,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let staged = service_fixture_state(&dir)
+        .request_path(REQUEST_ID)
+        .join("runtime-auth");
+    let ack = service_a.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_config_digest_of(&config),
+        b"runtime-secret",
+    ));
+    assert_eq!(ack.status, "staged");
+    assert!(staged.is_file(), "the credential is staged");
+    drop(service_a);
+
+    // The reboot mints a fresh incarnation; the record stays bound to
+    // the dead one. Before the bound deadline the file keeps the same
+    // retention a live-bound record has.
+    let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port))
+        .expect("service reboots");
+    assert_ne!(service_b.incarnation(), incarnation_a);
+    let _ = issue(
+        &service_b,
+        "op-observe-1",
+        OperationKind::Observe,
+        json!({}),
+    );
+    assert!(
+        staged.is_file(),
+        "a dead-incarnation prepared record keeps the same retention as a live-bound one until expiry"
+    );
+
+    // Past the bound deadline the record can never launch under any
+    // incarnation — the next sweep releases the staged credential.
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = issue(
+        &service_b,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    );
+    assert!(
+        !staged.exists(),
+        "a prepared record bound to a dead incarnation releases its staged credential at expiry"
+    );
 }
 
 fn service_fixture_state(dir: &Path) -> EndpointState {
@@ -1633,4 +3021,3214 @@ fn a_fifo_out_member_is_refused_before_it_can_block() {
     .expect("collect");
     assert_eq!(receipt.result["status"], "invalid");
     assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+/// #672: the environment report is evidence, not authority — a
+/// `verification.json` whose writable set or applied dependency
+/// mounts drift from the sealed task and the launch-resolved plan
+/// invalidates the collection, never produces a stored result.
+#[test]
+fn verify_evidence_with_a_drifted_environment_report_invalidates_the_collection() {
+    let dir = test_dir("verify-drifted-env-evidence");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["true".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The sealed task declares no writable paths and the launch bound
+    // no dependency mounts — an environment report claiming either is
+    // a forgery describing an environment that never existed.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    let forged_env = workloop_core::executor::VerifyEnvironmentReport {
+        profile_id: parsed_task.environment.profile_id.clone(),
+        enforcement: "contained".into(),
+        egress_hosts: parsed_task.environment.egress_hosts.clone(),
+        toolchain_digest: None,
+        cache_digests: vec![],
+        writable_paths: vec!["dist".into()],
+        dependency_mounts: vec![workloop_core::executor::VerifyDependencyMountReport {
+            tree_path: "node_modules".into(),
+            key_file: "package-lock.json".into(),
+            key_sha256: "0".repeat(64),
+            content_digest: "1".repeat(64),
+        }],
+    };
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body_with_env(&parsed_task, "pass", forged_env),
+    )
+    .unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+    let diagnostic = receipt.result["diagnostic"].as_str().unwrap_or("");
+    assert!(
+        diagnostic.contains("environment.writable_paths")
+            && diagnostic.contains("environment.dependency_mounts"),
+        "the refusal names the drifted environment members: {diagnostic}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// #381: git-managed workspaces and the exit-code wire field
+// ---------------------------------------------------------------------
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A digest-bound `taisan.worker.request/2` Coding request pinned at
+/// `base` — the staged `request.json` the workspace rebuild parses
+/// for its pin, exactly what `dispatch_remote` materializes.
+fn v2_request_body(base: &str) -> Vec<u8> {
+    use workloop_core::domain::InvocationRole;
+    use workloop_core::worker_v2::*;
+    let goal = b"build the thing\n";
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: String::new(),
+        store_id: "store-1".into(),
+        work_id: "w-fixture".into(),
+        execution_id: "e-7".into(),
+        role: InvocationRole::Coding,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.into(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "a".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: "ws-w-fixture".into(),
+            mount: "/workspace".into(),
+            read_only: false,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: now_seconds() + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 8,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 20,
+            max_verification_commands: 4,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Coding,
+            protocol_versions: vec![],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::Coding {
+            goal: GoalRef {
+                body_ref: "bodies/goal/g".into(),
+                media_type: "text/markdown".into(),
+                bytes: goal.len() as u64,
+                digest: sha256_hex("goal-v1", goal),
+            },
+            issues: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+        },
+    };
+    request.request_digest = request.digest();
+    request.to_canonical_bytes()
+}
+
+/// Commands bound to the V2 request body: the endpoint binds
+/// `request_digest` at prepare and every later command must carry the
+/// same one, so the fixture identity re-derives it over these bytes.
+fn v2_identity(service: &ExecutorService, body: &[u8]) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: INSTALLATION.into(),
+        endpoint_id: ENDPOINT.into(),
+        endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+        bound_incarnation_id: service.incarnation().to_string(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: sha256_hex("taisan.test.request", body),
+    }
+}
+
+fn issue_v2(
+    service: &ExecutorService,
+    body: &[u8],
+    op_id: &str,
+    kind: OperationKind,
+    payload: serde_json::Value,
+) -> Result<ExecutorReceiptV1, EnvelopeError> {
+    let command =
+        ExecutorCommandV1::new(v2_identity(service, body), op_id, kind, payload).expect("seal");
+    issue_command(service, &command)
+}
+
+/// The coordinator-exported object closure: one commit under
+/// `refs/taisan/export/base`, shipped as a full (non-thin) bundle —
+/// the bytes a real `source.bundle` item carries.
+fn source_bundle(dir: &Path, name: &str) -> (String, Vec<u8>) {
+    let src = dir.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["config", "user.email", "fixture@example"]);
+    git(&src, &["config", "user.name", "fixture"]);
+    std::fs::write(src.join("seed.txt"), "base").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "base"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["update-ref", "refs/taisan/export/base", &base]);
+    let bundle_path = dir.join(format!("{name}.bundle"));
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "refs/taisan/export/base",
+        ],
+    );
+    (base, std::fs::read(&bundle_path).unwrap())
+}
+
+/// A `workspace_git` start rebuilds the managed tree from the
+/// `source.bundle` item at the request's pinned head: the bundle
+/// verifies, its recorded tip is the request base, the managed branch
+/// checks out clean there, the bundle itself never lands in the
+/// workspace, and overlay items apply after checkout. The launch env
+/// carries the remote marker the shim reads for the remote handoff.
+#[test]
+fn a_git_workspace_rebuilds_at_the_pinned_head_from_the_bundle() {
+    let dir = test_dir("git-workspace");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+        {
+            "item_id": "overlay",
+            "dest": "workspace",
+            "path": "notes/extra.txt",
+            "digest": item_content_digest(b"extra"),
+            "bytes": 5,
+            "data_b64": workloop_executor::auth::base64_nopad_encode(b"extra"),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+
+    // The managed tree: git-managed, checked out clean at the exact
+    // pinned head, the bundle excluded, overlay items applied.
+    let ws = request_dir.join("workspace");
+    assert!(ws.join(".git").is_dir(), "the workspace is git-managed");
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD"]),
+        base,
+        "HEAD is the request's pinned base"
+    );
+    assert!(
+        git(&ws, &["status", "--porcelain", "--untracked-files=no"]).is_empty(),
+        "the managed checkout's tracked tree is clean"
+    );
+    assert!(ws.join("seed.txt").is_file(), "the base tree materialized");
+    assert!(
+        !ws.join("source.bundle").exists(),
+        "the object transport never lands in the workspace"
+    );
+    assert!(
+        ws.join("notes/extra.txt").is_file(),
+        "overlay items apply after checkout"
+    );
+    assert!(
+        git(&ws, &["remote"]).is_empty() && git(&ws, &["rev-parse", "HEAD"]) == base,
+        "no remotes ride the managed tree"
+    );
+
+    // The remote marker reaches the Worker's scrubbed environment —
+    // the shim keys the remote handoff off it.
+    let envs = port.spawn_envs();
+    assert_eq!(envs.len(), 1);
+    assert!(
+        envs[0]
+            .vars
+            .iter()
+            .any(|(k, v)| k == "TAISAN_REMOTE_INVOCATION" && v == "1"),
+        "the remote marker reaches the worker env"
+    );
+}
+
+/// A start torn after the managed checkout but before the staged
+/// overlay applied leaves a pinned, clean tree — the retry reuses the
+/// checkout but must still lay the staged workspace items, the same
+/// files a clean build produces.
+#[test]
+fn a_reused_torn_start_workspace_reapplies_staged_overlays() {
+    let dir = test_dir("git-torn-reuse");
+    write_credentials(&dir);
+    let (base, bundle) = source_bundle(&dir, "source");
+    let body = v2_request_body(&base);
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+        {
+            "item_id": "overlay",
+            "dest": "workspace",
+            "path": "notes/extra.txt",
+            "digest": item_content_digest(b"extra"),
+            "bytes": 5,
+            "data_b64": workloop_executor::auth::base64_nopad_encode(b"extra"),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    let request_dir = state.request_path(REQUEST_ID);
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let prepared_id = receipt.result["prepared_id"].clone();
+
+    // The first start builds the workspace and then dies at spawn —
+    // `known_not_started` returns the record to `prepared`, so the
+    // retry walks the workspace build again.
+    port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-1",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "known_not_started",
+        "start outcome: {}",
+        receipt.result
+    );
+
+    // The torn state the reuse path exists for: a pinned, clean
+    // checkout whose staged overlay never ran — indistinguishable
+    // from a start torn between checkout and overlay.
+    let ws = request_dir.join("workspace");
+    std::fs::remove_file(ws.join("notes/extra.txt")).unwrap();
+    assert!(
+        git(&ws, &["status", "--porcelain"]).is_empty(),
+        "the torn tree still verifies pinned and clean"
+    );
+
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+    assert!(
+        ws.join("notes/extra.txt").is_file(),
+        "a reused torn tree re-applies the staged overlay"
+    );
+}
+
+/// A staged bundle whose recorded tips do not pin the request's base
+/// is refused at the workspace build — `known_not_started`, never a
+/// workspace rebuilt at a foreign head.
+#[test]
+fn a_bundle_without_the_pinned_base_is_refused() {
+    let dir = test_dir("git-wrong-pin");
+    write_credentials(&dir);
+    let (_base, bundle) = source_bundle(&dir, "source");
+    // The bundle pins *some* commit, but the request names a base the
+    // recorded tips do not carry.
+    let body = v2_request_body(&"0".repeat(40));
+    let mut config = launch_config(now_seconds() + 3600);
+    config["workspace_git"] = json!(true);
+    let items = json!([
+        {
+            "item_id": "request",
+            "dest": "request",
+            "path": "",
+            "digest": item_content_digest(&body),
+            "bytes": body.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+        },
+        {
+            "item_id": "source-bundle",
+            "dest": "workspace",
+            "path": "source.bundle",
+            "digest": item_content_digest(&bundle),
+            "bytes": bundle.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(&bundle),
+        },
+    ]);
+    let payload = json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(&config),
+        "items": items,
+    });
+    let port = ScriptedProcessControl::new();
+    let service =
+        ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port)).expect("service");
+
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("prepare receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let receipt = issue_v2(
+        &service,
+        &body,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start receipt");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// The stopped proof carries the leader's proven exit status in the
+/// `proof` member — the coordinator's `Exited` fact reads it, and a
+/// status-zero gate can only count what was recorded.
+#[test]
+fn the_stopped_proof_carries_the_leader_exit_code() {
+    let fx = fixture("exit-code");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    fx.port.exit_all(7);
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
+}
+
+/// A stop proven by `request_stop` carries the leader's proven exit
+/// status just like the observe path — the coordinator's `Exited`
+/// fact reads the durable record, not which operation proved the
+/// stop, and the escalation's inspection may be the first terminal
+/// evidence (a natural exit before any observe ran).
+#[test]
+fn a_request_stop_proof_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-stop");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    fx.port.exit_all(7);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(7));
+}
+
+/// A leader the escalation ended by signal carries no proven exit
+/// status — absent stays absent, and a status-zero gate can never
+/// count a fabricated code.
+#[test]
+fn a_signaled_leader_proof_records_no_exit_code() {
+    let fx = fixture("exit-code-signaled");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(null));
+}
+
+/// A stop proven by deadline enforcement — not the observe arm —
+/// carries the leader's proven exit status too: a worker that exited
+/// normally before its bound elapsed earns its code on the sweep
+/// path. `manner: signaled` proves the proof came from the
+/// escalation, never the observe arm's `exit`.
+#[test]
+fn a_deadline_enforced_stop_carries_the_exited_leader_code() {
+    let fx = fixture("exit-code-deadline");
+    // Far enough out to start, close enough to expire in-test.
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = start(&fx.service, "op-start", deadline);
+    // The worker exits normally before the bound elapses; no observe
+    // ran, so the sweep's escalation is the first terminal evidence.
+    fx.port.exit_all(0);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "signaled");
+    assert_eq!(receipt.result["proof"]["leader_exit_code"], json!(0));
+}
+
+// ---------------------------------------------------------------------
+// Checkpoint flush self-effect gate
+// ---------------------------------------------------------------------
+
+const EXECUTION_ID: &str = "e-7";
+
+/// A parseable `taisan.worker.request/2` body — the stamp and gate
+/// read the staged request for the Execution/Invocation identity, so
+/// a checkpoint-bearing collect needs a real v2 body staged at
+/// prepare, not the minimal placeholder the other fixtures stage.
+fn checkpoint_request_body() -> Vec<u8> {
+    let repo = || WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: REQUEST_ID.into(),
+        invocation_id: INVOCATION_ID.into(),
+        request_digest: "0".repeat(64),
+        store_id: "store-fixture".into(),
+        work_id: "w-fixture".into(),
+        execution_id: EXECUTION_ID.into(),
+        role: InvocationRole::Coding,
+        repository: repo(),
+        base: RequestBase {
+            repository: repo(),
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: "ws-w-fixture".into(),
+            mount: "/workspace".into(),
+            read_only: false,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: now_seconds() + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Coding,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::Coding {
+            goal: GoalRef {
+                body_ref: "goal-1".into(),
+                media_type: "text/markdown".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+            },
+            issues: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+        },
+    };
+    serde_json::to_vec(&request).expect("request serializes")
+}
+
+/// The item digest a staged request declares — the shared
+/// `item_content_digest` convention the runner verifies.
+fn item_digest(bytes: &[u8]) -> String {
+    workloop_core::executor::item_content_digest(bytes)
+}
+
+fn prepare_checkpoint(service: &ExecutorService, op: &str, deadline: i64) -> ExecutorReceiptV1 {
+    let config = launch_config(deadline);
+    let body = checkpoint_request_body();
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        json!({
+            "launch_config": config,
+            "launch_config_digest": launch_config_digest_of(&config),
+            "items": [
+                {
+                    "item_id": "request",
+                    "dest": "request",
+                    "path": "",
+                    "digest": item_digest(&body),
+                    "bytes": body.len(),
+                    "data_b64": workloop_executor::auth::base64_nopad_encode(&body),
+                }
+            ]
+        }),
+    )
+    .expect("prepare receipt parses")
+}
+
+/// Prepare → start → Worker writes report + checkpoint → stop → the
+/// first collect. Returns the collect receipt and the stop-proof
+/// digest a replayed collect names.
+fn drive_to_collected(fx: &Fixture, checkpoint: &[u8]) -> (ExecutorReceiptV1, String) {
+    let deadline = now_seconds() + 3600;
+    let receipt = prepare_checkpoint(&fx.service, "op-prepare", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out dir");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .expect("report");
+    std::fs::write(request_dir.join("out/checkpoint.json"), checkpoint).expect("checkpoint");
+    fx.port.exit_all(0);
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue(
+        &fx.service,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    (receipt, proof)
+}
+
+/// A replayed collect re-runs the serve-time gate against the durable
+/// collection — the checkpoint body is read back, stamped state is
+/// re-verified, and a tampered residue fails closed.
+fn collect_again(fx: &Fixture, op: &str, proof: &str) -> ExecutorReceiptV1 {
+    issue(
+        &fx.service,
+        op,
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect")
+}
+
+fn stamp_dir_of(fx: &Fixture) -> PathBuf {
+    fx.state
+        .request_path(REQUEST_ID)
+        .join(self_effect::SELF_EFFECT_DIR)
+}
+
+#[test]
+fn checkpoint_flush_gate_serves_the_lane_stamped_checkpoint() {
+    let fx = fixture("flush-gate-own");
+    let checkpoint = br#"{"stage":"settle","commit":"a"}"#;
+    let (receipt, _proof) = drive_to_collected(&fx, checkpoint);
+    assert_eq!(receipt.result["status"], "collected");
+    let item_ids: Vec<&str> = receipt.result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["item_id"].as_str().unwrap())
+        .collect();
+    assert!(item_ids.contains(&"checkpoint.json"));
+
+    // The collect-path stamp verifies under the single installation
+    // key at the state root — the same authority the serve-time gate
+    // loads.
+    let authority = self_effect::load_authority(fx.state.root())
+        .unwrap()
+        .expect("collect mints the state-root key");
+    self_effect::verify_checkpoint(
+        &stamp_dir_of(&fx),
+        &authority,
+        &ExecutionId(EXECUTION_ID.into()),
+        &InvocationId(INVOCATION_ID.into()),
+        INVOCATION_ID,
+        checkpoint,
+    )
+    .expect("the checkpoint stamp binds the served body");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_missing_stamp() {
+    let fx = fixture("flush-gate-missing");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Residue of a crash between stamp and collect — or a deleted
+    // marker: the body stays unserved, fail closed.
+    let stamp = std::fs::read_dir(stamp_dir_of(&fx))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("one stamp file");
+    std::fs::remove_file(stamp).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_non_binding_checkpoint_body() {
+    let fx = fixture("flush-gate-digest");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Retained bytes that no longer match the stamped digest: the
+    // stamp never authenticates bytes it did not bind.
+    std::fs::write(
+        fx.state
+            .request_path(REQUEST_ID)
+            .join("out/checkpoint.json"),
+        br#"{"stage":"settle","commit":"tampered"}"#,
+    )
+    .unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_when_the_state_root_key_is_absent() {
+    let fx = fixture("flush-gate-nokey");
+    let (receipt, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Key material gone after the stamp landed (restore, migration):
+    // the read path never re-mints, and the placeholder authority
+    // cannot verify — fail closed, never serve unverifiable bytes.
+    std::fs::remove_file(fx.state.root().join(self_effect::SELF_EFFECT_KEY_FILE)).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+#[test]
+fn checkpoint_flush_gate_refuses_a_forged_known_key_stamp() {
+    let fx = fixture("flush-gate-forged");
+    let checkpoint = br#"{"stage":"settle"}"#;
+    let (receipt, proof) = drive_to_collected(&fx, checkpoint);
+    assert_eq!(receipt.result["status"], "collected");
+
+    // Key material gone — and a stamp minted under the *published*
+    // placeholder key an attacker who can reach the stamp dir could
+    // compute: the gate's stand-in authority is freshly minted per
+    // call, so the forged MAC/key_id never verifies.
+    std::fs::remove_file(fx.state.root().join(self_effect::SELF_EFFECT_KEY_FILE)).unwrap();
+    let forged = SelfEffectAuthority::new("checkpoint-flush", [0; 32]).stamp(
+        &ExecutionId(EXECUTION_ID.into()),
+        &InvocationId(INVOCATION_ID.into()),
+        &format!("checkpoint:{INVOCATION_ID}"),
+        &checkpoint_effect_digest(checkpoint),
+    );
+    self_effect::write_stamp(&stamp_dir_of(&fx), &forged).unwrap();
+
+    let receipt = collect_again(&fx, "op-collect-again", &proof);
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+// ---------------------------------------------------------------------
+// #383: `verify-task/1` requests — the supervisor-authorized
+// verification boundary. A `verify/*` request stages a verify task
+// body, launches the endpoint-configured verifier binary — never the
+// Worker adapter — and collects `verification.json` evidence that
+// re-binds to the sealed task. Fixtures run the real service with a
+// scripted process table; the verifier is a spawned command line,
+// never a live binary.
+// ---------------------------------------------------------------------
+
+const VERIFY_ARTIFACT: &str = "inv-v/patch";
+const VERIFY_ID: &str = "verify/inv-v/patch";
+
+fn verify_endpoint_config(dir: &Path) -> EndpointConfig {
+    let mut config = endpoint_config(dir);
+    config.verification = Some(workloop_executor::config::VerificationConfig {
+        verifier_argv: vec!["/opt/taisan/taisan-verifier".into()],
+        egress_allowlist: vec!["allowed.example".into()],
+        toolchain: None,
+        caches: vec![],
+        dependency_mounts: vec![],
+    });
+    config
+}
+
+fn verify_fixture(
+    dir: &Path,
+    config: EndpointConfig,
+) -> (ExecutorService, ScriptedProcessControl, EndpointState) {
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    (service, port, state)
+}
+
+/// The staged verify task body — `verify/<artifact>` naming the
+/// produced commit the staged bundle pins.
+fn verify_task_body(
+    artifact_id: &str,
+    base: &str,
+    produced: &str,
+    argv_set: Vec<Vec<String>>,
+    egress_hosts: Vec<String>,
+) -> Vec<u8> {
+    verify_task_body_with_profile(artifact_id, base, produced, argv_set, egress_hosts, PROFILE)
+}
+
+/// The same body under a caller-chosen environment profile — the
+/// profile-coupling tests' foreign descriptor.
+fn verify_task_body_with_profile(
+    artifact_id: &str,
+    base: &str,
+    produced: &str,
+    argv_set: Vec<Vec<String>>,
+    egress_hosts: Vec<String>,
+    profile_id: &str,
+) -> Vec<u8> {
+    let task = workloop_core::executor::VerifyTaskV1 {
+        format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: format!("verify/{artifact_id}"),
+        artifact_id: artifact_id.into(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: "local".into(),
+            repository: artifact_id.into(),
+        },
+        base_commit: base.into(),
+        produced_commit: produced.into(),
+        argv: argv_set,
+        environment: workloop_core::executor::VerifyTaskEnvironment {
+            profile_id: profile_id.into(),
+            egress_hosts,
+            writable_paths: vec![],
+        },
+        bounds: workloop_core::executor::VerifyBounds {
+            per_command_timeout_ms: 60_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    task.to_canonical_bytes().expect("task canonicalizes")
+}
+
+fn verify_identity(service: &ExecutorService, task: &[u8]) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: INSTALLATION.into(),
+        endpoint_id: ENDPOINT.into(),
+        endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+        bound_incarnation_id: service.incarnation().to_string(),
+        request_id: VERIFY_ID.into(),
+        invocation_id: VERIFY_ID.into(),
+        request_digest: sha256_hex("taisan.test.request", task),
+    }
+}
+
+fn issue_verify(
+    service: &ExecutorService,
+    task: &[u8],
+    op_id: &str,
+    kind: OperationKind,
+    payload: serde_json::Value,
+) -> Result<ExecutorReceiptV1, EnvelopeError> {
+    let command =
+        ExecutorCommandV1::new(verify_identity(service, task), op_id, kind, payload).expect("seal");
+    issue_command(service, &command)
+}
+
+fn verify_launch_config(deadline: i64) -> serde_json::Value {
+    json!({
+        "profile_id": PROFILE,
+        "work_id": "w-fixture",
+        "workspace_grant": "writable",
+        "workspace_git": true,
+        "required_capabilities": ["artifact_verification"],
+        "limits": {
+            "max_input_bytes": 1048576,
+            "max_output_bytes": 1048576,
+            "max_item_count": 32,
+            "operation_timeout_ms": 60000
+        },
+        "deadline_unix_seconds": deadline,
+        "stop_grace_ms": 250,
+        "runtime_auth_mount": false
+    })
+}
+
+fn verify_prepare_payload(
+    task: &[u8],
+    bundle: &[u8],
+    config: &serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(config),
+        "items": [
+            {
+                "item_id": "request",
+                "dest": "request",
+                "path": "request.json",
+                "digest": item_content_digest(task),
+                "bytes": task.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(task),
+            },
+            {
+                "item_id": "source-bundle",
+                "dest": "workspace",
+                "path": "source.bundle",
+                "digest": item_content_digest(bundle),
+                "bytes": bundle.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(bundle),
+            },
+        ]
+    })
+}
+
+/// A `verify-result/1` body binding the sealed task — every digest by
+/// the verifier's own recipe.
+fn verify_result_body(task: &workloop_core::executor::VerifyTaskV1, outcome: &str) -> Vec<u8> {
+    use workloop_core::executor::*;
+    verify_result_body_with_env(
+        task,
+        outcome,
+        VerifyEnvironmentReport {
+            profile_id: task.environment.profile_id.clone(),
+            enforcement: "hygiene".into(),
+            egress_hosts: task.environment.egress_hosts.clone(),
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        },
+    )
+}
+
+/// The same body under a caller-chosen environment report — the
+/// drift-forgery tests' evidence recipe (#672).
+fn verify_result_body_with_env(
+    task: &workloop_core::executor::VerifyTaskV1,
+    outcome: &str,
+    environment: workloop_core::executor::VerifyEnvironmentReport,
+) -> Vec<u8> {
+    use workloop_core::executor::*;
+    let command_set_digest = verify_command_set_digest(&task.argv).unwrap();
+    let environment_digest = verify_environment_digest(
+        &environment,
+        &task.artifact_id,
+        &task.produced_commit,
+        &command_set_digest,
+        &task.verification_id,
+    )
+    .unwrap();
+    let results: Vec<VerifyCommandEvidence> = task
+        .argv
+        .iter()
+        .map(|argv| {
+            let tail = format!("{outcome} output");
+            VerifyCommandEvidence {
+                argv_digest: verify_argv_digest(argv).unwrap(),
+                argv: argv.clone(),
+                outcome: outcome.into(),
+                detail: String::new(),
+                exit_code: Some(if outcome == "pass" { 0 } else { 1 }),
+                signal: None,
+                elapsed_ms: 3,
+                output_bytes: tail.len() as u64,
+                output_digest: item_content_digest(tail.as_bytes()),
+                output_tail: tail,
+            }
+        })
+        .collect();
+    let result = VerifyResultV1 {
+        format_version: VERIFY_RESULT_V1_FORMAT.into(),
+        verification_id: task.verification_id.clone(),
+        artifact_id: task.artifact_id.clone(),
+        repository: task.repository.clone(),
+        produced_commit: task.produced_commit.clone(),
+        command_set_digest,
+        environment,
+        environment_digest,
+        status: "complete".into(),
+        refusal_reason: None,
+        result_set_digest: verify_result_set_digest(&results).unwrap(),
+        results,
+    };
+    result.to_canonical_bytes().unwrap()
+}
+
+/// The whole bound lifecycle: a verify task prepares, launches the
+/// endpoint's verifier binary (never the Worker adapter), and
+/// collects `verification.json` evidence that re-binds to the sealed
+/// task — plus the durable record carrying `task_kind: verify`.
+#[test]
+fn a_verify_request_lifecycle_collects_bounded_evidence() {
+    let dir = test_dir("verify-lifecycle");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        state.request(VERIFY_ID).unwrap().unwrap().task_kind,
+        "verify",
+        "the durable record carries the verify task kind"
+    );
+
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "start refused: {}",
+        receipt.result
+    );
+
+    // The verifier — not the Worker adapter — was spawned over the
+    // rebuilt workspace pinned at the produced commit.
+    let commands = port.spawned_commands();
+    assert_eq!(commands.len(), 1);
+    assert!(
+        commands[0].contains("taisan-verifier") && commands[0].contains(" run "),
+        "the verifier binary runs the verify task: {}",
+        commands[0]
+    );
+    let ws = request_dir.join("workspace");
+    assert!(ws.join(".git").is_dir());
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), produced);
+
+    // The verifier exits having written its evidence.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body(&parsed_task, "pass"),
+    )
+    .unwrap();
+    std::fs::write(request_dir.join("out/verification.log"), b"verifier log\n").unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "collected");
+    let items = receipt.result["items"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|i| i["item_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"verification.json"));
+    assert!(ids.contains(&"verification.log"));
+    assert!(
+        !ids.contains(&"report.json"),
+        "a verify run carries no worker report"
+    );
+    // The collected evidence re-parses and binds the sealed task.
+    let evidence_item = items
+        .iter()
+        .find(|i| i["item_id"] == "verification.json")
+        .unwrap();
+    let body =
+        workloop_executor::auth::base64_nopad_decode(evidence_item["data_b64"].as_str().unwrap())
+            .unwrap();
+    let evidence = workloop_core::executor::VerifyResultV1::parse(&body, 64).unwrap();
+    assert_eq!(evidence.verification_id, VERIFY_ID);
+    assert_eq!(evidence.produced_commit, produced);
+
+    let collection_id = receipt.result["collection_id"].clone();
+    let collection_digest_value = receipt.result["collection_digest"].clone();
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest_value}),
+    )
+    .expect("acknowledge");
+    assert_eq!(receipt.result["status"], "acknowledged");
+}
+
+/// The §6 chunked prepare under a `verify/...` request id (#658):
+/// request ids carry `/`, outside the transfer-id grammar, so the
+/// declared collection binds the deterministic `col-<digest>` token
+/// both peers derive — never the raw request id. The finalize commits
+/// the same verify task kind and staged tree the inline shape does.
+#[test]
+fn a_verify_prepare_over_the_inline_bound_stages_by_chunked_transfer() {
+    let dir = test_dir("verify-chunked-prepare");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let collection_id = workloop_core::executor::request_collection_id(VERIFY_ID);
+    assert!(
+        collection_id.starts_with("col-"),
+        "a /-bearing request id derives the col- token: {collection_id}"
+    );
+    let manifest = test_manifest(
+        &workloop_core::executor::input_transfer_id(VERIFY_ID),
+        &collection_id,
+        &[
+            ("request", "request.json", &task_bytes),
+            ("source-bundle", "source.bundle", &bundle),
+        ],
+    );
+
+    // A manifest claiming a foreign collection is the same refusal a
+    // mismatched request binding is — a valid token naming anything
+    // but the derived identity never binds.
+    let foreign = test_manifest(
+        "tr-in-foreign",
+        "col-foreign",
+        &[("request", "request.json", &task_bytes)],
+    );
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare-foreign",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(&foreign).unwrap(),
+            }),
+        ),
+    )
+    .expect("foreign declare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(&manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["next_offset"], 0);
+
+    for (item_id, _, body) in [
+        ("request", "", task_bytes.as_slice()),
+        ("source-bundle", "", bundle.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = issue_verify(
+                &service,
+                &task_bytes,
+                &format!("op-chunk-{item_id}-{n}"),
+                OperationKind::Prepare,
+                transfer_payload(
+                    &config,
+                    json!({
+                        "phase": "chunk",
+                        "chunk": serde_json::to_value(&chunk).unwrap(),
+                        "data_b64": workloop_executor::auth::base64_nopad_encode(bytes),
+                    }),
+                ),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+    // No request record exists until the finalize commits one.
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-finalize",
+        OperationKind::Prepare,
+        transfer_payload(
+            &config,
+            json!({
+                "phase": "finalize",
+                "manifest": serde_json::to_value(&manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "prepared");
+    assert_eq!(
+        state.request(VERIFY_ID).unwrap().unwrap().task_kind,
+        "verify",
+        "the chunked finalize commits the verify task kind"
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/request.json")).unwrap(),
+        task_bytes
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/workspace-items/source.bundle")).unwrap(),
+        bundle
+    );
+}
+
+/// The §6 chunked collect under the verify collection (#658): the
+/// durable verify collection's identities are the same derived
+/// `col-`/`tr-out-` tokens the prepare direction binds, and every
+/// served slice concatenates back to the retained evidence bodies.
+#[test]
+fn a_verify_collection_over_the_inline_bound_serves_by_chunked_pull() {
+    let dir = test_dir("verify-chunked-collect");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set, vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // A retained verifier log past the inline collect budget but
+    // inside the 1 MiB output bound — producible evidence no single
+    // receipt can carry.
+    let parsed_task =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    let evidence = verify_result_body(&parsed_task, "pass");
+    let log: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/verification.json"), &evidence).unwrap();
+    std::fs::write(request_dir.join("out/verification.log"), &log).unwrap();
+    port.exit_all(0);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = receipt.receipt_digest.clone();
+
+    // The inline collect still refuses — the budget never moved.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "incomplete");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // `declare` commits the durable collection and names the
+    // derived-token manifest its retained bodies serve under.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-declare",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof, "transfer": {"phase": "declare"}}),
+    )
+    .expect("declare");
+    assert_eq!(receipt.result["status"], "pending");
+    let manifest = receipt.result["manifest"].clone();
+    assert_eq!(
+        manifest["transfer_id"].as_str().unwrap(),
+        workloop_core::executor::output_transfer_id(VERIFY_ID)
+    );
+    assert_eq!(
+        manifest["collection_id"].as_str().unwrap(),
+        workloop_core::executor::request_collection_id(VERIFY_ID)
+    );
+    let chunk_size = manifest["chunk_size"].as_u64().unwrap();
+
+    // Every declared item serves in bounded slices that concatenate
+    // back to the retained bodies byte-for-byte.
+    for item in manifest["items"].as_array().unwrap() {
+        let item_id = item["item_id"].as_str().unwrap();
+        let declared = item["bytes"].as_u64().unwrap();
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        while offset < declared {
+            let want = (declared - offset).min(chunk_size);
+            let receipt = issue_verify(
+                &service,
+                &task_bytes,
+                &format!("op-chunk-{item_id}-{offset}"),
+                OperationKind::Collect,
+                json!({
+                    "stop_proof_receipt": proof,
+                    "transfer": {
+                        "phase": "chunk",
+                        "transfer_id": manifest["transfer_id"].as_str().unwrap(),
+                        "collection_id": manifest["collection_id"].as_str().unwrap(),
+                        "item_id": item_id,
+                        "offset": offset,
+                        "bytes": want,
+                    },
+                }),
+            )
+            .expect("chunk");
+            assert_eq!(receipt.result["status"], "pending");
+            let body = workloop_executor::auth::base64_nopad_decode(
+                receipt.result["data_b64"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body.len() as u64, want);
+            assembled.extend_from_slice(&body);
+            offset += want;
+        }
+        let expected = match item_id {
+            "verification.json" => &evidence,
+            "verification.log" => &log,
+            other => panic!("undeclared verify member {other}"),
+        };
+        assert_eq!(assembled, *expected, "{item_id} serves byte-identically");
+    }
+
+    // `finalize` under the byte-identical manifest seals the same
+    // collection the inline path would have delivered — descriptors
+    // only, the bodies already staged coordinator-side.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-finalize",
+        OperationKind::Collect,
+        json!({
+            "stop_proof_receipt": proof,
+            "transfer": {"phase": "finalize", "manifest": manifest},
+        }),
+    )
+    .expect("finalize");
+    assert_eq!(receipt.result["status"], "collected");
+    assert!(
+        receipt.result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("data_b64").is_none()),
+        "the pulled seal names descriptors, not bodies"
+    );
+    let collection_id = receipt.result["collection_id"].clone();
+    let collection_digest = receipt.result["collection_digest"].clone();
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("acknowledge");
+    assert_eq!(receipt.result["status"], "acknowledged");
+}
+
+/// An endpoint without `[verification]` refuses the task at prepare —
+/// and never declares the capability the coordinator would gate on.
+#[test]
+fn a_verify_task_refuses_an_unprovisioned_endpoint() {
+    let dir = test_dir("verify-unprovisioned");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    // `endpoint_config` carries `verification: None`.
+    let (service, _port, _state) = verify_fixture(&dir, endpoint_config(&dir));
+    assert!(
+        !service
+            .declared_capabilities()
+            .iter()
+            .any(|c| c == "artifact_verification"),
+        "the capability is never declared without the section"
+    );
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A task naming a verification identity other than the wire request
+/// is an identity refusal, never a staged request.
+#[test]
+fn a_verify_task_refuses_a_mismatched_verification_identity() {
+    let dir = test_dir("verify-mismatch");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    // The task body names a different artifact's verification id.
+    let task_bytes = verify_task_body(
+        "other-artifact",
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+}
+
+/// The profile couple: the coordinator declares the profile the run
+/// must answer to, and an endpoint configured for another profile
+/// refuses the task at prepare — remote verification needs both
+/// installations configured with the same approved profile.
+#[test]
+fn a_verify_task_naming_another_profile_is_refused() {
+    let dir = test_dir("verify-profile");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+        "foreign-profile-v0.1",
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert!(state.request(VERIFY_ID).unwrap().is_none());
+}
+
+/// Egress is separately governed: a declared host outside the
+/// endpoint's configured allowlist refuses the whole task.
+#[test]
+fn a_verify_task_refuses_unlisted_egress_hosts() {
+    let dir = test_dir("verify-egress");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec!["unlisted.example".into()],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "capability_missing");
+}
+
+/// A verification boundary carries no credential: `runtime_auth_mount`
+/// on a verify request is refused at prepare — and a record written
+/// around the gate still cannot launch with it.
+#[test]
+fn a_verify_task_never_mounts_a_runtime_credential() {
+    let dir = test_dir("verify-auth-mount");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["runtime_auth_mount"] = json!(true);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// A prepare replayed byte-identically returns the recorded
+/// `prepared_id` — the endpoint's replay fence makes a coordinator
+/// re-mint cheap, never a second staged request.
+#[test]
+fn an_identical_verify_prepare_replays_the_staged_request() {
+    let dir = test_dir("verify-replay");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, _port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let payload = verify_prepare_payload(&task_bytes, &bundle, &config);
+    let first = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        payload.clone(),
+    )
+    .expect("prepare");
+    let second = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare-2",
+        OperationKind::Prepare,
+        payload,
+    )
+    .expect("replay");
+    assert_eq!(first.result["status"], "prepared");
+    assert_eq!(second.result["status"], "prepared");
+    assert_eq!(first.result["prepared_id"], second.result["prepared_id"]);
+}
+
+/// A staged bundle that cannot prove the task's pinned produced
+/// commit refuses the start — the workspace is never built on a
+/// commit the task did not seal.
+#[test]
+fn a_verify_start_refuses_a_bundle_missing_the_produced_commit() {
+    let dir = test_dir("verify-wrong-commit");
+    write_credentials(&dir);
+    let (_produced, bundle) = source_bundle(&dir, "source");
+    // A valid 40-hex commit the bundle provably does not carry.
+    let foreign_commit = "1".repeat(40);
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &foreign_commit,
+        vec![vec!["true".to_string()]],
+        vec![],
+    );
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, _state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "known_not_started");
+    assert_eq!(port.spawn_calls(), 0, "the verifier never spawned");
+}
+
+/// Evidence naming a foreign verification identity invalidates the
+/// collection — the endpoint never ships a body that answers a
+/// different task.
+#[test]
+fn verify_evidence_naming_a_foreign_identity_invalidates_the_collection() {
+    let dir = test_dir("verify-foreign-evidence");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["true".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let config = verify_launch_config(now_seconds() + 3600);
+    let (service, port, state) = verify_fixture(&dir, verify_endpoint_config(&dir));
+    let request_dir = state.request_path(VERIFY_ID);
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "started");
+
+    // The evidence answers a different verification identity.
+    let mut foreign = workloop_core::executor::VerifyTaskV1::parse(&task_bytes).unwrap();
+    foreign.verification_id = "verify/other-artifact".into();
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/verification.json"),
+        verify_result_body(&foreign, "pass"),
+    )
+    .unwrap();
+    port.exit_all(0);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(receipt.result["status"], "invalid");
+    assert_eq!(receipt.result["reason"], "collection_invalid");
+}
+
+// ---------------------------------------------------------------------
+// Chunked input transfer (contract §6, #642): declare/chunk/finalize
+// inside `prepare` ops — the wire path an oversized export rides.
+// ---------------------------------------------------------------------
+
+/// A chunked `prepare` leg's payload — the launch config every op
+/// carries plus the phase member.
+fn transfer_payload(config: &serde_json::Value, transfer: serde_json::Value) -> serde_json::Value {
+    json!({
+        "launch_config": config,
+        "launch_config_digest": launch_config_digest_of(config),
+        "transfer": transfer,
+    })
+}
+
+/// A manifest over literal bodies — `(item_id, path, body)` rows in
+/// the export's item-id grammar, chunked small enough to exercise
+/// multiple segments.
+fn test_manifest(
+    transfer_id: &str,
+    collection_id: &str,
+    items: &[(&str, &str, &[u8])],
+) -> ExecutorTransferV1 {
+    ExecutorTransferV1::declared(
+        transfer_id,
+        collection_id,
+        64,
+        items
+            .iter()
+            .map(|(item_id, path, body)| TransferItemV1 {
+                item_id: item_id.to_string(),
+                path: path.to_string(),
+                bytes: body.len() as u64,
+                digest: item_content_digest(body),
+            })
+            .collect(),
+    )
+    .expect("manifest declares")
+}
+
+/// One `declare` leg.
+fn send_declare(
+    service: &ExecutorService,
+    op: &str,
+    manifest: &ExecutorTransferV1,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "declare",
+                "manifest": serde_json::to_value(manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("declare receipt")
+}
+
+/// One `finalize` leg.
+fn send_finalize(
+    service: &ExecutorService,
+    op: &str,
+    manifest: &ExecutorTransferV1,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "finalize",
+                "manifest": serde_json::to_value(manifest).unwrap(),
+            }),
+        ),
+    )
+    .expect("finalize receipt")
+}
+
+/// One `chunk` leg with an explicit header — callers build the chunk
+/// so out-of-order and conflicting offsets are mintable.
+fn send_chunk(
+    service: &ExecutorService,
+    op: &str,
+    chunk: &ExecutorChunkV1,
+    body: &[u8],
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue(
+        service,
+        op,
+        OperationKind::Prepare,
+        transfer_payload(
+            config,
+            json!({
+                "phase": "chunk",
+                "chunk": serde_json::to_value(chunk).unwrap(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(body),
+            }),
+        ),
+    )
+    .expect("chunk receipt")
+}
+
+/// A chunked `prepare` stages the exact surface an inline `prepare`
+/// does — the same request record, the same `prepared/` layout.
+#[test]
+fn a_chunked_prepare_stages_the_inline_layout() {
+    let fx = fixture("chunked-prepare");
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let request = request_body();
+    let input: Vec<u8> = b"chunked-input-body".repeat(8);
+    let manifest = test_manifest(
+        "tr-in-test",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-seed.txt", "input/seed.txt", &input),
+            ("source-bundle", "source.bundle", b"bundle-bytes"),
+        ],
+    );
+
+    let receipt = send_declare(&fx.service, "op-declare", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["transfer_id"], "tr-in-test");
+    assert_eq!(receipt.result["next_offset"], 0);
+
+    // Every chunk lands `pending` with the journaled offset — the
+    // transfer's only durable form mid-sequence is the staging.
+    for (item_id, _, body) in [
+        ("request", "", request.as_slice()),
+        ("input-seed.txt", "", input.as_slice()),
+        ("source-bundle", "", b"bundle-bytes".as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+            assert_eq!(receipt.result["transfer_id"], "tr-in-test");
+        }
+    }
+    // No request record exists until the finalize op commits one —
+    // an interrupted transfer never half-binds the request.
+    assert!(fx.state.request(REQUEST_ID).expect("read").is_none());
+
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/request.json")).unwrap(),
+        request
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/input/seed.txt")).unwrap(),
+        input
+    );
+    assert_eq!(
+        std::fs::read(request_dir.join("prepared/workspace-items/source.bundle")).unwrap(),
+        b"bundle-bytes"
+    );
+    // The completed transfer's spool is reclaimed — the request owns
+    // the staged bodies from here on.
+    assert!(!fx._dir.join("state/transfers/complete/tr-in-test").exists());
+}
+
+/// A replayed declare and a replayed chunk are the contract's resume:
+/// byte-identical content answers `pending` at the journaled offset,
+/// a different digest at an occupied offset refuses
+/// `conflicting_replay` — and the terminal refusal retires the staged
+/// prefix, which no honest sequence can still resume.
+#[test]
+fn a_chunked_transfer_replays_and_conflicts_by_the_contract() {
+    let fx = fixture("chunked-replay");
+    let config = launch_config(now_seconds() + 3600);
+    let body: Vec<u8> = (0u8..200).collect();
+    let manifest = test_manifest(
+        "tr-in-replay",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request_body()),
+            ("input-a", "input/a", &body),
+        ],
+    );
+    send_declare(&fx.service, "op-declare-1", &manifest, &config);
+    // A byte-identical redeclare is the resume, not a conflict.
+    let receipt = send_declare(&fx.service, "op-declare-2", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+
+    let (first, first_body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &body)
+            .into_iter()
+            .next()
+            .expect("first chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-1", &first, first_body, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert_eq!(receipt.result["next_offset"].as_u64().unwrap(), first.bytes);
+    // The same chunk again is a replay — answered at the same offset.
+    let receipt = send_chunk(&fx.service, "op-chunk-1b", &first, first_body, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    // A different body at an occupied offset is a conflicting replay —
+    // the header is well-formed over a same-size foreign body, and the
+    // staged bytes disagree with it.
+    let alt = vec![9u8; first.bytes as usize];
+    let mut other = first.clone();
+    other.chunk_digest = workloop_core::executor::chunk_body_digest(&alt);
+    let receipt = send_chunk(&fx.service, "op-chunk-2", &other, &alt, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "conflicting_replay");
+    // The terminal refusal retires the staging — the recorded verdict
+    // ends the sender's sequence and the journaled prefix cannot be
+    // resumed by it. A further op finds no declared session.
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-replay")
+            .exists()
+    );
+    let (third, third_body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &body)
+            .into_iter()
+            .nth(2)
+            .expect("third chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-3", &third, third_body, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+}
+
+/// A chunk naming an undeclared transfer, a manifest naming another
+/// request's collection, and a manifest over the bound limits all
+/// refuse — nothing stages for them.
+#[test]
+fn a_chunked_prepare_refuses_foreign_and_over_bound_transfers() {
+    let fx = fixture("chunked-refusals");
+    let config = launch_config(now_seconds() + 3600);
+    let manifest = test_manifest(
+        "tr-in-a",
+        REQUEST_ID,
+        &[("request", "request.json", &request_body())],
+    );
+
+    // A chunk for a transfer never declared has no staging to land in.
+    let body_value = request_body();
+    let (chunk, body) =
+        workloop_exec::remote_transfer::item_chunks(&manifest, "request", &body_value)
+            .into_iter()
+            .next()
+            .expect("chunk");
+    let receipt = send_chunk(&fx.service, "op-chunk-undeclared", &chunk, body, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+
+    // A manifest claiming another request's collection never binds —
+    // the transfer id alone cannot graft foreign input onto this
+    // request.
+    let foreign = test_manifest(
+        "tr-in-foreign",
+        "other-request",
+        &[("request", "request.json", &request_body())],
+    );
+    let receipt = send_declare(&fx.service, "op-declare-foreign", &foreign, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    // A manifest over the bound's declared limits refuses before a
+    // single byte stages.
+    let big = vec![0u8; 2 * 1024 * 1024];
+    let over = test_manifest(
+        "tr-in-over",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request_body()),
+            ("source-bundle", "source.bundle", &big),
+        ],
+    );
+    let receipt = send_declare(&fx.service, "op-declare-over", &over, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+}
+
+/// A finalize over an incomplete transfer is `pending` — the sender
+/// resumes, never retries into a different outcome; a tampered body
+/// refuses before anything stages.
+#[test]
+fn a_chunked_finalize_is_pending_until_every_byte_verifies() {
+    let fx = fixture("chunked-incomplete");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let input = vec![7u8; 128];
+    let manifest = test_manifest(
+        "tr-in-incomplete",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-a", "input/a", &input),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+
+    let receipt = send_finalize(&fx.service, "op-finalize-early", &manifest, &config);
+    assert_eq!(receipt.result["status"], "pending");
+    assert!(fx.state.request(REQUEST_ID).expect("read").is_none());
+
+    // A chunk body the declared digest does not cover refuses — the
+    // journaled offset never advances for it, and the terminal verdict
+    // retires the staging.
+    let (chunk, _) = workloop_exec::remote_transfer::item_chunks(&manifest, "input-a", &input)
+        .into_iter()
+        .next()
+        .expect("first chunk");
+    let tampered = vec![0u8; chunk.bytes as usize];
+    let receipt = send_chunk(&fx.service, "op-chunk-tampered", &chunk, &tampered, &config);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    assert!(
+        !fx._dir
+            .join("state/transfers/staging/tr-in-incomplete")
+            .exists()
+    );
+}
+
+/// The recorded-op replay covers the chunked sequence end to end:
+/// the same finalize op answers from its durable receipt, and a new
+/// finalize op after the record commits replays `prepared` — never a
+/// second stage.
+#[test]
+fn a_chunked_finalize_replays_through_the_recorded_receipt() {
+    let fx = fixture("chunked-finalize-replay");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-in-done",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    let (chunk, body) = workloop_exec::remote_transfer::item_chunks(&manifest, "request", &request)
+        .into_iter()
+        .next()
+        .expect("chunk");
+    send_chunk(&fx.service, "op-chunk", &chunk, body, &config);
+    let receipt = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(receipt.result["status"], "prepared");
+
+    // The same op id returns the recorded receipt verbatim.
+    let replay = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(replay.receipt_digest, receipt.receipt_digest);
+    // A fresh op after the binding exists replays `prepared` — the
+    // immutable-record rule, never a re-stage.
+    let again = send_finalize(&fx.service, "op-finalize-again", &manifest, &config);
+    assert_eq!(again.result["status"], "prepared");
+}
+
+/// A retryable fault at finalize — the store cannot traverse its own
+/// staging — answers `unknown` and keeps the journaled bytes: a
+/// re-issued finalize must retry against the same staged copy, not
+/// find a dropped directory and wedge at `Incomplete`.
+#[test]
+#[cfg(unix)]
+fn a_chunked_finalize_keeps_staging_through_a_retryable_fault() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        // Root ignores file modes; the fault path needs EACCES.
+        return;
+    }
+    let fx = fixture("chunked-fault-retry");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let input: Vec<u8> = b"retryable-fault-body".repeat(4);
+    let manifest = test_manifest(
+        "tr-in-fault",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("input-a", "input/a", &input),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [
+        ("request", request.as_slice()),
+        ("input-a", input.as_slice()),
+    ] {
+        for (n, (chunk, bytes)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            let receipt = send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                bytes,
+                &config,
+            );
+            assert_eq!(receipt.result["status"], "pending");
+        }
+    }
+
+    // The staging directory becomes untraversable between the last
+    // chunk and the finalize — a retryable store fault, not a
+    // verdict on the staged bytes.
+    let staging = fx._dir.join("state/transfers/staging/tr-in-fault");
+    let saved = std::fs::metadata(&staging).expect("staging").permissions();
+    let mut locked = saved.clone();
+    locked.set_mode(0o000);
+    std::fs::set_permissions(&staging, locked).expect("lock staging");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::set_permissions(&staging, saved).expect("restore staging");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert!(
+        staging.is_dir(),
+        "an unknown finalize keeps the journaled staging"
+    );
+
+    // A fresh finalize op re-runs the faulted step and commits
+    // against the kept bytes — the only recovery path a coordinator
+    // has when the first receipt never recorded.
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
+
+/// A retryable `unavailable` at `runner.stage` is an unproven
+/// `unknown`, not a recorded `refused` — the verdict would
+/// tombstone the request and the finalize arm would drop the
+/// finalized transfer, killing a fully-uploaded request on a
+/// transient IO error.
+#[test]
+fn a_chunked_finalize_maps_a_retryable_stage_fault_to_unknown() {
+    let fx = fixture("chunked-stage-fault");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-stage-fault",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (n, (chunk, body)) in
+        workloop_exec::remote_transfer::item_chunks(&manifest, "request", &request)
+            .into_iter()
+            .enumerate()
+    {
+        send_chunk(&fx.service, &format!("op-chunk-{n}"), &chunk, body, &config);
+    }
+
+    // A torn file where `runner.stage` must create its staging dir —
+    // the first durable write of the commit fails `unavailable`.
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(&request_dir).expect("request dir");
+    let blocker = request_dir.join("staging");
+    std::fs::write(&blocker, b"torn").expect("blocker");
+    let faulted = send_finalize(&fx.service, "op-finalize-1", &manifest, &config);
+    std::fs::remove_file(&blocker).expect("clear blocker");
+
+    assert_eq!(faulted.result["status"], "unknown");
+    assert_eq!(faulted.result["reason"], "unavailable");
+    assert!(
+        fx._dir
+            .join("state/transfers/complete/tr-stage-fault")
+            .is_dir(),
+        "an unknown finalize keeps the finalized transfer for the retry"
+    );
+
+    let retried = send_finalize(&fx.service, "op-finalize-2", &manifest, &config);
+    assert_eq!(retried.result["status"], "prepared");
+}
+
+/// A finalize carrying a different manifest under the same
+/// `transfer_id` is `conflicting_replay` — the declared manifest is
+/// the session's identity, never the payload's own item set. A
+/// subset manifest would otherwise commit a `prepared` tree missing
+/// declared bytes.
+#[test]
+fn a_chunked_finalize_refuses_a_manifest_unequal_to_the_declared() {
+    let fx = fixture("chunked-manifest-conflict");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let workspace = b"workspace-body".to_vec();
+    let manifest = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[
+            ("request", "request.json", &request),
+            ("workspace", "workspace.bin", &workspace),
+        ],
+    );
+    send_declare(&fx.service, "op-declare", &manifest, &config);
+    for (item_id, body) in [("request", &request), ("workspace", &workspace)] {
+        for (n, (chunk, chunk_body)) in
+            workloop_exec::remote_transfer::item_chunks(&manifest, item_id, body)
+                .into_iter()
+                .enumerate()
+        {
+            send_chunk(
+                &fx.service,
+                &format!("op-chunk-{item_id}-{n}"),
+                &chunk,
+                chunk_body,
+                &config,
+            );
+        }
+    }
+
+    // A finalize that drops the workspace item — the payload's own
+    // item set would stage a request missing declared bytes.
+    let subset = test_manifest(
+        "tr-mismatch",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &subset, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "conflicting_replay");
+    assert!(
+        !fx._dir.join("state/transfers/staging/tr-mismatch").exists(),
+        "a refused verdict retires the staged bytes"
+    );
+}
+
+/// A finalize for a `transfer_id` that was never declared is
+/// `input_invalid` — no declared session exists to prove the item
+/// set against, so it can never commit.
+#[test]
+fn a_chunked_finalize_without_a_declare_is_refused_foreign() {
+    let fx = fixture("chunked-undeclared-finalize");
+    let config = launch_config(now_seconds() + 3600);
+    let request = request_body();
+    let manifest = test_manifest(
+        "tr-undeclared",
+        REQUEST_ID,
+        &[("request", "request.json", &request)],
+    );
+    let refused = send_finalize(&fx.service, "op-finalize", &manifest, &config);
+    assert_eq!(refused.result["status"], "refused");
+    assert_eq!(refused.result["reason"], "input_invalid");
+}
+
+/// A real relay listen failure through the real verify pipeline:
+/// the relay's listen port is bound first, so the spawned
+/// `taisan-verifier __sandbox-relay` fails its bind, emits the typed
+/// `TAISAN-RELAY-STATUS:listen-failed` sentinel into the command
+/// log, and exits nonzero — machinery failure is `unavailable`,
+/// never a genuine `fail` (#602 Stage D, L1; the same class
+/// `handoff::verify` settles to the operational marker on the
+/// coordinator side).
+#[test]
+fn a_real_relay_listen_failure_records_unavailable_not_fail() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("relay-listen-failure");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = blocker.local_addr().unwrap().to_string();
+    let verifier = env!("CARGO_BIN_EXE_taisan-verifier");
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec![
+            verifier.into(),
+            "__sandbox-relay".into(),
+            dir.join("proxy.sock").to_string_lossy().into_owned(),
+            listen,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 0".into(),
+        ]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec![],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "complete");
+    assert_eq!(result.results.len(), 1);
+    let entry = &result.results[0];
+    assert_eq!(entry.outcome, "unavailable");
+    assert_eq!(entry.detail, "relay: listen-failed");
+    assert_eq!(entry.exit_code, Some(2));
+    drop(blocker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672 wire compat: a verify task serialized before the member
+/// existed — no `writable_paths` in `environment` — parses to the
+/// empty declaration and reproduces its original behavior verbatim;
+/// a malformed declaration refuses the closed member set on the same
+/// grammar admission applied.
+#[test]
+fn a_verify_task_carries_writable_paths_or_their_absence() {
+    use workloop_core::executor::VerifyTaskV1;
+
+    let body = verify_task_body(
+        VERIFY_ARTIFACT,
+        &"a".repeat(40),
+        &"b".repeat(40),
+        vec![vec!["true".into()]],
+        vec![],
+    );
+    // The canonical body a pre-#672 endpoint staged has no member:
+    // strip it explicitly and confirm the legacy spelling parses.
+    let mut value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    value["environment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("writable_paths");
+    let legacy = serde_json::to_vec(&value).unwrap();
+    let task = VerifyTaskV1::parse(&legacy).expect("the legacy body parses");
+    assert!(task.environment.writable_paths.is_empty());
+    // The emitted body carries no member — a post-#672 task with an
+    // empty declaration serializes byte-identical to the legacy one.
+    assert_eq!(task.to_canonical_bytes().unwrap(), legacy);
+    // A declared set round-trips — and a grammar violation refuses.
+    let mut declared = value.clone();
+    declared["environment"]["writable_paths"] = serde_json::json!(["dist"]);
+    let task = VerifyTaskV1::parse(&serde_json::to_vec(&declared).unwrap()).unwrap();
+    assert_eq!(task.environment.writable_paths, ["dist"]);
+    for bad in ["../etc", "/abs", "a//b", ".git", "src/../x"] {
+        let mut v = value.clone();
+        v["environment"]["writable_paths"] = serde_json::json!([bad]);
+        assert!(
+            VerifyTaskV1::parse(&serde_json::to_vec(&v).unwrap()).is_err(),
+            "{bad:?} refuses"
+        );
+    }
+}
+
+/// #672: the verifier's own honesty backstop — a task declaring
+/// writable output areas under `hygiene` enforcement records refused
+/// evidence, never a command verdict; the verifier never silently
+/// downgrades the declaration.
+#[test]
+fn writable_paths_under_hygiene_record_refused_evidence() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("wp-hygiene-refused");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        // `/bin/true` would pass trivially — proof the refusal is the
+        // environment, not the command.
+        argv: vec![vec!["/bin/true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "refused");
+    assert!(
+        result
+            .refusal_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("writable_paths_uncontained"),
+        "typed refusal names the unmet guarantee: {:?}",
+        result.refusal_reason
+    );
+    assert!(result.results.is_empty(), "no command ran");
+    assert_eq!(
+        result.environment.writable_paths,
+        ["dist"],
+        "the declared set echoes into the environment report"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672: a sandbox spec whose per-command prefixes do not cover the
+/// whole command set refuses before any command — running command j
+/// under slot i's binds would share the wrong scratch.
+#[test]
+fn an_incomplete_per_command_prefix_set_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{SANDBOX_SPEC_FORMAT, SandboxSpec};
+
+    let dir = test_dir("prefix-coverage");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec!["true".into()], vec!["true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    // One prefix for two commands — the spec cannot honor per-command
+    // isolation, so the run refuses before launch rather than fall
+    // back to the shared prefix.
+    let spec = SandboxSpec {
+        format: SANDBOX_SPEC_FORMAT.into(),
+        argv_prefix: vec!["/usr/bin/bwrap".into()],
+        argv_prefixes: vec![vec!["/usr/bin/bwrap".into()]],
+        relay_exe: None,
+        dependency_mounts: vec![],
+    };
+    let spec_path = dir.join("sandbox.json");
+    spec.write(&spec_path).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace,
+        out_dir,
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: Some(spec_path),
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #672: a contained spec whose environment declares writable paths —
+/// or carries resolved dependency mounts — but no per-command plan
+/// refuses before any command: falling back to the shared read-only
+/// prefix would run the command set under an environment that cannot
+/// honor the declaration the evidence echoes.
+#[test]
+fn a_declared_environment_without_a_per_command_plan_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{SANDBOX_SPEC_FORMAT, SandboxSpec};
+
+    for (writable, dep_mounts, label) in [
+        (vec!["dist".to_string()], vec![], "declared writable paths"),
+        (
+            vec![],
+            vec![workloop_core::executor::VerifyDependencyMountReport {
+                tree_path: "node_modules".into(),
+                key_file: "package-lock.json".into(),
+                key_sha256: "a".repeat(64),
+                content_digest: "b".repeat(64),
+            }],
+            "resolved dependency mounts",
+        ),
+    ] {
+        let dir = test_dir(&format!("declared-env-{label}"));
+        let workspace = dir.join("workspace");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let task = VerifyTaskV1 {
+            format_version: VERIFY_TASK_V1_FORMAT.into(),
+            verification_id: "verify/inv-t/patch".into(),
+            artifact_id: "inv-t/patch".into(),
+            repository: HandoffRepository {
+                host: "local".into(),
+                repository: "inv-t/patch".into(),
+            },
+            base_commit: "a".repeat(40),
+            produced_commit: "b".repeat(40),
+            argv: vec![vec!["true".into()]],
+            environment: VerifyTaskEnvironment {
+                profile_id: PROFILE.into(),
+                egress_hosts: vec![],
+                writable_paths: writable,
+            },
+            bounds: VerifyBounds {
+                per_command_timeout_ms: 30_000,
+                output_cap_bytes: 64 * 1024,
+            },
+        };
+        let task_path = dir.join("task.json");
+        std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+        // The legacy shape: shared prefix only, no per-command plan —
+        // exactly what a pre-#672 launch would have minted.
+        let spec = SandboxSpec {
+            format: SANDBOX_SPEC_FORMAT.into(),
+            argv_prefix: vec!["/usr/bin/bwrap".into()],
+            argv_prefixes: vec![],
+            relay_exe: None,
+            dependency_mounts: dep_mounts,
+        };
+        let spec_path = dir.join("sandbox.json");
+        spec.write(&spec_path).unwrap();
+        let params = workloop_executor::verify_run::VerifyRun {
+            task_path,
+            workspace,
+            out_dir,
+            enforcement: "contained".into(),
+            toolchain: None,
+            caches: vec![],
+            egress_proxy: None,
+            sandbox: Some(spec_path),
+        };
+        assert_eq!(
+            workloop_executor::verify_run::run(&params),
+            2,
+            "{label} without a per-command plan must refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #672: a non-contained run with a declared writable set refuses —
+/// the environment cannot apply the declaration, so the evidence
+/// must not echo it as applied.
+#[test]
+fn a_writable_declaration_under_a_planless_run_refuses() {
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyTaskEnvironment, VerifyTaskV1,
+    };
+
+    let dir = test_dir("declared-env-hygiene");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: vec![vec!["true".into()]],
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec!["dist".into()],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace: workspace.clone(),
+        out_dir,
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+
+    // The refusal does not hinge on the declaration: a contained run
+    // with no spec at all would run commands unwrapped while the
+    // report echoes `contained` — refused even when the task declares
+    // no writable paths.
+    let mut task = task;
+    task.environment.writable_paths.clear();
+    let task_path = dir.join("task-nodecl.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = workloop_executor::verify_run::VerifyRun {
+        task_path,
+        workspace,
+        out_dir: dir.join("out2"),
+        enforcement: "contained".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(workloop_executor::verify_run::run(&params), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------
+// #672 Stage B2: the real contained verify launch — a real
+// `ExecutorService::boot`, the real `taisan-verifier` binary, and the
+// host's real `bwrap`. Linux-only; skips where the primitive is
+// absent. This is the executable counterpart of the scripted-launch
+// contract above: launch_verify resolves the declared writable paths
+// and provisioned dependency mounts against the produced tree and the
+// staged workspace items, then runs the verifier for real.
+// ---------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn real_verifier_path() -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/taisan-verifier");
+    path.is_file().then_some(path)
+}
+
+/// A produced commit whose tree carries the files `files` lists —
+/// the dep key file and tracked source the mount resolution reads —
+/// exported as the staged `source.bundle` item.
+#[cfg(target_os = "linux")]
+fn verify_bundle_with_files(dir: &Path, files: &[(&str, &[u8])]) -> (String, Vec<u8>) {
+    let src = dir.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["config", "user.email", "fixture@example"]);
+    git(&src, &["config", "user.name", "fixture"]);
+    for (path, bytes) in files {
+        let full = src.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, bytes).unwrap();
+    }
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    git(
+        &src,
+        &["update-ref", "refs/taisan/export/produced", &produced],
+    );
+    let bundle_path = dir.join("produced.bundle");
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "refs/taisan/export/produced",
+        ],
+    );
+    (produced, std::fs::read(&bundle_path).unwrap())
+}
+
+/// A contained verify prepare payload with extra staged workspace
+/// items — the overlay `build_verify_workspace` lays on top of the
+/// produced checkout and `check_against_staged` answers for.
+#[cfg(target_os = "linux")]
+fn verify_prepare_payload_with_workspace(
+    task: &[u8],
+    bundle: &[u8],
+    config: &serde_json::Value,
+    workspace_items: &[(&str, &[u8])],
+) -> serde_json::Value {
+    let mut payload = verify_prepare_payload(task, bundle, config);
+    let items = payload["items"].as_array_mut().unwrap();
+    for (i, (path, bytes)) in workspace_items.iter().enumerate() {
+        items.push(json!({
+            "item_id": format!("ws-{i}"),
+            "dest": "workspace",
+            "path": path,
+            "digest": item_content_digest(bytes),
+            "bytes": bytes.len(),
+            "data_b64": workloop_executor::auth::base64_nopad_encode(bytes),
+        }));
+    }
+    payload
+}
+
+#[cfg(target_os = "linux")]
+fn contained_verify_endpoint(dir: &Path, source_root: &Path) -> EndpointConfig {
+    let mut config = endpoint_config(dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    config.verification = Some(workloop_executor::config::VerificationConfig {
+        verifier_argv: vec![
+            real_verifier_path()
+                .expect("verifier built")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        egress_allowlist: vec![],
+        toolchain: None,
+        caches: vec![],
+        dependency_mounts: vec![workloop_executor::config::DependencyMountConfig {
+            tree_path: "deps".into(),
+            key_file: "dep.key".into(),
+            source_root: source_root.to_path_buf(),
+        }],
+    });
+    config
+}
+
+/// The full remote-side verify lifecycle over the REAL primitives:
+/// prepare stages the task, bundle, and a workspace overlay; start
+/// resolves `writable_paths`/`dependency_mounts` against the real
+/// produced tree and the staged items, spawns the real verifier which
+/// wraps the declared command in real bwrap; collect serves the
+/// `verification.json` the verifier itself wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_contained_verify_launch_applies_declared_mounts_and_staged_rules() {
+    if !Path::new("/usr/bin/bwrap").is_file() || real_verifier_path().is_none() {
+        eprintln!("no real bwrap/verifier on this host — real-containment verify skipped");
+        return;
+    }
+    let dir = test_dir("verify-real-containment");
+    write_credentials(&dir);
+    // The produced tree: a dep key file, a tracked source file, and a
+    // tracked directory — what the mount resolution reads as
+    // authority.
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    let (produced, bundle) = verify_bundle_with_files(
+        &dir,
+        &[
+            ("dep.key", dep_key),
+            ("src/tracked.txt", b"tracked\n"),
+            ("overlay/tracked.txt", b"tracked\n"),
+        ],
+    );
+    // The installation-provisioned subtree keyed by dep.key content.
+    let prov = dir.join("prov");
+    let key_sha = sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    let service =
+        ExecutorService::boot(contained_verify_endpoint(&dir, &prov)).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    // The declared command: reads the dep-mounted marker, writes into
+    // the declared writable area, proves the tracked tree is
+    // read-only, and reads the staged overlay — all inside the real
+    // bwrap sandbox.
+    let argv_set = vec![vec![
+        "sh".into(),
+        "-c".into(),
+        "test -f deps/marker.txt \
+         && echo produced-output > dist/out.txt \
+         && echo extra > overlay/extra/new.txt \
+         && ! touch src/evil.txt \
+         && ! touch deps/evil.txt \
+         && ! touch overlay/keep.txt \
+         && cat overlay/keep.txt >/dev/null \
+         && echo verify-ok"
+            .into(),
+    ]];
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        argv_set,
+        vec![],
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+    );
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    config["required_capabilities"] = json!(["artifact_verification", "verify_writable_paths"]);
+    // The task declares writable `dist` plus `overlay/extra` — an
+    // unused leaf beneath a coordinator-staged overlay directory.
+    let mut task: workloop_core::executor::VerifyTaskV1 =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    task.environment.writable_paths = vec!["dist".into(), "overlay/extra".into()];
+    let task_bytes = task.to_canonical_bytes().expect("task canonicalizes");
+
+    let staged: &[(&str, &[u8])] = &[("overlay/keep.txt", b"staged-keep\n")];
+    let request_dir = state.request_path(VERIFY_ID);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload_with_workspace(&task_bytes, &bundle, &config, staged),
+    )
+    .expect("prepare");
+    assert_eq!(
+        receipt.result["status"], "prepared",
+        "prepare refused: {}",
+        receipt.result
+    );
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the real contained verify launch refused: {}",
+        receipt.result
+    );
+
+    // The real verifier exits on its own — observe until the endpoint
+    // records the stop. Every poll needs a fresh operation id: the
+    // replay fence answers a re-issued identical command with its
+    // recorded receipt instead of re-inspecting, so one fixed id can
+    // only ever report the first poll's outcome. Whichever observe
+    // first reports `stopped` is the stop's proving operation —
+    // collect names ITS recorded receipt, not a later operation's.
+    let mut proof = None;
+    for i in 0..600 {
+        let receipt = issue_verify(
+            &service,
+            &task_bytes,
+            &format!("op-observe-{i}"),
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("observe");
+        if receipt.result["status"] == "stopped" {
+            proof = Some(receipt.receipt_digest.clone());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let proof = proof.expect("the verifier never recorded a stop");
+    // A fresh observe still answers the proven stop.
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-observe2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(
+        receipt.result["status"], "stopped",
+        "verifier did not stop: {}",
+        receipt.result
+    );
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(
+        receipt.result["status"], "collected",
+        "evidence rejected: {}",
+        receipt.result
+    );
+    let items = receipt.result["items"].as_array().unwrap();
+    let evidence_item = items
+        .iter()
+        .find(|i| i["item_id"] == "verification.json")
+        .expect("verification.json collected");
+    let body =
+        workloop_executor::auth::base64_nopad_decode(evidence_item["data_b64"].as_str().unwrap())
+            .unwrap();
+    let evidence = workloop_core::executor::VerifyResultV1::parse(&body, 64).unwrap();
+    assert_eq!(evidence.status, "complete");
+    assert_eq!(evidence.produced_commit, produced);
+    assert_eq!(evidence.results.len(), 1);
+    assert_eq!(
+        evidence.results[0].outcome, "pass",
+        "the declared command did not pass under real bwrap: {:?}",
+        evidence.results[0].output_tail
+    );
+    assert_eq!(
+        evidence.environment.writable_paths,
+        vec!["dist".to_string(), "overlay/extra".to_string()]
+    );
+    assert_eq!(evidence.environment.dependency_mounts.len(), 1);
+    assert_eq!(evidence.environment.dependency_mounts[0].tree_path, "deps");
+    assert_eq!(
+        evidence.environment.dependency_mounts[0].key_sha256,
+        key_sha
+    );
+    let _ = request_dir;
+}
+
+/// The staged-overlay gate over the same real launch path: a writable
+/// declaration covering a coordinator-staged FILE refuses before any
+/// spawn — `build_verify_workspace` staged it, `check_against_staged`
+/// names the writable class.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_contained_verify_launch_refuses_a_writable_path_covering_a_staged_file() {
+    if !Path::new("/usr/bin/bwrap").is_file() || real_verifier_path().is_none() {
+        eprintln!("no real bwrap/verifier on this host — real-containment verify skipped");
+        return;
+    }
+    let dir = test_dir("verify-real-staged-refuse");
+    write_credentials(&dir);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    let (produced, bundle) = verify_bundle_with_files(
+        &dir,
+        &[("dep.key", dep_key), ("src/tracked.txt", b"tracked\n")],
+    );
+    let prov = dir.join("prov");
+    let key_sha = sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+
+    let service =
+        ExecutorService::boot(contained_verify_endpoint(&dir, &prov)).expect("service boots");
+
+    let argv_set = vec![vec!["sh".into(), "-c".into(), "echo never-runs".into()]];
+    let task_bytes = verify_task_body_with_profile(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        argv_set,
+        vec![],
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+    );
+    let mut task: workloop_core::executor::VerifyTaskV1 =
+        workloop_core::executor::VerifyTaskV1::parse(&task_bytes).expect("task parses");
+    // `overlay/keep.txt` will land as a coordinator-staged file —
+    // declaring it writable would shadow the staged input.
+    task.environment.writable_paths = vec!["overlay/keep.txt".into()];
+    let task_bytes = task.to_canonical_bytes().expect("task canonicalizes");
+
+    let mut config = verify_launch_config(now_seconds() + 3600);
+    config["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    config["required_capabilities"] = json!(["artifact_verification", "verify_writable_paths"]);
+    let staged: &[(&str, &[u8])] = &[("overlay/keep.txt", b"staged-keep\n")];
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload_with_workspace(&task_bytes, &bundle, &config, staged),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(
+        receipt.result["status"], "known_not_started",
+        "a writable path covering a staged file must refuse: {}",
+        receipt.result
+    );
+    assert_eq!(receipt.result["reason"], "input_invalid");
+    let diagnostic = receipt.result["diagnostic"].as_str().unwrap_or("");
+    assert!(
+        diagnostic.contains("writable"),
+        "expected the writable-path staged-cover refusal, got: {}",
+        receipt.result
+    );
 }

@@ -117,6 +117,17 @@
       "maxItems": 32,
       "uniqueItems": true
     },
+    "writablePaths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+      },
+      "minItems": 0,
+      "maxItems": 8
+    },
     "task": {
       "type": "object",
       "additionalProperties": false,
@@ -137,6 +148,9 @@
         },
         "verification_argv": {
           "$ref": "#/$defs/argv"
+        },
+        "verification_writable_paths": {
+          "$ref": "#/$defs/writablePaths"
         }
       }
     },
@@ -301,6 +315,9 @@
         },
         "verification_argv": {
           "$ref": "#/$defs/argv"
+        },
+        "verification_writable_paths": {
+          "$ref": "#/$defs/writablePaths"
         },
         "required_permissions": {
           "$ref": "#/$defs/permissions"

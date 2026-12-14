@@ -34,6 +34,7 @@ use workloop_exec::remote_prepare::{self, PrepareError, RemotePrepareLayout};
 use workloop_exec::remote_transfer::{
     self, TransferBound, TransferError, TransferStore, item_chunks,
 };
+use workloop_exec::self_effect;
 use workloop_exec::workspace::RepositorySource;
 use workloop_store::sqlite::SqliteStore;
 
@@ -111,6 +112,9 @@ fn source_repo(root: &Path) -> (RepositoryRef, PathBuf, String) {
 fn config(repository: &RepositoryRef) -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repository.clone(),
@@ -134,6 +138,9 @@ fn config(repository: &RepositoryRef) -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -198,6 +205,7 @@ fn seed_remote_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -269,6 +277,7 @@ fn seed_remote_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -289,6 +298,7 @@ fn seed_remote_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -389,16 +399,21 @@ fn rig(tag: &str) -> (Rig, String) {
     // managed workspace root is the second scoped root.
     let custody_root = root.join("exec/custody");
     let exec_transfers = TransferStore::new(custody_root.join("transfers"));
+    // One installation-held self-effects directory per endpoint —
+    // prepare and custody mint and verify under the same authority.
+    let self_effects = root.join("exec/self-effects");
     let rig = Rig {
         exec_prepare: RemotePrepareLayout {
             workspace_root: root.join("exec/ws"),
             io_root: custody_root.join("io"),
             scratch: root.join("exec/scratch"),
+            self_effects: self_effects.clone(),
         },
         custody: CustodyLayout {
             workspace_root: root.join("exec/ws"),
             custody_root: custody_root.clone(),
             transfers: exec_transfers.clone(),
+            self_effects,
         },
         collect_layout: RemoteCollectLayout {
             repository: handoff_repo.clone(),
@@ -538,6 +553,7 @@ fn seed_review_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -618,6 +634,7 @@ fn seed_review_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::CodeReview {
@@ -636,6 +653,7 @@ fn seed_review_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -790,6 +808,8 @@ fn a_coding_request_roundtrips_coordinator_to_executor_and_back() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof-digest",
         NOW,
     )
@@ -844,6 +864,190 @@ fn a_coding_request_roundtrips_coordinator_to_executor_and_back() {
     assert_eq!(record.artifact_ids, vec![artifact_id]);
 }
 
+/// The endpoint's self-effects live in one installation-held
+/// directory: prepare receipts and checkpoint flushes mint under the
+/// same authority, and the remote receipt's subject/tag never claims
+/// the local workspace receipt's schema.
+#[test]
+fn remote_self_effects_share_one_endpoint_key() {
+    let (rig, base) = rig("self-effects");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    // The remote prepare receipt stamps under its own subject and
+    // digest tag — its four-field schema is not the local
+    // `workspace:` receipt's encoding, and no shared stamp dir can
+    // confuse the two.
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("prepare stamps the endpoint's self-effects dir");
+    let receipt_bytes = std::fs::read(
+        rig.exec_prepare
+            .scratch
+            .join(format!("prepared-{}.json", seeded.work_id.0)),
+    )
+    .unwrap();
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &receipt_bytes),
+    );
+    assert!(
+        self_effect::read_stamp(
+            &rig.custody.self_effects,
+            &format!("workspace:ws-{}/receipt", seeded.work_id.0),
+        )
+        .unwrap()
+        .is_none(),
+        "the remote receipt never claims the local schema's subject"
+    );
+
+    // The checkpoint flush minted at collection and the prepare
+    // receipt both verify under the endpoint's one key — the
+    // authority a consumer loads, whichever path it observes.
+    let checkpoint_body = br#"{"stage":"settle"}"#;
+    std::fs::write(prepared.out_dir.join("checkpoint.json"), checkpoint_body).unwrap();
+    worker_produce(&rig, &prepared, "dist/result.json", b"RESULT");
+    remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        "col-1",
+        CHUNK,
+    )
+    .unwrap();
+    let execution_id = ExecutionId(prepared.request.execution_id.clone());
+    let invocation_id = InvocationId(prepared.request.invocation_id.clone());
+    // One load of the endpoint key yields the single authority every
+    // stamp in this directory verifies under — no per-effect label
+    // splits it: the custody path's checkpoint stamp and the prepare
+    // path's receipt stamp verify under the same loaded authority.
+    let endpoint_authority =
+        self_effect::load_or_create_authority(&rig.custody.self_effects).unwrap();
+    self_effect::verify_effect(
+        &rig.custody.self_effects,
+        &endpoint_authority,
+        &execution_id,
+        &invocation_id,
+        &subject,
+        &sha256_hex("self-effect-remote-prepare-receipt-v1", &receipt_bytes),
+    )
+    .expect("a prepare-minted stamp verifies under the endpoint authority");
+    self_effect::verify_checkpoint(
+        &rig.custody.self_effects,
+        &endpoint_authority,
+        &execution_id,
+        &invocation_id,
+        &prepared.request.invocation_id,
+        checkpoint_body,
+    )
+    .expect("a custody-minted stamp verifies under the endpoint authority");
+}
+
+/// A replayed prepare reuses the durable receipt: the stamp binds the
+/// bytes on disk — a receipt file that parses identically but encodes
+/// differently must be stamped as it stands, not re-normalized into
+/// bytes the disk does not hold.
+#[test]
+fn remote_prepare_reuse_stamps_the_durable_receipt_bytes() {
+    let (rig, base) = rig("reuse-stamp");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    prepare_side(&rig, &seeded, "tr-in-1");
+
+    // Re-encode the durable receipt so its bytes differ while it still
+    // parses to the same receipt — the replay then proves the stamp
+    // tracks the durable encoding.
+    let receipt_path = rig
+        .exec_prepare
+        .scratch
+        .join(format!("prepared-{}.json", seeded.work_id.0));
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+
+    prepare_side(&rig, &seeded, "tr-in-2");
+
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("the replayed prepare still stamps");
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &disk_bytes),
+        "the stamp binds the durable receipt bytes, not a re-serialized copy"
+    );
+}
+
+/// A rewrite (non-reuse) drops the stamp asserting earlier bytes
+/// before the new receipt commits: a stale marker planted on the
+/// subject is replaced by one binding the fresh durable bytes, never
+/// left asserting bytes the disk no longer holds.
+#[test]
+fn remote_prepare_rewrite_replaces_a_stale_stamp() {
+    let (rig, base) = rig("rewrite-stamp");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![],
+        1 << 20,
+        1 << 20,
+    );
+    prepare_side(&rig, &seeded, "tr-in-1");
+
+    // A stale marker asserting bytes that are not the receipt — the
+    // residue a crash between commit and stamp would leave.
+    let subject = format!("remote-workspace:ws-{}/receipt", seeded.work_id.0);
+    let authority = self_effect::load_or_create_authority(&rig.custody.self_effects).unwrap();
+    self_effect::stamp_effect(
+        &rig.custody.self_effects,
+        &authority,
+        &ExecutionId(seeded.request.execution_id.clone()),
+        &InvocationId(seeded.invocation_id.clone()),
+        &subject,
+        "stale-binding",
+    )
+    .unwrap();
+    // Corrupt the durable receipt so the next prepare cannot reuse —
+    // it rebuilds and rewrites the receipt.
+    let receipt_path = rig
+        .exec_prepare
+        .scratch
+        .join(format!("prepared-{}.json", seeded.work_id.0));
+    std::fs::write(&receipt_path, b"not-a-receipt").unwrap();
+
+    prepare_side(&rig, &seeded, "tr-in-2");
+
+    let disk_bytes = std::fs::read(&receipt_path).unwrap();
+    let stamp = self_effect::read_stamp(&rig.custody.self_effects, &subject)
+        .unwrap()
+        .expect("rewrite re-stamps");
+    assert_eq!(
+        stamp.effect_digest,
+        sha256_hex("self-effect-remote-prepare-receipt-v1", &disk_bytes),
+        "the rewritten receipt's stamp binds the durable bytes"
+    );
+}
+
 /// A zero-byte required artifact proves no bytes: remote verification
 /// reports it `Missing`, exactly as the local supervisor does, and
 /// establishes no artifact ref or acknowledged handoff row. An empty
@@ -891,6 +1095,8 @@ fn an_empty_required_artifact_is_missing_not_present() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1021,6 +1227,8 @@ fn an_empty_blob_with_an_inconsistent_descriptor_is_corrupt() {
             &limits(),
             &seeded.request_id,
             &collection_id,
+            &assembled.digest,
+            None,
             "stop-proof",
             NOW,
         )
@@ -1407,6 +1615,8 @@ fn repeated_collection_replays_without_duplicating() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1423,6 +1633,8 @@ fn repeated_collection_replays_without_duplicating() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1531,6 +1743,11 @@ fn lost_acknowledgement_replays_the_tombstone() {
     );
     let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
     worker_produce(&rig, &prepared, "dist/result.json", b"RESULT");
+    std::fs::write(
+        prepared.out_dir.join("checkpoint.json"),
+        br#"{"stage":"settle"}"#,
+    )
+    .unwrap();
     let collection_id = format!("col-{}", seeded.request_id);
     let assembled = remote_custody::assemble_collection(
         &rig.custody,
@@ -1550,6 +1767,8 @@ fn lost_acknowledgement_replays_the_tombstone() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1585,12 +1804,24 @@ fn lost_acknowledgement_replays_the_tombstone() {
         })
         .unwrap();
 
+    // The checkpoint stamp minted at assembly survives until the
+    // collection's custody is reclaimed — it is the verifiable
+    // binding for the flush while bodies live.
+    let checkpoint_subject = format!("checkpoint:{}", seeded.invocation_id);
+    assert!(
+        self_effect::read_stamp(&rig.custody.self_effects, &checkpoint_subject)
+            .unwrap()
+            .is_some(),
+        "assembly stamped the checkpoint flush"
+    );
+
     let ws = prepared.workspace.clone();
     let io = prepared.io_dir.clone();
     let staging = rig.exec_transfers.staging_dir("tr-out-1");
     let outcome = remote_custody::cleanup_after_ack(
         &rig.custody,
         &seeded.request_id,
+        &seeded.invocation_id,
         &collection_id,
         &[ws.clone(), io.clone(), staging],
     )
@@ -1599,6 +1830,12 @@ fn lost_acknowledgement_replays_the_tombstone() {
     assert!(
         !ws.exists() && !io.exists(),
         "remote WIP is reclaimed after ack"
+    );
+    assert!(
+        self_effect::read_stamp(&rig.custody.self_effects, &checkpoint_subject)
+            .unwrap()
+            .is_none(),
+        "cleanup releases the checkpoint stamp with the bodies it binds"
     );
 
     // The lost-ack case: the acknowledge replays — the tombstone
@@ -1622,6 +1859,8 @@ fn lost_acknowledgement_replays_the_tombstone() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1672,6 +1911,8 @@ fn oversized_report_and_log_truncate_honestly() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1760,6 +2001,8 @@ fn a_foreign_handoff_manifest_is_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1835,6 +2078,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1867,6 +2112,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &changed.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1900,6 +2147,8 @@ fn a_conflicting_collection_does_not_replay_the_durable_row() {
         &limits(),
         &seeded.request_id,
         "col-other",
+        &renamed.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1968,6 +2217,8 @@ fn a_transient_fault_does_not_poison_the_collection() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -1995,6 +2246,8 @@ fn a_transient_fault_does_not_poison_the_collection() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2086,6 +2339,7 @@ fn traversal_identifiers_are_refused_before_any_filesystem_effect() {
             remote_custody::cleanup_after_ack(
                 &rig.custody,
                 &seeded.request_id,
+                &seeded.invocation_id,
                 "../escaped",
                 std::slice::from_ref(&escaped),
             ),
@@ -2206,6 +2460,8 @@ fn a_collection_without_a_report_records_incomplete() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2247,6 +2503,8 @@ fn a_collection_without_a_report_records_incomplete() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2302,6 +2560,8 @@ fn an_over_limit_collection_is_refused() {
         &tight,
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2368,6 +2628,8 @@ fn an_over_item_count_collection_is_refused() {
         &tight,
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2496,6 +2758,8 @@ fn an_empty_output_file_finalizes_and_collects() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2601,6 +2865,8 @@ fn an_invalid_collection_leaves_no_artifact_evidence() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2734,6 +3000,8 @@ fn an_existing_handoff_row_for_another_produced_is_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -2936,6 +3204,7 @@ fn seed_fix_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -3004,6 +3273,7 @@ fn seed_fix_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Fix {
@@ -3028,6 +3298,7 @@ fn seed_fix_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -3131,6 +3402,8 @@ fn a_malformed_handoff_manifest_records_collection_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3195,6 +3468,22 @@ fn a_bundle_the_quarantine_refuses_records_collection_invalid() {
         .collect();
     assembled.manifest =
         ExecutorTransferV1::declared("tr-out-1", &collection_id, CHUNK, items).unwrap();
+    // The tampered body changes the declared entry set, so the
+    // collection identity changes with it — re-digest exactly as
+    // `assemble_collection` does over the shipped bytes.
+    assembled.digest = workloop_core::executor::collection_digest(
+        &assembled
+            .items
+            .iter()
+            .map(|i| workloop_core::executor::CollectionEntry {
+                item_id: i.item_id.clone(),
+                bytes: i.body.len() as u64,
+                content_digest: item_content_digest(&i.body),
+                source: i.source.clone(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let dir = ship_collection(&assembled, &rig.coord_transfers);
     let collected = remote_collect::collect_remote(
         &rig.store,
@@ -3204,6 +3493,8 @@ fn a_bundle_the_quarantine_refuses_records_collection_invalid() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3310,6 +3601,8 @@ fn a_noop_fix_is_nothing_produced() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3339,6 +3632,649 @@ fn a_noop_fix_is_nothing_produced() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The remote shim sweeps the `artifact.json` manifest into the
+/// produced commit itself, so a no-op remote run's produced commit
+/// differs from the branch start only by the manifest add — the
+/// `nothing_produced` verdict the local path records must still
+/// classify, never an Acknowledged handoff for the empty run.
+#[test]
+fn a_manifest_only_produced_commit_is_nothing_produced() {
+    let (rig, base) = rig("manifest-only-noop");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "artifact".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+    assert_eq!(prepared.head, base, "a Coding request checks out base");
+
+    // The shim's produced commit on a run whose runtime moved
+    // nothing: one commit over the pinned head carrying only the
+    // mechanical manifest add.
+    let manifest = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": seeded.request.request_id,
+        "invocation_id": seeded.invocation_id,
+        "status": "success",
+        "reason": {},
+        "claimed_head": base,
+        "claimed_checks": [],
+    });
+    worker_produce(
+        &rig,
+        &prepared,
+        "artifact.json",
+        manifest.to_string().as_bytes(),
+    );
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(collected.collection.state, ExecutorCollectionState::Invalid);
+    assert_eq!(
+        collected.collection.invalid_reason.as_deref(),
+        Some("nothing_produced")
+    );
+    // A nothing_produced verdict commits no artifact evidence.
+    let artifact_id = format!("{}/artifact", seeded.invocation_id);
+    let ref_missing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&rig.handoff_repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            &handoff::artifact_ref(&artifact_id),
+        ])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(false);
+    assert!(
+        ref_missing,
+        "a manifest-only run establishes no artifact ref"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.artifact_handoff(&artifact_id))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The remote produced-artifact check binds the `artifact.json` slot
+/// the same way the local path does: a produced-commit `artifact.json`
+/// that is not this invocation's bound `taisan.worker.artifact/1`
+/// manifest is `Unfulfillable` — never `Present` evidence, no
+/// artifact ref, no handoff row.
+#[test]
+fn a_remote_artifact_json_that_is_not_the_bound_manifest_is_unfulfillable() {
+    let (rig, base) = rig("unbound-artifact");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "artifact".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    // Real work moves the branch past the manifest-only delta, so
+    // the produced commit reaches per-artifact verification; the
+    // `artifact.json` it carries is arbitrary Worker content, never
+    // the bound manifest.
+    let bogus = br#"{"format_version":"other/9","staged":true}"#;
+    let ws = &prepared.workspace;
+    std::fs::write(ws.join("src.rs"), "fn main() { println!(\"changed\"); }\n").unwrap();
+    std::fs::write(ws.join("artifact.json"), bogus).unwrap();
+    git(ws, &["config", "user.email", "worker@example"]);
+    git(ws, &["config", "user.name", "worker"]);
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-qm", "produced"]);
+    let produced = git(ws, &["rev-parse", "HEAD"]);
+    let handoff = RemoteHandoffV1 {
+        format_version: workloop_core::executor::REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: seeded.request.request_id.clone(),
+        invocation_id: seeded.invocation_id.clone(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: seeded.request.repository.host.clone(),
+            repository: seeded.request.repository.repository.clone(),
+        },
+        base_commit: base.clone(),
+        produced_commit: produced.clone(),
+        artifacts: vec![workloop_core::executor::HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: bogus.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", bogus),
+        }],
+    };
+    std::fs::write(
+        prepared.out_dir.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prepared.out_dir.join("report.json"), b"{\"status\":\"ok\"}").unwrap();
+    std::fs::write(prepared.out_dir.join("runtime.log"), b"log line\n").unwrap();
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collected.collection.state,
+        ExecutorCollectionState::Collected
+    );
+    assert_eq!(collected.artifacts.len(), 1);
+    let ArtifactFact::Unfulfillable { .. } = collected.artifacts[0].1 else {
+        panic!(
+            "non-bound artifact.json must be Unfulfillable: {:?}",
+            collected.artifacts
+        );
+    };
+    let artifact_id = format!("{}/artifact", seeded.invocation_id);
+    let ref_missing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&rig.handoff_repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            &handoff::artifact_ref(&artifact_id),
+        ])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(false);
+    assert!(
+        ref_missing,
+        "an unbound artifact.json establishes no artifact ref"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.artifact_handoff(&artifact_id))
+            .unwrap()
+            .is_none(),
+        "an unbound artifact.json records no handoff row"
+    );
+}
+
+/// The honest path the binding rule protects: a produced
+/// `artifact.json` that IS this invocation's bound
+/// `taisan.worker.artifact/1` manifest is `Present` evidence with an
+/// acknowledged artifact ref and handoff row — the same verdict the
+/// local path records.
+#[test]
+fn a_remote_bound_artifact_manifest_is_present() {
+    let (rig, base) = rig("bound-artifact");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "artifact".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    let manifest = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": seeded.request.request_id,
+        "invocation_id": seeded.invocation_id,
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    });
+    let manifest_bytes = manifest.to_string().into_bytes();
+    let ws = &prepared.workspace;
+    std::fs::write(ws.join("src.rs"), "fn main() { println!(\"changed\"); }\n").unwrap();
+    std::fs::write(ws.join("artifact.json"), &manifest_bytes).unwrap();
+    git(ws, &["config", "user.email", "worker@example"]);
+    git(ws, &["config", "user.name", "worker"]);
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-qm", "produced"]);
+    let produced = git(ws, &["rev-parse", "HEAD"]);
+    let handoff = RemoteHandoffV1 {
+        format_version: workloop_core::executor::REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: seeded.request.request_id.clone(),
+        invocation_id: seeded.invocation_id.clone(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: seeded.request.repository.host.clone(),
+            repository: seeded.request.repository.repository.clone(),
+        },
+        base_commit: base.clone(),
+        produced_commit: produced.clone(),
+        artifacts: vec![workloop_core::executor::HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: manifest_bytes.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &manifest_bytes),
+        }],
+    };
+    std::fs::write(
+        prepared.out_dir.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prepared.out_dir.join("report.json"), b"{\"status\":\"ok\"}").unwrap();
+    std::fs::write(prepared.out_dir.join("runtime.log"), b"log line\n").unwrap();
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collected.collection.state,
+        ExecutorCollectionState::Collected
+    );
+    assert_eq!(collected.artifacts.len(), 1);
+    let ArtifactFact::Present { .. } = collected.artifacts[0].1 else {
+        panic!("a bound manifest is Present: {:?}", collected.artifacts);
+    };
+    let artifact_id = format!("{}/artifact", seeded.invocation_id);
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &handoff::artifact_ref(&artifact_id)
+            ]
+        ),
+        produced,
+        "the artifact ref acknowledges the produced commit"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.artifact_handoff(&artifact_id))
+            .unwrap()
+            .is_some(),
+        "the durable handoff row exists"
+    );
+}
+
+/// A produced `artifact.json` that parses as the manifest format but
+/// binds another invocation is the same tracked non-bound content the
+/// local path reports `Unfulfillable` — the shim never rewrites
+/// repository content, so a foreign manifest at the slot can never
+/// become `Present` for this collection either.
+#[test]
+fn a_remote_artifact_json_naming_another_invocation_is_unfulfillable() {
+    let (rig, base) = rig("foreign-artifact");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "artifact".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    let foreign = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": "req-other",
+        "invocation_id": "inv-other",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    })
+    .to_string()
+    .into_bytes();
+    let ws = &prepared.workspace;
+    std::fs::write(ws.join("src.rs"), "fn main() { println!(\"changed\"); }\n").unwrap();
+    std::fs::write(ws.join("artifact.json"), &foreign).unwrap();
+    git(ws, &["config", "user.email", "worker@example"]);
+    git(ws, &["config", "user.name", "worker"]);
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-qm", "produced"]);
+    let produced = git(ws, &["rev-parse", "HEAD"]);
+    let handoff = RemoteHandoffV1 {
+        format_version: workloop_core::executor::REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: seeded.request.request_id.clone(),
+        invocation_id: seeded.invocation_id.clone(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: seeded.request.repository.host.clone(),
+            repository: seeded.request.repository.repository.clone(),
+        },
+        base_commit: base.clone(),
+        produced_commit: produced.clone(),
+        artifacts: vec![workloop_core::executor::HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: foreign.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &foreign),
+        }],
+    };
+    std::fs::write(
+        prepared.out_dir.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prepared.out_dir.join("report.json"), b"{\"status\":\"ok\"}").unwrap();
+    std::fs::write(prepared.out_dir.join("runtime.log"), b"log line\n").unwrap();
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collected.collection.state,
+        ExecutorCollectionState::Collected
+    );
+    assert_eq!(collected.artifacts.len(), 1);
+    let ArtifactFact::Unfulfillable { .. } = collected.artifacts[0].1 else {
+        panic!(
+            "a foreign manifest at the slot must be Unfulfillable: {:?}",
+            collected.artifacts
+        );
+    };
+}
+
+/// The binding rule reaches every declared path, not only the
+/// `artifact.json` slot: a non-slot required artifact whose produced
+/// blob is a `taisan.worker.artifact/1` manifest naming another
+/// invocation is stale evidence — `Missing`, never `Present` — the
+/// same mapping the local `artifact_fact` applies.
+#[test]
+fn a_remote_foreign_manifest_at_a_declared_non_slot_path_is_missing() {
+    let (rig, base) = rig("foreign-non-slot");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "report".into(),
+            path: "report-out.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    let foreign = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "fixture",
+        "request_id": "req-other",
+        "invocation_id": "inv-other",
+        "status": "success",
+        "reason": {},
+        "claimed_head": null,
+        "claimed_checks": [],
+    })
+    .to_string()
+    .into_bytes();
+    let ws = &prepared.workspace;
+    std::fs::write(ws.join("report-out.json"), &foreign).unwrap();
+    git(ws, &["config", "user.email", "worker@example"]);
+    git(ws, &["config", "user.name", "worker"]);
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-qm", "produced"]);
+    let produced = git(ws, &["rev-parse", "HEAD"]);
+    let handoff = RemoteHandoffV1 {
+        format_version: workloop_core::executor::REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: seeded.request.request_id.clone(),
+        invocation_id: seeded.invocation_id.clone(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: seeded.request.repository.host.clone(),
+            repository: seeded.request.repository.repository.clone(),
+        },
+        base_commit: base.clone(),
+        produced_commit: produced.clone(),
+        artifacts: vec![workloop_core::executor::HandoffArtifact {
+            path: "report-out.json".into(),
+            bytes: foreign.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &foreign),
+        }],
+    };
+    std::fs::write(
+        prepared.out_dir.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prepared.out_dir.join("report.json"), b"{\"status\":\"ok\"}").unwrap();
+    std::fs::write(prepared.out_dir.join("runtime.log"), b"log line\n").unwrap();
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collected.collection.state,
+        ExecutorCollectionState::Collected
+    );
+    assert_eq!(collected.artifacts.len(), 1);
+    let ArtifactFact::Missing = collected.artifacts[0].1 else {
+        panic!(
+            "a foreign manifest at a non-slot declared path is Missing: {:?}",
+            collected.artifacts
+        );
+    };
+}
+
+/// Verdict precedence pins: a descriptor inconsistent with the
+/// produced blob is `Corrupt` decided before the binding rule — a
+/// non-bound `artifact.json` whose declared size disagrees reads
+/// `Corrupt`, never `Unfulfillable`.
+#[test]
+fn a_remote_artifact_json_with_inconsistent_descriptor_is_corrupt() {
+    let (rig, base) = rig("corrupt-before-binding");
+    let seeded = seed_remote_request(
+        &rig.store,
+        &rig.bodies,
+        &rig.source.repository,
+        &base,
+        vec![RequiredArtifact {
+            kind: "artifact".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        1 << 20,
+        1 << 20,
+    );
+    let (prepared, _exported) = prepare_side(&rig, &seeded, "tr-in-1");
+
+    let bogus = br#"{"format_version":"other/9","staged":true}"#;
+    let ws = &prepared.workspace;
+    std::fs::write(ws.join("src.rs"), "fn main() { println!(\"changed\"); }\n").unwrap();
+    std::fs::write(ws.join("artifact.json"), bogus).unwrap();
+    git(ws, &["config", "user.email", "worker@example"]);
+    git(ws, &["config", "user.name", "worker"]);
+    git(ws, &["add", "."]);
+    git(ws, &["commit", "-qm", "produced"]);
+    let produced = git(ws, &["rev-parse", "HEAD"]);
+    let handoff = RemoteHandoffV1 {
+        format_version: workloop_core::executor::REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: seeded.request.request_id.clone(),
+        invocation_id: seeded.invocation_id.clone(),
+        repository: workloop_core::executor::HandoffRepository {
+            host: seeded.request.repository.host.clone(),
+            repository: seeded.request.repository.repository.clone(),
+        },
+        base_commit: base.clone(),
+        produced_commit: produced.clone(),
+        artifacts: vec![workloop_core::executor::HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: bogus.len() as u64 + 1,
+            claimed_sha256: sha256_hex("artifact-v1", bogus),
+        }],
+    };
+    std::fs::write(
+        prepared.out_dir.join("handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prepared.out_dir.join("report.json"), b"{\"status\":\"ok\"}").unwrap();
+    std::fs::write(prepared.out_dir.join("runtime.log"), b"log line\n").unwrap();
+
+    let collection_id = format!("col-{}", seeded.request_id);
+    let assembled = remote_custody::assemble_collection(
+        &rig.custody,
+        &prepared.request,
+        &prepared.io_dir,
+        "tr-out-1",
+        &collection_id,
+        CHUNK,
+    )
+    .unwrap();
+    let dir = ship_collection(&assembled, &rig.coord_transfers);
+    let collected = remote_collect::collect_remote(
+        &rig.store,
+        &rig.collect_layout,
+        &dir,
+        &assembled.manifest,
+        &limits(),
+        &seeded.request_id,
+        &collection_id,
+        &assembled.digest,
+        None,
+        "stop-proof",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        collected.collection.state,
+        ExecutorCollectionState::Collected
+    );
+    assert_eq!(collected.artifacts.len(), 1);
+    let ArtifactFact::Corrupt { .. } = collected.artifacts[0].1 else {
+        panic!(
+            "an inconsistent descriptor is Corrupt before binding: {:?}",
+            collected.artifacts
+        );
+    };
 }
 
 /// A crash-orphaned journal temp is never authoritative: resume reads
@@ -3457,6 +4393,8 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         &limits(),
         &seeded.request_id,
         "col-other",
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3475,6 +4413,7 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: other_request.into(),
                     work_id: seeded.work_id.clone(),
@@ -3522,6 +4461,8 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         &limits(),
         &seeded.request_id,
         &collection_id,
+        &assembled.digest,
+        None,
         "stop-proof",
         NOW,
     )
@@ -3582,9 +4523,14 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    let err =
-        remote_custody::cleanup_after_ack(&rig.custody, &seeded.request_id, collection_id, &[])
-            .unwrap_err();
+    let err = remote_custody::cleanup_after_ack(
+        &rig.custody,
+        &seeded.request_id,
+        &seeded.invocation_id,
+        collection_id,
+        &[],
+    )
+    .unwrap_err();
     assert!(
         matches!(err, remote_custody::CustodyError::Conflict { .. }),
         "an escaping journaled path refuses, got {err:?}"
@@ -3607,9 +4553,14 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    let err =
-        remote_custody::cleanup_after_ack(&rig.custody, &seeded.request_id, collection_id, &[])
-            .unwrap_err();
+    let err = remote_custody::cleanup_after_ack(
+        &rig.custody,
+        &seeded.request_id,
+        &seeded.invocation_id,
+        collection_id,
+        &[],
+    )
+    .unwrap_err();
     assert!(matches!(err, remote_custody::CustodyError::Conflict { .. }));
     assert!(managed.exists());
 
@@ -3618,6 +4569,7 @@ fn cleanup_refuses_paths_escaping_the_managed_roots() {
     let outcome = remote_custody::cleanup_after_ack(
         &rig.custody,
         &seeded.request_id,
+        &seeded.invocation_id,
         "col-fine",
         std::slice::from_ref(&managed),
     )

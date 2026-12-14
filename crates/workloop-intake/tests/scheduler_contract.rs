@@ -22,6 +22,7 @@ fn settings(enabled: bool, interval_minutes: u64) -> IntakeSettings {
             argv: vec!["/bin/true".into()],
             task_constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
             required_permissions: vec![],
         }),
     }

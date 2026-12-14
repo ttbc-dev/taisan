@@ -137,6 +137,7 @@ pub fn request_spec<'a>(
         deadline_unix_ms: deadline,
         task_constraints: Box::leak(vec!["lane:selector".to_string()].into_boxed_slice()),
         verification_argv: Box::leak(vec!["true".to_string()].into_boxed_slice()),
+        verification_writable_paths: Box::leak(vec![].into_boxed_slice()),
         required_permissions: Box::leak(vec!["source:read".to_string()].into_boxed_slice()),
     }
 }

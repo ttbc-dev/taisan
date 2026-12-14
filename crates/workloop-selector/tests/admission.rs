@@ -55,6 +55,9 @@ fn actor() -> Actor {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo("local-repo"),
@@ -76,6 +79,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -104,6 +110,7 @@ fn policy(repos: &[&str]) -> SelectionPolicy {
         max_proposals: 10,
         task_constraints: BTreeSet::from(["keep the diff minimal".to_string()]),
         verification_argv: vec!["cargo".into(), "test".into()],
+        verification_writable_paths: vec![],
         required_permissions: BTreeSet::from(["workspace_write".to_string()]),
     }
 }
@@ -146,6 +153,7 @@ fn manual_submit(key: &str, source: &IssueRef, revision: &str, digest: &str) -> 
             }],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     }
 }
@@ -189,6 +197,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         sources,
         constraints,
         verification_argv,
+        verification_writable_paths,
     } = &req.body
     else {
         panic!("expected submit: {req:?}")
@@ -208,6 +217,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         [vec!["cargo".to_string(), "test".to_string()]],
         "one task argv lands as exactly one verification command"
     );
+    assert!(verification_writable_paths.is_empty());
 }
 
 /// Re-running the same proposal replays the saved admission decision —

@@ -63,7 +63,8 @@ pub struct InMemoryGitHub {
     /// `(repository, branch)` → head object id.
     branches: BTreeMap<(String, String), String>,
     /// `(repository, child)` → parent object id — ancestry for the
-    /// read-back relation of a push.
+    /// read-back relation of a push. Test-declared fact — racer-move
+    /// controls record edges; a guarded ref write never implies one.
     parents: BTreeMap<(String, String), String>,
     /// `(repository, change id)` → stored pull request.
     pulls: BTreeMap<(String, String), PullRecord>,
@@ -91,6 +92,10 @@ pub struct InMemoryGitHub {
     /// `operation` → lost response returned *after* the effect landed
     /// (or, for a read, instead of answering). One-shot per arming.
     lost: BTreeMap<String, ApiError>,
+    /// `operation` → `(successes left, error)` — an error armed for
+    /// the call after `successes` successful calls, staged behind the
+    /// leading calls a flow performs before the one under test.
+    later: BTreeMap<String, (usize, ApiError)>,
     /// The permission bits `read_permissions` reports — the fake
     /// credential's repository access.
     permissions: RepositoryPermissions,
@@ -103,6 +108,13 @@ pub struct InMemoryGitHub {
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
     active_credential: Option<String>,
+    /// `set_credential(None)` calls since construction — the ambient-
+    /// identity reset an ambient read performs before listing.
+    credential_resets: usize,
+    /// `set_read_deadline` calls since construction — the read bound
+    /// an ambient scan installs so its listing cannot outlast the
+    /// pass's tick deadline.
+    read_deadline_calls: usize,
     /// `read_pull` calls since construction — the remote-read volume
     /// the bounded loops must keep inside their per-pass budgets.
     pull_reads: usize,
@@ -163,6 +175,18 @@ impl InMemoryGitHub {
     /// read volume for the bounded merge-detection and scan loops.
     pub fn pull_reads(&self) -> usize {
         self.pull_reads
+    }
+
+    /// `set_credential(None)` calls since construction — the ambient
+    /// reset an unscoped read performs.
+    pub fn credential_resets(&self) -> usize {
+        self.credential_resets
+    }
+
+    /// `set_read_deadline` calls since construction — the pass read
+    /// bound an ambient scan installs.
+    pub fn read_deadline_calls(&self) -> usize {
+        self.read_deadline_calls
     }
 
     /// The stored pull request, for assertions on post-effect state.
@@ -443,6 +467,27 @@ impl InMemoryGitHub {
         self.lost.remove(operation)
     }
 
+    /// Test control: after `successes` successful calls of
+    /// `operation`, the next call fails with `err` — one-shot. Stages
+    /// the failure behind leading reads a flow performs before the
+    /// call under test (e.g. a reconcile read ahead of a post-refusal
+    /// read on the same operation). An armed `lose_response` on the
+    /// same operation wins over this control — do not arm both.
+    pub fn fail_after(&mut self, operation: &str, successes: usize, err: ApiError) {
+        self.later.insert(operation.to_string(), (successes, err));
+    }
+
+    fn take_later(&mut self, operation: &str) -> Option<ApiError> {
+        match self.later.get_mut(operation) {
+            Some((remaining, _)) if *remaining > 0 => {
+                *remaining -= 1;
+                None
+            }
+            Some(_) => self.later.remove(operation).map(|(_, err)| err),
+            None => None,
+        }
+    }
+
     fn pull_key(repository: &RepositoryRef, change_id: &ChangeRequestId) -> (String, String) {
         (repository.to_string(), change_id.as_str().to_string())
     }
@@ -466,7 +511,14 @@ impl GitHubApi for InMemoryGitHub {
     }
 
     fn set_credential(&mut self, credential: Option<ResolvedCredential>) {
+        if credential.is_none() {
+            self.credential_resets += 1;
+        }
         self.active_credential = credential.map(|c| c.expose().to_string());
+    }
+
+    fn set_read_deadline(&mut self, _deadline: Option<std::time::Instant>) {
+        self.read_deadline_calls += 1;
     }
 
     fn authenticate(
@@ -509,6 +561,9 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("read_branch") {
             return Err(err);
         }
+        if let Some(err) = self.take_later("read_branch") {
+            return Err(err);
+        }
         Ok(self.branch_head(repository, branch))
     }
 
@@ -530,12 +585,11 @@ impl GitHubApi for InMemoryGitHub {
                 reason: "stale_head".into(),
             });
         }
-        if let Some(prior) = actual.as_ref() {
-            self.parents.insert(
-                (repository.to_string(), new_head.to_string()),
-                prior.clone(),
-            );
-        }
+        // The write moves the ref only — it never records a
+        // `new_head → prior` ancestry edge: under the lease-only
+        // policy the produced head need not descend, so the remote's
+        // commit ancestry stays test-declared fact, never implied by
+        // the push.
         self.note_object(repository, new_head);
         self.branches.insert(
             (repository.to_string(), branch.to_string()),
@@ -724,6 +778,23 @@ impl GitHubApi for InMemoryGitHub {
             })
             .map(|(_, pull)| pull.remote())
             .filter(|pull| !pull.merged)
+            .collect())
+    }
+
+    fn list_open_pull_requests(
+        &mut self,
+        repository: &RepositoryRef,
+    ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_lost("list_open_pull_requests") {
+            return Err(err);
+        }
+        Ok(self
+            .pulls
+            .iter()
+            .filter(|((repo, _), pull)| {
+                repo == &repository.to_string() && pull.state == PullState::Open && !pull.merged
+            })
+            .map(|(_, pull)| pull.remote())
             .collect())
     }
 

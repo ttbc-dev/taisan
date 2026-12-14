@@ -35,6 +35,7 @@ struct Parts {
     excluded: Vec<IssueRef>,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -45,6 +46,7 @@ impl Parts {
             excluded: vec![],
             task_constraints: vec!["constraint-a".to_string()],
             verification_argv: vec!["true".to_string()],
+            verification_writable_paths: vec![],
             required_permissions: vec!["perm-a".to_string()],
         }
     }
@@ -61,6 +63,7 @@ impl Parts {
             deadline_unix_ms: NOW_MS + 60_000,
             task_constraints: &self.task_constraints,
             verification_argv: &self.verification_argv,
+            verification_writable_paths: &self.verification_writable_paths,
             required_permissions: &self.required_permissions,
         }
     }
@@ -86,6 +89,7 @@ fn task(intent: &str) -> TaskInput {
         intent: intent.to_string(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        verification_writable_paths: vec![],
     }
 }
 
@@ -310,6 +314,43 @@ fn prepare_request_round_trips_through_parse_request() {
         parsed.required_permissions,
         vec!["perm-a".to_string(), "perm-b".to_string()]
     );
+}
+
+/// #672 wire compat: the member lands on the request only when the
+/// spec declares it — a pre-#672 requester emits byte-identical
+/// bytes — and a declared set round-trips through `parse_request`
+/// under the same grammar admission applied.
+#[test]
+fn verification_writable_paths_emit_only_when_declared() {
+    // Undeclared — no member on the wire, so the request parses
+    // identically for an adapter that predates the field.
+    let parts = Parts::new();
+    let req = protocol::prepare_request(&parts.spec(4), NOW_MS).unwrap();
+    let text = String::from_utf8(req.bytes.clone()).unwrap();
+    assert!(
+        !text.contains("verification_writable_paths"),
+        "an empty declaration omits the member: {text}"
+    );
+    let parsed = protocol::parse_request(&req.bytes).expect("own request parses");
+    assert!(parsed.verification_writable_paths.is_empty());
+
+    // Declared — the member lands and round-trips verbatim.
+    let mut parts = Parts::new();
+    parts.verification_writable_paths = vec!["dist".to_string(), "target".to_string()];
+    let req = protocol::prepare_request(&parts.spec(4), NOW_MS).unwrap();
+    let text = String::from_utf8(req.bytes.clone()).unwrap();
+    assert!(text.contains("verification_writable_paths"), "{text}");
+    let parsed = protocol::parse_request(&req.bytes).expect("own request parses");
+    assert_eq!(
+        parsed.verification_writable_paths,
+        vec!["dist".to_string(), "target".to_string()]
+    );
+
+    // A request carrying a malformed member refuses at parse — the
+    // grammar runs on both directions of the wire.
+    let mut raw: serde_json::Value = serde_json::from_slice(&req.bytes).unwrap();
+    raw["verification_writable_paths"] = serde_json::json!(["../escape"]);
+    assert!(protocol::parse_request(&serde_json::to_vec(&raw).unwrap()).is_err());
 }
 
 #[test]
@@ -864,6 +905,27 @@ fn validate_response_enforces_task_fields_and_permissions() {
     );
     let v = response_json("req-1", &[q]);
     assert_eq!(contract_rule(validate(&v, &req)), "verification_argv");
+
+    // #672: a declared writable-path set echoes verbatim — an adapter
+    // that drops or rewrites it fails the echo rule.
+    let mut parts_wp = Parts::new();
+    parts_wp.verification_writable_paths = vec!["dist".to_string()];
+    let req_wp = protocol::prepare_request(&parts_wp.spec(4), NOW_MS).unwrap();
+    let mut q = p.clone();
+    q.task.verification_writable_paths = vec!["other".to_string()];
+    q.key = proposal_key(
+        "test-sel",
+        1,
+        7,
+        &q.sources,
+        &q.task,
+        &q.required_permissions,
+    );
+    let v = response_json("req-1", &[q]);
+    assert_eq!(
+        contract_rule(validate(&v, &req_wp)),
+        "verification_writable_paths"
+    );
 
     // required_permissions must equal the request's set.
     let mut q = p.clone();

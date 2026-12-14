@@ -146,13 +146,40 @@ pub enum ObservationFact {
     /// envelope earned against the exact durable request binding,
     /// plus references to the retained report/log bodies. Claims
     /// inside the report — `claimed_head`, `claimed_checks`,
-    /// `findings`, `invariant_items` — stay claims: this fact is
-    /// evidence for later gates, never authority over lifecycle,
-    /// artifacts, or completion.
+    /// `findings`, `invariant_items` — stay claims: they are
+    /// evidence for later gates, never authority over artifacts or
+    /// completion. The accepted `classification` is the one verdict
+    /// the report contract grants the lane: `failure` is §6.1's
+    /// no-automatic-retry class and settles the producing writer's
+    /// parked Execution `failed`; `unavailable` maps through the
+    /// worker-protocol failure table to environment repair, pausing
+    /// the Execution with an operator prerequisite — both dispositions
+    /// applying over the `waiting|reconciliation` park (#641). Every
+    /// other classification stays evidence only.
     WorkerReport {
         invocation_id: InvocationId,
         request_id: String,
         classification: ReportClassification,
+        /// The report envelope's own reason code — the typed verdict
+        /// the classification flattens away (`auth_unavailable` vs
+        /// `provider_unavailable` both read `Unavailable` here, and
+        /// the #320 reviewer/judge taxonomy decides credential park
+        /// vs bounded retry on exactly that code). `None` for
+        /// `absent`/`invalid` classes, for collections that sealed
+        /// before a report body could be parsed, and for facts
+        /// recorded before this field existed.
+        #[serde(default)]
+        reason_code: Option<String>,
+        /// Bounded diagnostic the collecting adapter or endpoint
+        /// attached to this classification — a collection's
+        /// `invalid_reason`, a fence detail, or a bounded tail of the
+        /// retained `runtime.log` for non-clean classes — so the
+        /// provider's own error prose reaches the durable record
+        /// instead of surviving only inside CAS evidence (#320).
+        /// Diagnostic only: never parsed for decisions, bounded
+        /// before persistence.
+        #[serde(default)]
+        detail: Option<String>,
         /// The retained report evidence: CAS body id of the exact
         /// bytes the supervisor read, the retained byte count, and
         /// whether the on-disk file exceeded the read bound (an
@@ -257,6 +284,15 @@ pub enum ObservationFact {
         base: CommitRevision,
         target_branch: String,
     },
+    /// A host read reported the change request closed without merge.
+    /// The applied `open_change_request` receipt stays durable history
+    /// — never falsified — but stage satisfaction re-derives from the
+    /// newest lifecycle evidence, so a close newer than the last
+    /// live-head read retires the stage (#578). A reopened change
+    /// reports a fresh `ChangeHead` and the stage re-satisfies; a
+    /// merged change is the landed terminal `ChangeMerged` owns and
+    /// never records this fact.
+    ChangeClosed { change: ChangeRequestRef },
     /// A merge-detection read or a merge-scan slot ran for the change —
     /// the "last serviced" signal the bounded merge-detection and
     /// merge-scan sets share, so a deferred pair is reached on a later
@@ -314,6 +350,16 @@ pub enum ObservationFact {
         set_digest: String,
         complete: bool,
         items: Vec<AssessmentItem>,
+        /// The `InvariantCheck` Invocation this assessment binds (#653):
+        /// the v2 binder stamps the Invocation whose report it judged,
+        /// so the lane can count only the verdict the *latest* check
+        /// earned — a stale or externally emitted fact can never
+        /// satisfy the gate for a check that did not produce it.
+        /// `None` on every fact that did not come through the v2
+        /// binder (s1 emissions, external ingest, v1 lanes); under a
+        /// v2 check an unbound fact never counts.
+        #[serde(default)]
+        invocation_id: Option<InvocationId>,
     },
     /// One durable stage-pipeline record. The loop writes an entry record
     /// when it enters a stage and terminal records as evidence arrives;
@@ -356,6 +402,68 @@ pub enum ObservationFact {
     },
 }
 
+impl ObservationFact {
+    /// The serialized `$.kind` tag — the string the store's kind index
+    /// keys on. `serde(tag = "kind", rename_all = "snake_case")`
+    /// derives it from the variant name; this is the same value without
+    /// re-serializing the fact.
+    pub fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::ProcessState { .. } => "process_state",
+            Self::Artifact { .. } => "artifact",
+            Self::LaunchRefused { .. } => "launch_refused",
+            Self::LaunchGroup { .. } => "launch_group",
+            Self::LaunchAbsenceUnprovable { .. } => "launch_absence_unprovable",
+            Self::DispatchRefused { .. } => "dispatch_refused",
+            Self::RemoteFence { .. } => "remote_fence",
+            Self::WorkerReport { .. } => "worker_report",
+            Self::WorkerReportConflict { .. } => "worker_report_conflict",
+            Self::ClaimedHeadCheck { .. } => "claimed_head_check",
+            Self::HandoffAcknowledged { .. } => "handoff_acknowledged",
+            Self::Issue { .. } => "issue",
+            Self::CapabilityReport { .. } => "capability_report",
+            Self::ChangeHead { .. } => "change_head",
+            Self::BranchState { .. } => "branch_state",
+            Self::ChangeMerged { .. } => "change_merged",
+            Self::ChangeClosed { .. } => "change_closed",
+            Self::MergeCheck { .. } => "merge_check",
+            Self::Mergeability { .. } => "mergeability",
+            Self::Check { .. } => "check",
+            Self::Review { .. } => "review",
+            Self::Assessment { .. } => "assessment",
+            Self::StageEvidence { .. } => "stage_evidence",
+            Self::HostActionResult { .. } => "host_action_result",
+            Self::HostRead { .. } => "host_read",
+        }
+    }
+
+    /// The change-request identity the fact carries at whichever
+    /// recorded slot the serialized form exposes: `$.change`
+    /// (`change_head`, `check`, `merge_check`, `change_merged`,
+    /// `change_closed`), `$.target.change` (`mergeability`, `review`,
+    /// `assessment`), or `$.subject.change` (a `host_read` of a
+    /// change-scoped subject). Facts with no change slot return `None`.
+    /// The store's change-scoped read keys on this identity's
+    /// `(repository, change_request)`; the host half is not part of
+    /// the key — rows written before host-instance unification carry
+    /// raw endpoint spellings only the canonicalized comparison can
+    /// match.
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::ChangeHead { change, .. }
+            | Self::Check { change, .. }
+            | Self::MergeCheck { change, .. }
+            | Self::ChangeMerged { change, .. }
+            | Self::ChangeClosed { change } => Some(change),
+            Self::Mergeability { target, .. }
+            | Self::Review { target, .. }
+            | Self::Assessment { target, .. } => Some(&target.change),
+            Self::HostRead { subject, .. } => subject.change(),
+            _ => None,
+        }
+    }
+}
+
 /// A typed host read subject: the variant names the subject kind, the
 /// fields carry the scoped subject identity. Ordering and equality are
 /// over the full identity — the same display number or branch name on
@@ -388,6 +496,20 @@ pub enum ReadSubject {
 }
 
 impl ReadSubject {
+    /// The change identity the subject carries at `$.change` in the
+    /// serialized form, when it is a change-scoped subject.
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::Pr { change } | Self::Check { change, .. } | Self::Review { change } => {
+                Some(change)
+            }
+            Self::Repository { .. }
+            | Self::Issue { .. }
+            | Self::Head { .. }
+            | Self::Diff { .. } => None,
+        }
+    }
+
     /// A deterministic scoped key for adapter-side bookkeeping (remote
     /// version maps, delivery identities). Repository-scoped identities
     /// stay scoped — display metadata takes no part in it.
@@ -737,8 +859,23 @@ pub enum HostActionStatus {
         reason: String,
     },
     /// The action's effect cannot be determined; never treated as
-    /// success and never silently re-attempted.
+    /// success and never silently re-attempted. Reason
+    /// `attempt_started` is the write drain's own mark — committed
+    /// immediately before the remote mutation so a crash leaves a
+    /// reconcilable `unknown`, never a retirable `pending` (#576).
     Unknown {
+        reason: String,
+    },
+    /// A lifecycle tombstone, never a host verdict: the intent's owning
+    /// Execution ended (or was superseded) before the intent was
+    /// attempted, so the write can never legitimately land — a dead
+    /// Execution owns no live effect. Retiring a `pending` intent is
+    /// the durable answer to the outbox reviving it under a later
+    /// Execution's identity; an `unknown` intent is never retired —
+    /// its possibly-landed effect stays reconcilable. `retired` is
+    /// terminal for stage gates too: only `pending`/`unknown` count as
+    /// outstanding.
+    Retired {
         reason: String,
     },
 }
@@ -1001,5 +1138,34 @@ mod tests {
             ),
             ReportCollectionGate::AwaitingLaunchAcceptance
         );
+    }
+
+    #[test]
+    fn a_pre_reason_code_worker_report_fact_decodes_with_none_fields() {
+        // #320: facts recorded before `reason_code`/`detail` existed
+        // must still deserialize — the fields are serde-defaulted, and
+        // a pre-change `unavailable` row reads exactly like a new row
+        // that carried no code.
+        let prior = serde_json::json!({
+            "kind": "worker_report",
+            "invocation_id": "inv-1",
+            "request_id": "req-1",
+            "classification": "unavailable",
+            "report": null,
+            "log": null,
+        });
+        let fact: ObservationFact = serde_json::from_value(prior).expect("prior row decodes");
+        let ObservationFact::WorkerReport {
+            classification,
+            reason_code,
+            detail,
+            ..
+        } = fact
+        else {
+            panic!("expected a worker_report fact");
+        };
+        assert_eq!(classification, ReportClassification::Unavailable);
+        assert_eq!(reason_code, None);
+        assert_eq!(detail, None);
     }
 }

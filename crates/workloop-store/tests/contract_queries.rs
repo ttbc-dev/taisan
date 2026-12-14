@@ -56,6 +56,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -77,6 +80,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -107,6 +113,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -474,8 +481,8 @@ fn attention_versions_and_acknowledgement() {
             origin: Origin("cli".into()),
             idempotency_key: "q4-ack".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: att_id.clone(),
             },
         },
@@ -530,8 +537,8 @@ fn merge_check_records_do_not_resurface_acknowledged_attention() {
             origin: Origin("cli".into()),
             idempotency_key: "q-mergecheck-ack".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: att_id,
             },
         },
@@ -577,6 +584,83 @@ fn merge_check_records_do_not_resurface_acknowledged_attention() {
 }
 
 #[test]
+fn scoped_capability_reports_do_not_resurface_acknowledged_attention() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "q-scoped-report");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.unwrap();
+            e.state = ExecutionState::Paused;
+            e.pause_reason = Some("repair: needs human".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let items = found(store.transact(|tx| attention(tx, None, NOW)).unwrap());
+    assert_eq!(items.len(), 1);
+    let att_id = items[0].attention_id.clone();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "q-scoped-report-ack".into(),
+            body: CommandBody::Acknowledge {
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
+                attention_id: att_id,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert!(
+        found(store.transact(|tx| attention(tx, None, NOW)).unwrap()).is_empty(),
+        "acknowledged attention is hidden"
+    );
+
+    // A scoped `run --work` pass records one report row per changed
+    // pass, stamped with the Work to bound the `capability_held`
+    // re-drive — bookkeeping of the pass itself, not new Work
+    // evidence. Counting it would mint a new occurrence id per report
+    // and resurface the acknowledged hold.
+    for pass in 0..2i64 {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(work_id.clone()),
+                subject_execution_id: None,
+                fact: ObservationFact::CapabilityReport {
+                    host: host(),
+                    capabilities: vec![CapabilityEntry {
+                        capability: HostCapability::PushRef,
+                        support: CapabilityState::Supported,
+                        authorization: if pass == 0 {
+                            CapabilityState::Unknown
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    }],
+                },
+                observed_unix_seconds: NOW + pass,
+            },
+            NOW + pass,
+        )
+        .unwrap();
+    }
+    assert!(
+        found(store.transact(|tx| attention(tx, None, NOW)).unwrap()).is_empty(),
+        "scoped capability bookkeeping never resurfaces an acknowledged attention"
+    );
+}
+
+#[test]
 fn acknowledge_requires_a_currently_derivable_attention_version() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = submit(&store, "q14");
@@ -598,8 +682,8 @@ fn acknowledge_requires_a_currently_derivable_attention_version() {
                 origin: Origin("cli".into()),
                 idempotency_key: key.into(),
                 body: CommandBody::Acknowledge {
-                    work_id: work_id.clone(),
-                    expected_work_version: 1,
+                    work_id: Some(work_id.clone()),
+                    expected_work_version: Some(1),
                     attention_id: attention_id.to_string(),
                 },
             },
@@ -686,8 +770,8 @@ fn repeated_pause_and_new_evidence_get_fresh_attention_versions() {
             origin: Origin("cli".into()),
             idempotency_key: "ack-first-pause".into(),
             body: CommandBody::Acknowledge {
-                work_id: work_id.clone(),
-                expected_work_version: 1,
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
                 attention_id: first.clone(),
             },
         },
@@ -866,6 +950,7 @@ fn command_result_recovers_a_lost_response_by_id_and_replay_key() {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let decision = handle_command(&store, &config(), &request, NOW).unwrap();

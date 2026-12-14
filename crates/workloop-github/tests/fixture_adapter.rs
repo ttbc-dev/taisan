@@ -57,6 +57,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -77,6 +80,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -111,6 +117,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -208,10 +215,11 @@ fn record_finished_coding(tx: &mut dyn TxView, eid: &ExecutionId) -> Result<(), 
         .into_iter()
         .find(|request| request.execution_id == *eid)
         .expect("admitted coding request");
+    let coding_invocation = InvocationId(format!("{}-coding", eid.0));
     tx.apply(&Effect::InsertInvocation {
         invocation: Invocation {
-            id: InvocationId(format!("{}-coding", eid.0)),
-            request_id: request.request_id,
+            id: coding_invocation.clone(),
+            request_id: request.request_id.clone(),
             execution_id: eid.clone(),
             role: InvocationRole::Coding,
             state: InvocationState::Done,
@@ -220,6 +228,29 @@ fn record_finished_coding(tx: &mut dyn TxView, eid: &ExecutionId) -> Result<(), 
             evidence_refs: vec![],
             descendants: vec![],
         },
+    })?;
+    // The produced revision's durable record (Stage C, M01): the
+    // acknowledged handoff is what makes the writer's produced commit
+    // the completion/publication basis — `Artifact::Present` facts
+    // alone leave the newest produced revision in flight.
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::UpsertHandoff {
+        handoff: ArtifactHandoff {
+            artifact_id: format!("{}/artifact.json", coding_invocation.0),
+            invocation_id: coding_invocation,
+            request_id: request.request_id,
+            work_id: request.work_id,
+            execution_id: eid.clone(),
+            base: String::new(),
+            produced: Some("artifact-digest".into()),
+            manifest_digest: Some("manifest-digest".into()),
+            state: HandoffState::Acknowledged,
+            invalid_reason: None,
+            attempt: 0,
+            verification_placement: None,
+            recorded_seq: seq,
+        },
+        expected_seq: 0,
     })?;
     // The invariant lane's own durable record: a completed read-only
     // check Invocation after the producing one. Completion and
@@ -420,8 +451,8 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
         .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
         .unwrap();
     // The realistic drain context: the execution is waiting on its
-    // outstanding host write, and the Work's recorded transport account
-    // is spent, so the definite failure pauses for repair.
+    // outstanding host write, so the guarded-write refusal pauses for
+    // repair under its own class.
     store
         .transact(|tx| {
             let mut w = tx.work(&work_id)?.unwrap();
@@ -469,18 +500,13 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
         ObservationFact::ChangeHead { change: c, head }
             if c.change_request.as_str() == "cr-1" && head.object == "sha-new"
     )));
-    // The exhausted transport account stops the writer before pausing:
-    // the Execution parks in `stopping` with a recorded `pause` desire
-    // until writer-stop proof settles it.
+    // A guarded-write verdict is terminal under its own class — never
+    // a transport charge: the Execution parks in `stopping` with a
+    // recorded `pause` desire until writer-stop proof settles it.
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(e.state, ExecutionState::Stopping);
     assert_eq!(e.desired_action, Some(DesiredAction::Pause));
-    assert!(
-        e.pause_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("transport")
-    );
+    assert!(e.pause_reason.as_deref().unwrap_or("").contains("refused"));
     gh.emit(
         &store,
         &config(),
@@ -501,6 +527,136 @@ fn head_mismatch_aborts_the_write_and_surfaces_the_fresh_head() {
     .unwrap();
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(e.state, ExecutionState::Paused);
+}
+
+/// #455: a refused fixture push surfaces the remote's position before
+/// the receipt — the same order the real adapter reports it, so a
+/// receipt-driven re-issue derives its guard from observed truth.
+#[test]
+fn a_refused_fixture_push_surfaces_the_fresh_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "k-g-push-refused");
+    store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
+        .unwrap();
+    let mut gh = FixtureGithub::new();
+    // The remote holds a leftover head the intent's guard did not see.
+    gh.set_branch(&repo(), "work/w-1", "sha-leftover", &publisher());
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-1".into(),
+            produced: rev("sha-produced"),
+            expected_prior: None,
+        },
+    );
+    gh.force_failure("push_ref", "git push: ! [remote rejected] work/w-1");
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "git push: ! [remote rejected] work/w-1".into()
+        }
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::At { revision },
+                ..
+            } if branch == "work/w-1" && revision.object == "sha-leftover"
+        )
+    });
+    let receipt = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, receipt) {
+        (Some(p), Some(r)) => assert!(
+            p < r,
+            "the fresh read precedes the refusal receipt: {facts:?}"
+        ),
+        other => panic!("missing position or receipt observation: {other:?}"),
+    }
+}
+
+/// #455: an `unknown` push that reconciles to absent records the
+/// `Absent` position before the settle receipt — the receipt-driven
+/// re-issue binds `Absent` as its `expected_prior`, matching remote
+/// truth.
+#[test]
+fn an_absent_fixture_reconcile_settle_surfaces_the_position() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "k-g-push-absent");
+    store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW).map(|_| ()))
+        .unwrap();
+    let gh = FixtureGithub::new();
+    // The write never landed — the intent carries `unknown` — and the
+    // remote never held the branch.
+    let push_id = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-1".into(),
+            produced: rev("sha-produced"),
+            expected_prior: None,
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        }
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let facts: Vec<&ObservationFact> = observations.iter().map(|o| &o.fact).collect();
+    let position = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::BranchState {
+                branch,
+                state: BranchState::Absent,
+                ..
+            } if branch == "work/w-1"
+        )
+    });
+    let settle = facts.iter().rposition(|f| {
+        matches!(
+            f,
+            ObservationFact::HostActionResult {
+                action_id,
+                status: HostActionStatus::Failed { .. },
+                ..
+            } if action_id == &push_id
+        )
+    });
+    match (position, settle) {
+        (Some(p), Some(s)) => assert!(
+            p < s,
+            "the absent read precedes the settle receipt: {facts:?}"
+        ),
+        other => panic!("missing position or settle receipt: {other:?}"),
+    }
 }
 
 #[test]
@@ -788,6 +944,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
             occurrences: vec![],
         });
         emit(ObservationFact::Assessment {
+            invocation_id: None,
             target: target("old"),
             set_digest: "invariants".into(),
             complete: true,
@@ -818,6 +975,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("new"),
         set_digest: "invariants".into(),
         complete: true,
@@ -956,11 +1114,15 @@ fn repeated_artifact_evidence_does_not_queue_a_second_publish() {
     assert_eq!(store.transact(|tx| tx.action_intents()).unwrap().len(), 2);
 }
 
+/// Regression (#576): a terminal Execution authorizes nothing a drain
+/// could still *write* — its `pending` intents are dead letters the
+/// drain tombstones — while an `unknown` intent's possibly-landed
+/// effect stays reconcilable forever (lifecycle.md rule 6).
 #[test]
 fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = submit(&store, "terminal-outbox");
-    let action_id = insert_intent(
+    let pending_id = insert_intent(
         &store,
         &work_id,
         HostAction::PushRef {
@@ -969,8 +1131,25 @@ fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
             expected_prior: None,
         },
     );
+    let unknown_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/terminal-2".into(),
+            produced: rev("head-u"),
+            expected_prior: None,
+        },
+    );
     store
         .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: unknown_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })?;
             let mut execution = tx.execution(&eid)?.unwrap();
             execution.state = ExecutionState::Cancelled;
             tx.apply(&Effect::UpdateExecution {
@@ -981,8 +1160,33 @@ fn terminal_execution_still_authorizes_outstanding_effect_reconciliation() {
         .unwrap();
     let mut gh = FixtureGithub::new();
     gh.apply_outbox(&store, &config(), NOW).unwrap();
-    assert_eq!(gh.applied(), &["push_ref:test-host/local-repo:head-t"]);
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the dead Execution's write never fires: {:?}",
+        gh.applied()
+    );
+    assert_eq!(
+        intent_status(&store, &pending_id),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the drain tombstones the dead letter"
+    );
+    // The `unknown` intent stays outstanding for reconciliation —
+    // the remote has no matching write, so the read settles `failed`.
+    assert!(matches!(
+        intent_status(&store, &unknown_id),
+        HostActionStatus::Unknown { .. }
+    ));
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &unknown_id),
+            HostActionStatus::Failed { .. }
+        ),
+        "reconciliation still resolves the in-flight effect: {:?}",
+        intent_status(&store, &unknown_id)
+    );
     assert_eq!(
         store
             .transact(|tx| tx.execution(&eid))
@@ -1277,6 +1481,7 @@ fn superseded_check_evidence_does_not_complete_the_work() {
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("sha-1"),
         set_digest: "invariants".into(),
         complete: true,
@@ -1369,6 +1574,7 @@ fn delayed_check_success_cannot_complete_the_work() {
         "assess-ok",
         NOW + 20,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -1486,6 +1692,7 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
         "assess-ok",
         NOW + 20,
         ObservationFact::Assessment {
+            invocation_id: None,
             target: target("sha-1"),
             set_digest: "invariants".into(),
             complete: true,
@@ -1532,8 +1739,13 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
     assert_eq!(e.state, ExecutionState::Succeeded);
 }
 
+/// Regression (#576): a cancel retires the Work's `pending` intents
+/// with the decision — the unattempted write is a dead letter the
+/// drain must never fire — while an `unknown` intent's possibly-landed
+/// effect still defers the terminal settle until it reconciles
+/// (lifecycle.md rule 6).
 #[test]
-fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
+fn cancel_retires_pending_and_defers_terminal_settlement_until_the_outbox_reconciles() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = submit(&store, "k-g9");
     store
@@ -1548,6 +1760,29 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             expected_prior: None,
         },
     );
+    // A second write already attempted — its receipt never persisted.
+    // `unknown` is the outstanding effect the settle still waits on.
+    let unknown_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w-2".into(),
+            produced: rev("head-9b"),
+            expected_prior: None,
+        },
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: unknown_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
     store
         .transact(|tx| {
             let request_id = tx
@@ -1618,9 +1853,19 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             .state,
         ExecutionState::Stopping
     );
+    // The cancel decision tombstones the unattempted write with the
+    // transition — the drain can never fire it under a later
+    // Execution's identity (#576).
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel retires the pending publish intent"
+    );
     // Writer stop is proven (the Invocation is Done): the exit fact
-    // reaches settle, which must defer — the pending publish would be
-    // drained by the outbox after a recorded cancellation otherwise.
+    // reaches settle, which defers — the `unknown` intent's effect may
+    // already have landed at the host and must reconcile first.
     let gh = FixtureGithub::new();
     gh.emit(
         &store,
@@ -1647,16 +1892,27 @@ fn cancel_defers_terminal_settlement_until_the_outbox_reconciles() {
             .unwrap()
             .state,
         ExecutionState::Stopping,
-        "terminal settlement defers while the publish intent is outstanding"
+        "terminal settlement defers while the in-flight effect is outstanding"
     );
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Pending);
-    // The outbox drains the intent: the ref is published, its result
-    // reconciles the row, and the deferred cancellation lands only
-    // after that reconciliation.
+    // The drain never fires the retired write; reconciliation resolves
+    // the `unknown` intent — no matching remote write settles `failed`
+    // — and the deferred cancellation lands only after that.
     let mut gh = gh;
     gh.apply_outbox(&store, &config(), NOW).unwrap();
-    assert_eq!(gh.applied(), &["push_ref:test-host/local-repo:head-9"]);
-    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    assert!(
+        gh.applied().iter().all(|a| !a.starts_with("push_ref:")),
+        "the retired write never reached the remote: {:?}",
+        gh.applied()
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &unknown_id),
+            HostActionStatus::Failed { .. }
+        ),
+        "the remote has no matching write: {:?}",
+        intent_status(&store, &unknown_id)
+    );
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(
         e.state,

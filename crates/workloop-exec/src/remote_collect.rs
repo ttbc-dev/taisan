@@ -23,8 +23,7 @@ use workloop_core::domain::{
 };
 use workloop_core::executor::{
     CollectionEntry, ExecutorCollection, ExecutorCollectionRecord, ExecutorCollectionState,
-    ExecutorLimits, ExecutorTransferV1, RemoteHandoffV1, TransferItemV1, collection_digest,
-    item_content_digest,
+    ExecutorLimits, ExecutorTransferV1, RemoteHandoffV1, TransferItemV1, item_content_digest,
 };
 use workloop_core::observation::ArtifactFact;
 use workloop_core::placement::PlacementTarget;
@@ -318,14 +317,67 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
     Ok(Some(output.stdout))
 }
 
+/// Whether `produced` carries no runtime work over `branch_start`:
+/// no delta at all, or only the workspace-root `artifact.json` write
+/// the worker shim commits mechanically — the remote equivalent of
+/// the local `produced == branch_start` no-op check. The shim's
+/// writes are the add on a base that lacks the slot and the supersede
+/// of a predecessor's tracked manifest — both surface as `A`/`M` in
+/// the name-status, and both leave this invocation's bound manifest
+/// in the produced tree. A produced `artifact.json` that is *not*
+/// Bound — a runtime-modified slot the shim refused, or a shim write
+/// that failed — is real work: the delta falls through to the
+/// per-artifact `Unfulfillable`/`Missing` verdicts, the same
+/// tracked-collision rule the local path applies. A delete or
+/// typechange of the slot, and any other path, is real work. A diff
+/// or blob that cannot be read proves nothing — the run is not a
+/// no-op.
+fn produced_is_manifest_only_delta(
+    repo: &Path,
+    invocation: &workloop_core::domain::Invocation,
+    branch_start: &str,
+    produced: &str,
+) -> bool {
+    let Ok(changed) = git(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            branch_start,
+            produced,
+        ],
+    ) else {
+        return false;
+    };
+    let mut manifest_slot_only = changed.lines().peekable();
+    if manifest_slot_only.peek().is_none() {
+        return true;
+    }
+    if !manifest_slot_only.all(|line| line == "A\tartifact.json" || line == "M\tartifact.json") {
+        return false;
+    }
+    match blob_at(repo, produced, "artifact.json") {
+        Ok(Some(blob)) => matches!(
+            crate::supervisor::manifest_binding(&blob, invocation),
+            crate::supervisor::ManifestBinding::Bound
+        ),
+        _ => false,
+    }
+}
+
 /// Validate and commit one remote collection.
 ///
 /// `transfer_dir` is the receiver's finalized `complete/<id>`;
 /// `manifest` the declared collection manifest; `limits` the run's
 /// immutable transfer bounds (the same set `prepare` enforced on
 /// input); `collection_id` the durable identity the `acknowledge`
-/// will match; `stop_proof` the receipt digest authorizing output
-/// collection.
+/// will match; `collection_digest` the wire-declared digest the
+/// `acknowledge` names; `declared_entries` the verbatim entry set the
+/// declared digest was verified against — `None` when the manifest's
+/// own item set *is* the declared set (the in-process endpoint that
+/// digests the canonical vocabulary); `stop_proof` the receipt digest
+/// authorizing output collection.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_remote(
     store: &impl Store,
@@ -335,6 +387,8 @@ pub fn collect_remote(
     limits: &ExecutorLimits,
     request_id: &str,
     collection_id: &str,
+    collection_digest: &str,
+    declared_entries: Option<&[CollectionEntry]>,
     stop_proof: &str,
     now_unix_seconds: i64,
 ) -> Result<CollectedRemote, CollectError> {
@@ -374,33 +428,53 @@ pub fn collect_remote(
         InvocationRole::Coding | InvocationRole::Fix
     );
 
-    // The collection identity: one digest entry per declared item —
-    // the same `item_id`/bytes/content-digest/source form the
-    // executor's `AssembledCollection` digests over the full bodies,
-    // so both sides agree on one collection digest an `acknowledge`
-    // can match. Entries derive from the verified manifest itself:
-    // finalize already proved each staged body equals its declared
-    // digest, and bounded report/log retention below truncates only
-    // the retained copy — the record's flags carry that honestly.
-    let mut entries = Vec::with_capacity(manifest.items.len());
-    for item in &manifest.items {
-        entries.push(CollectionEntry {
-            item_id: item.item_id.clone(),
-            bytes: item.bytes,
-            content_digest: item.digest.clone(),
-            source: if item.item_id == "export-bundle" {
-                "quarantine"
-            } else {
-                "worker"
-            }
-            .into(),
-        });
-    }
-    let digest =
-        collection_digest(&entries).map_err(|e| fault(format!("collection digest: {e}")))?;
+    // The collection identity the durable row carries is the
+    // *wire-declared* pair — and the row's `entries` are the verbatim
+    // set that digest was verified against upstream, because the
+    // sealed record re-derives `collection_digest(&entries)` on read.
+    // Endpoint vocabulary (`report.json`, `out/…` sources) differs
+    // from the canonical manifest's, so the verbatim set is the only
+    // self-consistent row; when the caller's manifest *is* the
+    // declared set (the canonical-vocabulary endpoint), the entries
+    // derive from it instead. Bounded report/log retention below
+    // truncates only the retained copy — the record's flags carry
+    // that honestly.
+    let entries: Vec<CollectionEntry> = match declared_entries {
+        Some(declared) => declared.to_vec(),
+        None => manifest
+            .items
+            .iter()
+            .map(|item| CollectionEntry {
+                item_id: item.item_id.clone(),
+                bytes: item.bytes,
+                content_digest: item.digest.clone(),
+                source: if item.item_id == "export-bundle" {
+                    "quarantine"
+                } else {
+                    "worker"
+                }
+                .into(),
+            })
+            .collect(),
+    };
+
+    let branch = format!("work/{}", request.work_id);
+    let item_body = |id: &str| -> Result<Option<Vec<u8>>, CollectError> {
+        match manifest.item(id) {
+            Some(item) => Ok(Some(verified_item(transfer_dir, item)?)),
+            None => Ok(None),
+        }
+    };
+    // The quarantine ref names the collection — wire identifiers admit
+    // `:` (request-derived ids carry it) but ref names do not, so the
+    // transient ref uses the sanitized form.
+    let quarantine = format!(
+        "refs/taisan/quarantine/{}",
+        crate::isolation::sanitize_key(collection_id)
+    );
 
     // A replay binds the incoming collection to the durable row:
-    // identical `collection_id` *and* recomputed digest replay the
+    // identical `collection_id` *and* declared digest replay the
     // record byte-for-byte — anything else under one request is the
     // contract's `conflicting_replay`, refused without effect, never
     // a silent replay of a different collection.
@@ -410,10 +484,49 @@ pub fn collect_remote(
         existing
             .record()
             .map_err(|e| fault(format!("durable collection is corrupt: {e}")))?;
-        if existing.collection_id == collection_id && existing.collection_digest == digest {
+        if existing.collection_id == collection_id
+            && existing.collection_digest == collection_digest
+        {
+            // The row survives a crash between its own commit and the
+            // artifact-fact emission — the replay re-derives the same
+            // verdicts so the lost emission is repaired, never
+            // skipped. Every step is idempotent: the quarantine ref
+            // is re-imported, an artifact ref resolving to `produced`
+            // is already claimed, and an existing handoff row for the
+            // same produced replays clean.
+            let mut artifacts: Vec<(RequiredArtifact, ArtifactFact)> = Vec::new();
+            if producing
+                && matches!(
+                    existing.state,
+                    ExecutorCollectionState::Collected | ExecutorCollectionState::Acknowledged
+                )
+                && let (Some(handoff_raw), Some(bundle_raw)) =
+                    (item_body("handoff")?, item_body("export-bundle")?)
+            {
+                match validate_produced(
+                    store,
+                    layout,
+                    &request,
+                    &invocation,
+                    limits,
+                    request_id,
+                    &quarantine,
+                    &handoff_raw,
+                    &bundle_raw,
+                    &transfer_dir.join("scratch"),
+                    &branch,
+                ) {
+                    Ok(verdicts) => artifacts = verdicts,
+                    // A semantic refusal on the identical bytes cannot
+                    // contradict the recorded `Collected` row — the
+                    // verdicts were already decided; a fault retries.
+                    Err(ProducedRefusal::Invalid(_)) => {}
+                    Err(ProducedRefusal::Fault(e)) => return Err(e),
+                }
+            }
             return Ok(CollectedRemote {
                 collection: existing,
-                artifacts: Vec::new(),
+                artifacts,
                 report: None,
                 log: None,
                 replayed: true,
@@ -422,20 +535,12 @@ pub fn collect_remote(
         return Err(StoreError::ConstraintConflict {
             detail: format!(
                 "request {request_id} holds collection {:?} (digest {}); \
-                 incoming {:?} (digest {digest}) conflicts",
+                 incoming {:?} (digest {collection_digest}) conflicts",
                 existing.collection_id, existing.collection_digest, collection_id
             ),
         }
         .into());
     }
-
-    let branch = format!("work/{}", request.work_id);
-    let item_body = |id: &str| -> Result<Option<Vec<u8>>, CollectError> {
-        match manifest.item(id) {
-            Some(item) => Ok(Some(verified_item(transfer_dir, item)?)),
-            None => Ok(None),
-        }
-    };
 
     // The run's immutable limits gate the declared output set before
     // any item body is read (contract §6/§8 — the same bound
@@ -472,13 +577,6 @@ pub fn collect_remote(
     // incomplete never becomes Present evidence.
     let mut artifacts: Vec<(RequiredArtifact, ArtifactFact)> = Vec::new();
     let mut artifact_ids: Vec<String> = Vec::new();
-    // The quarantine ref names the collection — wire identifiers admit
-    // `:` (request-derived ids carry it) but ref names do not, so the
-    // transient ref uses the sanitized form.
-    let quarantine = format!(
-        "refs/taisan/quarantine/{}",
-        crate::isolation::sanitize_key(collection_id)
-    );
     if producing && invalid_reason.is_none() {
         match (handoff_bytes, bundle_bytes) {
             (Some(handoff_raw), Some(bundle_raw)) => {
@@ -585,7 +683,7 @@ pub fn collect_remote(
         request_id: request_id.into(),
         invocation_id: request.invocation_id.clone(),
         collection_id: collection_id.into(),
-        collection_digest: digest,
+        collection_digest: collection_digest.into(),
         stop_proof: stop_proof.into(),
         entries,
         artifact_ids,
@@ -706,20 +804,39 @@ fn validate_produced(
     // handoff's `branch_start` check. A Fix branch starts at its
     // predecessor's produced commit, not the request's fork base, so
     // the comparison reads the role's expected head rather than
-    // `base_commit` (which stays the ancestry pin above).
+    // `base_commit` (which stays the ancestry pin above). The worker
+    // shim commits the artifact manifest itself, so the no-op test
+    // reads the produced diff rather than commit identity: a branch
+    // whose only delta against its start is the manifest add or
+    // supersede — still carrying this invocation's bound manifest —
+    // moved nothing the runtime made.
     let branch_start = crate::remote_prepare::expected_head(request);
-    if produced == branch_start && !invocation.required_artifacts.is_empty() {
+    if !invocation.required_artifacts.is_empty()
+        && produced_is_manifest_only_delta(&layout.repository, invocation, &branch_start, &produced)
+    {
         return Err(invalid("nothing_produced"));
     }
 
     // Per-artifact verification: size and content digest from the
-    // exact produced commit — the claim is checked, never trusted.
+    // exact produced commit — the claim is checked, never trusted. On
+    // top of the digest rule the manifest slot binds its producer the
+    // same way the local `artifact_fact` does: a produced-commit blob
+    // is repository content by definition, so an `artifact.json` that
+    // is not this invocation's bound manifest is the structural
+    // `Unfulfillable` — it can never become `Present` for this
+    // collection.
     for required in &invocation.required_artifacts {
+        // The slot test reads the same normalized porcelain name the
+        // local path uses: `./artifact.json` is the slot, never a
+        // separate path.
+        let artifact_slot = crate::workspace::declared_porcelain_path(&required.path).as_deref()
+            == Some("artifact.json");
         let fact = match handoff.artifacts.iter().find(|d| d.path == required.path) {
             None => ArtifactFact::Missing,
             Some(descriptor) => match blob_at(&layout.repository, &produced, &descriptor.path) {
                 Ok(Some(blob)) => {
                     let digest = sha256_hex(ARTIFACT_DIGEST_TAG, &blob);
+                    let binding = crate::supervisor::manifest_binding(&blob, invocation);
                     if blob.len() as u64 != descriptor.bytes {
                         ArtifactFact::Corrupt {
                             reason: Some("declared size disagrees with the produced blob".into()),
@@ -737,6 +854,29 @@ fn validate_produced(
                         // inconsistent descriptor was already decided
                         // `Corrupt` above, so this never downgrades a
                         // rejected claim.
+                        ArtifactFact::Missing
+                    } else if artifact_slot
+                        && !matches!(binding, crate::supervisor::ManifestBinding::Bound)
+                    {
+                        // The produced-commit blob is tracked content
+                        // the shim never rewrites — the same structural
+                        // `Unfulfillable` the local path reports for a
+                        // tracked non-bound `artifact.json`.
+                        ArtifactFact::Unfulfillable {
+                            reason: format!(
+                                "produced {} is not this invocation's bound \
+                                 taisan.worker.artifact/1 manifest; the worker \
+                                 shim never rewrites repository content, so it \
+                                 cannot become Present",
+                                required.path
+                            ),
+                        }
+                    } else if !artifact_slot
+                        && matches!(binding, crate::supervisor::ManifestBinding::Foreign)
+                    {
+                        // A manifest naming another producer is stale
+                        // evidence, never `Present` — the local rule
+                        // applied to every declared path.
                         ArtifactFact::Missing
                     } else if required
                         .expected_digest

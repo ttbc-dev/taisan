@@ -88,6 +88,9 @@ fn config(issue_read: bool) -> WorkloopConfig {
     }
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo("repo-a"),
@@ -101,6 +104,9 @@ fn config(issue_read: bool) -> WorkloopConfig {
         declared_capabilities: capabilities.into_iter().collect(),
         lanes: Default::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -124,6 +130,7 @@ fn proposal(issue_name: &str, intent: &str) -> Proposal {
         intent: intent.to_string(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        verification_writable_paths: vec![],
     };
     let permissions = vec!["perm-a".to_string()];
     let sources = vec![source];
@@ -208,6 +215,7 @@ fn params<'a>(f: &'a Fixture, binding: &'a SelectorBinding, timeout: Duration) -
         repositories: &f.repositories,
         task_constraints: &f.constraints,
         verification_argv: &f.argv,
+        verification_writable_paths: &[],
         required_permissions: &f.permissions,
         settings_revision: None,
         cwd: &f.cwd,
@@ -251,6 +259,7 @@ fn manual_submit(store: &SqliteStore, cfg: &WorkloopConfig, key: &str, sources: 
                     .collect(),
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -298,6 +307,7 @@ fn submit_ids(
                     .collect(),
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -727,6 +737,7 @@ fn ordinary_rejection_is_recorded_and_later_candidates_continue() {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -1577,6 +1588,7 @@ fn a_replay_after_a_capacity_refusal_is_still_resolved() {
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -1660,6 +1672,7 @@ fn the_replay_ask_is_scoped_to_the_binding_and_actor() {
                     }],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             NOW,
@@ -1712,6 +1725,7 @@ fn the_replay_ask_is_capped_at_the_protocol_bound() {
                     }],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             NOW,

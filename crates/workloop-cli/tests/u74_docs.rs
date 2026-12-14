@@ -159,7 +159,7 @@ const STEP_TRANSCRIPT_PINS: &[(&str, &[&[&str]])] = &[
                 "--intent",
                 "--constraint",
                 "--verification",
-                "--issue 0123456789:42",
+                "--issue acme/tool:42",
                 "--issue-revision",
                 "--issue-digest",
                 "\"kind\": \"submit\"",

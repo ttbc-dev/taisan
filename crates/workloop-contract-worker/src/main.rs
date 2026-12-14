@@ -317,6 +317,7 @@ fn declare(args: &Args) {
                 "workspace_read_only",
                 "artifact_json",
                 "process_control",
+                "invariant_set_proof_items",
             ],
             "resume": "unsupported",
             "checkpoints": "workspace_commits",
@@ -333,6 +334,56 @@ fn declare(args: &Args) {
         "roles": ["coding", "fix", "invariant_check", "review"],
         "capabilities": ["workspace_write", "artifact_json", "process_control"],
     }));
+}
+
+/// Parse the staged `invariant-set.json` in the full item grammar the
+/// `invariant_set_proof_items` capability names: each member is a
+/// bare-string id or an object `{"id": str, "proof"?: {"mechanical":
+/// [str]}}` whose requirements are `verification_argv[N]` spellings.
+/// Anything else fails the run — the worker must not consume a schema
+/// it never declared.
+fn validate_invariant_set_body(path: &Path) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("cannot read {}: {e}", path.display());
+        std::process::exit(1);
+    });
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("invariant-set.json is not JSON: {e}");
+        std::process::exit(1);
+    });
+    let Some(items) = body.get("items").and_then(|v| v.as_array()) else {
+        eprintln!("invariant-set.json: items is not an array");
+        std::process::exit(1);
+    };
+    let requirement_ok = |s: &str| {
+        let inner = s
+            .strip_prefix("verification_argv[")
+            .and_then(|s| s.strip_suffix(']'));
+        inner.is_some_and(|i| {
+            !i.is_empty()
+                && i.chars().all(|c| c.is_ascii_digit())
+                && (i == "0" || !i.starts_with('0'))
+        })
+    };
+    for item in items {
+        let ok = if item.is_string() {
+            true
+        } else {
+            item.get("id").is_some_and(|v| v.is_string())
+                && item.get("proof").is_none_or(|p| {
+                    p.get("mechanical")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|m| {
+                            !m.is_empty()
+                                && m.iter().all(|r| r.as_str().is_some_and(requirement_ok))
+                        })
+                })
+        };
+        if !ok {
+            eprintln!("invariant-set.json: item outside the declared grammar: {item}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Resolve `rev` inside the workspace to a commit id — `HEAD`, a
@@ -356,7 +407,8 @@ fn git_rev_parse(ws: &Path, rev: &str) -> Option<String> {
 /// Stage everything and commit on the managed branch — the produced
 /// commit a real Worker leaves for handoff. A no-op outside a git
 /// worktree; inside one a failed add/commit is a worker-side failure.
-fn git_commit_produced(ws: &Path) {
+/// `remote` selects the remote-custody manifest gate below.
+fn git_commit_produced(ws: &Path, remote: bool) {
     let is_repo = Command::new("git")
         .arg("-C")
         .arg(ws)
@@ -366,32 +418,92 @@ fn git_commit_produced(ws: &Path) {
     if !is_repo {
         return;
     }
-    for argv in [
-        vec!["add", "-A"],
-        vec![
-            "-c",
-            "user.email=contract-worker@localhost",
-            "-c",
-            "user.name=contract-worker",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "contract worker produced",
-        ],
-    ] {
+    let run = |argv: &[&str]| -> bool {
         let status = Command::new("git")
             .arg("-C")
             .arg(ws)
-            .args(&argv)
+            .args(argv)
             .status()
             .unwrap_or_else(|e| {
                 eprintln!("git {argv:?} failed to spawn: {e}");
                 std::process::exit(1);
             });
-        if !status.success() {
-            eprintln!("git {argv:?} failed: {status}");
-            std::process::exit(1);
+        status.success()
+    };
+    // Locally the manifest is written after the commit on purpose, so
+    // the produced revision must never carry — or touch — the slot.
+    // A tracked `artifact.json` is repository content the shim never
+    // rewrites (WC-ART-03): "tracked" means present in HEAD — the
+    // committed tree is the repository content — so it is restored to
+    // its committed bytes and a staged deletion or a stale overwrite
+    // never reaches the commit. An untracked leftover (file or
+    // symlink; a directory is user content) is swept outright.
+    // Remote custody keeps the slot for the force-add gate below.
+    if !remote {
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["cat-file", "-e", "HEAD:artifact.json"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if tracked {
+            if !run(&[
+                "restore",
+                "--source=HEAD",
+                "--worktree",
+                "--",
+                "artifact.json",
+            ]) {
+                eprintln!("failed to restore the tracked manifest slot before commit");
+            }
+        } else {
+            let slot = ws.join("artifact.json");
+            let lingering = std::fs::symlink_metadata(&slot)
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
+            if lingering && std::fs::remove_file(&slot).is_err() {
+                eprintln!("failed to sweep a stale manifest slot before commit");
+            }
         }
+    }
+    if !run(&["add", "-A"]) {
+        eprintln!("git add -A failed");
+        std::process::exit(1);
+    }
+    // Under remote custody the produced commit must carry the declared
+    // manifest — `add -A` honors `.gitignore`, and a managed repository
+    // that ignores `artifact.json` would otherwise produce a commit the
+    // handoff's descriptor can never resolve. The slot is staged by
+    // force under the same regular-file gate the descriptor
+    // declaration applies, so commit and descriptor cover the same
+    // bytes; anything else (a symlink, a directory, an absent slot) is
+    // left to the plain sweep. `.gitignore` decides repository
+    // content, never evidence. The gate is remote-only: locally the
+    // manifest is written after the commit on purpose, and a leftover
+    // `artifact.json` from an earlier run must not be captured into a
+    // later produced revision.
+    let manifest_regular = remote
+        && std::fs::symlink_metadata(ws.join("artifact.json"))
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+    // A failed force-add does not abort the commit: the missing
+    // manifest resolves `Missing` under the declared descriptor — a
+    // loud verdict, not a silent no-op.
+    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+        eprintln!("git add of the manifest slot failed — produced state may be incomplete");
+    }
+    if !run(&[
+        "-c",
+        "user.email=contract-worker@localhost",
+        "-c",
+        "user.name=contract-worker",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "contract worker produced",
+    ]) {
+        eprintln!("git commit failed");
+        std::process::exit(1);
     }
 }
 
@@ -425,6 +537,20 @@ fn run_request(args: &Args, ws: &Path) {
         eprintln!("request is not JSON: {e}");
         std::process::exit(1);
     });
+    // The declared `invariant_set_proof_items` capability is honest:
+    // when a staged invariant-set body rides the request it must parse
+    // in the full item grammar — bare-string ids and
+    // `{"id","proof":{"mechanical":[...]}}` objects — or the run fails
+    // loudly rather than pretending to consume a grammar it never
+    // understood. Bound items are machine-owned: this worker claims
+    // nothing either way, so parsing is the whole obligation.
+    if let Some(set_path) = Path::new(&request_path)
+        .parent()
+        .map(|d| d.join("input").join("invariant-set.json"))
+        .filter(|p| p.is_file())
+    {
+        validate_invariant_set_body(&set_path);
+    }
     let out = PathBuf::from(&out_dir);
     std::fs::create_dir_all(&out).expect("create out dir");
     // The base mode's workspace behavior applies first. A read-only
@@ -441,32 +567,41 @@ fn run_request(args: &Args, ws: &Path) {
             std::process::exit(2);
         }
     }
-    if args.git_commit && !read_only {
-        git_commit_produced(ws);
-    }
+    let remote = remote_invocation();
+    // A producing run leaves real workspace content — `produced.txt`
+    // bound to this invocation — so the produced commit carries a
+    // delta beyond the artifact manifest itself (the same shape the
+    // reference shim writes).
     if args.mode == "clean-exit" && !read_only {
-        // The manifest is the Worker's own handoff file: it binds this
-        // exact request and invocation, and it lands after the
-        // produced commit so a `git add -A` can never capture it into
-        // the produced revision.
-        let file = declared_file(args.file.clone()).unwrap_or_else(|_| {
-            eprintln!("--file must stay inside the workspace");
-            std::process::exit(2);
-        });
-        let Some(path) = resolve_inside(ws, &file) else {
-            eprintln!("--file escapes the workspace");
-            std::process::exit(2);
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("artifact parent");
-        }
-        let manifest = serde_json::json!({
-            "format_version": "taisan.worker.artifact/1",
-            "worker": "workloop-contract-worker",
-            "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
-            "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
-        });
-        std::fs::write(&path, manifest.to_string()).expect("write artifact");
+        let request_id = request
+            .get("request_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let invocation_id = request
+            .get("invocation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        std::fs::write(
+            ws.join("produced.txt"),
+            format!("produced by {request_id}/{invocation_id}\n"),
+        )
+        .expect("write produced.txt");
+    }
+    // Under remote custody the bound manifest is declared output — it
+    // must land inside the produced commit, so it is written before
+    // the commit sweeps the tree, and the produced commit is always
+    // made: the endpoint's `worker_argv` carries no `--git-commit`
+    // flag, the custody contract itself requires it. Locally the
+    // ordering is unchanged: the manifest lands after the commit so a
+    // `git add -A` can never capture it into the produced revision.
+    if remote && args.mode == "clean-exit" && !read_only {
+        write_bound_manifest(args, ws, &request);
+    }
+    if (args.git_commit || remote) && !read_only {
+        git_commit_produced(ws, remote);
+    }
+    if !remote && args.mode == "clean-exit" && !read_only {
+        write_bound_manifest(args, ws, &request);
     }
     let log_path = out.join("runtime.log");
     std::fs::write(&log_path, format!("contract worker run {request_path}\n"))
@@ -565,6 +700,12 @@ fn run_request(args: &Args, ws: &Path) {
             std::fs::write(&report_path, bytes).expect("write report.json");
         }
     }
+    // A producing remote run closes with the custody manifest —
+    // `report.json` and `handoff.json` are both on disk before the
+    // process exits or (for `hang`) parks.
+    if remote && !read_only {
+        write_remote_handoff(&request, &out, ws);
+    }
     // `hang` is the only behavior left: the report is already on disk
     // — the stop paths collect it after the proven stop.
     if args.mode == "hang" {
@@ -572,6 +713,82 @@ fn run_request(args: &Args, ws: &Path) {
             std::thread::sleep(Duration::from_secs(3600));
         }
     }
+}
+
+/// Whether this run is under managed custody: the remote endpoint
+/// marks every Worker it launches with `TAISAN_REMOTE_INVOCATION=1`,
+/// and the local supervisor marks every contained launch the same
+/// way; only then does the custody contract apply — declared outputs
+/// live in the produced commit and `out/handoff.json` names it. An
+/// uncontained local launch never sees the marker.
+fn remote_invocation() -> bool {
+    std::env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
+}
+
+/// The `taisan.worker.artifact/1` manifest bound to this exact
+/// request and invocation.
+fn write_bound_manifest(args: &Args, ws: &Path, request: &serde_json::Value) {
+    let file = declared_file(args.file.clone()).unwrap_or_else(|_| {
+        eprintln!("--file must stay inside the workspace");
+        std::process::exit(2);
+    });
+    let Some(path) = resolve_inside(ws, &file) else {
+        eprintln!("--file escapes the workspace");
+        std::process::exit(2);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("artifact parent");
+    }
+    let manifest = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "workloop-contract-worker",
+        "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
+        "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    std::fs::write(&path, manifest.to_string()).expect("write artifact");
+}
+
+/// `out/handoff.json`: the `taisan.remote.handoff/1` manifest the
+/// endpoint's collection requires for a producing role — the produced
+/// commit plus the descriptor set the produced tree carries. Built
+/// from the request bytes and the observed HEAD alone — this
+/// implementation's own construction, nothing shared with the host's
+/// worker shim.
+fn write_remote_handoff(request: &serde_json::Value, out_dir: &Path, ws: &Path) {
+    let Some(produced) = git_rev_parse(ws, "HEAD") else {
+        eprintln!("handoff.json: no produced HEAD — manifest unwritten");
+        return;
+    };
+    let mut artifacts = Vec::new();
+    let manifest_path = ws.join("artifact.json");
+    let regular = std::fs::symlink_metadata(&manifest_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if regular {
+        match std::fs::read(&manifest_path) {
+            Ok(bytes) => artifacts.push(serde_json::json!({
+                "path": "artifact.json",
+                "bytes": bytes.len(),
+                "claimed_sha256": tagged_sha256_hex("artifact-v1", &bytes),
+            })),
+            Err(e) => eprintln!("handoff.json: artifact.json unreadable: {e}"),
+        }
+    }
+    let handoff = serde_json::json!({
+        "format_version": "taisan.remote.handoff/1",
+        "request_id": request.get("request_id").cloned().unwrap_or(serde_json::Value::Null),
+        "invocation_id": request.get("invocation_id").cloned().unwrap_or(serde_json::Value::Null),
+        "repository": {
+            "host": request.pointer("/repository/host").cloned().unwrap_or(serde_json::Value::Null),
+            "repository": request.pointer("/repository/repository").cloned().unwrap_or(serde_json::Value::Null),
+        },
+        "base_commit": request.pointer("/base/object").and_then(|v| v.as_str()).unwrap_or(""),
+        "produced_commit": produced,
+        "artifacts": artifacts,
+    });
+    let mut bytes = Vec::new();
+    canonical_json(&handoff, &mut bytes);
+    std::fs::write(out_dir.join("handoff.json"), bytes).expect("write handoff.json");
 }
 
 fn main() {

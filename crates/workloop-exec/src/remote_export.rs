@@ -16,6 +16,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use workloop_core::domain::ADOPTED_ARTIFACT_PREFIX;
 use workloop_core::executor::{ExecutorTransferV1, TransferItemV1, item_content_digest};
 use workloop_core::store::{Store, StoreError};
 use workloop_core::worker_v2::{
@@ -38,6 +39,11 @@ pub const REQUEST_PATH: &str = "request.json";
 pub const SOURCE_ITEM: &str = "source-bundle";
 /// `source.bundle` at the transfer root.
 pub const SOURCE_PATH: &str = "source.bundle";
+/// The runtime-credential provider contract — an inline prepare
+/// carries it as an extra `provider` item outside the manifest; a
+/// chunked transfer folds it in so the same bytes verify under the
+/// same digest rules.
+pub const PROVIDER_ITEM: &str = "provider-config";
 /// The ref prefix the staging repository names exported commits
 /// under; the bundle carries these names so the executor can fetch
 /// them and re-verify each tip byte-for-byte.
@@ -273,6 +279,14 @@ fn required_inputs(request: &WorkerRequestV2) -> Vec<InputBody> {
     inputs
 }
 
+/// The artifact ref a produced-artifact pin resolves through — `None`
+/// for an `adopted/` id (#382): that commit lives in the configured
+/// source mirror and fetches by raw object id, like the base and
+/// review-head pins, never from the handoff bare.
+fn handoff_artifact_id(artifact_id: &str) -> Option<String> {
+    (!artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX)).then(|| artifact_id.to_string())
+}
+
 /// The commits the object closure must carry, plus the managed
 /// workspace head the executor rebuilds at.
 fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, String), ExportError> {
@@ -287,7 +301,7 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
             commits.push(ClosureCommit {
                 name: "predecessor".into(),
                 sha: predecessor.produced.clone(),
-                artifact_id: Some(predecessor.artifact_id.clone()),
+                artifact_id: handoff_artifact_id(&predecessor.artifact_id),
             });
             predecessor.produced.clone()
         }
@@ -295,7 +309,7 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
             commits.push(ClosureCommit {
                 name: "artifact".into(),
                 sha: artifact.produced.clone(),
-                artifact_id: Some(artifact.artifact_id.clone()),
+                artifact_id: handoff_artifact_id(&artifact.artifact_id),
             });
             artifact.produced.clone()
         }
@@ -325,11 +339,16 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
 }
 
 /// Client-side `-c` config every export git invocation carries.
-/// `uploadpack.allowAnySHA1InWant` propagates to a locally-spawned
-/// upload-pack through `GIT_CONFIG_PARAMETERS`, granting the same
-/// fetch-by-raw-sha capability the workspace path's git environment
-/// grants — a commit no advertised ref names still imports under
-/// transports that negotiate through upload-pack.
+/// `uploadpack.allowAnySHA1InWant` is the declared fetch-by-raw-sha
+/// capability every by-sha site carries — the same contract the
+/// workspace path's git environment declares. git strips `-c`-scope
+/// config (`GIT_CONFIG_PARAMETERS`) from a locally-spawned
+/// upload-pack's environment, so the declaration takes effect only
+/// where the serving side still reads it — the source repository's
+/// own config, file-path env config — while the negotiated protocol
+/// v2 serves a commit no advertised ref names regardless; a
+/// transport that applies none of these refuses the want, surfacing
+/// as a typed invalid-source error.
 const GIT_CONFIG: &[&str] = &[
     "core.hooksPath=/dev/null",
     "credential.helper=",
@@ -472,6 +491,38 @@ pub fn export_request_transfer(
     let body = store
         .transact(|tx| tx.worker_request_body(request_id))?
         .ok_or_else(|| invalid("no durable request body for remote export"))?;
+    export_items(
+        &body,
+        store.body_catalog(),
+        bodies,
+        source,
+        handoff_repo,
+        scratch,
+        transfer_id,
+        request_id,
+        chunk_size,
+    )
+}
+
+/// The body-level half of [`export_request_transfer`]: the remote
+/// dispatch driver calls it with the durable body it was handed —
+/// the erased store the port gives it cannot run the `Store`-typed
+/// reads the wrapper performs.
+///
+/// `collection_id` is the transfer's collection identity — the
+/// request id; `transfer_id` the transfer's own identity.
+#[allow(clippy::too_many_arguments)]
+pub fn export_items(
+    body: &workloop_core::worker_v2::WorkerRequestBody,
+    catalog: &dyn workloop_core::store::BodyCatalog,
+    bodies: &BodyStore,
+    source: &RepositorySource,
+    handoff_repo: Option<&Path>,
+    scratch: &Path,
+    transfer_id: &str,
+    collection_id: &str,
+    chunk_size: u64,
+) -> Result<ExportedTransfer, ExportError> {
     if !body.verifies() {
         return Err(ExportError::Refusal(DispatchRefusal::BodyCorrupt {
             detail: "durable request body fails verification".into(),
@@ -482,7 +533,7 @@ pub fn export_request_transfer(
             detail: format!("durable request body does not parse: {e}"),
         })
     })?;
-    if request.request_id != request_id {
+    if request.request_id != collection_id {
         return Err(invalid("durable request body names a different request"));
     }
     if request.base.repository != request.repository {
@@ -496,7 +547,6 @@ pub fn export_request_transfer(
         ));
     }
 
-    let catalog = store.body_catalog();
     let mut items = Vec::new();
     items.push(ExportedItem {
         item_id: REQUEST_ITEM.into(),
@@ -547,7 +597,7 @@ pub fn export_request_transfer(
 
     let manifest = ExecutorTransferV1::declared(
         transfer_id,
-        request_id,
+        collection_id,
         chunk_size,
         items
             .iter()

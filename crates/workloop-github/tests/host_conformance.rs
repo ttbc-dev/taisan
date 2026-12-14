@@ -216,6 +216,9 @@ fn config_for(fixture: &dyn OutboxHost) -> WorkloopConfig {
 fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("conformance-host"),
             repository: repo(),
@@ -229,6 +232,9 @@ fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> Workloop
         declared_capabilities: declared,
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write,
@@ -255,6 +261,7 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, E
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -492,6 +499,7 @@ fn assert_unsupported_capability(
                     }],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             NOW,
@@ -997,6 +1005,7 @@ fn stale_head_evidence_cannot_complete(
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("sha-1"),
         set_digest: "invariants".into(),
         complete: true,
@@ -1248,6 +1257,7 @@ fn unsupported_capability_stays_explicit(
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -2219,6 +2229,7 @@ fn gitlab_fixture_undeclared_issue_read_rejects_source_bound_work() {
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

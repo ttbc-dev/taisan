@@ -39,6 +39,7 @@ All byte limits count UTF-8 bytes. String limits apply after JSON unescaping. Wi
 | Task intent | 1–16,384 bytes, with at least one non-whitespace character |
 | Task constraints | 0–64 distinct strings, 1–4,096 bytes each |
 | Verification argv | 0–64 nonempty strings, 1–4,096 bytes each, 16,384 bytes total |
+| Verification writable paths | 0–8 normalized relative in-tree paths, 1–512 bytes each, no duplicates or ancestor/descendant nesting |
 | Required permissions | 0–32 distinct strings, 1–128 bytes each |
 | Provenance cursor | `null` or 1–1,024 bytes |
 | Failure message | 1–256 bytes |
@@ -66,6 +67,7 @@ The request object is `#/$defs/request` in the schema. [The complete request exa
 | `deadline_unix_ms` | Absolute deadline for this invocation |
 | `task_constraints` | Constraints required on every returned task |
 | `verification_argv` | Exact verification command required on every returned task, or an empty array for none |
+| `verification_writable_paths` | Optional member (#672): the writable output areas every returned task's spec must declare — normalized relative in-tree paths under the verified tree's grammar. Absent (or empty) declares nothing; the requester emits the member only when the declaration is non-empty, so a pre-#672 request is byte-identical |
 | `required_permissions` | Exact permission declaration required on every returned candidate |
 
 An issue reference is `{ "repository": { "host": ..., "repository": ... }, "issue": ..., "display_number": ... }`. Repository identity is the host-instance ID plus the stable opaque repository ID. Issue identity adds the repository-scoped opaque issue ID. Display numbers are metadata and never change identity. Exclusions match the scoped issue identity, or a matching non-null display number within that same scoped repository, preserving the existing reference Selector's exclusion behavior. Duplicate scoped identities are invalid even if display metadata differs. Exclusions outside `repositories` are invalid input.
@@ -86,6 +88,7 @@ Each candidate is the existing Proposal shape, `#/$defs/proposal`:
 | `task.intent` | One explicit intent for the whole Work, supplied by the adapter |
 | `task.constraints` | Sorted distinct constraints, including every request `task_constraints` entry. The adapter may add constraints |
 | `task.verification_argv` | Must equal the request's ordered argv exactly |
+| `task.verification_writable_paths` | Optional member (#672), absent meaning no declaration. When the request declares paths, the echo is mandatory: the task's member must equal the request's list exactly. An adapter that drops, rewrites, or adds entries fails the whole response |
 | `required_permissions` | Sorted distinct declaration, equal to the request's permission set. This is provenance, not a grant |
 | `provenance.snapshot_cursor` | Optional bounded audit metadata, explicitly `null` when absent. Never acknowledged to the source |
 | `provenance.fetched_unix_seconds` | Optional source-fetch time, explicitly `null` when absent. Never a substitute for authoritative freshness checks |
@@ -102,6 +105,7 @@ The Proposal-to-submit translation stays unchanged:
 - Every source becomes a `SourceSnapshot`, retaining `issue`, `revision` as `source_revision`, and `content_digest` verbatim.
 - `task.constraints` becomes submit `constraints` verbatim.
 - An empty `task.verification_argv` becomes no verification commands. A nonempty argv becomes exactly one command in the submit command's list.
+- `task.verification_writable_paths` becomes the submit command's `verification_writable_paths` declaration verbatim — absent or empty declares no writable output area (#672).
 - Origin is `selector`. The installation supplies the actor. Replay key is `proposal/<selector>:<key>`.
 - `required_permissions` participates in proposal identity and audit provenance. It is not an added submit field or a permission granted to Work. Core checks capability coverage.
 
@@ -134,6 +138,8 @@ The key preserves the existing `proposal-v1` digest algorithm. Construct this se
 	"required_permissions": ["workspace_write"]
 }
 ```
+
+`task.verification_writable_paths` (#672) joins this semantic object only when the task declares writable paths — a task that declares nothing keeps the exact key recipe proposals minted before the member existed, so an upgrade replays them instead of re-admitting.
 
 This snippet illustrates the semantic payload for a singleton; the complete grouped example has a digest over both members. Canonical JSON uses recursively sorted object keys, compact separators, UTF-8 strings serialized as in `workloop_core::domain::canonical_json`, and no insignificant whitespace. Arrays retain order. Sources, constraints, and permissions use the sorted orders specified above. Constraints and permissions sort by UTF-8 bytes. The launcher recomputes the key, rather than trusting the adapter's claim.
 

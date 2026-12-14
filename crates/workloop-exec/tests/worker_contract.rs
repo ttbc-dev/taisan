@@ -86,6 +86,9 @@ fn fixture_sup<P: ProcessControlPort>(
 fn config_with(host_write: bool) -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("worker-contract"),
             repository: repo(),
@@ -109,6 +112,9 @@ fn config_with(host_write: bool) -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write,
@@ -186,6 +192,7 @@ fn submit_and_admit(store: &SqliteStore, cfg: &WorkloopConfig, key: &str) -> (Wo
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         ),
         NOW,

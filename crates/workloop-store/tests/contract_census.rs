@@ -61,6 +61,9 @@ fn publisher() -> HostActorRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -82,6 +85,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -120,6 +126,7 @@ fn submit_with_sources(
                 sources,
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -527,6 +534,111 @@ fn judged_round_leaves_no_wait_or_orphan() {
     assert!(orphans(&c).is_empty(), "{c:?}");
 }
 
+/// #517: a sealed round with zero occurrences can never receive a
+/// judgment — both runtime gates treat the empty set as satisfied —
+/// so it is not a judgment wait: it leaves `items` and `total`, and
+/// is honestly accounted in the section context. A round with
+/// occurrences but no judgment stays a real wait.
+#[test]
+fn empty_sealed_round_is_not_a_judgment_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w_empty, e_empty) = submit(&store, "e0");
+    open_change(&store, &w_empty, "sha-e", NOW);
+    seal_review(&store, &w_empty, "sha-e", &[], Some(&e_empty), NOW);
+    let (w_real, e_real) = submit(&store, "e1");
+    open_change(&store, &w_real, "sha-r", NOW);
+    seal_review(&store, &w_real, "sha-r", &["f-1"], Some(&e_real), NOW);
+
+    let c = census(&store);
+    let rounds = unjudged_rounds(&c);
+    assert_eq!(rounds.len(), 1, "{c:?}");
+    let JudgmentWaitItem::UnjudgedRound {
+        work_id,
+        occurrence_count,
+        ..
+    } = rounds[0]
+    else {
+        panic!()
+    };
+    assert_eq!(*work_id, w_real);
+    assert_eq!(*occurrence_count, Some(1));
+    // Reported, never silently dropped — but as context, not a wait.
+    assert_eq!(
+        c.judgment_waits.context.as_ref().unwrap()["excluded_empty_rounds"],
+        1
+    );
+    assert_eq!(c.judgment_waits.total, 1);
+}
+
+/// #517: a round whose occurrence read FAILS cannot prove the set is
+/// empty — it stays a reported wait with `occurrence_count: null`
+/// (unreadable evidence is never silently dropped), and it is not an
+/// excluded empty round.
+#[test]
+fn unreadable_occurrence_read_still_reports_unjudged_round_with_null_count() {
+    // File-backed store so a second connection can plant a row the
+    // typed API can never write.
+    let unique = format!(
+        "taisan-census-unreadable-occ-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, eid) = submit(&store, "uo");
+    open_change(&store, &work_id, "sha-uo", NOW);
+    seal_review(&store, &work_id, "sha-uo", &["f-1"], Some(&eid), NOW);
+    let round_id = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.pop().unwrap().id))
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // A blob in a TEXT column fails the String decode: the
+        // occurrence read errors, so the set cannot prove emptiness.
+        conn.execute(
+            "UPDATE finding_occurrences SET source_key = X'FFFE' WHERE round_id = ?1",
+            rusqlite::params![round_id],
+        )
+        .unwrap();
+    }
+    let c = census(&store);
+    // The unreadable read surfaces...
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "finding_occurrences"
+        )),
+        "{c:?}"
+    );
+    // ...and the round stays a reported wait with a null count — the
+    // set may still hold undecided occurrences.
+    let rounds = unjudged_rounds(&c);
+    assert_eq!(rounds.len(), 1, "{c:?}");
+    let JudgmentWaitItem::UnjudgedRound {
+        round_id: rid,
+        occurrence_count,
+        ..
+    } = rounds[0]
+    else {
+        panic!()
+    };
+    assert_eq!(*rid, round_id);
+    assert_eq!(*occurrence_count, None);
+    // Not counted among the excluded: exclusion requires a
+    // proven-empty set.
+    assert_eq!(
+        c.judgment_waits.context.as_ref().unwrap()["excluded_empty_rounds"],
+        0
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn released_wait_blocked_needs_ack_and_no_accepted_release() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -577,6 +689,7 @@ fn released_wait_blocked_needs_ack_and_no_accepted_release() {
             origin: Origin("cli".into()),
             idempotency_key: "c3-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: eid.clone(),
@@ -613,6 +726,7 @@ fn rejected_resume_does_not_count_as_a_release() {
             origin: Origin("cli".into()),
             idempotency_key: "c3b-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 99,
                 execution_id: eid.clone(),
@@ -657,6 +771,7 @@ fn repause_is_a_new_wait_generation() {
             origin: Origin("cli".into()),
             idempotency_key: "c3c-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: eid.clone(),

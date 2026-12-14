@@ -162,10 +162,16 @@ transport.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--runtime <argv0>` | `claude` | The runtime executable to spawn |
+| `--adapter <name>` | `claude` | The runtime adapter — the closed registry behind the [runtime adapter contract](runtime-adapter-contract.md) |
+| `--runtime <argv0>` | `claude` | The runtime executable to spawn (the selected adapter's default) |
 | `--runtime-arg <arg>` | — | Extra leading runtime argv (repeatable; e.g. a wrapper's flags) |
 | `--runtime-auth <path>` | `/taisan/runtime-auth` | File containing the runtime credential |
 | `--provider-config <path>` | `/taisan/provider-config` | Supervisor-validated `taisan.worker.bindings/1` provider config |
+
+The shim is runtime-neutral: flag spelling, the credential
+environment mapping, and the output dialect are owned by the
+selected runtime adapter — `claude` below — per the
+[runtime adapter contract](runtime-adapter-contract.md).
 
 ### Declaration
 
@@ -177,8 +183,9 @@ transport.
   "runtime": {"product": "claude-code", "version": "<observed --version>"},
   "protocol_versions": ["taisan.worker.request/2", "taisan.worker.report/2"],
   "roles": ["coding", "fix", "invariant_check", "review"],
-  "capabilities": ["invocation_transport.argv-v2", "process_control",
-                   "report_json", "workspace_read_only", "workspace_write"],
+  "capabilities": ["artifact_json", "invocation_transport.argv-v2",
+                   "process_control", "report_json",
+                   "workspace_read_only", "workspace_write"],
   "resume": "unsupported",
   "checkpoints": "workspace_commits",
   "runtime_artifact_store": null,
@@ -208,11 +215,29 @@ session handle.
   (bound-legal requests can exceed the OS per-argument limit, and a
   prompt on argv is visible in process listings) — writers get
   `acceptEdits` plus an enumerated `--allowedTools` list of
-  local-only `Bash(git <sub>:*)` subcommands (commits, branches,
-  merges and the like; `push`/`fetch`/`pull`/`remote`/`clone`/
-  `config` are not granted, so publication is denied at the tool
-  layer rather than relying on absent credentials); a configured
-  `model` is forwarded as `--model`.
+  read-only `Bash(git <sub>:*)` plumbing (`status`, `diff`, `log`,
+  `show`, `rev-parse`, `ls-files`, `cat-file`, `describe`,
+  `for-each-ref`, `grep`, `blame`, `ls-tree`, `shortlog`) and the
+  `produce-commit` helper; `push`/`fetch`/`pull`/`remote`/`clone`/
+  `config` are not granted, and neither are `commit`/`add`/`merge`
+  or any other write-capable git argv — publication is denied at
+  the tool layer rather than relying on absent credentials, and
+  the helper is the only way a produced commit comes to exist; a
+  configured `model` is forwarded as `--model`.
+- **The `produce-commit` helper.** The writer stages and commits
+  its work by running `<shim-executable> produce-commit [-m
+  <message>]` — the adapter's own binary re-invoked by absolute
+  path, so the helper is covered by the same read-only mount the
+  launch binds the worker executable under and a runtime cannot
+  rewrite it to carry a denied command. The helper runs `git add
+  -A` + `git commit` for the enclosing worktree under a fixed
+  `taisan-worker` identity with hooks suppressed; `produce-commit
+  merge <40-lowerhex revision | --abort>` starts or aborts the one
+  merge a conflict repair needs, and `produce-commit rm <path>…` /
+  `produce-commit mv <src> <dst>` cover file removal and rename
+  (the edit tools cannot delete). A staged script would sit in a
+  runtime-writable mount — the helper is a fixed subcommand
+  instead.
 - **Prompt construction.** The shim translates the request's retained
   inputs into one bounded prompt: the goal body, the ordered Issue
   snapshots, constraints, and declared `verification_argv` for
@@ -233,6 +258,28 @@ session handle.
   validated against the closed member shapes before entering the
   report — a malformed member or missing block is a typed `failed`
   report, never a silently dropped member and never an empty success.
+  For `invariant_check` the shim additionally cross-checks the claimed
+  `invariant_items` against the staged approved set — the same
+  exact-coverage predicate the coordinator's classifier applies —
+  before assigning any judgment status. A claim set that does not
+  exactly cover the approved items (a missing, duplicated, or unknown
+  id) is a member-contract violation: the report is a typed
+  `failed`/`internal_error` carrying the claims as recorded evidence,
+  never a completed judgment — including when a member verdicts
+  `violates`, because a violation inside unverifiable coverage is
+  diagnostic only, never the confirmed `negative` claim. When
+  coverage verifies, a completed `invariant_check` pass reports
+  `negative` when any member verdicts `violates` — the violation
+  claim wins over any `inconclusive` member — `inconclusive` when
+  any verdicts `inconclusive` (a completed-but-unproven assessment —
+  never `success`, never `failed`), and `success` only when every
+  member conforms. The supervisor applies the same precedence when a
+  report contradicts it: a judgment status whose members cannot
+  verify against the approved set is `invalid`
+  (`report.unverifiable`, v0.3 §6.1), a `violates` member classifies
+  `negative` whatever the status claims, and a status claiming more
+  than the verified members show is `invalid` (`report.contradictory`)
+  — never `unproven`.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit
@@ -258,10 +305,11 @@ session handle.
 
 The runtime credential is resolved **by reference** and staged at the
 sandbox `/taisan/runtime-auth` mount (or the path given by
-`--runtime-auth` in uncontained launches). The shim reads the file and
-sets it as the runtime child's `ANTHROPIC_API_KEY` — on that child's
-environment only. It is never set on the shim's own process, so the
-shim-run verification commands and the report/log never observe it.
+`--runtime-auth` in uncontained launches). The shim reads the file and passes the credential to the selected
+runtime adapter. The Claude adapter maps it to the runtime child's
+`ANTHROPIC_API_KEY` — on that child's environment only. It is never
+set on the shim's own process, so the shim-run verification commands
+and the report/log never observe it.
 `GH_TOKEN`/`GITHUB_TOKEN` are stripped from the child's environment
 entirely: the Worker has no GitHub mutation authority, no inherited
 credential helper, and no publication credential by construction.

@@ -182,10 +182,36 @@ A pre-publication correction binds the exact predecessor artifact, Work/specific
 | Role | Translation | Report contents |
 | --- | --- | --- |
 | Coding / Fix | Prompt built from goal, source snapshots or finding occurrences, constraints, and verification argv. Edits and local commits allowed in `/workspace`. Publication tools and outer loops are disabled by the shim's tool allowlist and by the absence of credentials | `claimed_head`, optional `claimed_checks`; the commit itself is handed off by the supervisor |
-| InvariantCheck | The supervisor prepares a read-only checkout of the exact artifact commit. Prompt lists every invariant ID of the approved set. Edits are not allowed (workspace bind is read-only for this role) | One `ReportedInvariantItem` per invariant; #51 decides coverage and validity |
+| InvariantCheck | The supervisor prepares a read-only checkout of the exact artifact commit. Prompt lists the approved set's invariant IDs that still owe a model verdict — every item whose declared mechanical proof the machine owns is named separately instead: *mechanically proven* (a bound `pass` verification record already satisfies it) or *machine-bound, unresolved* (its declared proof has not resolved a pass; only machine evidence can judge it). Neither carries a required verdict. Edits are not allowed (workspace bind is read-only for this role) | One `ReportedInvariantItem` per listed invariant; a member claim for any machine-owned item — proven or unresolved — is rejected coverage. #51 decides coverage and validity |
+
 | CodeReview | Read-only checkout of the exact `DiffTarget`. Prompt covers the immutable diff. `review_source` is a retained snapshot materialized by the supervisor before dispatch — the Worker never fetches remote review input itself; an absent, stale, or undeliverable source makes the request invalid and stops dispatch | `findings` for this single requested source; #51 seals the snapshot |
 
-The shim runs `claude -p` with `--output-format stream-json`, a bounded `--max-turns`, an explicit tool allowlist and permission mode, and `--strict-mcp-config` with an empty MCP config. Flags are hygiene and translation, not enforcement. Exact flags and the stream schema are pinned to the runtime version recorded in `WorkerCapabilities`. A runtime version that differs from the declaration is a configuration repair, not a silent upgrade.
+### Invariant-set item grammar (worker implementors, #602)
+
+`invariant-set.json` items come in two shapes, mixed freely within
+one set: a **legacy string** — the bare invariant id — and a
+**bound object** — `{"id": "…", "proof": {"mechanical":
+["verification_argv[N]"]}}`. The set's body, identity, and digest
+cover both forms identically; Core never rewrites a semantic subset
+into a second body.
+
+Worker rules:
+
+- Parse both shapes. A `proof` object names **machine-owned** items:
+  the Worker must not emit member verdicts for them — a claim is
+  rejected coverage, proven or not. Only non-proof items carry
+  required verdicts.
+- A dispatched request whose stamped set contains any bound item
+  lists `invariant_set_proof_items` in
+  `required_capabilities.capabilities`. Declaring it is honest only
+  when the adapter actually parses both shapes — the declaration
+  probe is bound into the request, and negotiation refuses the
+  launch with `capability_missing` when the capability is absent,
+  so the object grammar never reaches a string-only parser. A
+  string-only set never triggers the requirement, keeping old
+  workers compatible.
+
+The shim runs `claude -p` with `--output-format stream-json`, a bounded `--max-turns`, an explicit tool allowlist and permission mode, and `--strict-mcp-config` with an empty MCP config. Flags are hygiene and translation, not enforcement. Exact flags and the stream schema are pinned to the runtime version recorded in `WorkerCapabilities`. A runtime version that differs from the declaration is a configuration repair, not a silent upgrade. This claude-specific surface is one implementation of the neutral shim↔runtime boundary in [runtime-adapter-contract.md](runtime-adapter-contract.md): the flag spelling, credential environment mapping, and output dialect are adapter-owned, selected by `--adapter` on `worker_argv`, and `claude` is the default adapter.
 
 ### start, observe, stop
 
@@ -210,6 +236,40 @@ This section describes the existing local handoff. The remote v0.4
 manifest is separate transfer metadata in a per-Invocation out
 directory. See [handoff manifest custody](handoff-manifest-custody.md)
 for its identity, collection, and acknowledgement rules.
+
+Managed custody is marked by `TAISAN_REMOTE_INVOCATION=1` in the
+scrubbed launch environment. The remote endpoint marks every Worker
+it launches; the local supervisor marks every *contained* launch —
+the custody sandbox carries no toolchain, so the declared
+`verification_argv` defers to the supervisor verification stage on
+either side rather than running inside the worker. Only under the
+marker does the custody contract apply. The shim
+then sweeps the workspace `artifact.json` manifest and whatever the
+runtime left behind into one produced commit, and rewrites the
+report's `claimed_head` and `continuation.workspace_commit` to that
+commit — the report's head claim names the commit collection
+promotes, so the claim check compares like-for-like, while the
+manifest's embedded `claimed_head` stays the runtime's own head.
+Beside `report.json` the shim writes `out/handoff.json`, the
+`taisan.remote.handoff/1` manifest naming the produced commit and the
+descriptor set the produced tree carries. An uncontained local launch
+never sees the marker and keeps the workspace-manifest evidence path;
+a read-only grant sweeps no commit and writes no handoff manifest.
+
+Because the produced commit carries the manifest, a successor run's
+checkout holds the predecessor's bound manifest as tracked content.
+Under the remote marker the shim treats a tracked `artifact.json`
+whose bytes parse as `taisan.worker.artifact/1` as superseded shim
+evidence — the new produced commit carries the current invocation's
+own bound manifest — while any other tracked bytes remain repository
+content it never rewrites (the local `Unfulfillable` collision
+applies unchanged). A produced commit whose only delta over the
+run's expected head is that manifest slot — its add or its
+supersede, still carrying the invocation's own bound manifest — is
+the remote `nothing_produced`, matching the local
+`produced == branch_start` verdict on an empty run; a slot write
+leaving any other bytes is real work the per-artifact verdicts
+judge.
 
 ### Ownership
 
@@ -308,7 +368,7 @@ The runner is a supervised effect of the CLI loop, not a Worker Invocation; it i
 - **Filesystem.** Read-only binds of the system directories the runtime and toolchain need; tmpfs for `HOME`, `/tmp`, and `/run`; read-write binds only for `/workspace` (read-only for InvariantCheck and CodeReview) and `/taisan/out`; read-only bind of `/taisan/request.json`, the supervisor-validated `/taisan/provider-config` contract document, and, if needed, the single runtime credential file. The profile also declares the CA trust-store locations a TLS runtime needs — bundle files and hashed directories at their conventional distribution paths — and each that exists on the host is bound read-only at its own path; a declared path absent on the host is skipped, never relocated, and `/etc` is never mounted wholesale. The owner's home directory, other workspaces, the state store, the handoff repository, and installation config are not mounted.
 - **Credentials.** The environment is constructed from an allowlist, not inherited. Runtime credentials come from a credential reference resolved by the supervisor and passed as an environment variable or a read-only file; their values never appear in argv, request files, logs, or evidence. No repository-host credential, git credential helper, SSH agent socket, or keyring socket enters the sandbox. Git inside the sandbox pins its rules through the environment, because repository-local `.git/config` outranks `GIT_CONFIG_GLOBAL`: `GIT_ALLOW_PROTOCOL=file` denies every transport except the local one regardless of any `protocol.<name>` a workspace plants, and an empty `credential.helper` at `GIT_CONFIG_COUNT` command scope clears every helper a lower scope accumulated. The generated `GIT_CONFIG_GLOBAL` config carries the same rules (`credential.helper=` and `protocol.allow=never` except `file`) as a second layer. The profile's declared commit identity arrives through the same environment as `GIT_AUTHOR_*`/`GIT_COMMITTER_*` — the sandbox has no `/etc/passwd` and git config is sealed, so without it the runtime's local `git commit` fails outright — and the first existing declared trust-store file and directory are exposed as `SSL_CERT_FILE`/`SSL_CERT_DIR` for runtimes whose TLS defaults differ from the bound locations.
 - **Network (N1, mandatory).** `--unshare-net` leaves only loopback. A taisan-owned CONNECT proxy outside the sandbox listens on a Unix socket bound into the sandbox and exposed to the runtime as `HTTPS_PROXY` through an in-sandbox relay. The proxy allows CONNECT only to the configured model-API host names and port 443, resolves DNS itself, logs allowed and denied destinations as bounded evidence, and denies everything else. TLS is not inspected. Coding, Fix, InvariantCheck, and CodeReview Invocations all get the same model-API-only proxy. Read-only assessment roles need model access too. The supervisor verification runner gets no proxy or runtime credentials.
-- **Process.** `--unshare-pid` makes bwrap's child the PID-namespace init; `--die-with-parent` and `--new-session` prevent survival after the supervisor-spawned leader and terminal injection.
+- **Process.** `--unshare-pid` makes bwrap's child the PID-namespace init; `--die-with-parent` and `--new-session` prevent survival after the supervisor-spawned leader and terminal injection. The parent-death signal is thread-scoped: every supervised spawn forks on a single process-lifetime launcher thread, so the flag binds the sandbox to the supervising *process*'s death — never to the op thread that dispatched the launch.
 
 ### Process descendants and stop proof
 

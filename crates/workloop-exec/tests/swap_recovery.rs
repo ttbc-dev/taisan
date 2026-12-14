@@ -84,6 +84,9 @@ fn repo() -> RepositoryRef {
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
         host: HostTemplate {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
@@ -107,6 +110,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -162,13 +168,14 @@ fn authorize(store: &SqliteStore) {
 }
 
 fn submit_and_admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
-    submit_and_admit_with(store, key, vec![])
+    submit_and_admit_with(store, key, vec![], vec![])
 }
 
 fn submit_and_admit_with(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId) {
     let request = CommandRequest {
         actor: actor(),
@@ -179,6 +186,7 @@ fn submit_and_admit_with(
             sources: vec![],
             constraints: vec![],
             verification_argv,
+            verification_writable_paths,
         },
     };
     let decision = handle_command(store, &config(), &request, NOW).unwrap();
@@ -906,6 +914,7 @@ fn u46c_interrupted_export_import_recovers_under_changed_config_without_duplicat
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let spawns = Rc::new(Cell::new(0usize));
     let prior_argv = vec![fixture_bin(), "clean-exit".into()];
@@ -928,6 +937,7 @@ fn u46c_interrupted_export_import_recovers_under_changed_config_without_duplicat
             &store,
             "u46c-crash-a",
             vec![vec!["git".into(), "rev-parse".into(), "HEAD".into()]],
+            vec![],
         );
         let (work_2, exec_2) = submit_and_admit(&store, "u46c-crash-b");
         let (_base_1, produced_1) =
@@ -1294,6 +1304,7 @@ fn u46c_recollection_acknowledges_and_retains_git_objects_under_changed_config()
         verification: None,
         verification_placement: workloop_core::placement::PlacementTarget::Local,
         remote_verification_executor: None,
+        remote_verify: None,
     };
     let spawns = Rc::new(Cell::new(0usize));
     let prior_argv = vec![fixture_bin(), "clean-exit".into()];
@@ -1316,6 +1327,7 @@ fn u46c_recollection_acknowledges_and_retains_git_objects_under_changed_config()
             &store,
             "u46c-recall",
             vec![vec!["git".into(), "rev-parse".into(), "HEAD".into()]],
+            vec![],
         );
         let (_base, produced) = git_workspace(&ws_root.join(format!("ws-{}", work.0)), &work);
         sup.consume_requests(&store, NOW).unwrap();
