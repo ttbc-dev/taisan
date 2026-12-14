@@ -7731,6 +7731,128 @@ fn a_note_less_resume_clears_a_pending_resume_note() {
     );
 }
 
+/// #704: a launch proven never to have spawned hands the consumed note
+/// back — the refund rolls back the mint's consume in the same commit
+/// that re-arms the role, so the pending instruction survives on the
+/// paused Execution instead of dying on a request no worker ever saw.
+#[test]
+fn launch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn5");
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn5-resume-note",
+                CommandBody::Resume {
+                    note: Some("rebase onto main first".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+    assert_eq!(read_execution(&store, &e1).resume_note, None);
+
+    let mut inv = recorded_invocation(&e1, "inv-rn5");
+    inv.request_id = refused_rid.clone();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: inv.clone(),
+        }],
+    );
+    abandon_invocation(&store, &inv);
+    launch_refused(&store, &e1, &inv.id);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "a launch that never spawned restores the pending instruction"
+    );
+    let request = store
+        .transact(|tx| tx.request(&refused_rid))
+        .unwrap()
+        .expect("the refused request row remains for audit");
+    assert_eq!(
+        request.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "the refused request keeps its copy for audit"
+    );
+}
+
+/// #704: the same restore for a dispatch refused before any launch —
+/// the minted request never materialized a body, so its consumed note
+/// comes back onto the Execution.
+#[test]
+fn dispatch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn6");
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn6-resume-note",
+                CommandBody::Resume {
+                    note: Some("keep the public API unchanged".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("keep the public API unchanged"),
+        "a refused dispatch restores the pending instruction"
+    );
+}
+
 /// #704: an over-bound note is a typed `invalid_request` refusal whose
 /// evidence names a length and a digest, never the operator's text;
 /// nothing moves.

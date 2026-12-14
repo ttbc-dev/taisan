@@ -4532,13 +4532,18 @@ fn assess(
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                if let Some(role) = tx
+                if let Some(inv) = tx
                     .invocations_for_execution(&execution.id)?
                     .into_iter()
                     .find(|inv| inv.id == *invocation_id && inv.request_id == live_request)
-                    .map(|inv| inv.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    // The mint charged the role and moved the one-shot
+                    // note onto the request row in the same commit; the
+                    // refused attempt hands both back (#704).
+                    let consumed_note = tx
+                        .request(&inv.request_id)?
+                        .and_then(|request| request.resume_note);
+                    refund_refused_attempt(tx, &mut next, inv.role, consumed_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
@@ -4682,12 +4687,11 @@ fn assess(
                     execution.invocations_used.saturating_sub(1)
                 );
                 if *request_id == live_request
-                    && let Some(role) = tx
+                    && let Some(request) = tx
                         .request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
-                        .map(|request| request.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    refund_refused_attempt(tx, &mut next, request.role, request.resume_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -6173,6 +6177,12 @@ fn mark_invocation(
 /// spawned hands both back: `next_role` re-arms so a `resume` re-issues
 /// the recorded role instead of degrading to `Coding`, and the bounded
 /// ledgers refund so the re-issued dispatch is charged exactly once.
+/// The writer mint also moved the one-shot `resume_note` onto the
+/// request row and cleared the Execution in the same commit (#704):
+/// `consumed_note` restores it, since an instruction that never reached
+/// a worker stays pending — only a fresh note-less `resume` may clear
+/// it. A refused read-only mint consumed nothing (`resume_note` is
+/// `None` on its row), so the restore is a no-op there.
 /// `invocations_used` deliberately stays charged: every request-creation
 /// attempt counts against `max_invocations`, and the counter mints
 /// request ids that must never repeat.
@@ -6180,8 +6190,12 @@ fn refund_refused_attempt(
     tx: &mut dyn TxView,
     next: &mut Execution,
     role: InvocationRole,
+    consumed_note: Option<String>,
 ) -> Result<(), StoreError> {
     next.next_role = Some(role.clone());
+    if let Some(note) = consumed_note {
+        next.resume_note = Some(note);
+    }
     match role {
         InvocationRole::Fix => {
             let mut usage = tx
