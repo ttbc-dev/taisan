@@ -1469,15 +1469,17 @@ pub fn build_request_body(
     };
 
     // --- budget ---------------------------------------------------------
-    // The deadline anchors at first dispatch and is the Execution's
-    // recorded runtime limit; `max_runtime_seconds` is what remains.
-    let started = durable
-        .execution
-        .started_unix_seconds
-        .unwrap_or(now_unix_seconds);
+    // The deadline anchors at first dispatch: the Execution's recorded
+    // runtime limit shifted by the durably excluded pause spans — the
+    // same active-time bound `over_runtime` enforces (#710), so a pause
+    // that spanned the old wall instant does not strand a resumed
+    // Execution at dispatch. `max_runtime_seconds` is what remains.
     let runtime_limit =
         i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
-    let deadline = started.saturating_add(runtime_limit);
+    let deadline = durable
+        .execution
+        .runtime_deadline_unix_seconds(now_unix_seconds)
+        .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
     if deadline <= now_unix_seconds {
         return Err(refusal(invalid("request deadline has already elapsed")));
     }

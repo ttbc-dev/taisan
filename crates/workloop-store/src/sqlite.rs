@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `28` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `27`
+//! `PRAGMA user_version` is the format gate: `29` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `28`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -99,8 +99,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// the handoff-or-adopted union), and `adopted_artifacts` gains the
 /// `verification_placement` pin column the handoff row already
 /// carried.
+/// `29` adds `executions.paused_seconds_total`, the durable
+/// per-Execution pause accumulation the active-time runtime bound
+/// subtracts (#710).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 28;
+pub(crate) const FORMAT_VERSION: i64 = 29;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -255,6 +258,9 @@ const V27_ADDED_TABLES: &[&str] = &[];
 /// verification subjects (#664), and adds the
 /// `adopted_artifacts.verification_placement` column by guarded ALTER.
 const V28_ADDED_TABLES: &[&str] = &[];
+/// The v28 → v29 migration adds no tables — it adds
+/// `executions.paused_seconds_total` by guarded ALTER (#710).
+const V29_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -559,6 +565,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -582,6 +589,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -604,6 +612,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -625,6 +634,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -645,6 +655,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -664,6 +675,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -682,6 +694,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -704,6 +717,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -726,6 +740,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -746,6 +761,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -763,6 +779,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -781,6 +798,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -795,6 +813,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -808,6 +827,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -820,6 +840,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -830,6 +851,7 @@ impl SqliteStore {
                         !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
@@ -837,15 +859,26 @@ impl SqliteStore {
                 // `review_coverage` in place, no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V27_ADDED_TABLES.contains(t) && !V28_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 28 {
                 // A v27 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
                 // place and alters `adopted_artifacts`, no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V28_ADDED_TABLES.contains(t))
+                    .filter(|t| !V28_ADDED_TABLES.contains(t) && !V29_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v28 file is complete — v29 adds a column, no
+                // new table.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V29_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1270,6 +1303,25 @@ impl SqliteStore {
                 }
                 tx.execute_batch("DROP TABLE review_arms_v21")
                     .map_err(internal)?;
+            }
+            // v28 → v29: the durable per-Execution pause accumulation
+            // the active-time runtime bound subtracts (#710). Existing
+            // rows decode to zero paused time — the bound then measures
+            // the full wall clock for executions that predate the
+            // field, the conservative side.
+            let has_paused_seconds_total: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='paused_seconds_total')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_paused_seconds_total {
+                tx.execute_batch(
+                    "ALTER TABLE executions ADD COLUMN paused_seconds_total INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(internal)?;
             }
             // v26 → v27 coverage carryover: port the rows the narrow
             // CHECK table held into the widened `review_coverage`
@@ -1978,7 +2030,8 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         recovery_deadline_unix_seconds: row.get(19)?,
         uncertain_since_unix_seconds: row.get(20)?,
         paused_since_unix_seconds: row.get(21)?,
-        next_role: opt_untag(row.get::<_, Option<String>>(22)?)?,
+        paused_seconds_total: row.get::<_, i64>(22)? as u64,
+        next_role: opt_untag(row.get::<_, Option<String>>(23)?)?,
     })
 }
 
@@ -1987,7 +2040,8 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     enqueued_seq, allowed_effects, input, budget, invocations_used, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
-    uncertain_since_unix_seconds, paused_since_unix_seconds, next_role";
+    uncertain_since_unix_seconds, paused_since_unix_seconds, \
+    paused_seconds_total, next_role";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -2649,8 +2703,8 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          invocations_used, review_rounds_used, started_seq, \
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
-         paused_since_unix_seconds, next_role) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+         paused_since_unix_seconds, paused_seconds_total, next_role) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
         params![
             e.id.0,
             e.work_id.0,
@@ -2674,6 +2728,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.recovery_deadline_unix_seconds,
             e.uncertain_since_unix_seconds,
             e.paused_since_unix_seconds,
+            e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
         ],
     )?;
@@ -2692,8 +2747,8 @@ fn update_execution(
          invocations_used=?15, review_rounds_used=?16, started_seq=?17, \
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
-         paused_since_unix_seconds=?22, next_role=?23 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?24",
+         paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?25",
         params![
             e.id.0,
             e.work_id.0,
@@ -2717,6 +2772,7 @@ fn update_execution(
             e.recovery_deadline_unix_seconds,
             e.uncertain_since_unix_seconds,
             e.paused_since_unix_seconds,
+            e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
             tag(expected),
         ],

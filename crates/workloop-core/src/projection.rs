@@ -1549,10 +1549,11 @@ pub enum WriterState {
 pub struct SupervisionRecord {
     pub execution_id: ExecutionId,
     /// The earliest bound supervision must act on, as a wall-clock
-    /// instant: the Execution's runtime deadline once dispatched, and
-    /// the Work-wide automatic-time deadline once the chain has a first
-    /// dispatch (shifted by recorded human-decision waiting, which the
-    /// ceiling excludes). `None` while neither bound is anchored.
+    /// instant: the Execution's active-runtime deadline once dispatched
+    /// (shifted by durably excluded pause spans, evaluated at `now`),
+    /// and the Work-wide automatic-time deadline once the chain has a
+    /// first dispatch (shifted by recorded human-decision waiting, which
+    /// the ceiling excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1569,13 +1570,12 @@ pub struct SupervisionRecord {
 pub fn supervision(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
+    now_unix_seconds: i64,
 ) -> Result<Option<SupervisionRecord>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    let mut deadline = execution
-        .started_unix_seconds
-        .map(|s| s + execution.budget.runtime_limit_seconds as i64);
+    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
