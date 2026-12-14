@@ -1511,3 +1511,84 @@ fn a_long_operand_refuses_under_a_configured_forbidden_list() {
     let open = guard_policy(root.path(), &["echo"], &[]);
     assert!(evaluate_command(&format!("echo {message}"), &open).is_ok());
 }
+
+#[test]
+fn a_cwd_builtin_cannot_shift_the_resolution_root() {
+    let root = Root::new("cwd-builtin");
+    // `cd`/`pushd`/`popd` mutate the shell's cwd, shifting the root
+    // every later segment resolves against: `cd public && cat
+    // ../secret/file` resolves the operand under <root>, but the shell
+    // runs `cat` from <root>/public onto <root>/secret/file. The
+    // evaluator does not model cwd state, so the builtin refuses — the
+    // same posture the root-shifting wrapper options take.
+    let policy = guard_policy(
+        root.path(),
+        &["cd", "pushd", "popd", "chdir", "cat"],
+        &["secret"],
+    );
+    for command in [
+        "cd public && cat ../secret/file",
+        "cd public; cat ../secret/file",
+        "pushd public && cat ../secret/file",
+        "popd && cat ../secret/file",
+        "chdir public && cat ../secret/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} shifted the resolution root"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ResolutionRootShift { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The builtin refuses even where it could not reach a later
+    // segment: the evaluator does not model cwd state at all.
+    evaluate_command("cd public", &policy).expect_err("bare cd still refuses");
+    // Shell `-c` recursion and wrapper unwrap evaluate the same program
+    // word, so the refusal applies at every nesting the evaluator sees.
+    let policy = guard_policy(
+        root.path(),
+        &["cd", "cat", "sh", "builtin", "command", "env"],
+        &["secret"],
+    );
+    for command in [
+        "sh -c 'cd public; cat ../secret/file'",
+        "builtin cd public && cat ../secret/file",
+        "command cd public && cat ../secret/file",
+        "env cd public",
+    ] {
+        evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} nested a cwd builtin"));
+    }
+    // A `/`-carrying spelling execs a subprocess — it can never mutate
+    // the caller's cwd — so it is admitted on its own entry as before.
+    let policy = guard_policy(root.path(), &["tools/cd"], &[]);
+    assert!(evaluate_command("tools/cd", &policy).is_ok());
+}
+
+#[test]
+fn a_path_bearing_allowlist_entry_does_not_admit_a_bare_name() {
+    let root = Root::new("entry-scope");
+    // A `/`-bearing entry promises one executable path — `tools/cat`
+    // admits that spelling (or a canonical wildcard subtree), never the
+    // PATH-resolved basename: a different `cat` binary would pass
+    // unchecked under the same name.
+    let policy = guard_policy(root.path(), &["tools/cat"], &["secret"]);
+    let refusal = evaluate_command("cat public/file", &policy)
+        .expect_err("a path-bearing entry must not admit the bare name");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
+    // The `/`-bearing wildcard arm was already scoped: `tools/*` still
+    // does not admit a bare `cat`.
+    let policy = guard_policy(root.path(), &["tools/*"], &["secret"]);
+    evaluate_command("cat public/file", &policy)
+        .expect_err("a path-bearing wildcard must not admit the bare name");
+    assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
+    // Bare entries match as before, including through PATH-adjacent
+    // spellings the operator declared.
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    assert!(evaluate_command("cat public/file", &policy).is_ok());
+}

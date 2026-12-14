@@ -15,8 +15,9 @@
 //! characters, brace expansion, command substitution inside double
 //! quotes), wrapper options
 //! that shift the inner command's resolution root (`env -C`, `sudo -D`,
-//! `sudo -R`, `--chdir`, `--chroot`), and wrapper options outside the
-//! closed per-wrapper inventory.
+//! `sudo -R`, `--chdir`, `--chroot`), cwd-mutating builtins spelled as
+//! a bare program word (`cd`, `chdir`, `pushd`, `popd`), and wrapper
+//! options outside the closed per-wrapper inventory.
 //!
 //! This evaluator is not wired to a production call site in this
 //! repository: the supervised seams spawn declared argv — the
@@ -81,6 +82,11 @@ pub const SHELL_COMMAND_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh"];
 /// eligible for an allowlist entry, and an empty allowlist denies them.
 pub const NON_UNWRAPPABLE_EXECUTORS: &[&str] = &["xargs", "find", "parallel"];
 
+/// Builtins that mutate the shell's working directory — only when the
+/// program word is a bare name; a `/`-carrying spelling execs a
+/// subprocess, which can never mutate the caller's cwd.
+pub const CWD_CHANGING_BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd"];
+
 /// Why a guarded command was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusalReason {
@@ -125,6 +131,14 @@ pub enum RefusalReason {
     /// modeled — the `env` wrapper is the sanctioned spelling — so the
     /// segment refuses rather than match on the wrong identity.
     EnvAssignmentPrefix { token: String },
+    /// The program word is a shell builtin that mutates the shell's
+    /// working directory (`cd`, `chdir`, `pushd`, `popd`), shifting the
+    /// root every later segment's relative paths resolve against — the
+    /// same unevaluable root-shift as a wrapper's `env -C`/`sudo -D`
+    /// option. The evaluator does not model cwd state across segments,
+    /// so the word refuses rather than evaluate later segments against
+    /// the wrong root.
+    ResolutionRootShift { builtin: String },
 }
 
 impl fmt::Display for RefusalReason {
@@ -170,6 +184,10 @@ impl fmt::Display for RefusalReason {
             Self::EnvAssignmentPrefix { token } => write!(
                 f,
                 "environment-assignment prefix '{token}' is not statically evaluable; use the env wrapper"
+            ),
+            Self::ResolutionRootShift { builtin } => write!(
+                f,
+                "builtin '{builtin}' shifts the shell's resolution root and is not statically evaluable"
             ),
         }
     }
@@ -781,6 +799,22 @@ fn evaluate_segment(
     // admitted only on its own spelling: a literal entry or a
     // `/`-bearing canonical wildcard prefix, never its basename.
     let path_qualified = program.contains('/');
+    // A bare `cd`/`chdir`/`pushd`/`popd` word is dispatched by the
+    // shell as a builtin that mutates its working directory — shifting
+    // the root every later segment's relative paths resolve against,
+    // the same unevaluable root-shift the `env -C`/`sudo -D` options
+    // refuse. The evaluator does not model cwd state across segments,
+    // so the word refuses rather than let a later segment's operand
+    // pass on the wrong root. A `/`-carrying spelling execs a
+    // subprocess, which can never mutate the caller's cwd.
+    if !path_qualified && CWD_CHANGING_BUILTINS.contains(&name.as_str()) {
+        return Err(refusal(
+            segment,
+            segment_index,
+            name.clone(),
+            RefusalReason::ResolutionRootShift { builtin: name },
+        ));
+    }
     if path_qualified {
         // Admission first, then the basename's semantics: once the
         // operator admits `tools/sh`, the word is a shell invocation
@@ -997,6 +1031,12 @@ fn allowlist_matches(segment: &Segment, name: &str, root: &Path, allowed: &[Stri
         }
         if path_qualified {
             return entry == program;
+        }
+        // A `/`-bearing entry promises one executable path — admitted
+        // literally above — and never widens to a bare PATH-resolved
+        // basename: `tools/cat` admits `tools/cat`, not `cat`.
+        if entry.contains('/') {
+            return false;
         }
         let entry_name = program_name(entry);
         entry_name == name || entry == program
