@@ -609,6 +609,90 @@ fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
     );
 }
 
+/// A deduped unscoped pass still runs the host-wide `capability_held`
+/// re-drive: the sweep is the only event that releases a parked
+/// publish chain, so suppressing it for an unchanged report would
+/// leave a Work parked behind an authorized ledger forever — e.g.
+/// when a scoped pass for another Work authorized the capability
+/// while its bounded re-drive skipped this lane.
+#[test]
+fn a_deduped_unscoped_pass_still_redrives_host_wide_waiters() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The recorded report denies the required write capability while
+    // every other row stands authorized — both waiters are held, and a
+    // scoped pass's merged report will differ from it only on the
+    // in-scope rows.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(intents(&store).is_empty(), "the denied row holds the gate");
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    // w2's scoped pass authorizes its required set; the re-drive is
+    // bounded to w2's lane, so w1 stays parked.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "the bounded sweep released w2 only"
+    );
+
+    // The unscoped pass's merged report is byte-identical to the
+    // bounded one: dedupe suppresses the durable row, but the
+    // host-wide re-drive the suppressed observation would have run is
+    // still owed — it is the only event that releases w1's parked
+    // publish chain.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, None)
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an identical merged report records no durable row"
+    );
+    let after = intents(&store);
+    assert!(
+        after
+            .iter()
+            .any(|i| i.work_id == w1 && matches!(i.action, HostAction::PushRef { .. })),
+        "the deduped unscoped pass still releases the parked waiter: {after:?}"
+    );
+}
+
 /// A scoped pass whose probe cannot prove the bound credential
 /// refreshes nothing: every entry carries the previous report's value,
 /// so the merged report is byte-identical to it and costs no durable
