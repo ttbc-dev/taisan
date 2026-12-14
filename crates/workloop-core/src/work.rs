@@ -3968,13 +3968,18 @@ pub fn admit_queued_role(
         expected_state: execution.state.clone(),
     })?;
     // Work-wide accounting: first dispatch anchors automatic time; a fix
-    // admission charges the fix account.
+    // admission charges the fix account. Every admission also re-anchors
+    // the no-progress clock — the freshly committed request is a new
+    // attempt whose stall window starts at this mint, so recovery and
+    // queue waits a survived Execution sat out are never measured as the
+    // new invocation's missing progress (#748).
     let mut usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     if usage.first_dispatch_unix_seconds.is_none() {
         usage.first_dispatch_unix_seconds = Some(now_unix_seconds);
     }
+    usage.last_dispatch_unix_seconds = Some(now_unix_seconds);
     if role == InvocationRole::Fix {
         usage.fix_invocations_used += 1;
     }
@@ -6221,10 +6226,17 @@ pub fn material_progress_basis(fact: &ObservationFact) -> Option<MaterialProgres
 
 /// The Work's material-progress clock, derived from the durable usage
 /// row. `last_progress_at` is the committed timestamp of the last
-/// material-progress record; a Work with no commit anchors at first
-/// dispatch. A stored signal that cannot be read — a timestamp
-/// without its recorded basis, or one preceding first dispatch — is
-/// `Unknown`: surfaced, never treated as progress or as death.
+/// material-progress record, or the latest dispatch when no newer
+/// progress exists — a Work with neither anchors at first dispatch. A
+/// stored signal that cannot be read — a timestamp without its
+/// recorded basis, or one preceding first dispatch — is `Unknown`:
+/// surfaced, never treated as progress or as death.
+///
+/// The dispatch anchor is what keeps a recovered Work alive (#748): a
+/// pause, recovery requeue, or operator resume re-dispatches through
+/// the same admission seam, and the freshly minted invocation measures
+/// its own `no_progress_seconds` window from that commit — the waits
+/// the chain survived are never billed as the new writer's stall.
 pub fn material_progress(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -6233,8 +6245,12 @@ pub fn material_progress(
         return Ok(MaterialProgressSignal::NotStarted);
     };
     let first = usage.first_dispatch_unix_seconds;
+    let dispatched = [usage.last_dispatch_unix_seconds, first]
+        .into_iter()
+        .flatten()
+        .max();
     match usage.last_progress_unix_seconds {
-        None => match first {
+        None => match dispatched {
             Some(at) => Ok(MaterialProgressSignal::Reading(MaterialProgress {
                 work_id: work_id.clone(),
                 last_progress_at: at,
@@ -6243,10 +6259,13 @@ pub fn material_progress(
             None => Ok(MaterialProgressSignal::NotStarted),
         },
         Some(at) if usage.last_progress_basis.is_some() && first.is_none_or(|f| at >= f) => {
+            let anchor = dispatched.map_or(at, |d| d.max(at));
             Ok(MaterialProgressSignal::Reading(MaterialProgress {
                 work_id: work_id.clone(),
-                last_progress_at: at,
-                basis: usage.last_progress_basis,
+                last_progress_at: anchor,
+                basis: (anchor == at)
+                    .then_some(usage.last_progress_basis)
+                    .flatten(),
             }))
         }
         Some(_) => Ok(MaterialProgressSignal::Unknown),

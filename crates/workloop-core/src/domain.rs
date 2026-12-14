@@ -504,14 +504,17 @@ impl MaterialProgressBasis {
 
 /// The Work's material-progress clock, derived from durable records:
 /// `last_progress_at` is the committed timestamp of the last
-/// material-progress record, or the first dispatch when the Work has
-/// never progressed.
+/// material-progress record, or the latest dispatch when the Work has
+/// no newer progress — a freshly admitted invocation measures its own
+/// `no_progress_seconds` window from its admission, never from a
+/// commit a survived recovery left behind (#748).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialProgress {
     pub work_id: WorkId,
     pub last_progress_at: i64,
     /// The recorded progress basis; `None` when `last_progress_at`
-    /// anchors at first dispatch — no progress commit exists.
+    /// anchors at a dispatch — the anchor is an admission commit, not
+    /// a progress commit.
     pub basis: Option<MaterialProgressBasis>,
 }
 
@@ -546,6 +549,15 @@ pub struct WorkUsage {
     /// The first dispatch across the whole Execution chain; anchors the
     /// automatic-time accounting.
     pub first_dispatch_unix_seconds: Option<i64>,
+    /// The latest invocation-request admission across the whole
+    /// Execution chain; a dispatch commits a fresh attempt, so the
+    /// no-progress clock re-anchors here — recovery and queue waits a
+    /// survived Execution sat out are never measured as the new
+    /// invocation's stall (#748). `None` on rows written before the
+    /// record existed — the derivation then anchors exactly as it did
+    /// before the field existed.
+    #[serde(default)]
+    pub last_dispatch_unix_seconds: Option<i64>,
     /// Wall clock of the last material-progress event.
     pub last_progress_unix_seconds: Option<i64>,
     /// The basis recorded with the last material-progress commit.
@@ -639,6 +651,7 @@ impl WorkUsage {
             equivalent_signature: None,
             automatic_seconds_used: 0,
             first_dispatch_unix_seconds: None,
+            last_dispatch_unix_seconds: None,
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
