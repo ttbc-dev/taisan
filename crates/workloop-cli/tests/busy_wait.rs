@@ -75,10 +75,12 @@ fn hold_writer(root: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
 #[test]
 fn mutating_command_waits_out_a_held_writer_lock() {
     let root = root("mutating");
+    // Stamped before the writer's hold can begin, so setup and
+    // signaling latency can only inflate `elapsed`, never shrink it.
+    let started = Instant::now();
     // Well past the default 5 s bound, well under the operator bound.
     let writer = hold_writer(&root, Duration::from_secs(8));
 
-    let started = Instant::now();
     let output = output_at(
         &root,
         &[
@@ -134,9 +136,9 @@ fn mutating_command_waits_out_a_held_writer_lock() {
 #[test]
 fn retention_cleanup_execute_waits_out_a_held_writer_lock() {
     let root = root("retention");
+    let started = Instant::now();
     let writer = hold_writer(&root, Duration::from_secs(8));
 
-    let started = Instant::now();
     let output = output_at(&root, &["retention", "cleanup", "--execute"]);
     let elapsed = started.elapsed();
     writer.join().unwrap();
@@ -155,18 +157,38 @@ fn retention_cleanup_execute_waits_out_a_held_writer_lock() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Read-only commands are unchanged: they do not need the writer lock
-/// and keep the default wait — under a writer held past it, the open
-/// still refuses with the typed `store` reason rather than waiting out
-/// the operator bound.
+/// Read-only commands are unchanged: they contend for the writer lock
+/// only through `init`'s housekeeping writes, so they keep the default
+/// wait — under a writer held past it, the open still refuses with
+/// the typed `store` reason rather than waiting out the operator bound.
 #[test]
 fn read_only_command_still_fails_fast_on_a_held_writer() {
     let root = root("readonly");
-    let writer = hold_writer(&root, Duration::from_secs(8));
+    // The writer holds until `done` releases it — the read-only
+    // command must refuse at the 5 s default while the lock is still
+    // held, never by racing the end of a fixed-length hold.
+    let holder = SqliteStore::open(&root.join("workloop.db"), 1).expect("store opens");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        holder
+            .transact(|tx| -> Result<(), workloop_core::store::StoreError> {
+                tx.alloc_seq()?;
+                ready_tx.send(()).unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(30));
+                Ok(())
+            })
+            .unwrap();
+    });
+    ready_rx.recv().unwrap();
 
+    // `started` covers only the command — the ready handshake sits
+    // outside the measured interval — so the upper bound proves the
+    // refusal returned while the writer still held the lock.
     let started = Instant::now();
     let output = output_at(&root, &["work-list"]);
     let elapsed = started.elapsed();
+    done_tx.send(()).unwrap();
 
     let env = envelope(&output);
     assert_eq!(

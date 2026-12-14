@@ -644,10 +644,13 @@ pub(crate) fn main() {
 const OPERATOR_BUSY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Whether the command writes to the store. Only mutating operator
-/// commands open with [`OPERATOR_BUSY_TIMEOUT`]: read-only commands do
-/// not need the writer lock, and `run` is the loop that holds it — a
-/// longer wait there would just delay store-error latency. The match
-/// is exhaustive so a new command must decide its class.
+/// commands open with [`OPERATOR_BUSY_TIMEOUT`]. Read-only commands
+/// still contend for the writer lock briefly — `init`'s housekeeping
+/// writes run on every open — but keep the 5s default so they fail
+/// fast with the typed `store` refusal instead of waiting out a pass;
+/// `run` is the loop that holds the lock, so a longer wait there
+/// would just delay store-error latency. The match is exhaustive so
+/// a new command must decide its class.
 fn command_writes(command: &Commands) -> bool {
     match command {
         Commands::Submit { .. }
