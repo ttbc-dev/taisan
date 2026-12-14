@@ -41,7 +41,8 @@ const NOW: i64 = 1_700_000_000;
 /// per operation, 1:1 with the CLI's workflow operations. U7.4 adds
 /// the setup rows (`init`, `check`, exercised with and without
 /// `--probe`) the walkthrough and the applicable matrix enumerate; the
-/// twelve workflow operations below are U7.3's set.
+/// thirteen workflow operations below are U7.3's set plus
+/// `extend-budget` (#709).
 const DOCUMENTED_OPS: &[&str] = &[
     "init",
     "check",
@@ -535,7 +536,7 @@ fn skill_references_only_documented_operations() {
         );
     }
 }
-// ---- The twelve documented operations, both paths ----
+// ---- The thirteen documented operations, both paths ----
 
 /// A rejected Command through both paths: the stale precondition
 /// rejection is identical through the skill and the direct CLI.

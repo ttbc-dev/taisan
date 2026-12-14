@@ -4927,7 +4927,12 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(extend_budget("mx-extend", &work_id, 1, 3600, "reason"));
         cases.push(("extend_budget", store, original, mutant));
     }
-    assert_eq!(cases.len(), 10, "one case per CommandBody kind");
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
+        cases.push(("adopt", store, original, mutant));
+    }
+    assert_eq!(cases.len(), 11, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
