@@ -1,18 +1,14 @@
 # Per-change security review — issue #733 (bounded per-pass store scans)
 
-- **Reviewed head**: PR #734 head `09cf6ba67fe8d8f1af8b6d980b698ce55cf3750f`
-  — the `origin/main...09cf6ba6` diff — plus the same converge round's
-  additions: this record and the `schema.sql` version-header correction
-  (v28 → v29). Neither alters a reviewed security surface, so the pin
-  covers every claim below except this record's own content.
-  A second converge round merged #734 at `31ea3f9b`; a third lands the
-  follow-up PR #736 (the pin tracks that PR's current head rather than
-  a fixed SHA — the head moves as converge rounds push): it removes
+- **Reviewed heads**: PR #734 head `09cf6ba67fe8d8f1af8b6d980b698ce55cf3750f`
+  — the `origin/main...09cf6ba6` diff, merged at `31ea3f9b` — and the
+  follow-up PR #736 (that PR's merge head `e8c51a66`). #736 removes
   the `sweep_scoped` tick-deadline gate in `work.rs` and its
   `run_loop.rs` caller (the protective sweep runs unconditionally),
   records the exemption in `docs/execution-loop.md` and
   `docs/loop-requirements.md` R51/R143, and updates this record's
-  deadline claim. The post-merge head's reviewed claims stand — the
+  deadline claim. The first converge round also added this record and
+  the `schema.sql` version-header correction (v28 → v29). The
   follow-up only narrows where deadlines apply, weakening no check the
   record verifies.
 - **Reviewer**: implementer self-review against
