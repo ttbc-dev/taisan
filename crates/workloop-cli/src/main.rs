@@ -1095,6 +1095,11 @@ fn run(cli: Cli) -> i32 {
                 run_loop::TickSchedule::default()
             });
             let mut passes_done = 0u32;
+            // The consecutive-abort streak (#601): one aborted pass
+            // degrades to its own tick and the loop continues; only a
+            // streak reaching the bound — a fault that cannot
+            // self-heal — exits loud with the last abort reason.
+            let mut abort_streak = run_loop::AbortStreak::default();
             loop {
                 if shutdown_requested() {
                     break;
@@ -1150,26 +1155,36 @@ fn run(cli: Cli) -> i32 {
                     "taisan: pass {passes_done}: {} phase(s)",
                     report.phases.len()
                 );
-                if let Some(reason) = report.abort_reason() {
-                    // Join a still-running invocation before exiting —
-                    // otherwise its selector child is orphaned past the
-                    // process boundary.
-                    if let Some(driver) = intake_driver.as_mut() {
-                        driver.finish();
-                    }
+                if let Some(reason) = abort_streak.record(&report) {
+                    // A streak at the bound cannot self-heal — exit
+                    // loud with the last abort reason, joining a
+                    // still-running invocation first so its selector
+                    // child is not orphaned past the process boundary.
+                    join_invocation(&mut intake_driver);
                     return emit(envelope::error_envelope(
                         Some(identity()),
                         envelope::ErrorClass::Store,
                         &reason,
                     ));
                 }
-                // A pass that aborted starts no new intake work — the
-                // invocation would only sit under finish()'s join on
-                // the error path. `--once` still evaluates scheduling:
-                // the startup-due intake is part of the one pass the
-                // run documents, joined by finish() before the terminal
-                // envelope.
-                if let Some(driver) = intake_driver.as_mut() {
+                if let Some(reason) = abort_streak.pending_reason() {
+                    // The pass aborted below the bound: its report is
+                    // already durable and the failure surfaced once —
+                    // degrade this tick and let the next pass re-enter
+                    // the full phase order (#601).
+                    eprintln!("taisan: pass {passes_done} degraded ({reason}); continuing");
+                }
+                // A pass that aborted starts no new intake work — a
+                // selector launched on a faulted pass would only build
+                // on the same failure, so scheduling waits for a clean
+                // pass (the idle gap below suppresses it the same way
+                // while the streak is open). `--once` still evaluates
+                // scheduling on a clean pass: the startup-due intake is
+                // part of the one pass the run documents, joined by
+                // finish() before the terminal envelope.
+                if !report.aborted
+                    && let Some(driver) = intake_driver.as_mut()
+                {
                     driver.maybe_tick(&store, now());
                 }
                 if once || (ticks != 0 && passes_done >= ticks) {
@@ -1194,8 +1209,13 @@ fn run(cli: Cli) -> i32 {
                     // of the pass interval — evaluate it inside the
                     // idle gap so a long interval cannot starve it. A
                     // shutdown observed inside the slice must not spawn
-                    // an invocation finish() then has to join.
-                    if let Some(driver) = intake_driver.as_mut() {
+                    // an invocation finish() then has to join. An open
+                    // abort streak suppresses scheduling here exactly
+                    // as at the pass boundary — the streak only closes
+                    // on a clean pass.
+                    if abort_streak.pending_reason().is_none()
+                        && let Some(driver) = intake_driver.as_mut()
+                    {
                         driver.maybe_tick(&store, now());
                     }
                 }
@@ -1205,6 +1225,20 @@ fn run(cli: Cli) -> i32 {
             // adapter timeout.
             if let Some(driver) = intake_driver.as_mut() {
                 driver.finish();
+            }
+            // A run that ends inside an open abort streak — a bounded
+            // `--once`/`--ticks` run terminating mid-streak, or a
+            // shutdown that lands there — reports the last abort
+            // reason in the same error-envelope shape the bound exit
+            // carries: a failed pass surfaces once via the loop's own
+            // output and exit status, never hidden behind a clean
+            // `run` result (#601).
+            if let Some(reason) = abort_streak.pending_reason() {
+                return emit(envelope::error_envelope(
+                    Some(identity()),
+                    envelope::ErrorClass::Store,
+                    reason,
+                ));
             }
             // The run's terminal result is exactly one envelope — kind
             // `run`, carrying the final work-list — no matter how many
