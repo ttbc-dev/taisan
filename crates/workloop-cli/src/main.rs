@@ -1167,11 +1167,22 @@ fn run(cli: Cli) -> i32 {
                         &reason,
                     ));
                 }
-                if let Some(reason) = abort_streak.pending_reason() {
+                // A bounded run ends on this pass — said once here so
+                // the degraded notice below and the break agree on it.
+                let last_pass = once || (ticks != 0 && passes_done >= ticks);
+                if let Some(reason) =
+                    abort_streak.degraded_notice(&report, !last_pass && !shutdown_requested())
+                {
                     // The pass aborted below the bound: its report is
                     // already durable and the failure surfaced once —
                     // degrade this tick and let the next pass re-enter
-                    // the full phase order (#601).
+                    // the full phase order (#601). A streak left open
+                    // by an earlier abort must not stamp a pass that
+                    // ran no work — every phase skipped on a shutdown
+                    // boundary — with a reason it did not earn, and a
+                    // run ending here reports the pending reason in
+                    // its terminal envelope rather than claiming it
+                    // continues.
                     eprintln!("taisan: pass {passes_done} degraded ({reason}); continuing");
                 }
                 // A pass that aborted starts no new intake work — a
@@ -1191,7 +1202,7 @@ fn run(cli: Cli) -> i32 {
                 {
                     driver.maybe_tick(&store, now());
                 }
-                if once || (ticks != 0 && passes_done >= ticks) {
+                if last_pass {
                     break;
                 }
                 // Sleep to the next pass in short slices so a signal

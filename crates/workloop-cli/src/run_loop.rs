@@ -174,6 +174,24 @@ impl AbortStreak {
     pub fn may_schedule_intake(&self, report: &TickReport) -> bool {
         !report.aborted && self.pending_reason.is_none()
     }
+
+    /// The reason a degraded-pass diagnostic may print for this pass,
+    /// if any. Only the pass that itself aborted owns a degraded line:
+    /// `pending_reason` stays set across a later pass that ran no work
+    /// inside the open streak — every phase skipped before its slot on
+    /// a shutdown boundary — and attributing the earlier abort's reason
+    /// to that pass would report a failure it did not have. The notice
+    /// also claims the loop continues, so a run that ends on this pass
+    /// (a bounded `--once`/`--ticks` last pass or one already under
+    /// shutdown) prints no `; continuing` — the pending reason it still
+    /// owes is reported by the terminal error envelope instead.
+    pub fn degraded_notice(&self, report: &TickReport, run_continues: bool) -> Option<&str> {
+        if report.aborted && run_continues {
+            self.pending_reason()
+        } else {
+            None
+        }
+    }
 }
 
 /// Per-run scheduling state the driver carries across passes (#721):
@@ -3857,6 +3875,94 @@ mod tests {
         let clean = run(&store, &settings(), None, &mut || NOW);
         assert_eq!(streak.record(&clean), None);
         assert!(streak.may_schedule_intake(&clean));
+    }
+
+    /// #601 review: the degraded-pass diagnostic names only the pass
+    /// that itself aborted while the loop continues. A streak left
+    /// open by an earlier abort must not stamp a later pass that ran
+    /// no work — every phase `shutdown`-skipped before its slot —
+    /// with a reason it did not earn, and a run that ends on the
+    /// pass reports the pending reason in its terminal envelope
+    /// rather than printing a `; continuing` it will not do.
+    #[test]
+    fn the_degraded_notice_names_only_an_aborted_pass_the_loop_survives() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        let mut streak = AbortStreak::default();
+        let aborted = run(&store, &aborted_settings, None, &mut || NOW);
+        assert_eq!(streak.record(&aborted), None);
+        assert_eq!(
+            streak.degraded_notice(&aborted, true),
+            Some("tick aborted in phase retention_sweep"),
+            "the pass that aborted reports its own degradation"
+        );
+        // `run_continues = false` folds both run-ending causes the
+        // call site computes — a bounded run's last pass and a pass
+        // already under shutdown — into the same None: either way the
+        // terminal envelope reports the pending reason.
+        assert_eq!(
+            streak.degraded_notice(&aborted, false),
+            None,
+            "a run ending on this pass reports the reason terminally"
+        );
+
+        // A second consecutive abort replaces the pending reason: the
+        // notice names THIS pass's abort, never a stale earlier one.
+        let second = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: true,
+            phases: PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| match i {
+                    0 => PhaseReport::completed(name),
+                    1 => PhaseReport::failed(name, "synthetic"),
+                    _ => PhaseReport::skipped(name, "pass_aborted"),
+                })
+                .collect(),
+        };
+        assert_eq!(streak.record(&second), None);
+        assert_eq!(
+            streak.degraded_notice(&second, true),
+            Some("tick aborted in phase review_coverage"),
+            "a later abort notices its own reason, not the first pass's"
+        );
+
+        // A later pass that ran no work inside the open streak has no
+        // abort reason of its own: it prints no degraded line while
+        // the streak still owes the earlier reason to the terminal
+        // envelope.
+        let shutdown = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: false,
+            phases: PHASES
+                .iter()
+                .map(|name| PhaseReport::skipped(name, "shutdown"))
+                .collect(),
+        };
+        assert_eq!(streak.record(&shutdown), None);
+        assert_eq!(
+            streak.degraded_notice(&shutdown, true),
+            None,
+            "a zero-phase pass inside an open streak owns no degraded line"
+        );
+        assert_eq!(
+            streak.pending_reason(),
+            Some("tick aborted in phase review_coverage"),
+            "the open streak still owes its reason to a run that ends on it"
+        );
     }
 
     #[test]
