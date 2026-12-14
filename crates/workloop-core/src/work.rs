@@ -80,6 +80,16 @@ pub struct WorkloopConfig {
     /// id absent from both refuses at admission — never a silent
     /// stamp.
     pub invariant_sets: Vec<SpecInvariantSet>,
+    /// The bounded error the `worker_dispatch` invariant-set
+    /// declarations produced at config resolution (#688): `Some`
+    /// when a declared `invariant_set`/`invariant_sets` entry failed
+    /// validation — a malformed declaration rides the config like
+    /// `placement`'s `Result` so the stamping consumers (`submit`,
+    /// `adopt`) refuse the configuration error rather than silently
+    /// dropping a configured set or misreporting it as an unapproved
+    /// id. `None` when the section is absent, declares no sets, or
+    /// validates.
+    pub invariant_set_error: Option<String>,
     pub allowed_effects: AllowedEffects,
     pub budget: ExecutionBudget,
     /// The Work-wide recovery policy stamped at acceptance.
@@ -452,6 +462,31 @@ fn rejected_now(
         evidence,
         committed_at: tx.last_seq().unwrap_or(0),
     }
+}
+
+/// The approved-set gate shared by `submit` and `adopt` (#688): a
+/// malformed `worker_dispatch` invariant-set declaration is a
+/// configuration error, never "no sets" — admission refuses with the
+/// bounded detail rather than silently stamping nothing or
+/// misreporting it as an unapproved set id. `None` lets the command
+/// reach its own checks.
+fn invariant_set_config_gate(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+) -> Option<CommandDecision> {
+    config.invariant_set_error.as_ref().map(|detail| {
+        rejected_now(
+            tx,
+            RejectionCode::ConfigurationInvalid,
+            None,
+            vec![
+                detail.clone(),
+                "repair the installation record's worker_dispatch invariant-set \
+                 declarations, then re-issue the command"
+                    .into(),
+            ],
+        )
+    })
 }
 
 /// The version precondition shared by every existing-Work Command.
@@ -976,6 +1011,9 @@ fn decide_submit(
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
 ) -> Verdict {
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // Host-instance identity is canonicalized once, at admission, before
     // any claim check or spec binding: the selector path derives source
     // repositories from profile endpoints (`https://api.github.com`)
@@ -1159,6 +1197,9 @@ fn decide_adopt(
         head,
         base,
     } = adopt;
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // The immutable spec is as mandatory as the binding: an adopted
     // Work reviews and fixes toward this goal, so admission without
     // one would converge against nothing.

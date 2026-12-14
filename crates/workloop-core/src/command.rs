@@ -221,6 +221,10 @@ pub enum RejectionCode {
     /// The Work's required capabilities are not declared as supported by
     /// the installation, or a capability report denies them.
     UnsupportedCapability,
+    /// The installation's configuration failed validation — the
+    /// command cannot be decided against a broken approval bound
+    /// until the record is repaired.
+    ConfigurationInvalid,
 }
 
 /// What an accepted Command changed; recorded with the decision.

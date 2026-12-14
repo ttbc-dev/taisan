@@ -737,6 +737,50 @@ fn validate_invariant_set_section(
     Ok(())
 }
 
+/// The approved-set scope `worker_dispatch` declares (#688): the
+/// default `invariant_set` plus every `invariant_sets` registry
+/// entry — each entry validates under the same boundary as the
+/// default, and set ids are unique across the registry (a named
+/// resolution that could mean two sets is a configuration error,
+/// never an ambiguous pick). `worker_dispatch()` and
+/// `workloop_config()` resolve through this one boundary so the
+/// stamped sets and the request-minting sets can never diverge.
+fn validate_invariant_registry(
+    section: &WorkerDispatchSection,
+) -> Result<
+    (
+        Option<WorkerInvariantSetSection>,
+        Vec<WorkerInvariantSetSection>,
+    ),
+    String,
+> {
+    let invariant_set = match &section.invariant_set {
+        None => None,
+        Some(set) => {
+            let mut set = set.clone();
+            validate_invariant_set_section(&mut set, "worker_dispatch.invariant_set")?;
+            Some(set)
+        }
+    };
+    let mut invariant_sets = Vec::with_capacity(section.invariant_sets.len());
+    let mut seen_set_ids: std::collections::HashSet<String> =
+        invariant_set.iter().map(|set| set.id.clone()).collect();
+    for set in &section.invariant_sets {
+        let mut set = set.clone();
+        validate_invariant_set_section(&mut set, "worker_dispatch.invariant_sets")?;
+        if !seen_set_ids.insert(set.id.clone()) {
+            return Err(format!(
+                "installation worker_dispatch.invariant_sets: \
+                 invariant set id `{}` is declared twice — each approved \
+                 set id names one set",
+                set.id
+            ));
+        }
+        invariant_sets.push(set);
+    }
+    Ok((invariant_set, invariant_sets))
+}
+
 /// The unique scratch name the complete content is staged under before
 /// it is published. Uniqueness matters: a crashed writer's leftover
 /// scratch must never block a later first write. The pid distinguishes
@@ -1315,35 +1359,7 @@ impl Installation {
                 ));
             }
         }
-        let invariant_set = match &section.invariant_set {
-            None => None,
-            Some(set) => {
-                let mut set = set.clone();
-                validate_invariant_set_section(&mut set, "worker_dispatch.invariant_set")?;
-                Some(set)
-            }
-        };
-        // The approved registry `adopt --invariant-set` resolves
-        // against (#688): the default set plus every declared
-        // `invariant_sets` entry. Set ids must be unique — a named
-        // resolution that could mean two sets is a load error, never
-        // an ambiguous pick.
-        let mut invariant_sets = Vec::with_capacity(section.invariant_sets.len());
-        let mut seen_set_ids: std::collections::HashSet<String> =
-            invariant_set.iter().map(|set| set.id.clone()).collect();
-        for set in &section.invariant_sets {
-            let mut set = set.clone();
-            validate_invariant_set_section(&mut set, "worker_dispatch.invariant_sets")?;
-            if !seen_set_ids.insert(set.id.clone()) {
-                return Err(format!(
-                    "installation worker_dispatch.invariant_sets: \
-                     invariant set id `{}` is declared twice — each approved \
-                     set id names one set",
-                    set.id
-                ));
-            }
-            invariant_sets.push(set);
-        }
+        let (invariant_set, invariant_sets) = validate_invariant_registry(section)?;
         let mut capabilities: Vec<String> = Vec::new();
         for entry in &section.capabilities {
             let entry = check_dispatch_token("worker_dispatch.capabilities", entry, 128)?;
@@ -1661,14 +1677,10 @@ impl Installation {
             workloop_core::stage::validate_review_matrix(executor_axis, &self.reviewer)
                 .map_err(|e| format!("installation reviewer: {e:?}"))?;
         // The approval-bound invariant set a spec snapshot stamps at
-        // admission (#602): the same validated `worker_dispatch`
-        // profile the exec-side dispatch mints request bodies from,
-        // digested through the same canonical body so the stamped
-        // digest and the request's `invariant_set` ref are identical.
-        // A malformed section gates only its consumers — `None` here,
-        // the same rule `placement` follows — and an absent one keeps
-        // pre-proof Works and unconfigured installations on the
-        // legacy checker path.
+        // admission (#602): the same validated declarations the
+        // exec-side dispatch mints request bodies from, digested
+        // through the same canonical body so the stamped digest and
+        // the request's `invariant_set` ref are identical.
         let spec_invariant_set = |set: WorkerInvariantSetSection| {
             let body = workloop_core::worker_v2::InvariantSetBody::new(
                 set.id.clone(),
@@ -1682,23 +1694,29 @@ impl Installation {
                 items: set.items,
             }
         };
-        let dispatch_profile = self.worker_dispatch().ok().flatten();
-        let invariant_set = dispatch_profile
-            .as_ref()
-            .and_then(|profile| profile.invariant_set.clone())
-            .map(spec_invariant_set);
-        // The additional approved sets `adopt --invariant-set` may
-        // name (#688) — same validated profile, same canonical-body
-        // digest a request's `invariant_set` ref carries.
-        let invariant_sets = dispatch_profile
-            .map(|profile| {
-                profile
-                    .invariant_sets
-                    .into_iter()
-                    .map(spec_invariant_set)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The set declarations resolve under their own boundary —
+        // the same registry validation `worker_dispatch()` applies —
+        // never under the whole dispatch profile: a dispatch-side
+        // malformation (`source_path`, `budget`, `capabilities`, or a
+        // missing `worker_argv`) gates only `run`'s supervisor
+        // composition, while a malformed set declaration must reach
+        // its consumers. The error rides the config like `placement`'s
+        // `Result` (#379): `submit`/`adopt` refuse it rather than
+        // silently stamping nothing or misreporting it as an
+        // unapproved set id, and an absent section keeps pre-proof
+        // Works and unconfigured installations on the legacy checker
+        // path.
+        let (invariant_set, invariant_sets, invariant_set_error) = match &self.worker_dispatch {
+            None => (None, Vec::new(), None),
+            Some(section) => match validate_invariant_registry(section) {
+                Ok((default, registry)) => (
+                    default.map(spec_invariant_set),
+                    registry.into_iter().map(spec_invariant_set).collect(),
+                    None,
+                ),
+                Err(error) => (None, Vec::new(), Some(error)),
+            },
+        };
         Ok(WorkloopConfig {
             host: HostTemplate {
                 adapter,
@@ -1711,6 +1729,7 @@ impl Installation {
             required_checks: self.required_checks.clone(),
             invariant_set,
             invariant_sets,
+            invariant_set_error,
             allowed_effects: self.allowed_effects.clone().unwrap_or(AllowedEffects {
                 workspace_write: true,
                 host_write: false,
@@ -2515,6 +2534,109 @@ mod tests {
             named.items.clone(),
         );
         assert_eq!(named.digest, body.wire_digest());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed set declaration rides `workloop_config` as
+    /// `invariant_set_error` (#688): the stamping consumers refuse it
+    /// rather than silently dropping a configured set — and the error
+    /// is distinguishable from an absent section, never flattened
+    /// into "no sets".
+    #[test]
+    fn workloop_config_carries_the_invariant_set_error() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-set-error");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |invariant_set: Option<WorkerInvariantSetSection>,
+                       invariant_sets: Vec<WorkerInvariantSetSection>| {
+            WorkerDispatchSection {
+                source_path: "/srv/repo".into(),
+                budget: WorkerDispatchBudgetSection {
+                    max_turns: 8,
+                    max_report_bytes: 1 << 20,
+                    max_log_bytes: 1 << 25,
+                    max_verification_commands: 4,
+                    max_continuation_refs: 4,
+                },
+                invariant_set,
+                invariant_sets,
+                capabilities: vec![],
+            }
+        };
+        let entry = |id: &str| WorkerInvariantSetSection {
+            id: id.into(),
+            revision: 1,
+            items: vec![InvariantItem::Id("no-todo".into())],
+        };
+        // A registry entry repeating the default's id: the registry
+        // error is carried, and neither the registry nor the default
+        // resolves to a stampable set.
+        installation.worker_dispatch = Some(section(Some(entry("set-1")), vec![entry("set-1")]));
+        let cfg = installation.workloop_config().unwrap();
+        let err = cfg
+            .invariant_set_error
+            .as_deref()
+            .expect("a malformed registry carries the configuration error");
+        assert!(err.contains("invariant_sets"), "{err}");
+        assert!(err.contains("twice"), "{err}");
+        assert!(cfg.invariant_set.is_none());
+        assert!(cfg.invariant_sets.is_empty());
+        // A malformed default names its own section.
+        installation.worker_dispatch = Some(section(
+            Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![],
+            }),
+            vec![entry("set-2")],
+        ));
+        let err = installation
+            .workloop_config()
+            .unwrap()
+            .invariant_set_error
+            .expect("a malformed default carries the configuration error");
+        assert!(err.contains("worker_dispatch.invariant_set"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stamp's blast radius is the set declarations alone (#688):
+    /// a dispatch-side malformation (`source_path`, `budget`,
+    /// `capabilities`, `worker_argv`) gates only `run`'s supervisor
+    /// composition, never the approved sets `workloop_config` stamps.
+    #[test]
+    fn workloop_config_stamps_sets_despite_dispatch_side_malformation() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-side-error");
+        installation.worker_argv = vec!["worker".into()];
+        installation.worker_dispatch = Some(WorkerDispatchSection {
+            // A relative source_path — `worker_dispatch()` refuses
+            // this profile while the set declarations stay valid.
+            source_path: "srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("no-todo".into())],
+            }),
+            invariant_sets: vec![WorkerInvariantSetSection {
+                id: "set-2".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("tests-pass".into())],
+            }],
+            capabilities: vec![],
+        });
+        assert!(installation.worker_dispatch().is_err());
+        let cfg = installation.workloop_config().unwrap();
+        assert_eq!(cfg.invariant_set.as_ref().unwrap().id, "set-1");
+        assert_eq!(cfg.invariant_sets.len(), 1);
+        assert_eq!(cfg.invariant_sets[0].id, "set-2");
+        assert!(cfg.invariant_set_error.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

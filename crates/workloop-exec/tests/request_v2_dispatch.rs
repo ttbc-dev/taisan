@@ -127,6 +127,7 @@ fn config() -> WorkloopConfig {
         required_checks: vec![],
         invariant_set: None,
         invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -8440,6 +8441,113 @@ fn adopt_naming_the_default_set_resolves() {
         CommandDecision::Accepted { .. } => {}
         other => panic!("naming the default set id resolves: {other:?}"),
     }
+}
+
+/// A malformed `worker_dispatch` set declaration is a configuration
+/// error, never "no sets" (#688): `adopt` refuses
+/// `configuration_invalid` naming the bounded detail — no silent
+/// stamp, no Work created — whether the flag is carried or not.
+#[test]
+fn a_malformed_invariant_registry_refuses_adopt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-bad-registry");
+    let (_src, base, head) = git_source(&root);
+    let mut cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    // `workloop_config` drops both fields and carries the bounded
+    // error when the set declarations fail validation.
+    cfg.invariant_set = None;
+    cfg.invariant_sets = vec![];
+    cfg.invariant_set_error = Some(
+        "installation worker_dispatch.invariant_sets: invariant set id `set-1` is \
+         declared twice — each approved set id names one set"
+            .into(),
+    );
+    for (key, cr, set_id) in [
+        ("ic-adopt-cfg-err", "cr-adopt-cfg-err", None),
+        (
+            "ic-adopt-cfg-err-named",
+            "cr-adopt-cfg-err-named",
+            Some("semantic-only"),
+        ),
+    ] {
+        let d = adopt_with_named_set(&store, &cfg, key, cr, 12, &head, &base, set_id);
+        let CommandDecision::Rejected {
+            reason, evidence, ..
+        } = d
+        else {
+            panic!("a malformed registry refuses adoption: {d:?}");
+        };
+        assert_eq!(reason, RejectionCode::ConfigurationInvalid);
+        let evidence = evidence.join("\n");
+        assert!(
+            evidence.contains("declared twice"),
+            "the refusal names the configuration error: {evidence}"
+        );
+        assert!(
+            !evidence.contains("not an approved set"),
+            "never the misleading approved-id report: {evidence}"
+        );
+    }
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created under a malformed registry"
+    );
+}
+
+/// `submit` refuses the same configuration error (#688): a spec is
+/// never stamped without the set the operator configured.
+#[test]
+fn a_malformed_invariant_registry_refuses_submit() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = stamped_cfg(&bound_only_set("verification_argv[0]"));
+    cfg.invariant_set = None;
+    cfg.invariant_set_error = Some(
+        "installation worker_dispatch.invariant_set.items: must name at least \
+         one invariant"
+            .into(),
+    );
+    let d = handle_command(
+        &store,
+        &cfg,
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-submit-cfg-err".into(),
+            body: CommandBody::Submit {
+                intent: "work under a broken set declaration".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a malformed default refuses submission: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::ConfigurationInvalid);
+    assert!(
+        evidence
+            .join("\n")
+            .contains("must name at least one invariant"),
+        "the refusal names the configuration error"
+    );
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created under a malformed set declaration"
+    );
 }
 
 /// The adopted head verifies like a lane artifact (#664): the sweep

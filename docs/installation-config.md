@@ -248,7 +248,10 @@ id is a configuration error), and a `capabilities` floor; present means requests
 not yet consumed launch through the complete bound-request transport
 ([v0.3 §4, §14.8](v0.3.md)), absent keeps the recorded v1 argv-only
 launch, and a semantically malformed section refuses `taisan run`'s
-supervisor composition (structural errors still fail at load) — and the
+supervisor composition — its malformed invariant-set declarations
+additionally refuse `submit`/`adopt` as `configuration_invalid`
+rather than stamping a spec under a set that failed validation
+(structural errors still fail at load) — and the
 `budget`/`policy`/`retention`/`loop` overrides. The profile's
 `[worker]` section is the declaration `check` stage 5 validates;
 `worker_argv` in the installation record is the launch source

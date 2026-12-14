@@ -234,6 +234,7 @@ fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> Workloop
         required_checks: vec![],
         invariant_set: None,
         invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write,

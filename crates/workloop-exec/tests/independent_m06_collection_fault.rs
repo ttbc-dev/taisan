@@ -130,6 +130,7 @@ fn config() -> WorkloopConfig {
         policy: WorkPolicy::default(),
         invariant_set: None,
         invariant_sets: vec![],
+        invariant_set_error: None,
     }
 }
 
