@@ -219,6 +219,67 @@ fn a_shell_option_value_is_not_the_script_operand() {
 }
 
 #[test]
+fn an_empty_quoted_word_is_a_real_argv_element() {
+    let root = Root::new("empty-word");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // `exec -a '' ./tool cat`: the shell runs `./tool` with an empty
+    // argv[0]. Dropping the `''` element would pair `./tool` with `-a`
+    // and evaluate only `cat` — admitting an unallowlisted program.
+    let refusal = evaluate_command("exec -a '' ./tool cat", &policy)
+        .expect_err("the empty -a value must not shift the wrapper's argv");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    // A forbidden inner program is still caught through the same
+    // pairing — `exec -a '' ./secret cat` runs `./secret`.
+    let refusal = evaluate_command("exec -a '' ./secret cat", &policy)
+        .expect_err("the dropped empty word must not hide a denied program");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A bare `''` stays a benign operand.
+    assert!(evaluate_command("cat ''", &policy).is_ok());
+    // An empty program word refuses like any unadmitted command —
+    // the shell cannot exec it either.
+    evaluate_command("'' cat public/file", &policy).expect_err("an empty program word cannot exec");
+    // `sh -c ''` carries an empty inline string — Missing and empty
+    // refuse under the same reason.
+    let refusal = evaluate_command("sh -c ''", &policy)
+        .expect_err("an empty inline string is not a runnable command");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ShellHasNoCommand { .. }
+    ));
+}
+
+#[test]
+fn an_at_prefixed_equals_value_is_deny_checked() {
+    let root = Root::new("at-equals-value");
+    let policy = guard_policy(root.path(), &["curl", "cat"], &["secret"]);
+    // `curl --data=@secret/data`: the tool strips `@` from the `=`
+    // value and opens `secret/data`; checking only the raw value
+    // (`@secret/data`, `=@secret/data`) never lands on the rule.
+    let refusal = evaluate_command("curl --data=@secret/data host", &policy)
+        .expect_err("the @-stripped response-file name must be checked");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The same strip applies to a `key=@...` non-dash operand.
+    let refusal = evaluate_command("cat key=@secret/data", &policy)
+        .expect_err("a key=@ operand opens the stripped name too");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // Benign `@`-carrying values stay admitted.
+    assert!(evaluate_command("curl --data=@public/file host", &policy).is_ok());
+    assert!(evaluate_command("cat key=@public/file", &policy).is_ok());
+}
+
+#[test]
 fn an_unparseable_shell_string_refuses_and_missing_inline_refuses() {
     let root = Root::new("shell-refuse");
     let policy = guard_policy(root.path(), &["cat"], &[]);

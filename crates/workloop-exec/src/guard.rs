@@ -409,7 +409,11 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
         expandable: &mut bool,
         word_begun: &mut bool,
     ) -> Result<(), String> {
-        if !word.is_empty() {
+        // A word is emitted when it began — even an empty quoted pair
+        // `''`/`""`, which is a real argv element to the shell. Dropping
+        // it would shift every later word against the argv the shell
+        // executes (`exec -a '' prog` would pair `prog` with `-a`).
+        if !word.is_empty() || *word_begun {
             if word.len() > MAX_TOKEN_BYTES {
                 return Err("token exceeds its byte bound".into());
             }
@@ -1096,6 +1100,15 @@ fn check_paths(
         {
             deny(value)?;
             deny(&token[head.len()..])?;
+            // A `@`-prefixed value names a response file the same way a
+            // `@`-prefixed operand does (`curl --data=@data`): the tool
+            // strips the `@` and opens the rest, so the stripped name is
+            // a candidate alongside the raw value.
+            if let Some(file) = value.strip_prefix('@')
+                && !file.is_empty()
+            {
+                deny(file)?;
+            }
             continue;
         }
         // A `=` in a non-dash operand may carry a path the command
@@ -1116,6 +1129,13 @@ fn check_paths(
             deny(token)?;
             if !value.is_empty() {
                 deny(value)?;
+                // Same `@` response-file strip as the `--opt=` arm and
+                // the operand arm: `key=@rsp` opens `rsp`.
+                if let Some(file) = value.strip_prefix('@')
+                    && !file.is_empty()
+                {
+                    deny(file)?;
+                }
             }
             continue;
         }
