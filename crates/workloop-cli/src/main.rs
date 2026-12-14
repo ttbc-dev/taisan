@@ -1176,13 +1176,17 @@ fn run(cli: Cli) -> i32 {
                 }
                 // A pass that aborted starts no new intake work — a
                 // selector launched on a faulted pass would only build
-                // on the same failure, so scheduling waits for a clean
-                // pass (the idle gap below suppresses it the same way
-                // while the streak is open). `--once` still evaluates
+                // on the same failure — and neither does a pass that
+                // ran no phase inside an open streak: scheduling waits
+                // for a clean pass, which the idle gap below enforces
+                // the same way while the streak is open. A shutdown
+                // observed at the boundary stops new work finish()
+                // would only have to join. `--once` still evaluates
                 // scheduling on a clean pass: the startup-due intake is
                 // part of the one pass the run documents, joined by
                 // finish() before the terminal envelope.
-                if !report.aborted
+                if !shutdown_requested()
+                    && abort_streak.may_schedule_intake(&report)
                     && let Some(driver) = intake_driver.as_mut()
                 {
                     driver.maybe_tick(&store, now());

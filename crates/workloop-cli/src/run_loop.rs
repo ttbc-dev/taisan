@@ -161,6 +161,19 @@ impl AbortStreak {
     pub fn pending_reason(&self) -> Option<&str> {
         self.pending_reason.as_deref()
     }
+
+    /// Whether the pass boundary may evaluate intake scheduling. A
+    /// pass that aborted launches no selector — a selector built on a
+    /// faulted pass builds on the same failure — and a streak still
+    /// open suppresses scheduling until a pass that ran at least one
+    /// phase closes it: a boundary pass whose every phase skipped
+    /// before its slot ran no work and is no evidence of health. The
+    /// idle-gap tick gates on `pending_reason` alone — it has no
+    /// fresh report to consult — so an open streak suppresses
+    /// scheduling at both sites.
+    pub fn may_schedule_intake(&self, report: &TickReport) -> bool {
+        !report.aborted && self.pending_reason.is_none()
+    }
 }
 
 /// Per-run scheduling state the driver carries across passes (#721):
@@ -3787,6 +3800,63 @@ mod tests {
             streak.record(&report).as_deref(),
             Some("tick aborted in phase retention_sweep")
         );
+    }
+
+    /// #601: an open abort streak suppresses intake scheduling at the
+    /// pass boundary exactly as inside the idle gap. A pass that ran
+    /// no phase — every entry `shutdown`-skipped before its slot — is
+    /// no evidence of health: it must not re-open scheduling while
+    /// the streak's reason is still pending. Only a pass that
+    /// completed at least one phase closes the streak and re-opens
+    /// scheduling.
+    #[test]
+    fn an_open_abort_streak_suppresses_pass_boundary_intake() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        // No streak yet: a clean pass may evaluate scheduling.
+        let mut streak = AbortStreak::default();
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert!(streak.may_schedule_intake(&clean));
+
+        // An aborted pass opens the streak and suppresses scheduling.
+        let aborted = run(&store, &aborted_settings, None, &mut || NOW);
+        assert!(aborted.aborted);
+        assert_eq!(streak.record(&aborted), None);
+        assert!(
+            !streak.may_schedule_intake(&aborted),
+            "a faulted pass launches no selector"
+        );
+
+        // A shutdown-boundary pass ran no work: the streak stays open
+        // and scheduling stays suppressed — the same suppression the
+        // idle gap applies.
+        let shutdown = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: false,
+            phases: PHASES
+                .iter()
+                .map(|name| PhaseReport::skipped(name, "shutdown"))
+                .collect(),
+        };
+        assert_eq!(streak.record(&shutdown), None);
+        assert!(
+            !streak.may_schedule_intake(&shutdown),
+            "a zero-phase pass inside an open streak launches no intake"
+        );
+
+        // The next clean pass closes the streak and re-opens
+        // scheduling.
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert!(streak.may_schedule_intake(&clean));
     }
 
     #[test]
