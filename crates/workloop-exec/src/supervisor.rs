@@ -4701,6 +4701,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             "report.unverifiable: report collection faulted: {e}"
                         )],
                     },
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
                 }),

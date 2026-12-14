@@ -1683,7 +1683,8 @@ fn drive_collection(
             // wire reason records the closed default; the
             // classification matches what a repair pass re-derives
             // from the sealed row.
-            let reason = match receipt_reason(Some(&receipt)).as_str() {
+            let wire_reason = receipt_reason(Some(&receipt));
+            let reason = match wire_reason.as_str() {
                 "limit_exceeded" => "limit_exceeded",
                 _ => "collection_incomplete",
             };
@@ -1708,6 +1709,10 @@ fn drive_collection(
                 &request,
                 &invocation,
                 classification,
+                None,
+                // The endpoint's own wire reason survives the closed
+                // vocabulary fold — `absent` would drop it otherwise.
+                crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
                 now_unix_seconds,
@@ -1763,6 +1768,8 @@ fn drive_collection(
                 ReportClassification::Invalid {
                     reasons: vec!["collection_invalid".into()],
                 },
+                None,
+                None,
                 None,
                 None,
                 now_unix_seconds,
@@ -1964,6 +1971,8 @@ fn seal_collect_limit_exceeded(
         },
         None,
         None,
+        None,
+        None,
         now_unix_seconds,
     )?;
     Ok(())
@@ -1998,7 +2007,8 @@ fn collect_transfer_refusal(
         .unwrap_or("unknown")
     {
         "incomplete" => {
-            let reason = match receipt_reason(Some(receipt)).as_str() {
+            let wire_reason = receipt_reason(Some(receipt));
+            let reason = match wire_reason.as_str() {
                 "limit_exceeded" => "limit_exceeded",
                 _ => "collection_incomplete",
             };
@@ -2023,6 +2033,10 @@ fn collect_transfer_refusal(
                 request,
                 invocation,
                 classification,
+                None,
+                // The endpoint's own wire reason survives the closed
+                // vocabulary fold — `absent` would drop it otherwise.
+                crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
                 now_unix_seconds,
@@ -2063,6 +2077,8 @@ fn collect_transfer_refusal(
                 ReportClassification::Invalid {
                     reasons: vec!["collection_invalid".into()],
                 },
+                None,
+                None,
                 None,
                 None,
                 now_unix_seconds,
@@ -2666,10 +2682,13 @@ fn drive_collect_transfer(
                     reasons: vec!["collection_invalid".into()],
                 },
                 None,
+                // The finalize's digest-mismatch detail is adapter
+                // diagnostic that otherwise survives nowhere.
+                crate::report_v2::bounded_detail_text(&detail),
+                None,
                 None,
                 now_unix_seconds,
             )?;
-            let _ = detail;
             return Ok(true);
         }
         Err(e) => {
@@ -2797,6 +2816,8 @@ fn collect_items(
                 ReportClassification::Invalid {
                     reasons: vec![reason.to_string()],
                 },
+                None,
+                crate::report_v2::bounded_detail_text(reason),
                 None,
                 None,
                 now_unix_seconds,
@@ -2976,12 +2997,31 @@ fn collect_items(
                 )
             })
             .transpose()?;
+        let reason_code = classified
+            .report
+            .as_ref()
+            .map(|report| report.reason.code.clone());
+        // A non-clean class carries the bounded tail of the retained
+        // log body — the endpoint's own error prose — as its
+        // diagnostic, matching the local collector (#320).
+        let detail = if crate::report_v2::classification_wants_detail(&classified.classification) {
+            materialized.item_body("log").and_then(|body| {
+                let tail = &body[body
+                    .len()
+                    .saturating_sub(crate::report_v2::DETAIL_TAIL_BYTES as usize)..];
+                crate::report_v2::bounded_detail_text(&String::from_utf8_lossy(tail))
+            })
+        } else {
+            None
+        };
         emit_remote_report(
             store,
             config,
             request,
             invocation,
             classified.classification,
+            reason_code,
+            detail,
             report_evidence,
             log_evidence,
             now_unix_seconds,
@@ -3188,6 +3228,8 @@ fn emit_remote_report(
     request: &InvocationRequest,
     invocation: &Invocation,
     classification: ReportClassification,
+    reason_code: Option<String>,
+    detail: Option<String>,
     report_evidence: Option<WorkerReportEvidence>,
     log_evidence: Option<WorkerReportEvidence>,
     now_unix_seconds: i64,
@@ -3243,6 +3285,8 @@ fn emit_remote_report(
             invocation_id: invocation.id.clone(),
             request_id: request.request_id.clone(),
             classification,
+            reason_code,
+            detail,
             report: report_evidence,
             log: log_evidence,
         },
@@ -3290,6 +3334,10 @@ fn fence_corrupt_collection(
         ReportClassification::Invalid {
             reasons: vec!["collection_invalid".to_string()],
         },
+        None,
+        // The fence detail is the coordinator's own diagnostic for
+        // the corrupt record — the class record keeps it bounded.
+        crate::report_v2::bounded_detail_text(detail),
         None,
         None,
         now_unix_seconds,
@@ -3413,12 +3461,16 @@ fn emit_terminal_collection_report(
             .is_some_and(|row| row.state == "present" && row.bytes == evidence.bytes);
         Ok(retained.then_some((body, evidence)))
     };
+    // The sealed row's `invalid_reason` is the endpoint's own
+    // collection diagnostic — the adapter error prose this fact
+    // keeps bounded, whether or not the class already names it.
+    let detail = crate::report_v2::bounded_detail_text(&reason);
     let report_entry = record
         .entries
         .iter()
         .find(|e| canonical_item_id(&e.item_id) == "report");
     let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
-    let (classification, report_evidence) = match (report_entry, report_member) {
+    let (classification, reason_code, report_evidence) = match (report_entry, report_member) {
         (Some(_entry), Some((bytes, evidence))) => {
             // The shared collection classify — identical to the live
             // receipt path's call, so a repaired emit derives the same
@@ -3449,6 +3501,10 @@ fn emit_terminal_collection_report(
             // claim against produce the contract never adopted, so it
             // falls back to the row's closed reason — while a
             // malformed report keeps its own `invalid` diagnosis.
+            let reason_code = classified
+                .report
+                .as_ref()
+                .map(|report| report.reason.code.clone());
             let classification = match classified.classification {
                 failure @ ReportClassification::Failure { .. } => failure,
                 ReportClassification::Unavailable => ReportClassification::Unavailable,
@@ -3459,19 +3515,23 @@ fn emit_terminal_collection_report(
                     reasons: vec![reason],
                 },
             };
-            (classification, Some(evidence))
+            (classification, reason_code, Some(evidence))
         }
         (Some(_entry), None) => (
             ReportClassification::Invalid {
                 reasons: vec![reason],
             },
             None,
+            None,
         ),
-        (None, _) if reason == "collection_incomplete" => (ReportClassification::Absent, None),
+        (None, _) if reason == "collection_incomplete" => {
+            (ReportClassification::Absent, None, None)
+        }
         (None, _) => (
             ReportClassification::Invalid {
                 reasons: vec![reason],
             },
+            None,
             None,
         ),
     };
@@ -3482,6 +3542,8 @@ fn emit_terminal_collection_report(
         request,
         invocation,
         classification,
+        reason_code,
+        detail,
         report_evidence,
         log_evidence,
         now_unix_seconds,
