@@ -7772,6 +7772,64 @@ fn a_deterministically_refused_remote_verification_pauses_for_repair() {
     assert_no_check_minted(&rig.store, &rig.execution_id);
 }
 
+/// #726 regression — the verify-144/145 shape (execution e-2156):
+/// three consecutive refusals whose recorded detail proves the remote
+/// run never started — the deadline elapsed in `bound`/`prepared`
+/// staging under coordinator starvation — never consume the attempt
+/// bound. The requirement stays retry-eligible pending and no
+/// `invariant_verification_unavailable` repair pause mints. Pre-flag
+/// rows carry only the deadline note plus an unspent start ordinal.
+#[test]
+fn pre_launch_deadline_refusals_do_not_spend_the_verify_attempt_bound() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-prelaunch", ic_argv("[]"), true, &cfg, items);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    for attempt in 0..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(
+            &rig.store,
+            &rig.artifact_id,
+            attempt,
+            "refused",
+            Some(
+                r#"{"note":"verification deadline elapsed before the remote run started","deterministic_refusal":false,"op_counts":{"prepare":37}}"#,
+            ),
+        );
+    }
+    // The inconclusive bound-marker rows verify-144/145 recorded —
+    // freed refusals leave the slot unsettled, never repair-owed.
+    seed_verification_row(
+        &rig.store,
+        "verify-144",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &placement_bound_marker("executor-a"),
+        VerificationOutcome::Inconclusive,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pre-launch refusals keep the requirement retry-eligible: {e:?}"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "no repair pause mints for coordinator-side slowness"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
 /// #738: a complete-but-unproven checker assessment holds while the
 /// artifact's machine evidence is still retryable — a refused remote
 /// run that spent its staging window owes its bounded attempts, and

@@ -343,6 +343,15 @@ struct RunDetail {
     /// bound holds either way.
     #[serde(default)]
     prepare_deadline_unix_seconds: Option<i64>,
+    /// The refusal landed before the remote run ever started — a
+    /// `bound`/`prepared` deadline miss with no start operation
+    /// spent: coordinator-side slowness, transient and retry-
+    /// eligible, never consuming `MAX_VERIFY_ATTEMPTS` (#726). A
+    /// record minted before the flag carries the same knowledge in
+    /// its note plus an unspent `op_counts.start` — the record
+    /// predicate reads both shapes.
+    #[serde(default)]
+    refused_before_remote_start: bool,
 }
 
 impl RunDetail {
@@ -535,7 +544,16 @@ pub fn drive(
     if live.is_none() && unsettled.is_empty() {
         return Ok(());
     }
-    if live.is_none() && attempts.len() >= MAX_VERIFY_ATTEMPTS {
+    // Attempt accounting counts only runs the remote may have
+    // executed: a refusal before the remote run ever started is
+    // transient coordinator-side slowness and frees the bound (#726).
+    // The full row count still feeds `mint_run`'s identity ordinal
+    // below — verification ids stay unique across freed rows.
+    let spent_attempts = attempts
+        .iter()
+        .filter(|r| !r.refused_before_remote_start())
+        .count();
+    if live.is_none() && spent_attempts >= MAX_VERIFY_ATTEMPTS {
         return Ok(());
     }
     // A recorded deterministic refusal is durable knowledge under
@@ -667,7 +685,7 @@ pub fn drive(
                 recorded,
                 "remote run lost: bound endpoint incarnation no longer answers",
             )?;
-            if attempts.len() >= MAX_VERIFY_ATTEMPTS {
+            if spent_attempts >= MAX_VERIFY_ATTEMPTS {
                 return Ok(());
             }
             match mint_run(
@@ -1427,6 +1445,10 @@ fn drive_run(
                 } else {
                     "verification deadline elapsed before the remote run started"
                 };
+                // A `bound` run never minted a start — the remote run
+                // provably never began, so the refusal is transient
+                // and frees the attempt bound (#726).
+                detail.refused_before_remote_start = true;
                 return terminal_refused(
                     store,
                     remote,
@@ -1442,8 +1464,24 @@ fn drive_run(
             // endpoint's execution slot under the run deadline alone —
             // slot backpressure must not spend the staging-priced
             // window, which can sit inside the verify window a live
-            // peer is entitled to hold.
+            // peer is entitled to hold. The refusal is transient only
+            // while no start operation was ever spent: a minted start
+            // ordinal means the endpoint may already hold the run, so
+            // that refusal drops the never-started claim and keeps
+            // the attempt (#726).
             "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
+                let never_started = detail
+                    .op_counts
+                    .get(OperationKind::Start.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 0;
+                let note = if never_started {
+                    detail.refused_before_remote_start = true;
+                    "verification deadline elapsed before the remote run started"
+                } else {
+                    "verification deadline elapsed"
+                };
                 return terminal_refused(
                     store,
                     remote,
@@ -1452,7 +1490,7 @@ fn drive_run(
                     subject,
                     &spec.verification_argv,
                     recorded,
-                    "verification deadline elapsed before the remote run started",
+                    note,
                 );
             }
             "bound" => {
@@ -3115,6 +3153,72 @@ mod slot_hold_tests {
         ] {
             assert_eq!(
                 run_holds_execution_slot(&run(phase, detail)),
+                want,
+                "phase={phase} detail={detail:?}"
+            );
+        }
+    }
+
+    /// #726: a refusal is freed only while the record proves the
+    /// remote run never started — the durable flag, or a pre-flag
+    /// row's deadline note with no start ordinal spent. A spent
+    /// start, any other refusal reason, or a detail that cannot be
+    /// parsed keeps the attempt (fail closed).
+    #[test]
+    fn pre_launch_refusal_recognition() {
+        for (phase, detail, want) in [
+            (
+                "refused",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed before the remote run started","deterministic_refusal":false,"op_counts":{"prepare":37}}"#,
+                ),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification staging deadline elapsed before the remote run started"}"#,
+                ),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed before the remote run started","op_counts":{"prepare":37,"start":1}}"#,
+                ),
+                false,
+            ),
+            (
+                "refused",
+                Some(r#"{"note":"verification deadline elapsed"}"#),
+                false,
+            ),
+            (
+                "refused",
+                Some(r#"{"note":"collected set lacks verification.json"}"#),
+                false,
+            ),
+            ("refused", Some(r#"{"deterministic_refusal":true}"#), false),
+            ("refused", None, false),
+            ("refused", Some("not json"), false),
+            (
+                "lost",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                false,
+            ),
+            (
+                "acknowledged",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                run(phase, detail).refused_before_remote_start(),
                 want,
                 "phase={phase} detail={detail:?}"
             );

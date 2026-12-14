@@ -92,9 +92,10 @@ each named requirement that carries no `Pass`/`Fail`:
 | --- | --- |
 | Local placement, no terminal row | **Pending** — the drive retries each pass |
 | Remote placement, a live (non-terminal) verification run exists | **Pending** — wait on the run's terminal event |
-| Remote placement, terminal runs remain under `MAX_VERIFY_ATTEMPTS` (3), the last run is not a deterministic refusal, and the binding carries no settled conflict | **Pending** — the drive owes a bounded retry |
+| Remote placement, attempt-consuming terminal runs remain under `MAX_VERIFY_ATTEMPTS` (3), the last run is not a deterministic refusal, and the binding carries no settled conflict | **Pending** — the drive owes a bounded retry |
+| Remote placement, a run refused before the remote run ever started (a `bound`/`prepared` deadline miss with no start operation spent — the recorded `refused_before_remote_start` flag or the deadline-elapsed note with an unspent start ordinal) | **Pending** — transient coordinator-side slowness: the refusal is freed, never counting toward `MAX_VERIFY_ATTEMPTS`; retries stay under the Work-wide automatic-time ceiling (#726) |
 | Any placement, the newest bound row under the same binding is the conflict bound marker | **Contested** — settled evidence, not a non-terminal state: a same-binding resend can never un-contest it, so remaining attempts are irrelevant (Stage D, §8i) |
-| Remote placement, runs exhausted (`≥ MAX_VERIFY_ATTEMPTS` or deterministic refusal) and the last run `acknowledged` | **Unproven** — means ran to exhaustion without proof |
+| Remote placement, runs exhausted (`≥ MAX_VERIFY_ATTEMPTS` counting only attempts the remote may have executed, or deterministic refusal) and the last run `acknowledged` | **Unproven** — means ran to exhaustion without proof |
 | Remote placement, runs exhausted and the last run `refused`/`lost` | **Unavailable** — environment/custody repair owed |
 | Local `Inconclusive` row with the deadline bound marker | **Unproven** — the run bound spent before verification started |
 | Local `Inconclusive` row with the recomputed refused-enforcement digest | **Unavailable** — enforcement refused; toolchain/egress repair owed |
