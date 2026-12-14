@@ -1,6 +1,6 @@
--- workloop v31 store: current-state tables enforcing structural
+-- workloop v32 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 31` marks the format; a stamped older file with
+-- `PRAGMA user_version = 32` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -56,7 +56,9 @@
 -- v30 adds executions.paused_seconds_total, the durable per-Execution
 -- pause accumulation the active-time runtime bound subtracts (#710);
 -- v31 adds the executions.resume_note and
--- invocation_requests.resume_note operator-instruction columns (#704).
+-- invocation_requests.resume_note operator-instruction columns (#704);
+-- v32 adds work_usage.last_dispatch_unix_seconds, the durable stamp
+-- anchoring the no-progress clock at the latest dispatch commit (#748).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -132,6 +134,10 @@ CREATE TABLE IF NOT EXISTS work_usage (
     equivalent_signature TEXT,
     automatic_seconds_used INTEGER NOT NULL DEFAULT 0,
     first_dispatch_unix_seconds INTEGER,
+    -- The latest invocation-request admission; the no-progress clock
+    -- re-anchors at each mint (#748). Null on rows written before the
+    -- column existed — the derivation then anchors as it did before.
+    last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
     last_progress_basis TEXT,

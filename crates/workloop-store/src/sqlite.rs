@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `31` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `30`
+//! `PRAGMA user_version` is the format gate: `32` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `31`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -114,8 +114,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `31` adds `executions.resume_note` and
 /// `invocation_requests.resume_note`, the operator resume-note
 /// channel (#704).
+/// `32` adds `work_usage.last_dispatch_unix_seconds`, the latest
+/// dispatch commit the no-progress clock re-anchors at (#748).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 31;
+pub(crate) const FORMAT_VERSION: i64 = 32;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -281,6 +283,9 @@ const V30_ADDED_TABLES: &[&str] = &[];
 /// The v30 → v31 migration adds columns only — `executions.resume_note`
 /// and `invocation_requests.resume_note` (#704) — no new table.
 const V31_ADDED_TABLES: &[&str] = &[];
+/// The v31 → v32 migration adds no tables — it adds
+/// `work_usage.last_dispatch_unix_seconds` by guarded ALTER (#748).
+const V32_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -888,13 +893,14 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
                 // A v27 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
                 // place and alters `adopted_artifacts`, no new table;
-                // v29 adds indexes, v30 and v31 add columns, no new
+                // v29 adds indexes, v30–v32 add columns, no new
                 // table.
                 EXPECTED_TABLES
                     .iter()
@@ -903,11 +909,12 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28–v30 file is complete — v29 adds the
-                // observation-read indexes, v30 and v31 add columns,
+                // A v28–v31 file is complete — v29 adds the
+                // observation-read indexes, v30–v32 add columns,
                 // no new table.
                 EXPECTED_TABLES
                     .iter()
@@ -915,6 +922,7 @@ impl SqliteStore {
                         !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             };
@@ -936,7 +944,7 @@ impl SqliteStore {
             // artifact_handoffs.verification_placement,
             // works.change_binding, works.provenance,
             // executions.resume_note, invocation_requests.resume_note,
-            // and the
+            // work_usage.last_dispatch_unix_seconds, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1410,6 +1418,27 @@ impl SqliteStore {
             if !has_paused_seconds_total {
                 tx.execute_batch(
                     "ALTER TABLE executions ADD COLUMN paused_seconds_total INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(internal)?;
+            }
+            // v31 → v32: the durable latest-dispatch stamp the
+            // no-progress clock re-anchors at (#748). Rows written
+            // before the column existed decode to NULL — the
+            // derivation then anchors exactly as it did before the
+            // field existed, the conservative side: a stale progress
+            // commit keeps firing `no_progress` until the Work's next
+            // admission re-anchors it.
+            let has_last_dispatch: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='last_dispatch_unix_seconds')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_last_dispatch {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN last_dispatch_unix_seconds INTEGER",
                 )
                 .map_err(internal)?;
             }
@@ -2768,15 +2797,16 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
         equivalent_signature: row.get(4)?,
         automatic_seconds_used: row.get::<_, i64>(5)? as u64,
         first_dispatch_unix_seconds: row.get(6)?,
-        last_progress_unix_seconds: row.get(7)?,
-        human_wait_seconds_total: row.get::<_, i64>(8)? as u64,
+        last_dispatch_unix_seconds: row.get(7)?,
+        last_progress_unix_seconds: row.get(8)?,
+        human_wait_seconds_total: row.get::<_, i64>(9)? as u64,
         last_progress_basis: row
-            .get::<_, Option<String>>(9)?
+            .get::<_, Option<String>>(10)?
             .and_then(|s| MaterialProgressBasis::parse(&s)),
         // NULL on rows migrated from a pre-cursor store — the pair then
         // sorts least-recently-serviced until its first service lands.
         merge_check_services: row
-            .get::<_, Option<String>>(10)?
+            .get::<_, Option<String>>(11)?
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
@@ -2785,7 +2815,8 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
 
 const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used, \
     equivalent_failure_streak, equivalent_signature, automatic_seconds_used, \
-    first_dispatch_unix_seconds, last_progress_unix_seconds, \
+    first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
+    last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
@@ -4741,10 +4772,11 @@ impl TxView for Tx<'_> {
                     "INSERT INTO work_usage (work_id, fix_invocations_used, \
                      transport_retries_used, equivalent_failure_streak, \
                      equivalent_signature, automatic_seconds_used, \
-                     first_dispatch_unix_seconds, last_progress_unix_seconds, \
+                     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
+                     last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
                      merge_check_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -4753,6 +4785,7 @@ impl TxView for Tx<'_> {
                         usage.equivalent_signature,
                         usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
+                        usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
@@ -5916,9 +5949,10 @@ impl TxView for Tx<'_> {
                      transport_retries_used=?3, equivalent_failure_streak=?4, \
                      equivalent_signature=?5, automatic_seconds_used=?6, \
                      first_dispatch_unix_seconds=?7, \
-                     last_progress_unix_seconds=?8, \
-                     human_wait_seconds_total=?9, last_progress_basis=?10, \
-                     merge_check_services=?11 \
+                     last_dispatch_unix_seconds=?8, \
+                     last_progress_unix_seconds=?9, \
+                     human_wait_seconds_total=?10, last_progress_basis=?11, \
+                     merge_check_services=?12 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -5928,6 +5962,7 @@ impl TxView for Tx<'_> {
                         usage.equivalent_signature,
                         usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
+                        usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
