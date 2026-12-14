@@ -4327,7 +4327,7 @@ fn attribute_change(
                 return Ok(Some((intent.work_id.clone(), execution)));
             }
         }
-        for observation in tx.all_observations()? {
+        for observation in tx.observations_for_change(change)? {
             if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
                 && c == change
                 && let Some(work_id) = observation.subject_work_id
@@ -4397,7 +4397,11 @@ fn latest_capability_entries(
 ) -> Result<Option<Vec<CapabilityEntry>>, StoreError> {
     store.transact(|tx| {
         let mut latest: Option<(i64, usize, Vec<CapabilityEntry>)> = None;
-        for (index, o) in tx.all_observations()?.iter().enumerate() {
+        for (index, o) in tx
+            .observations_of_kind("capability_report")?
+            .iter()
+            .enumerate()
+        {
             if let ObservationFact::CapabilityReport {
                 host: report_host,
                 capabilities,

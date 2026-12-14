@@ -1114,6 +1114,9 @@ pub struct RemoteSweepReport {
     pub reconcile: ReconcileReport,
     /// Requests whose remote collection landed (or replayed) this pass.
     pub collected: Vec<String>,
+    /// Bindings the pass never reached because the tick deadline
+    /// arrived first (#733) — durable work, the next pass resumes it.
+    pub deferred: Vec<String>,
 }
 
 /// The remote lifecycle step of one run-loop pass: reconcile every
@@ -1133,6 +1136,33 @@ pub fn drive_remote(
     scope: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<RemoteSweepReport, ExecError> {
+    drive_remote_bounded(
+        store,
+        config,
+        port,
+        env,
+        scope,
+        now_unix_seconds,
+        &mut || now_unix_seconds,
+        None,
+    )
+}
+
+/// `drive_remote` with the pass's measured clock and absolute tick
+/// deadline (#733): the per-binding loop yields between bindings —
+/// unreached requests keep their durable state and resume next pass.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_remote_bounded(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    port: &dyn RemoteDispatch,
+    env: &RemoteSweepEnv<'_>,
+    scope: Option<&WorkId>,
+    now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline: Option<i64>,
+) -> Result<RemoteSweepReport, ExecError> {
+    let deadline_reached = |clock: &mut dyn FnMut() -> i64| deadline.is_some_and(|d| clock() >= d);
     let mut report = RemoteSweepReport::default();
     let bindings: Vec<ExecutorBinding> = store.transact(|tx| tx.executor_bindings())?;
 
@@ -1177,6 +1207,10 @@ pub fn drive_remote(
             .session(&endpoint, now_unix_seconds.saturating_mul(1000))
             .ok();
         for binding in &group {
+            if deadline_reached(clock) {
+                report.deferred.push(binding.request_id.clone());
+                continue;
+            }
             let fields = match binding.fields() {
                 Ok(f) => f,
                 Err(e) => {
@@ -1357,13 +1391,9 @@ fn drive_collection(
     request_id: &str,
     now_unix_seconds: i64,
 ) -> Result<bool, ExecError> {
-    let ops = store.transact(|tx| tx.executor_operations_for_request(request_id))?;
-    let Some(request) = store.transact(|tx| tx.request(request_id))? else {
-        return Ok(false);
-    };
-    let Some(invocation) = store.transact(|tx| tx.invocation_for_request(request_id))? else {
-        return Ok(false);
-    };
+    // The cursor gates run before the operation-ledger read (#733): a
+    // fenced or backoff-held request owes the drive nothing, so its
+    // ~380KB/row bodies stay on disk.
     let prior = store.transact(|tx| tx.executor_reconcile(request_id))?;
     // A fenced request mints nothing — the fence already stands.
     if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
@@ -1376,6 +1406,13 @@ fn drive_collection(
     {
         return Ok(false);
     }
+    let ops = store.transact(|tx| tx.executor_operations_for_request(request_id))?;
+    let Some(request) = store.transact(|tx| tx.request(request_id))? else {
+        return Ok(false);
+    };
+    let Some(invocation) = store.transact(|tx| tx.invocation_for_request(request_id))? else {
+        return Ok(false);
+    };
     let policy = store
         .transact(|tx| tx.work(&request.work_id))?
         .map(|w| w.policy)

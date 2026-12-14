@@ -386,7 +386,7 @@ pub(crate) fn arm_review_tx(
         .unwrap_or(now_unix_seconds);
     let claim_work = resolve_change_work(tx, &req.change)?;
     let claim_seen_at = tx
-        .all_observations()?
+        .observations_for_change(&req.change)?
         .iter()
         .filter(|o| {
             matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
@@ -1351,7 +1351,7 @@ fn resolve_bound_work(
             return Ok(Some((intent.work_id.clone(), None)));
         }
     }
-    for o in tx.all_observations()? {
+    for o in tx.observations_for_change(change)? {
         if let ObservationFact::ChangeHead { change: c, .. } = &o.fact
             && c.change_request == change.change_request
             && c.repository == change.repository
@@ -1527,7 +1527,7 @@ pub(crate) fn latest_observed_head(
     change: &ChangeRequestRef,
 ) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {

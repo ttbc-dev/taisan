@@ -1690,7 +1690,7 @@ pub fn current_read(
     subject: &ReadSubject,
 ) -> Result<Option<RecordedRead>, StoreError> {
     let mut current: Option<RecordedRead> = None;
-    for o in tx.all_observations()? {
+    for o in tx.observations_of_kind("host_read")? {
         let ObservationFact::HostRead {
             subject: s,
             revision,
