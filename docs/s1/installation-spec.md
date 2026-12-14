@@ -117,7 +117,7 @@ installation config carries the current `HostCapability` vocabulary):
 | Capability | Why S1 needs it |
 | --- | --- |
 | `repository_read`, `branch_read`, `change_request_read` | Baseline reads: issue/branch/PR state, head observations |
-| `push_ref` | Publish `work/<work_id>` under the expected-prior-ref guard |
+| `push_ref` | Publish `work/<install-id>/<work_id>` under the expected-prior-ref guard |
 | `change_request_create`, `change_request_update` | Open the PR and update metadata as separate receipts |
 | `comment_create` (comment write) | Marked replies and ordinary comments the accepted profile requires |
 | `issue_read` | Seeded-issue observation for admission |
@@ -153,7 +153,7 @@ the store is the only state authority.
 ## Rerun and cleanup
 
 Each run submits a new Work against a freshly seeded issue (therefore a
-fresh `work/<work_id>` branch). PRs, issues, checks, and reviews
+fresh `work/<install-id>/<work_id>` branch). PRs, issues, checks, and reviews
 produced by a run are retained as evidence and never deleted by
 cleanup; only seeded inputs may be reset. Merge and deploy are human
 decisions outside the scenario and are never performed.

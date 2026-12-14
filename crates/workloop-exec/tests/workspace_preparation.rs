@@ -2130,9 +2130,10 @@ fn reservation_and_writer_gates_refuse_before_any_mutation() {
     let ws_res = WriteResource::Workspace {
         workspace_id: format!("ws-{}", w.0),
     };
+    let install = store.transact(|tx| tx.store_id()).unwrap();
     let br_res = WriteResource::Branch {
         repository: repo(),
-        branch: format!("work/{}", w.0),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
     };
     store
         .transact(|tx| {

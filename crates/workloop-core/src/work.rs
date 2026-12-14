@@ -16,7 +16,7 @@ use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
     HostActorRef, HostBinding, HostCapability, HostInstanceId, IssueRef, RepositoryRef,
-    RoleBinding, SourceGate, SourceSnapshot, canonical_host_instance,
+    RoleBinding, SourceGate, SourceSnapshot, StoreId, canonical_host_instance,
 };
 use crate::mergeability::{
     ConflictDisposition, ConflictEpisode, ConflictEscalation, ConflictFixRequest,
@@ -477,10 +477,56 @@ fn check_work(
     Ok(Ok(work))
 }
 
+/// The remote publish branch a Work pushes: the adopted binding's own
+/// source branch, else `work/<install-id>/<work-id>` — the store's
+/// durable installation identity (`store_id`, the same identity the
+/// evidence layer binds as `installation_id` and request validation
+/// binds as `request.store_id`) namespaces the ref so two
+/// installations sharing one repository never mint the same branch
+/// (#470). The same Work in the same store derives the same name on
+/// every retry — the namespace is durable identity, not a fresh value.
+pub fn publish_branch(work: &Work, install: &StoreId) -> String {
+    work.change_binding
+        .as_ref()
+        .map(|b| b.source_branch.clone())
+        .unwrap_or_else(|| format!("work/{}/{}", install.as_str(), work.id.0))
+}
+
+/// The ref the newest recorded `push_ref` intent targets. An in-flight
+/// publish keeps its recorded ref across a namespace change — the
+/// change request must name the ref actually pushed, and a republish
+/// lands where the Work already publishes.
+fn recorded_push_branch<'a>(work_intents: &[&'a HostActionIntent]) -> Option<&'a str> {
+    work_intents
+        .iter()
+        .rfind(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .and_then(|i| match &i.action {
+            HostAction::PushRef { branch, .. } => Some(branch.as_str()),
+            _ => None,
+        })
+}
+
+/// The branch the next publish-chain intent targets: the adopted
+/// binding's source branch, else the ref the newest recorded
+/// `push_ref` intent already targets, else the namespaced derivation
+/// of [`publish_branch`].
+fn mint_publish_branch(
+    tx: &dyn ReadView,
+    work: &Work,
+    work_intents: &[&HostActionIntent],
+) -> Result<String, StoreError> {
+    if work.change_binding.is_none()
+        && let Some(branch) = recorded_push_branch(work_intents)
+    {
+        return Ok(branch.to_string());
+    }
+    Ok(publish_branch(work, &tx.store_id()?))
+}
+
 /// The `{workspace, (repository, branch)}` pair a Work's Executions reserve.
 /// The branch reservation binds the Work's recorded repository — the
 /// binding, not a caller-supplied path.
-pub fn work_resources(work: &Work) -> Vec<WriteResource> {
+pub fn work_resources(work: &Work, install: &StoreId) -> Vec<WriteResource> {
     vec![
         WriteResource::Workspace {
             workspace_id: format!("ws-{}", work.id.0),
@@ -488,12 +534,9 @@ pub fn work_resources(work: &Work) -> Vec<WriteResource> {
         WriteResource::Branch {
             repository: work.binding.repository.clone(),
             // An adopted Work's writer reservation is the change's own
-            // source branch — republish lands there (#382).
-            branch: work
-                .change_binding
-                .as_ref()
-                .map(|b| b.source_branch.clone())
-                .unwrap_or_else(|| format!("work/{}", work.id.0)),
+            // source branch — republish lands there (#382); every other
+            // Work reserves its namespaced publish ref (#470).
+            branch: publish_branch(work, install),
         },
     ]
 }
@@ -1879,7 +1922,7 @@ fn decide_retry(
         }
     }
     // Acceptance-time reservation pre-check; dispatch rechecks atomically.
-    let resources = work_resources(&work);
+    let resources = work_resources(&work, &tx.store_id()?);
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())?
             && !is_expired(&existing, now_unix_seconds)
@@ -3498,7 +3541,7 @@ pub fn admit_queued_role(
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution
     // retains its claims) is already-held, not a conflict.
-    let resources = work_resources(&work);
+    let resources = work_resources(&work, &tx.store_id()?);
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())? {
             if matches!(
@@ -3736,14 +3779,10 @@ fn unpublished_produced_hold(
     produced_object: &str,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
     let intents = tx.action_intents()?;
     let work_intents: Vec<&HostActionIntent> =
         intents.iter().filter(|i| i.work_id == work.id).collect();
+    let branch = mint_publish_branch(&*tx, work, &work_intents)?;
     let produced =
         CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
             .map_err(|e| StoreError::Internal { detail: e })?;
@@ -8554,12 +8593,8 @@ fn maybe_publish(
     // acknowledged handoff names (or, with no handoff rows, the
     // recorded artifact token non-git worlds publish). An adopted
     // Work republishes on the change's own source branch — never the
-    // synthetic `work/<id>` ref (#382).
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    // namespaced `work/<install-id>/<id>` ref (#382, #470).
+    let branch = mint_publish_branch(&*tx, &work, &work_intents)?;
     // The stage is satisfied only by an applied push that published the
     // *current* produced revision — a fix Invocation's new produced
     // commit re-arms the stage so the branch republishes.
@@ -8812,8 +8847,9 @@ fn record_intent(
 
 /// Mint the republish `push_ref` intent for `produced_object` — the
 /// stage-1 mechanics the publish chain drives: the branch is the
-/// adopted binding's source branch or `work/<id>`, and the guard's
-/// expected prior is the freshest remote position observed for it.
+/// adopted binding's source branch or `work/<install-id>/<id>` (#470),
+/// and the guard's expected prior is the freshest remote position
+/// observed for it.
 /// Returns the recorded intent's action id, or `None` when the
 /// capability report does not authorize `push_ref`.
 fn mint_republish_push(
@@ -8823,11 +8859,7 @@ fn mint_republish_push(
     produced_object: &str,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    let branch = mint_publish_branch(&*tx, work, work_intents)?;
     let produced =
         CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
             .map_err(|e| StoreError::Internal { detail: e })?;

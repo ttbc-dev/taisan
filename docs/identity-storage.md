@@ -122,7 +122,7 @@ Each source observation retains the exact bounded source content or a durable co
 
 Publication target and source issues are separate. Empty source issues are allowed for direct intent-only Work; its source freshness gate is NotApplicable. Cross-repository source issues require allowlist admission but grant no publication authority on those repositories. The source Issue set remains fixed for the lifetime of this Work in v0.1; changing its membership requires a new Work after safe terminal release. Specification revision updates its content, not the Issue membership or binding.
 
-Fresh internal Work IDs also avoid reusing legacy `work/<old_id>` branch/workspace names after fresh-store initialization. A new store is not permission to reuse an archived workspace or overwrite an existing branch. Recheck the managed root and absent/exact-prior-ref guard. All local paths/request envelopes remain Store-scoped; another store cannot adopt a request because its bare ID happens to match.
+Fresh internal Work IDs also avoid reusing legacy `work/<old_id>` branch/workspace names after fresh-store initialization, and the publish ref additionally carries the installation identity (`work/<install-id>/<work_id>`, #470) — two stores on one repository can never collide on a `w-N` ordinal. A new store is still not permission to reuse an archived workspace or overwrite an existing branch. Recheck the managed root and absent/exact-prior-ref guard. All local paths/request envelopes remain Store-scoped; another store cannot adopt a request because its bare ID happens to match.
 
 ## Storage shape and invariant ownership
 

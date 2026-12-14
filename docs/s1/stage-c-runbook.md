@@ -167,7 +167,7 @@ owner-executed:
    review is authored by `s1-reviewer[bot]`.
 
 3. The change must be on the scenario repository's default branch
-   **before** the runs: `work/w-*` branches are cut from `origin/main`
+   **before** the runs: `work/<install-id>/w-*` branches are cut from `origin/main`
    and `pull_request` workflows execute the head's copy, so branches
    created after the merge carry the App-token workflow.
 

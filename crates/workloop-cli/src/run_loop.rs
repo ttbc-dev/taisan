@@ -5072,8 +5072,9 @@ mod tests {
         let mut fake = FakeGitHub::new();
         // The managed branch does not exist yet: the first push
         // expects an absent prior ref.
+        let install = store.transact(|tx| tx.store_id()).unwrap();
         fake.branches.insert(
-            format!("{}:work/{}", submit_cfg.host.repository, w.0),
+            format!("{}:work/{}/{}", submit_cfg.host.repository, install, w.0),
             Ok(None),
         );
         let mut adapter = production_adapter(fake);
@@ -6923,8 +6924,9 @@ mod tests {
         assert_eq!(binding.adopted_by.external_id, "op");
         // The writer reservation is the change's own source branch —
         // republish lands there, never on `work/<id>` (#382).
+        let install = store.transact(|tx| tx.store_id()).unwrap();
         assert!(
-            workloop_core::work::work_resources(&work)
+            workloop_core::work::work_resources(&work, &install)
                 .iter()
                 .any(|r| matches!(
                     r,
