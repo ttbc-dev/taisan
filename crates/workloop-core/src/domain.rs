@@ -1235,6 +1235,23 @@ impl Execution {
             .is_some_and(|deadline| now_unix_seconds > deadline)
     }
 
+    /// Whether the bound can still grant a dispatch: the derived
+    /// deadline is at or behind `now` — the same instant
+    /// `build_request_body` refuses (`deadline <= now`, zero
+    /// `max_runtime_seconds`). This is a different question than
+    /// `over_runtime`: a live worker owns the bound through the
+    /// deadline instant, so the sweep keeps the strict `>`; but a
+    /// `queued`/`paused` row that has *reached* the bound can never
+    /// launch again, and requeueing one wedges it — admit mints a
+    /// request the builder refuses, the refusal re-parks the row, and
+    /// the next resume repeats (#710). The requeue and admission
+    /// seams read this spent predicate so a bound with nothing left
+    /// to grant settles `runtime_budget_exhausted` instead.
+    pub fn runtime_spent(&self, now_unix_seconds: i64) -> bool {
+        self.runtime_deadline_unix_seconds(now_unix_seconds)
+            .is_some_and(|deadline| deadline <= now_unix_seconds)
+    }
+
     /// Close the open pause span: fold `now - paused_since` into the
     /// durable `paused_seconds_total` and clear `paused_since`. Called
     /// by every `paused` → `queued` exit so the exclusion survives

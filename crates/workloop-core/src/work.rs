@@ -2136,15 +2136,19 @@ fn decide_resume(
 /// The bound a `paused` Execution has exhausted, if any: the coding
 /// budget, or the active-runtime deadline. Paused wall time is excluded
 /// from the deadline, so it binds a `paused` Execution only when the
-/// active clock was already spent before the pause — `resume`,
-/// recovery-intent firing and the timed sweep then settle on it
-/// instead of requeueing (#710).
+/// active clock had nothing left to grant when the pause opened —
+/// `resume` and recovery-intent firing then settle on it instead of
+/// requeueing (#710). The spent check reads `deadline <= now`, the same
+/// boundary the request builder refuses: at exact equality the sliding
+/// open span pins the deadline to `now` itself, so a strict `>` could
+/// never fire and the row would cycle resume → admit → refuse → pause
+/// forever.
 fn paused_exhausted_limit(execution: &Execution, now_unix_seconds: i64) -> Option<BudgetLimit> {
     execution
         .budget_exhaustion(&InvocationRole::Coding)
         .or_else(|| {
             execution
-                .over_runtime(now_unix_seconds)
+                .runtime_spent(now_unix_seconds)
                 .then_some(BudgetLimit::Runtime)
         })
 }
@@ -3324,7 +3328,10 @@ pub fn admit_queued_role(
     // one resumed inside its budget can cross the deadline while `queued`,
     // and admission runs phases before the sweep, which leaves `queued` alone.
     // A first dispatch has no anchor yet, so queue time before it stays free.
-    if execution.state == ExecutionState::Queued && execution.over_runtime(now_unix_seconds) {
+    // The spent boundary matches the request builder's refusal: at
+    // `now == deadline` nothing remains to grant, so admitting would
+    // only mint a request the builder must refuse (#710).
+    if execution.state == ExecutionState::Queued && execution.runtime_spent(now_unix_seconds) {
         let limit = BudgetLimit::Runtime;
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);

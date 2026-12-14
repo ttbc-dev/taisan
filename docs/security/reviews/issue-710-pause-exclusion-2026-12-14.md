@@ -1,23 +1,31 @@
 # Per-change security review — issue #710 (paused time excluded from the runtime bound)
 
-- **Reviewed head**: PR #727 head `0d9c14b66131a54c110ca119c1045e1352bde112`
-  — the `origin/main...0d9c14b6` diff. The same converge round that
-  lands this record additionally changes the shadow-verdict fix sites
-  (`work.rs` first-dispatch anchor, `domain.rs` field docs,
-  `contract_commands.rs` regression test, `evidence-gates.md` /
-  `lifecycle.md` normative wording); the anchor reset tightens the
-  bound the review below claims, so the claims hold on the landing
-  tree.
+- **Reviewed head**: the PR #727 landing tree — head
+  `304fb12d3720dcc072cc2c5135a6b67d7c446ca2` plus this round's
+  boundary-settle fix. The independently reviewed tree was
+  `0d9c14b66131a54c110ca119c1045e1352bde112`; each delta over it is
+  itemized here and re-verified against the invariants below:
+  `304fb12d` (the shadow-verdict fix sites — `work.rs` first-dispatch
+  anchor, `domain.rs` field docs, `contract_commands.rs` regression
+  test, `evidence-gates.md` / `lifecycle.md` normative wording — plus
+  this record) and the verdict `1c11a780` fix (`domain.rs`
+  `runtime_spent`, the `paused_exhausted_limit` and `admit_queued`
+  settle seams, regression tests, `halt-recovery-policy.md`). The
+  anchor reset tightened the bound the review below claims; the
+  boundary fix widens the *settle* seam to the refusal boundary, so
+  the claims hold on the landing tree.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine shadow-review
   rounds on `c9d6bdb885cd` (verdict `8a02778d`, 2 findings),
-  `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`) — dispositions
-  recorded below.
+  `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`), and
+  `304fb12d3720` (verdict `1c11a780`) — dispositions recorded below.
 - **Scope**: `crates/workloop-core/src/domain.rs`
   (`paused_seconds_total`, `runtime_deadline_unix_seconds`,
-  `close_pause_span`, `over_runtime`), `crates/workloop-core/src/work.rs`
-  (pause entries/exits, `paused_exhausted_limit`, the first-dispatch
-  anchor), `crates/workloop-exec/src/request_v2.rs` (wire
+  `close_pause_span`, `over_runtime`, `runtime_spent`),
+  `crates/workloop-core/src/work.rs`
+  (pause entries/exits, `paused_exhausted_limit`, the `admit_queued`
+  settle gate, the first-dispatch anchor),
+  `crates/workloop-exec/src/request_v2.rs` (wire
   `budget.deadline_unix_seconds` derivation),
   `crates/workloop-exec/src/supervisor.rs` (executor binding deadline
   read from the recorded request body), `crates/workloop-core/src/
@@ -76,6 +84,21 @@
   pre-field records decode `paused_seconds_total = 0` (the guarded
   additive v29 ALTER, `sqlite.rs:1312-1323`): zero exclusion is the
   conservative side.
+- **The settle seam and the refusal surface read one boundary.** The
+  requeue/admission settle (`paused_exhausted_limit`, `admit_queued`)
+  uses `runtime_spent` — `deadline <= now`, the exact instant
+  `build_request_body` refuses — while the timed sweep and
+  `over_runtime` keep the strict `>` a live worker is entitled to.
+  At exact equality the open pause span makes the derived deadline
+  slide with `now`, so a strict-`>` settle check could never fire:
+  admit minted a request the builder refused, the refusal re-parked
+  the row, and the cycle never reached `runtime_budget_exhausted`.
+  The two rules now differ only by who asks: a worker still inside
+  the lane gets its deadline instant; a `queued`/`paused` row with
+  nothing left to grant settles instead of minting a doomed request.
+  `runtime_spent` adds no second bound — it reads
+  `runtime_deadline_unix_seconds`, so refusal and settle can never
+  diverge again.
 - **Honest accounting boundary preserved.** The anchor reset discards
   only the bound-relative ledger; the same closed span still charges
   `WorkUsage.human_wait_seconds_total` through `close_pause_effects`
@@ -133,6 +156,37 @@
   `supervisor.rs` is a named review-required surface and the diff
   carried no `docs/security/reviews/` entry. **Resolved** — this file
   is the record.
+
+## Findings and dispositions (shadow-review round on `304fb12d3720`, verdict `1c11a780`)
+
+- **BUG — exact-equality fixed point wedged the bound**
+  (`domain.rs:1233`): `over_runtime` uses strict `now > deadline`
+  while `build_request_body` refuses `deadline <= now`. An Execution
+  paused at the instant its active clock reached the limit had the
+  folded ledger pin the derived deadline to the resume instant
+  forever: admission admitted (`now > deadline` false), the builder
+  refused (`deadline <= now`), the refusal re-paused the row, and the
+  next resume repeated instead of settling
+  `runtime_budget_exhausted`. **Resolved** — the requeue/admission
+  seams (`paused_exhausted_limit` shared by `resume` and
+  recovery-intent firing; the `admit_queued` gate) now settle on
+  `runtime_spent` (`deadline <= now`), the same boundary the builder
+  refuses; `over_runtime` and the sweep keep the strict `>` the
+  pinned contract requires. Regression pins:
+  `resume_fails_a_paused_execution_at_exactly_its_runtime_deadline`
+  and `admission_fails_an_execution_at_exactly_its_runtime_deadline`
+  (`contract_commands.rs`) — boundary-parked rows settle
+  `runtime_budget_exhausted` while the sweep still leaves the
+  uncrossed row alone.
+- **DOCS — `halt-recovery-policy.md` H4 row listed #710 as a live
+  halt cause** (`halt-recovery-policy.md:115`): the table's
+  convention marks resolved recorded cases `(fixed)` and the #710
+  entry lacked it. **Resolved** — the entry now reads `(#710, fixed)`.
+- **DOCS — the review record named a non-landing reviewed head**:
+  the record attested `0d9c14b6…` while the landing tree moved.
+  **Resolved** — the head statement above attests the landing tree
+  and itemizes each delta over the independently reviewed tree; this
+  section records the round's dispositions.
 
 ## Accepted residues
 

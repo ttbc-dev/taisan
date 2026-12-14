@@ -7894,6 +7894,89 @@ fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
     assert!(e.over_runtime(dispatch_at + limit as i64 + 1));
 }
 
+/// #710: the settle seams read the same boundary the dispatch surface
+/// refuses on. A `paused` Execution whose active clock reached the
+/// limit *exactly* has its derived deadline pinned to every `now` by
+/// the sliding open span — `now > deadline` can never fire — while
+/// `build_request_body` must refuse `deadline <= now` with zero
+/// `max_runtime_seconds`. Requeueing it therefore mints a doomed
+/// request and the refusal re-parks the row: resume → admit → refuse
+/// → pause forever. `resume` settles `runtime_budget_exhausted`
+/// instead; the strict sweep bound still leaves the row parked — the
+/// active clock reached but did not cross the bound.
+#[test]
+fn resume_fails_a_paused_execution_at_exactly_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // Paused at the instant active time reaches the limit:
+    // `paused_since - started == runtime_limit`.
+    let (work_id, e1) = admit_then_pause(
+        &store,
+        "pr11",
+        Some(NOW + config().budget.runtime_limit_seconds as i64),
+    );
+
+    let at_boundary = NOW + config().budget.runtime_limit_seconds as i64;
+    let report = sweep(&store, &config(), at_boundary + 30).unwrap();
+    assert_eq!(
+        report.terminal_failures, 0,
+        "the strict sweep bound leaves the boundary row parked: {report:?}"
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    let resume = req(
+        "pr11-resume",
+        CommandBody::Resume {
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    let d = handle_command(&store, &config(), &resume, at_boundary + 30).unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "a bound with nothing left to grant is spent, not requeueable"
+    );
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
+/// #710: admission applies the same boundary the request builder
+/// refuses — a `queued` Execution whose derived deadline equals `now`
+/// has no dispatchable instant left, so admitting it only guarantees a
+/// refusal-pause. It settles `runtime_budget_exhausted` instead.
+#[test]
+fn admission_fails_an_execution_at_exactly_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr12", Some(NOW));
+    let resume = req(
+        "pr12-resume",
+        CommandBody::Resume {
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW + 10).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_seconds_total, 10, "the short pause is charged");
+
+    // Active time at admission: (limit + 10) elapsed - 10 paused =
+    // limit exactly — the deadline instant itself.
+    let at = NOW + config().budget.runtime_limit_seconds as i64 + 10;
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, at)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
 /// An outstanding host write defers the paused runtime settle the same
 /// way it defers every other terminal outcome, and the next sweep after
 /// reconciliation records the failure. The pause began after the active
