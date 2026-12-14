@@ -251,6 +251,56 @@ fn an_unresolved_parent_dir_climb_does_not_match_the_allow_list() {
 }
 
 #[test]
+fn an_unresolved_parent_dir_climb_cannot_be_cleared() {
+    let root = Root::new("deny-dotdot");
+    // `public` exists but `public/missing` does not: `missing` could be
+    // planted later as a symlink to a root child, so `..` climbs from
+    // the target's parent and `secret/file` lands on the forbidden tree
+    // — while the naive fold (`public/secret/file`) does not. No
+    // checked spelling covers that placement, so the matcher refuses
+    // rather than reporting the operand clear.
+    let forbidden = vec!["secret".to_string()];
+    let candidate = Path::new("public/missing/../secret/file");
+    assert!(path_forbidden(root.path(), candidate, &forbidden));
+    assert!(path_forbidden_rule(root.path(), candidate, &forbidden).is_err());
+    // The same posture holds for a tail that only *might* stay clear:
+    // `missing` symlinked under the forbidden tree drops the tail inside
+    // it, so the undetermined climb refuses even here.
+    let harmless_tail = Path::new("missing/../public/file");
+    assert!(path_forbidden(root.path(), harmless_tail, &forbidden));
+    assert!(path_forbidden_rule(root.path(), harmless_tail, &forbidden).is_err());
+    // An empty forbidden list has nothing to reach: the climb is not
+    // refused for its own sake.
+    assert!(
+        path_forbidden_rule(root.path(), candidate, &[])
+            .unwrap()
+            .is_none()
+    );
+    // A `..` spelling that lands on a rule through a checked form still
+    // names that rule rather than refusing.
+    let rule = path_forbidden_rule(root.path(), Path::new("missing/../secret/file"), &forbidden)
+        .unwrap()
+        .expect("the folded spelling lands on the rule");
+    assert_eq!(rule, "secret");
+    // The allow direction never grants an undetermined climb — already
+    // pinned — and the unresolved climb does not turn into a grant.
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("public/missing/../secret/file"),
+        &["public".to_string()]
+    ));
+    // Once `missing` exists as a real directory the climb resolves
+    // honestly again: the spelling folds to `public/secret/file`, which
+    // the `secret` rule does not cover.
+    std::fs::create_dir_all(root.path().join("public/missing")).unwrap();
+    assert!(
+        path_forbidden_rule(root.path(), candidate, &forbidden)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn scoped_permission_overlapping_a_global_forbidden_rule_escalates() {
     let root = Root::new("conflict");
     let allowed = vec!["secret".to_string()];

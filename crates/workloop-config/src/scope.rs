@@ -157,6 +157,10 @@ pub fn path_forbidden(
 }
 
 /// Return the first forbidden entry matching `path`, in declaration order.
+/// A candidate whose canonical form still carries `..` — resolution
+/// stopped before a component that does not exist yet — has an
+/// undetermined physical target and is refused rather than reported
+/// clear, unless a rule already matches one of its checked spellings.
 pub fn path_forbidden_rule(
     root: impl AsRef<Path>,
     path: impl AsRef<Path>,
@@ -166,7 +170,7 @@ pub fn path_forbidden_rule(
     let path = path.as_ref();
     check_entries(forbidden, "forbidden")?;
     check_candidate(path)?;
-    Ok(first_match(root, path, forbidden, true))
+    first_match(root, path, forbidden, true)
 }
 
 /// Whether `path` matches any allow entry. An empty allow-list returns
@@ -194,7 +198,7 @@ pub fn path_allowed_rule(
     let path = path.as_ref();
     check_entries(allowed, "allowed")?;
     check_candidate(path)?;
-    Ok(first_match(root, path, allowed, false))
+    first_match(root, path, allowed, false)
 }
 
 /// Forbidden wins over allowed; a conflict is denied. Callers that need
@@ -397,7 +401,7 @@ fn first_match(
     path: &Path,
     entries: &[String],
     match_lexical: bool,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     // Rules and candidates share one namespace: the canonical root. A
     // root reached through a symlink (like `/var` on macOS) would
     // otherwise leave the lexical fold and every canonical rule in two
@@ -409,25 +413,42 @@ fn first_match(
     // stopped before a component that does not exist yet, so where the
     // `..` climbs is undetermined until that component exists — a later
     // `mkdir` resolves it as a plain directory, a planted symlink
-    // resolves it somewhere else entirely. The deny direction keeps the
-    // match: a spelling that might reach the rule still denies, and the
-    // lexical arm sees the folded form too. The allow direction must
+    // resolves it somewhere else entirely. The allow direction must
     // not grant a path whose physical target it cannot prove —
     // `missing/../x` would otherwise match an allow entry `missing`
     // while resolving to `x` once `missing` is created.
-    if !match_lexical
-        && canonical
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return None;
+    let unresolved_climb = canonical
+        .components()
+        .any(|component| matches!(component, Component::ParentDir));
+    if !match_lexical && unresolved_climb {
+        return Ok(None);
     }
     let lexical = match_lexical.then(|| normalize_path(&canonical_root, path));
-    entries
+    if let Some(entry) = entries
         .iter()
         .filter(|entry| !entry.is_empty())
         .find(|entry| entry_matches(&canonical_root, &canonical, lexical.as_deref(), entry))
-        .cloned()
+    {
+        return Ok(Some(entry.clone()));
+    }
+    // Deny direction: the unresolved `..` leaves the physical target
+    // undetermined — the unresolved component could be planted as a
+    // symlink to any existing directory, so `..` climbs from the
+    // target's parent and the tail after it can land under any
+    // directory that has a child. The two checked spellings (the
+    // unresolved canonical and the naive fold) are only two members of
+    // that reachable set: `public/missing/../secret/file` folds to
+    // `public/secret/file` yet still resolves onto `secret/file` when
+    // `missing` points at a root child. No fixed candidate list covers
+    // the set, so a spelling that might reach a rule is refused rather
+    // than reported clear — the same fail-closed posture the matcher
+    // already takes on input it cannot evaluate.
+    if match_lexical && unresolved_climb && entries.iter().any(|entry| !entry.is_empty()) {
+        return Err(
+            "unresolved `..` leaves the physical target undetermined in the deny check".to_string(),
+        );
+    }
+    Ok(None)
 }
 
 fn entry_matches(root: &Path, canonical: &Path, lexical: Option<&Path>, entry: &str) -> bool {
