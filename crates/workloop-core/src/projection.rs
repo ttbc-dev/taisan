@@ -338,13 +338,20 @@ fn attention_views(
         .observations_for_work(work_id)?
         .into_iter()
         .filter(|observation| {
-            // A merge-detection check is ordering bookkeeping — evidence
-            // of the read itself, minted fresh every pass — so it must
-            // not count as new Work evidence: its per-pass record would
-            // mint a new occurrence id and resurface an acknowledged
-            // Attention on every pass.
+            // Per-pass bookkeeping — evidence of the read itself, not
+            // new Work evidence — must not count: its per-pass record
+            // would mint a new occurrence id and resurface an
+            // acknowledged Attention on every pass. A merge-detection
+            // check is ordering bookkeeping minted fresh every pass; a
+            // scoped capability report is stamped with its Work only to
+            // bound the `capability_held` re-drive (#454), and its real
+            // consequences (minted intents, stage effects) carry their
+            // own evidence facts.
             observation.subject_execution_id.is_none()
-                && !matches!(observation.fact, ObservationFact::MergeCheck { .. })
+                && !matches!(
+                    observation.fact,
+                    ObservationFact::MergeCheck { .. } | ObservationFact::CapabilityReport { .. }
+                )
         })
         .count();
     let occurrence = format!(
