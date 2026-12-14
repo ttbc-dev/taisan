@@ -36,7 +36,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use workloop_config::scope::{canonicalize_path, path_forbidden_rule};
+use workloop_config::scope::{canonicalize_path, path_allowed_rule, path_forbidden_rule};
 
 /// The maximum number of wrappers one segment may nest. A wrapper found
 /// at this depth is refused rather than passed through.
@@ -903,7 +903,7 @@ fn evaluate_allowlist(
 ) -> Result<(), CommandRefusal> {
     if NON_UNWRAPPABLE_EXECUTORS.contains(&name) {
         // Matched on its own identity only; never unwrapped.
-        if !allowlist_matches(segment, name, &policy.allowed_commands) {
+        if !allowlist_matches(segment, name, &policy.root, &policy.allowed_commands) {
             return Err(refusal(
                 segment,
                 segment_index,
@@ -915,7 +915,7 @@ fn evaluate_allowlist(
         }
         return Ok(());
     }
-    if allowlist_matches(segment, name, &policy.allowed_commands) {
+    if allowlist_matches(segment, name, &policy.root, &policy.allowed_commands) {
         return Ok(());
     }
     Err(refusal(
@@ -928,7 +928,7 @@ fn evaluate_allowlist(
     ))
 }
 
-fn allowlist_matches(segment: &Segment, name: &str, allowed: &[String]) -> bool {
+fn allowlist_matches(segment: &Segment, name: &str, root: &Path, allowed: &[String]) -> bool {
     let program = segment.argv[0].as_str();
     // A path-qualified program word is admitted only by a literal
     // entry: basename matching models PATH resolution, which a
@@ -960,8 +960,18 @@ fn allowlist_matches(segment: &Segment, name: &str, allowed: &[String]) -> bool 
         if let Some(prefix) = entry.strip_suffix('*') {
             if path_qualified {
                 // A name-only prefix describes PATH entries; only a
-                // path-bearing prefix may admit a `/`-spelled program.
-                return prefix.contains('/') && program.starts_with(prefix);
+                // path-bearing prefix may admit a `/`-spelled program,
+                // and the match runs through the scope matcher's allow
+                // direction rather than a string prefix: the promised
+                // subtree is the canonical one, so a `..`-carrying or
+                // symlink-escaping spelling (`tools/../../bin/sh` under
+                // `tools/*`) is never granted, and input the matcher
+                // cannot evaluate fails closed.
+                return prefix.contains('/')
+                    && path_allowed_rule(root, Path::new(program), &[prefix.to_string()])
+                        .ok()
+                        .flatten()
+                        .is_some();
             }
             return name.starts_with(prefix) || segment.rendered.starts_with(prefix);
         }
@@ -1250,10 +1260,25 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
                 None => ShellCommand::Missing,
             };
         }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c') {
-            return match args.get(index + 1) {
-                Some(inline) => ShellCommand::Inline(inline),
-                None => ShellCommand::Missing,
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && let Some(offset) = arg[1..].find('c')
+        {
+            // The first `c` in a single-dash cluster opens `-c`; the
+            // rest of the same word is its attached argument
+            // (`-ccat f`, `-xclocal`), and only a trailing `c` takes
+            // the next argv word. Reading the next word either way
+            // would evaluate the command's $0 while the attached
+            // string — the command the shell actually runs — goes
+            // unchecked.
+            let attached = &arg[offset + 2..];
+            return if attached.is_empty() {
+                match args.get(index + 1) {
+                    Some(inline) => ShellCommand::Inline(inline),
+                    None => ShellCommand::Missing,
+                }
+            } else {
+                ShellCommand::Inline(attached)
             };
         }
         if let Some(inline) = arg.strip_prefix("--command=") {

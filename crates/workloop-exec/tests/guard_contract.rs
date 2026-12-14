@@ -156,6 +156,36 @@ fn shell_c_strings_are_recursively_evaluated() {
 }
 
 #[test]
+fn an_attached_dash_c_string_is_the_inline_command() {
+    let root = Root::new("attached-shell-c");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // `dash -c'cat secret/file' cat` tokenizes the option and its
+    // attached argument as one word: argv is `-ccat secret/file`, `cat`,
+    // where `cat` is the command's $0. Taking the next argv word as the
+    // inline string would allowlist the benign `cat` while the shell
+    // runs `cat secret/file`.
+    let refusal = evaluate_command("dash -c'cat secret/file' cat", &policy)
+        .expect_err("the attached -c string is the command the shell runs");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // A lone attached string is still the inline command.
+    let refusal = evaluate_command("dash -c'cat secret/file'", &policy)
+        .expect_err("a lone attached -c string is still the inline command");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // An attached string that parses benign stays admitted.
+    assert!(evaluate_command("dash -c'cat public/file'", &policy).is_ok());
+    assert!(evaluate_command("dash -ccat\\ public/file", &policy).is_ok());
+    // A `c` ending the cluster keeps taking the next argv word.
+    assert!(evaluate_command("dash -ec 'cat public/file'", &policy).is_ok());
+    assert!(evaluate_command("bash -xc 'cat secret/file'", &policy).is_err());
+}
+
+#[test]
 fn an_unparseable_shell_string_refuses_and_missing_inline_refuses() {
     let root = Root::new("shell-refuse");
     let policy = guard_policy(root.path(), &["cat"], &[]);
@@ -651,6 +681,36 @@ fn a_wildcard_entry_does_not_admit_a_path_qualified_program() {
     let policy = guard_policy(root.path(), &["tools/*"], &[]);
     evaluate_command("tools/cat public/file", &policy)
         .expect("a `/`-bearing wildcard admits a program under its prefix");
+}
+
+#[test]
+fn a_path_wildcard_prefix_is_matched_on_the_canonical_program() {
+    let root = Root::new("wildcard-canonical");
+    std::fs::create_dir_all(root.path().join("tools/sub")).unwrap();
+    let policy = guard_policy(root.path(), &["tools/*"], &[]);
+    // `tools/*` promises the `tools` subtree: a `..`-carrying spelling
+    // that lexically starts with the prefix but resolves outside it is
+    // not under it — the prefix is a canonical containment claim, not a
+    // string prefix.
+    for command in [
+        "tools/../../bin/sh public/file",
+        "tools/../public/../../bin/sh public/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .expect_err("a `..`-escaping spelling must not match the wildcard subtree");
+        assert!(
+            matches!(refusal.reason, RefusalReason::CommandNotAllowed { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // Spellings that canonically stay under the prefix still match —
+    // including a `..` that folds back inside it and a subtree dir that
+    // does not exist yet.
+    assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
+    assert!(evaluate_command("tools/sub/tool public/file", &policy).is_ok());
+    assert!(evaluate_command("tools/sub/../tool public/file", &policy).is_ok());
+    assert!(evaluate_command("tools/missing/tool public/file", &policy).is_ok());
 }
 
 #[test]
