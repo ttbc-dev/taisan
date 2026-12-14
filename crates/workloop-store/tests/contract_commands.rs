@@ -16811,6 +16811,16 @@ fn extend_budget_rejects_ineligible_requests() {
             extend_budget("xe-blank", &work_id, 1, 3600, "   "),
             RejectionCode::InvalidRequest,
         ),
+        (
+            extend_budget(
+                "xe-big",
+                &work_id,
+                1,
+                3600,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
     ];
     for (request, expected) in cases {
         let d = handle_command(&store, &config(), &request, NOW).unwrap();
@@ -17031,6 +17041,84 @@ fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
         serde_json::to_value(&usage).unwrap(),
         "the ledger snapshot carries the recorded row, not the derivation"
     );
+}
+
+/// #709: the rationale lands verbatim on the durable ledger, so it is
+/// byte-bounded like the resume note — an over-bound text is a typed
+/// `invalid_request` refusal whose evidence names a length and a
+/// digest, never the operator's text; nothing moves.
+#[test]
+fn an_over_bound_rationale_is_a_typed_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj4"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let rationale = "x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xj5", &work_id, 1, 3600, &rationale),
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::InvalidRequest);
+            let joined = evidence.join(" ");
+            assert!(
+                joined.contains(&(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1).to_string()),
+                "the refusal names the offending length: {joined}"
+            );
+            assert!(joined.contains("sha256:"), "the refusal names a digest");
+            assert!(
+                !joined.contains(&rationale[..64]),
+                "the refusal never echoes the rationale text"
+            );
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: exactly `MAX_EXTEND_BUDGET_RATIONALE_BYTES` is inside the
+/// bound — the byte boundary is inclusive on the UTF-8 length.
+#[test]
+fn a_rationale_at_the_byte_bound_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj6"), NOW).unwrap());
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj7",
+            &work_id,
+            1,
+            3600,
+            &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES),
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
 }
 
 /// #709: an extension that carries the recorded ceiling to or past the

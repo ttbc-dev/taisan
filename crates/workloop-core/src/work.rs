@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload,
-    payload_digest,
+    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
+    WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -2907,6 +2907,25 @@ fn decide_extend_budget(
                 RejectionCode::InvalidRequest,
                 Some(work_id.clone()),
                 vec!["extend-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The rationale lands verbatim on the durable ledger — bound it
+    // like the resume note: the refusal names a length and a content
+    // digest, never the operator's text.
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-budget-rationale-v1", rationale.as_bytes()),
+                )],
             ),
             vec![],
         ));

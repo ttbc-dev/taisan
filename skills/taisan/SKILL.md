@@ -154,7 +154,8 @@ taisan acknowledge --work <WORK_ID> --expected-version <N> --attention <ATTENTIO
 Use the observed version and target identities from the Queries above.
 `retry` creates a new Execution after confirmed failure; `resume`
 continues a paused one; `extend-budget` adds `--seconds` to the Work's
-recorded `automatic_time_limit_seconds` — the recorded operator answer
+recorded `automatic_time_limit_seconds` with a `--rationale` recorded
+on the ledger (at most 2048 UTF-8 bytes) — the recorded operator answer
 to an `automatic_time_exhausted` halt, after which `retry` mints an
 Execution that can dispatch instead of instantly re-failing the
 unchanged ceiling; `cancel` is an intervention, not writer-safety

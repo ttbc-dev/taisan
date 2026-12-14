@@ -238,7 +238,8 @@ enum Commands {
         /// Seconds added to the recorded limit; must be positive.
         #[arg(long)]
         seconds: u64,
-        /// The human justification recorded with the decision.
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
         #[arg(long)]
         rationale: String,
     },

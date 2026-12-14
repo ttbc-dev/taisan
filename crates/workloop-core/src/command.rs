@@ -15,6 +15,13 @@ pub type WorkVersion = u64;
 /// stored and digest-bound verbatim — no normalization.
 pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 
+/// The byte bound an `extend-budget --rationale` text is measured
+/// against on its UTF-8 encoding (#709) — the same bound class as the
+/// resume note: operator text that lands verbatim on the durable
+/// recovery ledger is never stored unbounded. The text is stored and
+/// digest-bound verbatim — no normalization.
+pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -105,7 +112,9 @@ pub enum CommandBody {
     /// exceed `automatic_seconds_used` at decision time — an extension
     /// that cannot lift the ceiling is `invalid_request`, naming the
     /// consumed figure in the refusal evidence. `rationale` is the
-    /// human justification recorded with the decision. Consumed
+    /// human justification recorded with the decision — non-blank and
+    /// at most `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes since it
+    /// lands verbatim on the durable ledger. Consumed
     /// `automatic_seconds_used` is preserved untouched.
     ExtendBudget {
         work_id: WorkId,
