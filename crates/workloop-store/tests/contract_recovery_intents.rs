@@ -618,6 +618,137 @@ fn an_operator_hold_is_never_released_automatically() {
     );
 }
 
+/// #713's counterpart to `an_operator_hold_is_never_released_automatically`:
+/// a pause that recorded `automatic_requeue` already authorized its
+/// continuation, so the scheduled intent fires without any operator
+/// Command — the firing guard distinguishes the two decision classes.
+#[test]
+fn an_automatic_requeue_pause_releases_the_scheduled_intent() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-auto-requeue");
+    pause(
+        &store,
+        &execution_id,
+        vec![RepairPrerequisite::AutomaticRequeue],
+    );
+    let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert!(scan.held.is_empty(), "{scan:?}");
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Queued,
+        "the authorized continuation releases the pause"
+    );
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Consumed
+    );
+}
+
+/// Record a `conflict_unresolvable` decision on the ledger — the shape
+/// `escalate_conflict` writes when it cannot move a held pause
+/// (work.rs `escalate_conflict`): the escalation lives on the ledger,
+/// never in the held Execution's `repair_prerequisites`.
+fn record_conflict_escalation(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+) -> EventSequence {
+    store
+        .transact(|tx| {
+            let usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: format!("rd-escalation-{seq}"),
+                    work_id: work_id.clone(),
+                    execution_id: Some(execution_id.clone()),
+                    classification: "conflict_unresolvable".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "test conflict escalation".into(),
+                    usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                    seq,
+                },
+            })?;
+            Ok(seq)
+        })
+        .unwrap()
+}
+
+/// A conflict escalation recorded on the decision ledger while an
+/// `automatic_requeue` pause is armed is an unresolved human-decision
+/// hold of the same class as `OperatorDecision` — it lives on the
+/// ledger because the held pause is never overwritten. Firing past it
+/// would re-stamp `enqueued_seq` and mask the escalation's Attention
+/// for the rest of its lifetime (an identical episode dedupes at
+/// ingest, so it could never re-arm). The scheduled `requeue` intent
+/// must hold, pending the operator's call (#713).
+#[test]
+fn a_recorded_conflict_escalation_holds_an_automatic_requeue() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-escalated");
+    pause(
+        &store,
+        &execution_id,
+        vec![RepairPrerequisite::AutomaticRequeue],
+    );
+    let escalation_seq = record_conflict_escalation(&store, &work_id, &execution_id);
+    let intent_id = schedule(&store, &work_id, Some(&execution_id), "requeue", NOW);
+
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 0);
+    assert_eq!(scan.requeued, 0);
+    assert!(
+        scan.held
+            .iter()
+            .any(|(id, reason)| id == &intent_id && reason == "conflict_escalated"),
+        "{scan:?}"
+    );
+    assert_eq!(
+        intent(&store, &intent_id).state,
+        RecoveryIntentState::Pending,
+        "the intent survives for the pass after the operator resolves the escalation"
+    );
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Paused,
+        "the escalation keeps the pause until an operator resolves it"
+    );
+    assert!(
+        execution(&store, &execution_id).enqueued_seq < escalation_seq,
+        "nothing re-stamped the queueing the escalation names"
+    );
+
+    // The hold is scoped to the current queueing exactly like the
+    // Attention derivation: a decision from an earlier queueing
+    // (`seq <= enqueued_seq`) belongs to an already-cleared hold and
+    // never blocks a fresh authorized requeue.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&execution_id)?.unwrap();
+            e.enqueued_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Paused,
+            })
+        })
+        .unwrap();
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(scan.consumed, 1);
+    assert_eq!(scan.requeued, 1);
+    assert_eq!(
+        execution(&store, &execution_id).state,
+        ExecutionState::Queued,
+        "an escalation from a prior queueing does not hold the requeue"
+    );
+}
+
 #[test]
 fn unmet_repair_prerequisites_hold_the_intent() {
     let store = SqliteStore::in_memory(2).unwrap();

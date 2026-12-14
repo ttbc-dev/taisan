@@ -1673,6 +1673,25 @@ impl SqliteStore {
             .map_err(map_err)
     }
 
+    /// The `limit` newest audit-log payloads for one kind, newest first —
+    /// the bounded tail a restart reads to re-derive per-pass scheduling
+    /// state without scanning the whole log.
+    pub fn recent_events(&self, kind: &str, limit: usize) -> Result<Vec<String>, StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT payload FROM event_log WHERE kind=?1 \
+                 ORDER BY seq DESC LIMIT ?2",
+            )
+            .map_err(map_err)?;
+        stmt.query_map(params![kind, limit as i64], |r| r.get(0))
+            .map_err(map_err)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(map_err)
+    }
+
     /// Append one non-effect event to the audit log (e.g. a durable tick
     /// report). Returns the assigned sequence.
     pub fn append_event(
