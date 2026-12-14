@@ -11052,11 +11052,6 @@ pub struct SweepReport {
     /// against them as a `sweep_conflict` deferral and left for the
     /// next pass — one Work's conflict never aborts the phase.
     pub conflicts: Vec<ExecutionId>,
-    /// Executions the pass deadline cut short before their own
-    /// transaction ran — recorded so the pass reports the untouched
-    /// remainder instead of silently dropping it; each waits, durable,
-    /// for the next pass (#733).
-    pub deferred: Vec<ExecutionId>,
 }
 
 /// A per-item store conflict: the world changed under this item's read
@@ -11092,14 +11087,7 @@ pub fn sweep(
     config: &WorkloopConfig,
     now_unix_seconds: i64,
 ) -> Result<SweepReport, StoreError> {
-    sweep_scoped(
-        store,
-        config,
-        now_unix_seconds,
-        &mut || now_unix_seconds,
-        None,
-        None,
-    )
+    sweep_scoped(store, config, now_unix_seconds, None)
 }
 
 /// The sweep restricted to one Work for a diagnostic `--work` pass.
@@ -11111,18 +11099,16 @@ pub fn sweep(
 /// Only an infrastructure failure — the store itself unreadable —
 /// returns `Err` and aborts the phase.
 ///
-/// `deadline` is the pass deadline: an execution the sweep has not yet
-/// reached when it expires is recorded in `report.deferred` and waits
-/// for the next pass — the phase never overruns the budget the loop
-/// granted it (#733). `clock` reads the same monotonic-ish time source
-/// the loop uses; `sweep` callers without a deadline pass the fixed
-/// `now` clock.
+/// The sweep is the loop's protective enforcement — it records
+/// runtime/budget stops — so it always covers every nonterminal
+/// execution each pass: deferring an execution would let it run past
+/// the bound the pass was meant to enforce, and the stable listing
+/// order has no rotation to guarantee a deferred tail is ever
+/// reached (#733 review).
 pub fn sweep_scoped(
     store: &impl Store,
     config: &WorkloopConfig,
     now_unix_seconds: i64,
-    clock: &mut dyn FnMut() -> i64,
-    deadline: Option<i64>,
     scope: Option<&WorkId>,
 ) -> Result<SweepReport, StoreError> {
     let executions = store.transact(|tx| tx.nonterminal_executions())?;
@@ -11131,10 +11117,6 @@ pub fn sweep_scoped(
         if let Some(work_id) = scope
             && listed.work_id != *work_id
         {
-            continue;
-        }
-        if deadline.is_some_and(|d| clock() >= d) {
-            report.deferred.push(listed.id.clone());
             continue;
         }
         report.examined += 1;
