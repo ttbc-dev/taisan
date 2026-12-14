@@ -494,6 +494,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),
@@ -784,6 +785,7 @@ fn a_held_remote_slot_defers_the_dispatch_without_a_refusal() {
             let prev_request = format!("{}:inv:prev", e.0);
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: prev_request.clone(),
                     work_id: w.clone(),
@@ -1065,6 +1067,7 @@ fn an_unattributable_bound_request_holds_the_slot() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     request_id: peer.clone(),
                     work_id: w.clone(),
                     execution_id: e.clone(),
@@ -1459,6 +1462,7 @@ fn an_invalid_placement_resolution_pauses_admission_for_repair() {
             origin: Origin("cli".into()),
             idempotency_key: "resume-bad-placement".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e.clone(),

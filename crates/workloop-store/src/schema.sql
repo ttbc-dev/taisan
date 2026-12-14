@@ -1,6 +1,6 @@
--- workloop v28 store: current-state tables enforcing structural
+-- workloop v29 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 28` marks the format; a stamped older file with
+-- `PRAGMA user_version = 29` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -48,7 +48,9 @@
 -- row is a durable verification subject — the union cannot be a schema
 -- foreign key, so the write path enforces it — and adds the
 -- adopted_artifacts.verification_placement pin (#664,
--- docs/existing-pr-adoption.md).
+-- docs/existing-pr-adoption.md); v29 adds the executions.resume_note
+-- and invocation_requests.resume_note operator-instruction columns
+-- (#704).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -154,6 +156,10 @@ CREATE TABLE IF NOT EXISTS executions (
     uncertain_since_unix_seconds INTEGER,
     paused_since_unix_seconds INTEGER,
     next_role TEXT,
+    -- The operator `resume --note` instruction recorded on this
+    -- Execution (#704), consumed one-shot by the next Coding/Fix
+    -- request mint; null on rows written before the field existed.
+    resume_note TEXT,
     UNIQUE (work_id, ordinal)
 );
 
@@ -196,6 +202,10 @@ CREATE TABLE IF NOT EXISTS invocation_requests (
     -- The immutable executor-placement binding recorded at admission
     -- (#379); null only on rows written before placement existed.
     placement_binding TEXT,
+    -- The operator resume note this mint consumed (#704); the wire
+    -- body builder appends it to task.constraints as the trailing
+    -- marked entry. Null on rows written before the field existed.
+    resume_note TEXT,
     consumed INTEGER NOT NULL DEFAULT 0
 );
 

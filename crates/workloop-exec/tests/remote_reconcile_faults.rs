@@ -163,6 +163,7 @@ fn seed_shaped(store: &SqliteStore, tag: &str, incarnation: &str, launch: bool) 
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),

@@ -1145,6 +1145,14 @@ pub struct Execution {
     /// `Coding`; a judgment containing `fix` dispositions sets `Fix` so
     /// the bounded fix account is charged on the next dispatch.
     pub next_role: Option<InvocationRole>,
+    /// The operator instruction a `resume --note` recorded (#704):
+    /// one-shot — the next Coding/Fix request mint moves it onto the
+    /// durable request row and clears it here in the same commit; a
+    /// resume without `--note` writes `None`, never a stale note.
+    /// `None` reserializes without the member so rows written before
+    /// the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// Which budget bound a next Invocation would exceed. Exhaustion is a
@@ -1294,6 +1302,13 @@ pub struct InvocationRequest {
     /// never retargeted, including while the request stays pending.
     #[serde(default)]
     pub placement: Option<crate::placement::PlacementBinding>,
+    /// The operator resume note this mint consumed from the Execution
+    /// record (#704). Bound to this `request_id` for its whole life —
+    /// the wire body builder appends it to `task.constraints` as the
+    /// trailing marked entry. `None` reserializes without the member so
+    /// rows written before the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// A resource a writer may change.

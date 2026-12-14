@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `28` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `27`
+//! `PRAGMA user_version` is the format gate: `29` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `28`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -99,8 +99,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// the handoff-or-adopted union), and `adopted_artifacts` gains the
 /// `verification_placement` pin column the handoff row already
 /// carried.
+/// `29` adds `executions.resume_note` and
+/// `invocation_requests.resume_note`, the operator resume-note
+/// channel (#704).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 28;
+pub(crate) const FORMAT_VERSION: i64 = 29;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -255,6 +258,10 @@ const V27_ADDED_TABLES: &[&str] = &[];
 /// verification subjects (#664), and adds the
 /// `adopted_artifacts.verification_placement` column by guarded ALTER.
 const V28_ADDED_TABLES: &[&str] = &[];
+
+/// The v28 → v29 migration adds columns only — `executions.resume_note`
+/// and `invocation_requests.resume_note` (#704) — no new table.
+const V29_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -528,7 +535,8 @@ impl SqliteStore {
             // ledger, v22's verification record, v23's
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
-            // and v23 each add a column, not a table). A
+            // and v23 each add a column, not a table; v27 and v28
+            // add no table either). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -559,6 +567,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -582,6 +591,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -604,6 +614,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -625,6 +636,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -645,6 +657,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -664,6 +677,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -682,6 +696,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -704,6 +719,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -726,6 +742,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -746,6 +763,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -763,6 +781,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -781,6 +800,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -795,6 +815,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -808,6 +829,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -820,6 +842,7 @@ impl SqliteStore {
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -830,6 +853,7 @@ impl SqliteStore {
                         !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
@@ -837,15 +861,20 @@ impl SqliteStore {
                 // `review_coverage` in place, no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V27_ADDED_TABLES.contains(t) && !V28_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
             } else {
-                // A v27 file is complete — v28 reshapes
+                // A v27–v28 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
-                // place and alters `adopted_artifacts`, no new table.
+                // place and alters `adopted_artifacts`, and v29 adds
+                // columns; no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V28_ADDED_TABLES.contains(t))
+                    .filter(|t| !V28_ADDED_TABLES.contains(t) && !V29_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -864,7 +893,9 @@ impl SqliteStore {
             // work_usage.merge_check_services,
             // invocation_requests.placement_binding,
             // artifact_handoffs.verification_placement,
-            // works.change_binding, works.provenance, and the
+            // works.change_binding, works.provenance,
+            // executions.resume_note, invocation_requests.resume_note,
+            // and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1119,6 +1150,34 @@ impl SqliteStore {
                     "ALTER TABLE adopted_artifacts ADD COLUMN verification_placement TEXT",
                 )
                 .map_err(internal)?;
+            }
+            // The operator resume-note channel (#704): the note rides
+            // the Execution until the next Coding/Fix mint moves it
+            // onto the request row — both nullable, both absent on
+            // rows written before the columns existed.
+            let has_execution_resume_note: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='resume_note')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_execution_resume_note {
+                tx.execute_batch("ALTER TABLE executions ADD COLUMN resume_note TEXT")
+                    .map_err(internal)?;
+            }
+            let has_request_resume_note: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invocation_requests') \
+                     WHERE name='resume_note')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_request_resume_note {
+                tx.execute_batch("ALTER TABLE invocation_requests ADD COLUMN resume_note TEXT")
+                    .map_err(internal)?;
             }
             // A pre-ledger store recorded protection as the bare
             // `pinned` boolean. Reconstruct the ledger row under the
@@ -1979,6 +2038,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         uncertain_since_unix_seconds: row.get(20)?,
         paused_since_unix_seconds: row.get(21)?,
         next_role: opt_untag(row.get::<_, Option<String>>(22)?)?,
+        resume_note: row.get(23)?,
     })
 }
 
@@ -1987,7 +2047,8 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     enqueued_seq, allowed_effects, input, budget, invocations_used, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
-    uncertain_since_unix_seconds, paused_since_unix_seconds, next_role";
+    uncertain_since_unix_seconds, paused_since_unix_seconds, next_role, \
+    resume_note";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -2204,6 +2265,7 @@ fn request_from_row(row: &rusqlite::Row<'_>) -> Result<InvocationRequest, rusqli
         payload: de_row(&row.get::<_, String>(5)?)?,
         adapter_binding: opt_de_row(row.get::<_, Option<String>>(6)?)?,
         placement: opt_de_row(row.get::<_, Option<String>>(7)?)?,
+        resume_note: row.get(8)?,
     })
 }
 
@@ -2649,8 +2711,8 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          invocations_used, review_rounds_used, started_seq, \
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
-         paused_since_unix_seconds, next_role) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+         paused_since_unix_seconds, next_role, resume_note) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
         params![
             e.id.0,
             e.work_id.0,
@@ -2675,6 +2737,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.uncertain_since_unix_seconds,
             e.paused_since_unix_seconds,
             e.next_role.as_ref().map(tag),
+            e.resume_note,
         ],
     )?;
     Ok(())
@@ -2692,8 +2755,8 @@ fn update_execution(
          invocations_used=?15, review_rounds_used=?16, started_seq=?17, \
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
-         paused_since_unix_seconds=?22, next_role=?23 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?24",
+         paused_since_unix_seconds=?22, next_role=?23, resume_note=?24 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?25",
         params![
             e.id.0,
             e.work_id.0,
@@ -2718,6 +2781,7 @@ fn update_execution(
             e.uncertain_since_unix_seconds,
             e.paused_since_unix_seconds,
             e.next_role.as_ref().map(tag),
+            e.resume_note,
             tag(expected),
         ],
     )?;
@@ -3097,7 +3161,8 @@ impl ReadView for Tx<'_> {
     fn pending_requests(&self) -> Result<Vec<InvocationRequest>, StoreError> {
         self.query_all(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests \
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests \
              WHERE consumed=0 ORDER BY rowid",
             [],
             request_from_row,
@@ -3110,7 +3175,8 @@ impl ReadView for Tx<'_> {
     ) -> Result<Vec<InvocationRequest>, StoreError> {
         self.query_all(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests \
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests \
              WHERE execution_id=?1 ORDER BY rowid",
             params![execution_id.0],
             request_from_row,
@@ -3120,7 +3186,8 @@ impl ReadView for Tx<'_> {
     fn request(&self, request_id: &str) -> Result<Option<InvocationRequest>, StoreError> {
         self.query_opt(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests WHERE request_id=?1",
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests WHERE request_id=?1",
             params![request_id],
             request_from_row,
         )
@@ -4605,8 +4672,8 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "INSERT INTO invocation_requests (request_id, work_id, \
                      execution_id, role, spec_revision, payload, adapter_binding, \
-                     placement_binding) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                     placement_binding, resume_note) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     params![
                         request.request_id,
                         request.work_id.0,
@@ -4616,6 +4683,7 @@ impl TxView for Tx<'_> {
                         json(&request.payload)?,
                         request.adapter_binding.as_ref().map(json).transpose()?,
                         request.placement.as_ref().map(json).transpose()?,
+                        request.resume_note,
                     ],
                 )?;
             }
@@ -6673,6 +6741,20 @@ impl TxView for Tx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_header_declares_the_current_format() {
+        // The banner comment is the human-readable stamp: it must name
+        // the same version FORMAT_VERSION enforces (#704 shadow review).
+        assert!(
+            SCHEMA.contains(&format!("workloop v{FORMAT_VERSION} store")),
+            "schema.sql banner drifted from FORMAT_VERSION"
+        );
+        assert!(
+            SCHEMA.contains(&format!("user_version = {FORMAT_VERSION}")),
+            "schema.sql pragma comment drifted from FORMAT_VERSION"
+        );
+    }
 
     #[test]
     fn expected_tables_cover_the_declared_schema() {

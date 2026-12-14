@@ -317,6 +317,9 @@ impl<'a, S: Store> TuiSession<'a, S> {
                     .current_execution_id
                     .clone()
                     .ok_or("no current execution to resume")?,
+                // The TUI resume carries no operator note; `--note` is
+                // a CLI flag only (#704).
+                note: None,
             },
             Action::Cancel => CommandBody::Cancel {
                 work_id,

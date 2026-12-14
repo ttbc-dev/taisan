@@ -1240,6 +1240,7 @@ fn insert_remote_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: Some(remote_placement()),
                     request_id: request_id.clone(),
                     work_id: seeded.work_id.clone(),
@@ -1690,6 +1691,7 @@ fn a_peer_holding_the_execution_slot_defers_the_dispatch() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: Some(remote_placement()),
                     request_id: waiter_request.clone(),
                     work_id: occupier.work_id.clone(),

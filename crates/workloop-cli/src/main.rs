@@ -211,6 +211,11 @@ enum Commands {
         target: WorkTarget,
         #[arg(long)]
         execution: String,
+        /// Operator instruction recorded on the Execution and carried,
+        /// one-shot, as a marked trailing constraints entry in the next
+        /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
+        #[arg(long)]
+        note: Option<String>,
     },
     Cancel {
         #[command(flatten)]
@@ -868,10 +873,15 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             expected_execution_id: ExecutionId(expected_execution),
         })),
-        Commands::Resume { target, execution } => mutation(request(CommandBody::Resume {
+        Commands::Resume {
+            target,
+            execution,
+            note,
+        } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
+            note,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),

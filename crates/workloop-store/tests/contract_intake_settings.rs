@@ -595,6 +595,7 @@ fn resume_bypasses_the_pending_limit() {
         &req(
             "resume-a-1",
             CommandBody::Resume {
+                note: None,
                 work_id: wa.clone(),
                 expected_work_version: work_version(&store, &wa),
                 execution_id: ea.clone(),
@@ -792,7 +793,7 @@ fn a_v8_store_upgrades_to_the_current_format_additively() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 28);
+    assert_eq!(version, 29);
 
     // The new table exists and reads empty — the documented default
     // applies until a guarded write lands.

@@ -496,6 +496,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
@@ -2530,6 +2531,104 @@ fn an_adopted_review_pins_the_target_head_as_its_workspace_base() {
     );
     assert_eq!(target.head, head);
     assert_eq!(target.target_revision.as_deref(), Some(tip.as_str()));
+}
+
+/// #704: a `resume --note` rides the next Coding request as a marked
+/// trailing `constraints` entry — in `task.constraints` and inside the
+/// retained goal body — while every spec-fixed input stays untouched.
+#[test]
+fn a_resume_note_lands_as_a_marked_trailing_constraint() {
+    let root = tmp_root("resume-note");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid, _req0) = admit(&store, "v2-note", vec![]);
+
+    // Pause the admitted Execution, then resume carrying the bounded
+    // operator instruction.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "v2-note-resume".into(),
+            body: CommandBody::Resume {
+                note: Some("fix only the TS2554 errors".into()),
+                work_id,
+                expected_work_version: 1,
+                execution_id: eid.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+
+    // The next mint consumes the note: the request row carries it, the
+    // Execution row is cleared in the same commit.
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    assert_eq!(admitted.resume_note, None, "the mint consumed the note");
+    let request = store
+        .transact(|tx| tx.request(&format!("{}:inv:1", eid.0)))
+        .unwrap()
+        .expect("the second mint recorded a request row");
+    assert_eq!(
+        request.resume_note.as_deref(),
+        Some("fix only the TS2554 errors")
+    );
+
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-note-1",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding {
+        goal,
+        constraints,
+        verification_argv,
+        issues,
+    } = &wire.task
+    else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert_eq!(
+        constraints.last().map(String::as_str),
+        Some("operator-resume-note: fix only the TS2554 errors"),
+        "the note is the trailing, visibly marked constraints entry"
+    );
+    assert!(issues.is_empty() && verification_argv.is_empty());
+    // The goal body renders the same constraint list — the note is
+    // visible in the worker's Markdown goal too.
+    let resolved = BodyStore::new(state_root.to_path_buf())
+        .resolve_at(store.body_catalog(), CAS_CATEGORY, &goal.body_ref)
+        .unwrap()
+        .expect("goal body resolves");
+    let goal_text = String::from_utf8(resolved.bytes).unwrap();
+    assert!(
+        goal_text.contains("operator-resume-note: fix only the TS2554 errors"),
+        "the retained goal renders the marked note: {goal_text}"
+    );
 }
 
 #[test]

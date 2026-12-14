@@ -136,12 +136,14 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
         next_role: None,
+        resume_note: None,
     }
 }
 
 fn request(req_id: &str, work_id: &str, exec_id: &str, role: InvocationRole) -> Effect {
     Effect::InsertRequest {
         request: InvocationRequest {
+            resume_note: None,
             placement: None,
             request_id: req_id.into(),
             work_id: WorkId(work_id.into()),
