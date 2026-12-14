@@ -1,6 +1,6 @@
--- workloop v27 store: current-state tables enforcing structural
+-- workloop v28 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 27` marks the format; a stamped older file with
+-- `PRAGMA user_version = 28` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -42,7 +42,13 @@
 -- ones the base already exhibited — and the artifact_verify_envs
 -- environment pin that joins an artifact's own verify environment to
 -- the one baseline row allowed to classify its failures; v27 widens
--- review_coverage.class for the `declined` coverage class (#694).
+-- review_coverage.class for the `declined` coverage class (#694); v28
+-- drops the `REFERENCES artifact_handoffs` fence from
+-- verification_results and verification_runs so an adopted_artifacts
+-- row is a durable verification subject — the union cannot be a schema
+-- foreign key, so the write path enforces it — and adds the
+-- adopted_artifacts.verification_placement pin (#664,
+-- docs/existing-pr-adoption.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -348,23 +354,30 @@ CREATE TABLE IF NOT EXISTS artifact_handoffs (
 -- artifact_handoffs row, which an externally produced head can never
 -- carry. One row per observed head, minted inside the dispatch
 -- transaction; `artifact_id` is `adopted/<work_id>/<produced>` so it can
--- never collide with a real handoff id, and verification_results — keyed
--- by handoff ids — can never name it.
+-- never collide with a real handoff id. Since #664 the row is also the
+-- durable verification subject: `verification_results` and
+-- `verification_runs` name it, and `verification_placement` carries the
+-- same immutable placement pin the handoff row's column carries.
 CREATE TABLE IF NOT EXISTS adopted_artifacts (
     artifact_id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL REFERENCES works(id),
     produced TEXT NOT NULL,
     base TEXT NOT NULL,
     manifest_digest TEXT NOT NULL,
+    -- The verification placement pinned on the first verification pass:
+    -- target plus bound executor, JSON-encoded. Null while unpinned.
+    verification_placement TEXT,
     recorded_seq INTEGER NOT NULL
 );
 
--- One bounded result per declared verification argv on a handed-off
+-- One bounded result per declared verification argv on a verified
 -- artifact; each argv runs on an independent clean worktree of the
--- exact produced commit.
+-- exact produced commit. `artifact_id` names an `artifact_handoffs`
+-- row or an `adopted_artifacts` row (#664) — the union cannot be a
+-- schema foreign key, so the write path enforces it instead.
 CREATE TABLE IF NOT EXISTS verification_results (
     id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     requirement TEXT NOT NULL,
     argv TEXT NOT NULL,
     produced TEXT NOT NULL,
@@ -594,10 +607,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
 -- re-issued commands, so the row stores only the milestone state a
 -- crashed drive resumes from — never a second request under a
 -- different identity. `updated_seq` is the compare-and-set cursor
--- `UpsertVerificationRun` guards.
+-- `UpsertVerificationRun` guards. `artifact_id` names an
+-- `artifact_handoffs` row or an `adopted_artifacts` row (#664); the
+-- write path enforces the union.
 CREATE TABLE IF NOT EXISTS verification_runs (
     verification_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     endpoint_id TEXT NOT NULL,
     bound_incarnation_id TEXT NOT NULL,
     endpoint_identity_digest TEXT NOT NULL,

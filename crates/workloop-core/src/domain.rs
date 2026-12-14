@@ -1051,6 +1051,19 @@ pub struct Work {
 /// provenance table and the fetch source.
 pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
 
+/// The work id an `adopted/<work_id>/<produced>` artifact identity
+/// names. Fail-closed: the prefix must be exact and the id must carry
+/// exactly two more `/`-separated segments — a bare `adopted/` prefix
+/// or a differently shaped id parses to `None` (#664).
+pub fn adopted_artifact_work_id(artifact_id: &str) -> Option<&str> {
+    let rest = artifact_id.strip_prefix(ADOPTED_ARTIFACT_PREFIX)?;
+    let (work_id, produced) = rest.split_once('/')?;
+    if work_id.is_empty() || produced.is_empty() || produced.contains('/') {
+        return None;
+    }
+    Some(work_id)
+}
+
 /// The coordinator-recorded provenance row for one adopted head (#382).
 /// An adopted change's head is produced outside the store's handoff
 /// pipeline, so review/fix dispatch binds this record instead of an
@@ -1058,8 +1071,11 @@ pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
 /// once per observed head inside the dispatch transaction, and carrying
 /// the coordinator-derived manifest digest of `base..produced`.
 /// `artifact_id` is `adopted/<work_id>/<produced>` — it can never
-/// collide with a real handoff id and rows in `verification_results`,
-/// keyed by real handoff ids, can never reference it.
+/// collide with a real handoff id. Since #664 the row is also the
+/// durable verification subject: `verification_results` and
+/// `verification_runs` may name it, and `verification_placement` is the
+/// same immutable pin the handoff row carries — bound once by the
+/// first verification pass, never repointed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptedArtifact {
     pub artifact_id: String,
@@ -1071,6 +1087,11 @@ pub struct AdoptedArtifact {
     pub produced: String,
     /// The recorded fork point object the diff compares against.
     pub base: String,
+    /// The verification placement pinned on the first verification
+    /// pass (#664) — the durable record every later drive answers to.
+    /// `None` on rows minted before the pin existed.
+    #[serde(default)]
+    pub verification_placement: Option<VerificationPlacement>,
     /// Coordinator-derived manifest digest over `base..produced` in the
     /// bound repository — the wire's binding to the reviewed artifact.
     pub manifest_digest: String,

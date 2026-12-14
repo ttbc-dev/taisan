@@ -1226,33 +1226,13 @@ fn decide_adopt(
         ));
     }
     // An adopted Work's assessed artifact is the adopted-head
-    // provenance row — no verification machinery writes to it, so a
-    // spec stamped with proof-bound items could never satisfy proof
-    // (#602 Stage B, D-2). Refuse the combination at admission — before
-    // any claim or external effect — rather than admitting a Work that
-    // can only settle unsupported. Semantic-only adopted Works are
-    // unaffected; independent adopted-head verification is tracked
-    // follow-up.
-    if config.lanes.invariant_check
-        && config
-            .invariant_set
-            .as_ref()
-            .is_some_and(|s| s.items.iter().any(|i| i.proof().is_some()))
-    {
-        return Ok((
-            rejected(
-                tx,
-                RejectionCode::UnsupportedCapability,
-                None,
-                vec![
-                    "adopted works cannot carry mechanical-proof-bound invariant \
-                     items: no verification path writes adopted-head artifacts"
-                        .into(),
-                ],
-            )?,
-            vec![],
-        ));
-    }
+    // provenance row — since #664 the supervisor's adopted-head
+    // verification drive writes `verification_results` /
+    // `verification_runs` for it under the row's own identity, so a
+    // spec stamped with proof-bound items admits and verifies like a
+    // lane work (#602 Stage B, D-2 lifted). A missing capability or
+    // custody failure surfaces through the typed verification
+    // dispositions, never a refused admission.
     // The head/base pair pins exact commit objects — the values the
     // review/fix diff compares against. A symbolic name or a short id
     // cannot name "the observed head" and would surface only later as
@@ -7101,18 +7081,14 @@ fn mechanical_item_verdict(
 
 /// The artifact the invariant lane's subjects bind plus the
 /// verification context the lifecycle classifier reads (#602 Stage B):
-/// whether verification was remote-pinned on the handoff row, and
-/// whether the artifact is an adopted-head row no verification
-/// machinery writes to. `base` is the handoff's recorded fork point —
-/// the base revision a verification baseline (#693) classifies
-/// failures against; empty on an adopted-head row, which has no
-/// handoff base to key on.
+/// whether verification was remote-pinned on the subject row. `base`
+/// is the subject's recorded fork point — the base revision a
+/// verification baseline (#693) classifies failures against.
 struct LaneArtifact {
     artifact_id: String,
     produced: String,
     base: String,
     remote_verify: bool,
-    adopted: bool,
 }
 
 /// What the newest producing writer's artifact evidence says (Stage
@@ -7236,7 +7212,6 @@ fn lane_assessed_artifact(
                 produced: handoff.produced.clone().expect("durable has produced"),
                 base: handoff.base,
                 remote_verify,
-                adopted: false,
             })));
         }
         ProducingArtifactState::Pending => {
@@ -7255,12 +7230,26 @@ fn lane_assessed_artifact(
             "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
             work.id.0, target.head.object
         );
+        // The durable provenance row — minted by the dispatch path or
+        // the adopted-verification sweep — carries the base and the
+        // placement pin the lifecycle classifier reads (#664). A row
+        // not yet minted reads as local/unpinned: the sweep owes the
+        // artifact both, so the classification is honest pending.
+        let row = tx.adopted_artifact(&artifact_id)?;
+        let base = row
+            .as_ref()
+            .map(|r| r.base.clone())
+            .or_else(|| work.change_binding.as_ref().map(|b| b.base.object.clone()))
+            .unwrap_or_default();
+        let remote_verify = row
+            .as_ref()
+            .and_then(|r| r.verification_placement.as_ref())
+            .is_some_and(|p| p.target == PlacementTarget::Remote);
         return Ok(Some(LaneArtifactReadiness::Ready(LaneArtifact {
             artifact_id,
             produced: target.head.object,
-            base: String::new(),
-            remote_verify: false,
-            adopted: true,
+            base,
+            remote_verify,
         })));
     }
     Ok(None)
@@ -7517,35 +7506,32 @@ fn mechanical_lane_resolution(
                 let mut pending = false;
                 let mut class: Option<RequirementLifecycle> = None;
                 for requirement in &proof.mechanical {
-                    let state = if artifact.adopted {
-                        RequirementLifecycle::Unsupported
-                    } else {
-                        match crate::domain::verification_requirement_index(requirement)
-                            .and_then(|i| spec.payload.verification_argv.get(i))
-                        {
-                            Some(argv) if !argv.is_empty() => {
-                                if newest_result_for(
-                                    &results,
-                                    requirement,
-                                    argv,
-                                    &artifact.produced,
-                                )
+                    // Adopted-head subjects classify through the same
+                    // table (#664): the sweep records runs and results
+                    // under the adopted artifact id, so Pending,
+                    // Unavailable, and the terminal dispositions all
+                    // read exactly as they do for a handed-off row.
+                    let state = match crate::domain::verification_requirement_index(requirement)
+                        .and_then(|i| spec.payload.verification_argv.get(i))
+                    {
+                        Some(argv) if !argv.is_empty() => {
+                            if newest_result_for(&results, requirement, argv, &artifact.produced)
                                 .is_some_and(|r| {
                                     r.result == VerificationOutcome::Pass
                                         && !is_bound_marker(&r.environment_digest)
-                                }) {
-                                    continue;
-                                }
-                                mechanical_requirement_lifecycle(
-                                    requirement,
-                                    argv,
-                                    &artifact,
-                                    &runs,
-                                    &results,
-                                )
+                                })
+                            {
+                                continue;
                             }
-                            _ => RequirementLifecycle::Unsupported,
+                            mechanical_requirement_lifecycle(
+                                requirement,
+                                argv,
+                                &artifact,
+                                &runs,
+                                &results,
+                            )
                         }
+                        _ => RequirementLifecycle::Unsupported,
                     };
                     if state == RequirementLifecycle::Pending {
                         pending = true;
@@ -7868,11 +7854,12 @@ fn mechanical_lane_settle(
         // observations only, never VerificationResult rows). Every other
         // class keeps the operator hold: an all-pre-existing failure
         // (`invariant_base_degradation` — the change is not the
-        // defect), and an adopted-head artifact — no producing writer
-        // this Execution owns means nothing was produced to repair
-        // (adopted Works carry no proof-bound items by admission, so
-        // the arm is defensive).
-        if classification == "invariant_violation" && !artifact.adopted {
+        // defect), and an adopted-head artifact — the head is
+        // externally produced and this Execution owns no producing
+        // writer, so there is nothing a re-queued round could repair.
+        if classification == "invariant_violation"
+            && !artifact.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX)
+        {
             let evidence = negative_result_ids
                 .iter()
                 .copied()
@@ -7990,9 +7977,9 @@ fn mechanical_lane_settle(
                     now_unix_seconds,
                 )?;
             }
-            // No supported verification path exists (adopted-head
-            // artifact, unrecorded requirement index, empty argv
-            // slot) — explicit unsupported, never a semantic fallback.
+            // No supported verification path exists (unrecorded
+            // requirement index, empty argv slot) — explicit
+            // unsupported, never a semantic fallback.
             RequirementLifecycle::Unsupported => {
                 pause_for_repair(
                     tx,
@@ -11438,7 +11425,6 @@ mod lifecycle_tests {
             produced: "p".repeat(40),
             base: String::new(),
             remote_verify: true,
-            adopted: false,
         };
         // One terminal attempt (not a deterministic refusal), attempts
         // remaining — the classifier reads the deferred marker.

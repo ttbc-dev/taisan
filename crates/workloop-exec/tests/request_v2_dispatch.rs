@@ -14,7 +14,7 @@ use std::time::Duration;
 use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
 use workloop_core::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
-    FindingDecision, RejectionCode,
+    FindingDecision,
 };
 use workloop_core::domain::*;
 use workloop_core::executor::{
@@ -8075,16 +8075,20 @@ fn lifecycle_precedence_negative_over_pending_over_nonpositive() {
 }
 
 // -------------------------------------------------------------------
-// #602 Stage B — adopted Work dispositions (D-2): admission refuses
-// the unsupported combination before any claim; an already-approved
-// adopted Work under a bound set settles the explicit unsupported
-// repair pause; a semantic-only adopted Work is untouched.
+// #664 — adopted-head verification (D-2 lifted): admission accepts
+// `adopt` + proof-bound set; the supervisor sweep mints the
+// provenance row, establishes custody from the configured source
+// mirror, pins placement on the row, and records the same evidence a
+// lane artifact carries; custody the mirror cannot supply records the
+// typed repair-owed marker rather than a silent pending; a head
+// change reverifies the new artifact id.
 // -------------------------------------------------------------------
 
-/// Admission refuses `adopt` + proof-bound set — before any Work,
-/// claim, or external effect exists (D-2).
+/// Admission accepts `adopt` + proof-bound set — the adopted head is
+/// a verification subject under the sweep, so the combination is
+/// provable (#664 supersedes the D-2 refusal).
 #[test]
-fn adopt_with_a_proof_bound_set_is_refused() {
+fn adopt_with_a_proof_bound_set_is_accepted() {
     let store = SqliteStore::in_memory(1).unwrap();
     let root = tmp_root("adopt-bound");
     let (_src, base, head) = git_source(&root);
@@ -8119,56 +8123,56 @@ fn adopt_with_a_proof_bound_set_is_refused() {
     )
     .unwrap();
     match d {
-        CommandDecision::Rejected { reason, .. } => {
-            assert_eq!(reason, RejectionCode::UnsupportedCapability)
+        CommandDecision::Accepted {
+            work_id: Some(work_id),
+            ..
+        } => {
+            let work = store
+                .transact(|tx| tx.work(&work_id))
+                .unwrap()
+                .expect("the admitted work exists");
+            assert!(
+                work.change_binding.is_some(),
+                "the adopted work records its change binding"
+            );
         }
-        other => panic!("the adopted + bound combination must be refused: {other:?}"),
+        other => panic!("the adopted + bound combination admits (#664): {other:?}"),
     }
-    assert!(
-        store.transact(|tx| tx.works()).unwrap().is_empty(),
-        "refusal happens before any Work exists"
-    );
 }
 
-/// An already-approved adopted Work whose approved spec revision is
-/// upgraded to a bound set (the pre-refusal configuration, replayed)
-/// settles the explicit unsupported repair pause — machine-owned
-/// items on an adopted-head artifact have no verification path, so
-/// no check mints and no semantic fallback runs (D-2).
-#[test]
-fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
-    let root = tmp_root("adopt-upg");
-    let state_root = root.join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-    let store = SqliteStore::in_memory(1).unwrap();
-    let (src, base, head) = git_source(&root);
+/// Drive the `adopt` command the sweep tests verify — one helper
+/// keeps the binding shape identical across them. Returns the admitted
+/// Work id; the caller still owns the source repo the mirror reads.
+fn adopt_bound_work(
+    store: &SqliteStore,
+    change_request: &str,
+    display: u64,
+    head: &str,
+    base: &str,
+) -> WorkId {
     let change = ChangeRequestRef {
         repository: repo(),
-        change_request: ChangeRequestId::trusted("cr-adopt-upg"),
-        display_number: Some(7),
+        change_request: ChangeRequestId::trusted(change_request),
+        display_number: Some(display),
     };
-    // The review lane discharges ahead of the invariant lane — drop
-    // it so the gate itself is what this test exercises.
-    let mut adopt_cfg = config();
-    adopt_cfg.lanes.code_review = false;
     let d = handle_command(
-        &store,
-        &adopt_cfg,
+        store,
+        &stamped_cfg(&bound_only_set("verification_argv[0]")),
         &CommandRequest {
             actor: actor(),
             origin: Origin("cli".into()),
-            idempotency_key: "ic-adopt-upg".into(),
+            idempotency_key: format!("ic-{change_request}"),
             body: CommandBody::Adopt {
                 intent: "converge the adopted change".into(),
                 sources: vec![],
                 constraints: vec![],
-                verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                verification_argv: vec![vec!["true".to_string()]],
                 verification_writable_paths: vec![],
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
                     target_branch: "main".into(),
-                    head: CommitRevision::new(repo(), head.clone()).unwrap(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
                     base: CommitRevision::new(repo(), base).unwrap(),
                 }),
             },
@@ -8176,149 +8180,372 @@ fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
         NOW,
     )
     .unwrap();
-    let (w, e1) = match d {
+    match d {
         CommandDecision::Accepted {
             work_id: Some(work_id),
-            effect: CommandEffect::WorkCreated { execution_id },
             ..
-        } => (work_id, execution_id),
-        other => panic!("semantic-only adopt is unaffected: {other:?}"),
-    };
-    // The spec revision upgrade re-approves the Work under a bound set
-    // — the shape an installation stamped before the admission refusal
-    // existed.
-    let bound_set = SpecInvariantSet {
-        id: "invariants-1".into(),
-        revision: 1,
-        digest: InvariantSetBody::new("invariants-1", 1, bound_only_set("verification_argv[0]"))
-            .wire_digest(),
-        items: bound_only_set("verification_argv[0]"),
-    };
-    store
-        .transact(|tx| {
-            let mut spec = tx.spec(&w, Some(1))?.expect("spec exists");
-            spec.payload.invariant_set = Some(bound_set);
-            spec.revision = 2;
-            let payload_json = serde_json::to_value(&spec.payload).unwrap();
-            spec.digest = sha256_hex("spec-v1", &canonical_json(&payload_json));
-            spec.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::InsertSpec { spec })?;
-            let mut work = tx.work(&w)?.expect("work exists");
-            let expected = work.version;
-            work.spec = 2;
-            work.approved_spec = 2;
-            work.version += 1;
-            tx.apply(&Effect::UpdateWork { work, expected })
-        })
-        .unwrap();
-    let sup = supervisor_v2_argv(
-        &root,
-        &state_root,
-        &src,
-        v2_argv("clean-exit", &["--report-mode", "success"]),
-    );
-    publish_predecessor(&layout(&root), &src, "adopted/artifact.json", &head);
-    // Adopt arms `next_role: Review`; the invariant gate reads the
-    // recorded invocations once the lane drives — the same staging
-    // the #653 adopted regression test uses. The request binds the
-    // upgraded spec revision — a stale-revision request refuses at
-    // dispatch before any worker exists — and the id clears the
-    // minted review request's slot.
-    let rid = format!("{}:inv:9", e1.0);
-    store
-        .transact(|tx| {
-            tx.apply(&Effect::InsertRequest {
-                request: InvocationRequest {
-                    placement: None,
-                    request_id: rid.clone(),
-                    work_id: w.clone(),
-                    execution_id: e1.clone(),
-                    role: InvocationRole::InvariantCheck,
-                    spec_revision: 2,
-                    payload: serde_json::json!({"required_artifacts": []}),
-                    adapter_binding: None,
-                },
-            })?;
-            let exec = tx.execution(&e1)?.expect("execution exists");
-            let mut next = exec.clone();
-            next.invocations_used += 1;
-            tx.apply(&Effect::UpdateExecution {
-                execution: next,
-                expected_state: exec.state.clone(),
-            })
-        })
-        .unwrap();
-    std::fs::create_dir_all(sup.workspace_of(&w)).unwrap();
-    store
-        .transact(|tx| {
-            let exec = tx.execution(&e1)?.expect("execution exists");
-            let mut next = exec.clone();
-            next.state = ExecutionState::Ready;
-            tx.apply(&Effect::UpdateExecution {
-                execution: next,
-                expected_state: exec.state.clone(),
-            })
-        })
-        .unwrap();
-    sup.consume_requests(&store, NOW).unwrap();
-    for _ in 0..100 {
-        sup.run_once(&store, NOW).unwrap();
-        if invocation_state(&store, &rid) == Some(InvocationState::Done) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        } => work_id,
+        other => panic!("the adopted + bound combination admits (#664): {other:?}"),
     }
+}
+
+/// The adopted head verifies like a lane artifact (#664): the sweep
+/// mints the provenance row, fetches custody from the configured
+/// mirror into the durable artifact ref, pins the placement on the
+/// row, and records the declared argv's terminal evidence keyed on
+/// the adopted artifact id. A repeat drive — the restart case —
+/// settles nothing twice.
+#[test]
+fn an_adopted_head_verifies_through_the_sweep() {
+    let root = tmp_root("adopt-verify");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-verify", 7, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let row = store
+        .transact(|tx| tx.adopted_artifact(&artifact_id))
+        .unwrap()
+        .expect("the sweep mints the provenance row");
+    assert_eq!(row.produced, head);
+    assert_eq!(row.base, base);
+    assert!(!row.manifest_digest.is_empty());
     assert_eq!(
-        invocation_state(&store, &rid),
-        Some(InvocationState::Done),
-        "the staged check resolved"
+        row.verification_placement
+            .as_ref()
+            .map(|p| p.executor.as_str()),
+        Some("local"),
+        "the first pass pins the placement on the row"
     );
-    // The mechanical settle evaluates on the waiting pass — a finished
-    // check leaves the Execution ready, so park it where publication
-    // re-reads the lane.
-    park_waiting(&store, &e1);
-    for _ in 0..15 {
-        sup.run_once(&store, NOW).unwrap();
-        sweep(&store, &config(), NOW).unwrap();
-        if execution(&store, &e1).state == ExecutionState::Paused {
-            break;
-        }
-    }
-    let e = execution(&store, &e1);
-    eprintln!(
-        "DEBUG decisions={:?} state={:?} reason={:?}",
+    assert_eq!(
+        git(
+            &layout(&root).repository,
+            &["rev-parse", &artifact_ref(&artifact_id)]
+        ),
+        head,
+        "custody: the durable artifact ref names the adopted head"
+    );
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].requirement, "verification_argv[0]");
+    assert_eq!(results[0].result, VerificationOutcome::Pass);
+    assert_eq!(results[0].produced, head);
+
+    // A re-drive is idempotent: the settled slot records once.
+    sup.drive_handoffs(&store).unwrap();
+    assert_eq!(
         store
-            .transact(|tx| tx.recovery_decisions(&w))
+            .transact(|tx| tx.verification_results(&artifact_id))
             .unwrap()
-            .iter()
-            .map(|d| (d.classification.clone(), d.detail.clone()))
-            .collect::<Vec<_>>(),
-        e.state,
-        e.pause_reason
+            .len(),
+        1,
+        "the restart pass re-verifies nothing"
     );
+}
+
+/// A mirror that cannot supply the head is never a silent pending
+/// (#664): the sweep's mint fails on custody and every unsettled
+/// requirement records the executor-free operational marker — the
+/// repair-owed disposition the gate reads as `Unavailable`.
+#[test]
+fn an_adopted_head_without_a_mirror_records_the_operational_marker() {
+    let root = tmp_root("adopt-nomirror");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let _ = src;
+    let w = adopt_bound_work(&store, "cr-adopt-nomirror", 9, &head, &base);
+    // A supervisor with a handoff layout but no v2 dispatch profile —
+    // `source_for` resolves nothing, so custody is unmet.
+    let handoff = layout(&root);
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff);
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1, "the custody failure records a marker");
+    assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
     assert_eq!(
-        e.state,
-        ExecutionState::Paused,
-        "an adopted bound item settles the explicit unsupported pause: {e:?}"
+        results[0].environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "the marker is the operational bound, not a resolved environment"
     );
+    // Repeat passes are quiet: the marker stands and nothing grows.
+    sup.drive_handoffs(&store).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&artifact_id))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A remote-pinned adopted head defers exactly like a remote-pinned
+/// handoff (#664): the placement pins on the provenance row, each
+/// unsettled requirement records the deferred marker bound to the
+/// pinned executor, and no local run ever executes.
+#[test]
+fn a_remote_pinned_adopted_head_defers_like_a_handoff() {
+    let root = tmp_root("adopt-remote");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-remote", 11, &head, &base);
+    let mut handoff = layout(&root);
+    handoff.verification_placement = PlacementTarget::Remote;
+    handoff.remote_verification_executor = Some("verify-exec".into());
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut profile = dispatch_profile(&state_root, &src);
+    profile.verification_egress_hosts = vec![];
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(profile);
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let row = store
+        .transact(|tx| tx.adopted_artifact(&artifact_id))
+        .unwrap()
+        .expect("the sweep mints the provenance row");
+    let pin = row
+        .verification_placement
+        .expect("the remote placement pins on the row");
+    assert_eq!(pin.target, PlacementTarget::Remote);
+    assert_eq!(pin.executor, "verify-exec");
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
+    let class = workloop_core::domain::deferred_marker_class(&results[0].environment_digest)
+        .expect("the deferral marker names a typed class");
+    assert_eq!(
+        results[0].environment_digest,
+        workloop_core::domain::deferred_bound_marker(class, "verify-exec"),
+        "the deferral binds the pinned executor"
+    );
+}
+
+/// A moved head mints a new artifact id and reverifies it (#664):
+/// the recorded `ChangeHead` observation moves the assessed subject,
+/// the new head's row mints, custody lands, and the declared argv's
+/// evidence records against the new id — the old head's Pass never
+/// transfers, and its row stays for audit.
+#[test]
+fn an_adopted_head_change_reverifies_the_new_artifact_id() {
+    let root = tmp_root("adopt-move");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-move"),
+        display_number: Some(13),
+    };
+    let w = adopt_bound_work(&store, "cr-adopt-move", 13, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    sup.drive_handoffs(&store).unwrap();
+
+    // The head moves: a third commit lands on the source branch and
+    // the refresh records the observed ChangeHead.
+    std::fs::write(src.join("seed.txt"), "moved").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "moved"]);
+    let head2 = git(&src, &["rev-parse", "HEAD"]);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change,
+                head: CommitRevision::new(repo(), head2.clone()).unwrap(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    sup.drive_handoffs(&store).unwrap();
+    let old_id = format!("adopted/{}/{}", w.0, head);
+    let new_id = format!("adopted/{}/{}", w.0, head2);
+    let old_results = store
+        .transact(|tx| tx.verification_results(&old_id))
+        .unwrap();
+    assert_eq!(old_results.len(), 1, "the old head's evidence stays");
+    assert_eq!(old_results[0].result, VerificationOutcome::Pass);
+    let new_row = store
+        .transact(|tx| tx.adopted_artifact(&new_id))
+        .unwrap()
+        .expect("the moved head mints its own provenance row");
+    assert_eq!(new_row.produced, head2);
+    let new_results = store
+        .transact(|tx| tx.verification_results(&new_id))
+        .unwrap();
+    assert_eq!(new_results.len(), 1);
+    assert_eq!(new_results[0].result, VerificationOutcome::Pass);
+    assert_eq!(new_results[0].produced, head2);
+}
+
+/// A live verification run on a superseded adopted head is still
+/// driven (#664): the sweep collects live `adopted/` runs independent
+/// of the current target, so a head move never strands an in-flight
+/// run — the drive reconciles it under the recorded identity. The
+/// seeded run binds a different endpoint than the pinned drive, so
+/// its reconcile records the `pin_mismatch` deferral on the old
+/// artifact id — observable proof the pass visited it — while the new
+/// head mints and drives its own subject.
+#[test]
+fn a_live_run_on_a_superseded_adopted_head_is_still_driven() {
+    let root = tmp_root("adopt-live-run");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-live", 15, &head, &base);
+    let mut handoff = layout(&root);
+    handoff.verification_placement = PlacementTarget::Remote;
+    handoff.remote_verification_executor = Some("executor-a".into());
+    handoff.remote_verify = Some(workloop_exec::remote_verify::RemoteVerifyDrive {
+        port: std::sync::Arc::new(NeverDispatch),
+        endpoint: workloop_core::placement::BoundEndpoint {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            kind: "ssh".into(),
+            host: "executor.internal".into(),
+            port: 22,
+            expected_identity_digest: "e".repeat(64),
+            endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+            coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+            allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: ExecutorLimits::default(),
+        },
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        },
+        scratch_root: root.join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    });
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut profile = dispatch_profile(&state_root, &src);
+    profile.verification_egress_hosts = vec![];
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(profile);
+
+    // First pass: the current head mints, pins remote, and defers.
+    sup.drive_handoffs(&store).unwrap();
+    let old_id = format!("adopted/{}/{}", w.0, head);
+
+    // A run goes live on the head, bound to a different endpoint
+    // than the pinned drive's — the reconcile-visible shape an
+    // in-flight remote run holds.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: format!("verify/{old_id}"),
+                    artifact_id: old_id.clone(),
+                    endpoint_id: "executor-b".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    // The head moves: the run's artifact id is now the superseded
+    // subject, but the live set still owes it the drive.
+    std::fs::write(src.join("seed.txt"), "moved").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "moved"]);
+    let head2 = git(&src, &["rev-parse", "HEAD"]);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-adopt-live"),
+                    display_number: Some(15),
+                },
+                head: CommitRevision::new(repo(), head2.clone()).unwrap(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    sup.drive_handoffs(&store).unwrap();
+
+    let rows = store
+        .transact(|tx| tx.verification_results(&old_id))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| deferred_marker_class(&r.environment_digest) == Some("pin_mismatch")),
+        "the superseded head's live run still drove — its reconcile \
+         recorded the pin-mismatch deferral: {rows:?}"
+    );
+    let new_id = format!("adopted/{}/{}", w.0, head2);
     assert!(
         store
-            .transact(|tx| tx.recovery_decisions(&w))
+            .transact(|tx| tx.adopted_artifact(&new_id))
             .unwrap()
-            .iter()
-            .any(|d| d.classification == "invariant_verification_unsupported"),
-        "the ledger names the unsupported class"
+            .is_some(),
+        "the moved head minted and drove its own subject too"
     );
-    // The machine-owned unresolved item minted no further check —
-    // the manually driven one is the only InvariantCheck the lane
-    // ever carried.
-    let checks = store
-        .transact(|tx| tx.invocations_for_execution(&e1))
-        .unwrap()
-        .iter()
-        .filter(|i| i.role == InvocationRole::InvariantCheck)
-        .count();
-    assert_eq!(checks, 1, "the settle minted no replacement check");
 }
 
 /// A semantic-only adopted Work is untouched by the refusal:
