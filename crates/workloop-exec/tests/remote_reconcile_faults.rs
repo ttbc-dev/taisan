@@ -1844,6 +1844,332 @@ fn remote_bound_writer_blocks_local_settle() {
     );
 }
 
+/// The stop intent a cancelled request's settle runs against.
+fn set_stopping(store: &SqliteStore, seeded: &Seeded) {
+    let mut execution = store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .unwrap();
+    let expected = execution.state.clone();
+    execution.state = ExecutionState::Stopping;
+    execution.desired_action = Some(DesiredAction::Cancel);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// The consumed mark the dispatch gate leaves on a request whose
+/// Execution stopped wanting a launch — no Invocation is ever minted.
+fn tombstone(store: &SqliteStore, seeded: &Seeded) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: seeded.request_id.clone(),
+            })
+        })
+        .unwrap();
+}
+
+fn local_supervisor(tag: &str) -> Supervisor<PosixProcessControl> {
+    Supervisor::new(
+        PosixProcessControl,
+        tmp_root(&format!("{tag}-ws")),
+        vec![],
+        config(),
+    )
+}
+
+/// A second request bound to the same endpoint under the same
+/// Execution — the successor row a retry leaves beside the original
+/// request's resolved Invocation.
+fn seed_successor_request(store: &SqliteStore, seeded: &Seeded, seq: usize) -> Seeded {
+    let request_id = format!("{}:inv:{}", seeded.execution_id.0, seq);
+    let invocation_id = store.transact(|tx| tx.alloc_id("inv")).unwrap();
+    let request_digest = "b".repeat(64);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: seeded.work_id.clone(),
+                    execution_id: seeded.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(ExecutorBindingFields {
+                    installation_id: "install-a".into(),
+                    endpoint_id: "executor-a".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    bound_incarnation_id: INCARNATION.into(),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "d".repeat(64),
+                    request_id: request_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    request_digest: request_digest.clone(),
+                    deadline_unix_ms: (NOW + 3600) * 1000,
+                    limits: ExecutorLimits {
+                        max_input_bytes: 64 * 1024 * 1024,
+                        max_output_bytes: 64 * 1024 * 1024,
+                        max_item_count: 32,
+                        operation_timeout_ms: 3_600_000,
+                    },
+                })
+                .unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    Seeded {
+        request_id,
+        invocation_id,
+        work_id: seeded.work_id.clone(),
+        execution_id: seeded.execution_id.clone(),
+        request_digest,
+    }
+}
+
+/// The resolved record of a request's earlier writer.
+fn resolve_invocation(store: &SqliteStore, seeded: &Seeded, to: InvocationState) {
+    let mut invocation = store
+        .transact(|tx| tx.invocation_for_request(&seeded.request_id))
+        .unwrap()
+        .unwrap();
+    let expected = invocation.state;
+    invocation.state = to;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateInvocation {
+                invocation,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// #711: a remote-bound request that recorded no start can never
+/// produce a writer once its Execution stops — the durable binding
+/// alone is not a live writer, so the local drive settles the
+/// stopping Execution against the surviving request row.
+#[test]
+fn a_bound_request_without_start_or_invocation_settles_locally() {
+    let store = rig("bound-only-settle");
+    let seeded = seed_pending(&store, "bound-only-settle", INCARNATION);
+    set_stopping(&store, &seeded);
+    tombstone(&store, &seeded);
+
+    local_supervisor("bound-only-settle")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Cancelled,
+        "no possibly-live writer exists for a request that never started"
+    );
+}
+
+/// #711's guard rail: a tombstoned remote-bound request whose recorded
+/// start was never answered still admits a possibly-live writer — the
+/// local settle releases nothing under it; the reconcile pass owns the
+/// proof.
+#[test]
+fn unreceipted_remote_start_without_invocation_blocks_local_settle() {
+    let store = rig("unreceipted-settle-block");
+    let seeded = seed_pending(&store, "unreceipted-settle-block", INCARNATION);
+    seeded_start(&store, &seeded, None);
+    set_stopping(&store, &seeded);
+    tombstone(&store, &seeded);
+
+    local_supervisor("unreceipted-settle-block")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Stopping,
+        "a possibly-live remote writer blocks the local settle"
+    );
+}
+
+/// #711 (review): a resolved Invocation must not mask a newer tombstoned
+/// remote-bound request — the guard inspects every request row no
+/// Invocation covers, not only the zero-invocation case.
+#[test]
+fn a_resolved_invocation_does_not_mask_a_live_remote_tombstone() {
+    let store = rig("masked-tombstone");
+    let seeded = seed(&store, "masked-tombstone", INCARNATION);
+    resolve_invocation(&store, &seeded, InvocationState::Done);
+    // A newer request bound to the same endpoint recorded a start that
+    // was never answered, then tombstoned without an Invocation.
+    let successor = seed_successor_request(&store, &seeded, 1);
+    seeded_start(&store, &successor, None);
+    set_stopping(&store, &seeded);
+    tombstone(&store, &successor);
+
+    local_supervisor("masked-tombstone")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Stopping,
+        "the resolved invocation's request is not the settle's only witness"
+    );
+}
+
+/// #711's remote half of the wedge: a tombstoned request has no
+/// pending dispatch left to replay its unanswered start, so the
+/// reconcile pass drives the durable stop intent itself — and the
+/// bound `stopped` proof it lands then lets the local settle fire.
+/// The start replay's answer stays transient (`refused:limit_exceeded`
+/// seals on neither ledger) so the writer reaches the gate still
+/// `UnreceiptedStart`: only the consumed-residue arm
+/// (`UnreceiptedStart && invocation.is_none() && !request_pending`)
+/// can let the drive proceed. A never-admitted start leaves the
+/// endpoint record `prepared`, so the real endpoint pairs it with the
+/// fresh durable intent into a bound `never_started` proof (#756) —
+/// `stopped` at `request_stop` is the answer a live endpoint gives.
+#[test]
+fn a_stopping_execution_drives_the_stop_for_an_unreceipted_start_without_invocation() {
+    let store = rig("stop-drive-zero-inv");
+    let seeded = seed_pending(&store, "stop-drive-zero-inv", INCARNATION);
+    seeded_start(&store, &seeded, None);
+    set_stopping(&store, &seeded);
+    tombstone(&store, &seeded);
+
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![
+            // The start replay gets a transient busy answer — sealed
+            // on neither ledger, the start stands unreceipted.
+            Step::Answer(refused("limit_exceeded")),
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert!(
+        transport
+            .sent
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::RequestStop),
+        "the possibly-live recorded start gets its durable stop intent"
+    );
+    assert!(
+        report.awaiting_dispatch.is_empty(),
+        "a consumed request has no pending dispatch to defer to"
+    );
+
+    // The bound `stopped` proof the drive recorded resolves the writer;
+    // the next local pass settles the Execution against the request row.
+    local_supervisor("stop-drive-zero-inv")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Cancelled
+    );
+}
+
+/// A corrupt ops ledger is never proof the writer is gone — but it is
+/// also not a licence to stop enforcing everyone else's stop: the
+/// settle check fails closed for the one request (that Execution
+/// stays `Stopping`), and the sweep still reaches the next
+/// stop-wanting Execution, the same per-request boundary the
+/// reconcile driver's `record_corrupt` fence draws.
+#[test]
+fn a_corrupt_ledger_blocks_only_its_own_settle() {
+    let db = tmp_root("corrupt-settle").join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let corrupt = seed_pending(&store, "corrupt-settle-a", INCARNATION);
+    seeded_start(&store, &corrupt, None);
+    set_stopping(&store, &corrupt);
+    tombstone(&store, &corrupt);
+    let clean = seed_pending(&store, "corrupt-settle-b", INCARNATION);
+    set_stopping(&store, &clean);
+    tombstone(&store, &clean);
+    drop(store);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE executor_operations SET command_body=X'7b7d' \
+             WHERE request_id='{}';",
+            corrupt.request_id
+        ))
+        .unwrap();
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    local_supervisor("corrupt-settle")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &corrupt.execution_id),
+        ExecutionState::Stopping,
+        "the corrupt ledger fails closed — that Execution cannot settle"
+    );
+    assert_eq!(
+        exec_state(&store, &clean.execution_id),
+        ExecutionState::Cancelled,
+        "one corrupt row must not abort the sweep for the next Execution"
+    );
+}
+
+/// A corrupt binding row is held to the same per-request rule as a
+/// corrupt ops ledger: the `executor_binding` read itself fails
+/// integrity, the settle check fails closed for that one request (the
+/// Execution stays `Stopping`), and the sweep still reaches the next
+/// stop-wanting Execution.
+#[test]
+fn a_corrupt_binding_blocks_only_its_own_settle() {
+    let db = tmp_root("corrupt-binding").join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let corrupt = seed_pending(&store, "corrupt-binding-a", INCARNATION);
+    seeded_start(&store, &corrupt, None);
+    set_stopping(&store, &corrupt);
+    tombstone(&store, &corrupt);
+    let clean = seed_pending(&store, "corrupt-binding-b", INCARNATION);
+    set_stopping(&store, &clean);
+    tombstone(&store, &clean);
+    drop(store);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE executor_bindings SET binding_body=X'7b7d' \
+             WHERE request_id='{}';",
+            corrupt.request_id
+        ))
+        .unwrap();
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    local_supervisor("corrupt-binding")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &corrupt.execution_id),
+        ExecutionState::Stopping,
+        "the corrupt binding fails closed — that Execution cannot settle"
+    );
+    assert_eq!(
+        exec_state(&store, &clean.execution_id),
+        ExecutionState::Cancelled,
+        "one corrupt row must not abort the sweep for the next Execution"
+    );
+}
+
 // =====================================================================
 // Bounded reads (#733)
 // =====================================================================
