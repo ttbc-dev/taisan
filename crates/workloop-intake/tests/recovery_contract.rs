@@ -64,6 +64,7 @@ fn config() -> WorkloopConfig {
         lanes: Default::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
         allowed_effects: workloop_core::domain::AllowedEffects {
             workspace_write: true,
             host_write: true,

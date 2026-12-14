@@ -79,6 +79,7 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
         invariant_set: None,
+        invariant_sets: vec![],
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -2763,6 +2764,7 @@ fn adopt(key: &str, head: char, change_id: &str) -> CommandRequest {
             constraints: vec![],
             verification_argv: vec![],
             verification_writable_paths: vec![],
+            invariant_set: None,
             binding: Box::new(AdoptBinding {
                 change: ChangeRequestRef {
                     repository: repo(),

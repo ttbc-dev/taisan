@@ -74,6 +74,12 @@ pub struct WorkloopConfig {
     /// stamp when it exists, so configuration drift after admission
     /// can never re-scope what a check judges.
     pub invariant_set: Option<SpecInvariantSet>,
+    /// The additional approved invariant sets `adopt --invariant-set`
+    /// may name for that Work only (#688): with `invariant_set` they
+    /// form the approved registry the flag's id resolves against. An
+    /// id absent from both refuses at admission — never a silent
+    /// stamp.
+    pub invariant_sets: Vec<SpecInvariantSet>,
     pub allowed_effects: AllowedEffects,
     pub budget: ExecutionBudget,
     /// The Work-wide recovery policy stamped at acceptance.
@@ -873,6 +879,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set,
             binding,
         } => decide_adopt(
             tx,
@@ -883,6 +890,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set.as_deref(),
             binding,
         ),
         CommandBody::ClaimResources {
@@ -1088,6 +1096,7 @@ fn decide_submit(
         binding,
         None,
         None,
+        config.invariant_set.clone(),
     )
 }
 
@@ -1140,6 +1149,7 @@ fn decide_adopt(
     constraints: &[String],
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
+    invariant_set: Option<&str>,
     adopt: &AdoptBinding,
 ) -> Verdict {
     let AdoptBinding {
@@ -1427,6 +1437,59 @@ fn decide_adopt(
         adopted_seq: EventSequence::default(),
     };
 
+    // A named `--invariant-set` id (#688) resolves against the
+    // approved registry — the installation default set plus every
+    // declared `invariant_sets` entry — and stamps that set onto this
+    // Work's spec in place of the default. The flag widens *which*
+    // approved set an adoption carries; a proof-bound set selected
+    // this way keeps its proof bindings verbatim (#664 made the
+    // adopted head a verification subject, so a bound set is
+    // provable either way). An id the registry does not carry is a
+    // typed refusal at admission — the evidence names the refused id
+    // and both recovery paths, never a silent fall-back.
+    let spec_invariant_set = match invariant_set {
+        None => config.invariant_set.clone(),
+        Some(id) => {
+            let registry = || {
+                config
+                    .invariant_set
+                    .iter()
+                    .chain(config.invariant_sets.iter())
+            };
+            match registry().find(|set| set.id == id) {
+                Some(set) => Some(set.clone()),
+                None => {
+                    let approved: Vec<&str> = registry().map(|set| set.id.as_str()).collect();
+                    let approved = if approved.is_empty() {
+                        "none".to_string()
+                    } else {
+                        approved.join(", ")
+                    };
+                    return Ok((
+                        rejected(
+                            tx,
+                            RejectionCode::UnsupportedCapability,
+                            None,
+                            vec![
+                                format!(
+                                    "invariant set {id:?} is not an approved set of this \
+                                     installation (approved: {approved})"
+                                ),
+                                "adopt --invariant-set <id> names an approved invariant \
+                                 set — re-issue with one of the listed ids"
+                                    .into(),
+                                "alternatively run adopt under an alternate --config whose \
+                                 worker_dispatch.invariant_set carries the intended set"
+                                    .into(),
+                            ],
+                        )?,
+                        vec![],
+                    ));
+                }
+            }
+        }
+    };
+
     // The adopted Work's first Invocation is Review — the change's
     // head already exists and only needs converging, never producing.
     admit_work(
@@ -1441,6 +1504,7 @@ fn decide_adopt(
         host_binding,
         Some(Box::new(change_binding)),
         Some(InvocationRole::Review),
+        spec_invariant_set,
     )
 }
 
@@ -1448,7 +1512,10 @@ fn decide_adopt(
 /// snapshot, the Work row, the first queued Execution, issue claims,
 /// and the accepted decision — everything after the per-command
 /// admission validation. `first_role` arms `next_role`; `None` leaves
-/// the default `Coding`.
+/// the default `Coding`. `spec_invariant_set` is the approval-bound
+/// invariant set the spec stamps — the installation default for
+/// `submit`, or the named set `adopt --invariant-set` resolved
+/// against the approved registry (#688).
 #[allow(clippy::too_many_arguments)]
 fn admit_work(
     tx: &mut dyn TxView,
@@ -1462,6 +1529,7 @@ fn admit_work(
     binding: HostBinding,
     change_binding: Option<Box<ChangeBinding>>,
     first_role: Option<InvocationRole>,
+    spec_invariant_set: Option<SpecInvariantSet>,
 ) -> Verdict {
     // The #672 declaration stamps normalized grammar at admission: an
     // unusable writable-path declaration is `invalid_request` here,
@@ -1490,7 +1558,7 @@ fn admit_work(
         verification_writable_paths,
         required_checks: config.required_checks.clone(),
         lanes: config.lanes.clone(),
-        invariant_set: config.invariant_set.clone(),
+        invariant_set: spec_invariant_set,
     };
     let payload_json = serde_json::to_value(&spec_payload).map_err(|e| StoreError::Internal {
         detail: format!("spec payload: {e}"),

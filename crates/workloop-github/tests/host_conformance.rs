@@ -233,6 +233,7 @@ fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> Workloop
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write,

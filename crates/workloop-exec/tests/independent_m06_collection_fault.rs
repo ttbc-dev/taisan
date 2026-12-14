@@ -129,6 +129,7 @@ fn config() -> WorkloopConfig {
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
         invariant_set: None,
+        invariant_sets: vec![],
     }
 }
 

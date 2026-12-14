@@ -14,7 +14,7 @@ use std::time::Duration;
 use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
 use workloop_core::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
-    FindingDecision,
+    FindingDecision, RejectionCode,
 };
 use workloop_core::domain::*;
 use workloop_core::executor::{
@@ -126,6 +126,7 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -8110,6 +8111,7 @@ fn adopt_with_a_proof_bound_set_is_accepted() {
                 constraints: vec![],
                 verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -8168,6 +8170,7 @@ fn adopt_bound_work(
                 constraints: vec![],
                 verification_argv: vec![vec!["true".to_string()]],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -8186,6 +8189,256 @@ fn adopt_bound_work(
             ..
         } => work_id,
         other => panic!("the adopted + bound combination admits (#664): {other:?}"),
+    }
+}
+
+// -------------------------------------------------------------------
+// #688 — `adopt --invariant-set <id>`: a named approved-registry set
+// stamps the Work's spec in place of the installation default; an id
+// the registry does not carry refuses at admission naming both
+// recovery paths; a named proof-bound set admits verbatim — the flag
+// widens which approved set an adoption carries, never weakens one.
+// -------------------------------------------------------------------
+
+/// A `WorkloopConfig` whose default approved set is proof-bound and
+/// whose registry additionally approves `named` (#688).
+fn stamped_cfg_with_named_set(
+    default_items: &[InvariantItem],
+    named: SpecInvariantSet,
+) -> WorkloopConfig {
+    let mut cfg = stamped_cfg(default_items);
+    cfg.invariant_sets = vec![named];
+    cfg
+}
+
+/// One registry entry — id/revision/items plus the canonical-body
+/// digest the stamp recomputes to.
+fn named_set(id: &str, revision: u64, items: Vec<InvariantItem>) -> SpecInvariantSet {
+    SpecInvariantSet {
+        id: id.into(),
+        revision,
+        digest: InvariantSetBody::new(id, revision, items.clone()).wire_digest(),
+        items,
+    }
+}
+
+/// Drive an `adopt` carrying `invariant_set` — the same shape the
+// sweep tests verify, with the flag's set id as the only variation.
+#[allow(clippy::too_many_arguments)]
+fn adopt_with_named_set(
+    store: &SqliteStore,
+    cfg: &WorkloopConfig,
+    key: &str,
+    change_request: &str,
+    display: u64,
+    head: &str,
+    base: &str,
+    set_id: Option<&str>,
+) -> CommandDecision {
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted(change_request),
+        display_number: Some(display),
+    };
+    handle_command(
+        store,
+        cfg,
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![vec!["true".to_string()]],
+                verification_writable_paths: vec![],
+                invariant_set: set_id.map(String::from),
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+/// The named approved set stamps the spec (#688): adopt under a
+/// proof-bound installation default succeeds with a semantic-only
+/// registry set, and the spec binds that set's id, revision, items,
+/// and recomputed digest — never the default's.
+#[test]
+fn adopt_with_a_named_invariant_set_stamps_that_set() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-named-set");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-named",
+        "cr-adopt-named",
+        8,
+        &head,
+        &base,
+        Some("semantic-only"),
+    );
+    let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        ..
+    } = d
+    else {
+        panic!("a named registry set admits: {d:?}");
+    };
+    let stamped = store
+        .transact(|tx| Ok(tx.spec(&work_id, Some(1))?.map(|s| s.payload.invariant_set)))
+        .unwrap()
+        .expect("spec exists")
+        .expect("the named set stamps the spec");
+    assert_eq!(stamped.id, "semantic-only");
+    assert_eq!(stamped.revision, 3);
+    assert_eq!(
+        stamped.items,
+        vec![InvariantItem::Id("no-todo".into())],
+        "the stamp carries the named set's items, not the default's"
+    );
+    assert_eq!(
+        stamped.digest,
+        InvariantSetBody::new("semantic-only", 3, stamped.items.clone()).wire_digest(),
+        "the stamp recomputes to the named set's canonical-body digest"
+    );
+}
+
+/// A named set that is *itself* proof-bound admits verbatim (#688 —
+/// same rule as the default set after the #664 D-2 lift): the flag
+/// widens which approved set an adoption carries, never drops a
+/// stamped item's proof binding.
+#[test]
+fn adopt_with_a_named_proof_bound_set_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-named-bound");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &[InvariantItem::Id("no-todo".into())],
+        named_set("bound-set", 2, bound_only_set("verification_argv[0]")),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-named-bound",
+        "cr-adopt-named-bound",
+        9,
+        &head,
+        &base,
+        Some("bound-set"),
+    );
+    let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        ..
+    } = d
+    else {
+        panic!("a named proof-bound set admits like the default: {d:?}");
+    };
+    let stamped = store
+        .transact(|tx| Ok(tx.spec(&work_id, Some(1))?.map(|s| s.payload.invariant_set)))
+        .unwrap()
+        .expect("spec exists")
+        .expect("the named bound set stamps the spec");
+    assert_eq!(stamped.id, "bound-set");
+    assert!(
+        stamped.items.iter().all(|i| i.proof().is_some()),
+        "proof bindings ride the named stamp verbatim: {:?}",
+        stamped.items
+    );
+}
+
+/// An id the approved registry does not carry refuses at admission
+/// (#688): typed `unsupported_capability`, no Work created, and the
+/// evidence names the refused id plus both recovery paths — the
+/// `--invariant-set` flag and the alternate `--config`.
+#[test]
+fn adopt_with_an_unapproved_invariant_set_is_refused() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-bad-set");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-bad-set",
+        "cr-adopt-bad-set",
+        10,
+        &head,
+        &base,
+        Some("no-such-set"),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("an unapproved set id refuses at admission: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::UnsupportedCapability);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no-such-set"),
+        "the refusal names the refused set id: {evidence}"
+    );
+    assert!(
+        evidence.contains("--invariant-set"),
+        "the refusal names the flag recovery path: {evidence}"
+    );
+    assert!(
+        evidence.contains("--config"),
+        "the refusal names the alternate-config path: {evidence}"
+    );
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created by a refused adoption"
+    );
+}
+
+/// The adoption keeps working when the flag names the default set's
+/// own id (#688): the registry covers `invariant_set` too, so naming
+/// the default is the same stamp as omitting the flag.
+#[test]
+fn adopt_naming_the_default_set_resolves() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-default-id");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg(&bound_only_set("verification_argv[0]"));
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-default-id",
+        "cr-adopt-default-id",
+        11,
+        &head,
+        &base,
+        Some("invariants-1"),
+    );
+    match d {
+        CommandDecision::Accepted { .. } => {}
+        other => panic!("naming the default set id resolves: {other:?}"),
     }
 }
 
@@ -8574,6 +8827,7 @@ fn an_adopted_semantic_set_is_accepted() {
                 constraints: vec![],
                 verification_argv: vec![],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -10116,6 +10370,7 @@ fn a_failed_invariant_check_pauses_the_adopted_lane() {
                 constraints: vec![],
                 verification_argv: vec![],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change: change.clone(),
                     source_branch: "feat/adopted".into(),

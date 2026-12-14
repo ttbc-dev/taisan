@@ -369,6 +369,12 @@ pub struct WorkerDispatchSection {
     /// `request.invariant_set_missing`.
     #[serde(default)]
     pub invariant_set: Option<WorkerInvariantSetSection>,
+    /// Additional approved invariant sets `adopt --invariant-set`
+    /// may name for a per-Work stamp (#688). Together with
+    /// `invariant_set` these form the approved registry the flag
+    /// resolves against; set ids must be unique across the registry.
+    #[serde(default)]
+    pub invariant_sets: Vec<WorkerInvariantSetSection>,
     /// Capability floor every v2 declaration must cover; writer
     /// roles additionally require `workspace_write`.
     #[serde(default)]
@@ -406,6 +412,9 @@ pub struct WorkerDispatchProfile {
     pub source_path: PathBuf,
     pub budget: WorkerDispatchBudgetSection,
     pub invariant_set: Option<WorkerInvariantSetSection>,
+    /// The additional approved sets forming, with `invariant_set`,
+    /// the registry `adopt --invariant-set` resolves against (#688).
+    pub invariant_sets: Vec<WorkerInvariantSetSection>,
     /// Deduplicated capability floor, order preserved.
     pub capabilities: Vec<String>,
 }
@@ -642,6 +651,90 @@ fn check_dispatch_token<'a>(
         ));
     }
     Ok(trimmed)
+}
+
+/// Validate and normalize one approved invariant set — the
+/// `worker_dispatch.invariant_set` default and every
+/// `worker_dispatch.invariant_sets` registry entry (#688) pass the
+/// same boundary: bounded id, at least one item, unique item ids, and
+/// canonical `verification_argv[N]` mechanical requirements. `path`
+/// is the dotted config path diagnostics name.
+fn validate_invariant_set_section(
+    set: &mut WorkerInvariantSetSection,
+    path: &str,
+) -> Result<(), String> {
+    set.id = check_dispatch_token(&format!("{path}.id"), &set.id, 256)?.to_string();
+    if set.items.is_empty() {
+        return Err(format!(
+            "installation {path}.items: must name at least one invariant"
+        ));
+    }
+    let mut seen_items = std::collections::HashSet::new();
+    for item in &mut set.items {
+        let (id, proof) = match item {
+            workloop_core::worker_v2::InvariantItem::Id(id) => (id, None),
+            workloop_core::worker_v2::InvariantItem::Bound(body) => {
+                (&mut body.id, Some(&mut body.proof))
+            }
+        };
+        *id = check_dispatch_token(&format!("{path}.items"), id, 256)?.to_string();
+        // Both member forms share one id namespace:
+        // assessment keys the proven map and the coverage
+        // check by item id, so a repeated id — a bare
+        // `Id("x")` shadowing a `Bound{id:"x"}` — would let
+        // one proof or one claim silently certify two
+        // declared slots. Refuse on the normalized id; a
+        // newly minted set is written verbatim from this
+        // profile, so this boundary is the only place that
+        // can reject it.
+        if !seen_items.insert(id.clone()) {
+            return Err(format!(
+                "installation {path}.items: \
+                 invariant `{id}` is declared twice — each approved \
+                 invariant id names one item"
+            ));
+        }
+        if let Some(proof) = proof {
+            if proof.mechanical.is_empty() {
+                return Err(format!(
+                    "installation {path}.items: \
+                     mechanical proof must name at least one requirement"
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for requirement in &mut proof.mechanical {
+                *requirement =
+                    check_dispatch_token(&format!("{path}.items"), requirement, 256)?.to_string();
+                if !seen.insert(requirement.clone()) {
+                    return Err(format!(
+                        "installation {path}.items: \
+                         mechanical proof requirement `{requirement}` is declared \
+                         twice — each named requirement is bound once"
+                    ));
+                }
+                // Canonical form is the only check this
+                // boundary can make: the index counts a
+                // *producing* spec's argv under whatever
+                // bound was in force when the run recorded,
+                // and retained results keep their minted
+                // requirement string verbatim across bound
+                // changes — a `verification_argv[5]` a
+                // v1-produced artifact still carries is a
+                // satisfiable binding, not a load error.
+                // An index that names no recorded result
+                // degrades to the checker path, which the
+                // proof contract already defines.
+                if verification_requirement_index(requirement).is_none() {
+                    return Err(format!(
+                        "installation {path}.items: \
+                         mechanical proof requirement `{requirement}` is not a \
+                         `verification_argv[N]` requirement"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The unique scratch name the complete content is staged under before
@@ -1226,87 +1319,31 @@ impl Installation {
             None => None,
             Some(set) => {
                 let mut set = set.clone();
-                set.id = check_dispatch_token("worker_dispatch.invariant_set.id", &set.id, 256)?
-                    .to_string();
-                if set.items.is_empty() {
-                    return Err(
-                        "installation worker_dispatch.invariant_set.items: must name at \
-                         least one invariant"
-                            .into(),
-                    );
-                }
-                let mut seen_items = std::collections::HashSet::new();
-                for item in &mut set.items {
-                    let (id, proof) = match item {
-                        workloop_core::worker_v2::InvariantItem::Id(id) => (id, None),
-                        workloop_core::worker_v2::InvariantItem::Bound(body) => {
-                            (&mut body.id, Some(&mut body.proof))
-                        }
-                    };
-                    *id = check_dispatch_token("worker_dispatch.invariant_set.items", id, 256)?
-                        .to_string();
-                    // Both member forms share one id namespace:
-                    // assessment keys the proven map and the coverage
-                    // check by item id, so a repeated id — a bare
-                    // `Id("x")` shadowing a `Bound{id:"x"}` — would let
-                    // one proof or one claim silently certify two
-                    // declared slots. Refuse on the normalized id; a
-                    // newly minted set is written verbatim from this
-                    // profile, so this boundary is the only place that
-                    // can reject it.
-                    if !seen_items.insert(id.clone()) {
-                        return Err(format!(
-                            "installation worker_dispatch.invariant_set.items: \
-                             invariant `{id}` is declared twice — each approved \
-                             invariant id names one item"
-                        ));
-                    }
-                    if let Some(proof) = proof {
-                        if proof.mechanical.is_empty() {
-                            return Err("installation worker_dispatch.invariant_set.items: \
-                                 mechanical proof must name at least one requirement"
-                                .into());
-                        }
-                        let mut seen = std::collections::HashSet::new();
-                        for requirement in &mut proof.mechanical {
-                            *requirement = check_dispatch_token(
-                                "worker_dispatch.invariant_set.items",
-                                requirement,
-                                256,
-                            )?
-                            .to_string();
-                            if !seen.insert(requirement.clone()) {
-                                return Err(format!(
-                                    "installation worker_dispatch.invariant_set.items: \
-                                     mechanical proof requirement `{requirement}` is declared \
-                                     twice — each named requirement is bound once"
-                                ));
-                            }
-                            // Canonical form is the only check this
-                            // boundary can make: the index counts a
-                            // *producing* spec's argv under whatever
-                            // bound was in force when the run recorded,
-                            // and retained results keep their minted
-                            // requirement string verbatim across bound
-                            // changes — a `verification_argv[5]` a
-                            // v1-produced artifact still carries is a
-                            // satisfiable binding, not a load error.
-                            // An index that names no recorded result
-                            // degrades to the checker path, which the
-                            // proof contract already defines.
-                            if verification_requirement_index(requirement).is_none() {
-                                return Err(format!(
-                                    "installation worker_dispatch.invariant_set.items: \
-                                     mechanical proof requirement `{requirement}` is not a \
-                                     `verification_argv[N]` requirement"
-                                ));
-                            }
-                        }
-                    }
-                }
+                validate_invariant_set_section(&mut set, "worker_dispatch.invariant_set")?;
                 Some(set)
             }
         };
+        // The approved registry `adopt --invariant-set` resolves
+        // against (#688): the default set plus every declared
+        // `invariant_sets` entry. Set ids must be unique — a named
+        // resolution that could mean two sets is a load error, never
+        // an ambiguous pick.
+        let mut invariant_sets = Vec::with_capacity(section.invariant_sets.len());
+        let mut seen_set_ids: std::collections::HashSet<String> =
+            invariant_set.iter().map(|set| set.id.clone()).collect();
+        for set in &section.invariant_sets {
+            let mut set = set.clone();
+            validate_invariant_set_section(&mut set, "worker_dispatch.invariant_sets")?;
+            if !seen_set_ids.insert(set.id.clone()) {
+                return Err(format!(
+                    "installation worker_dispatch.invariant_sets: \
+                     invariant set id `{}` is declared twice — each approved \
+                     set id names one set",
+                    set.id
+                ));
+            }
+            invariant_sets.push(set);
+        }
         let mut capabilities: Vec<String> = Vec::new();
         for entry in &section.capabilities {
             let entry = check_dispatch_token("worker_dispatch.capabilities", entry, 128)?;
@@ -1318,6 +1355,7 @@ impl Installation {
             source_path,
             budget: budget.clone(),
             invariant_set,
+            invariant_sets,
             capabilities,
         }))
     }
@@ -1631,24 +1669,36 @@ impl Installation {
         // the same rule `placement` follows — and an absent one keeps
         // pre-proof Works and unconfigured installations on the
         // legacy checker path.
-        let invariant_set = self
-            .worker_dispatch()
-            .ok()
-            .flatten()
-            .and_then(|profile| profile.invariant_set)
-            .map(|set| {
-                let body = workloop_core::worker_v2::InvariantSetBody::new(
-                    set.id.clone(),
-                    set.revision,
-                    set.items.clone(),
-                );
-                workloop_core::domain::SpecInvariantSet {
-                    id: set.id,
-                    revision: set.revision,
-                    digest: body.wire_digest(),
-                    items: set.items,
-                }
-            });
+        let spec_invariant_set = |set: WorkerInvariantSetSection| {
+            let body = workloop_core::worker_v2::InvariantSetBody::new(
+                set.id.clone(),
+                set.revision,
+                set.items.clone(),
+            );
+            workloop_core::domain::SpecInvariantSet {
+                id: set.id,
+                revision: set.revision,
+                digest: body.wire_digest(),
+                items: set.items,
+            }
+        };
+        let dispatch_profile = self.worker_dispatch().ok().flatten();
+        let invariant_set = dispatch_profile
+            .as_ref()
+            .and_then(|profile| profile.invariant_set.clone())
+            .map(spec_invariant_set);
+        // The additional approved sets `adopt --invariant-set` may
+        // name (#688) — same validated profile, same canonical-body
+        // digest a request's `invariant_set` ref carries.
+        let invariant_sets = dispatch_profile
+            .map(|profile| {
+                profile
+                    .invariant_sets
+                    .into_iter()
+                    .map(spec_invariant_set)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(WorkloopConfig {
             host: HostTemplate {
                 adapter,
@@ -1660,6 +1710,7 @@ impl Installation {
             lanes: self.lanes.clone().unwrap_or_default(),
             required_checks: self.required_checks.clone(),
             invariant_set,
+            invariant_sets,
             allowed_effects: self.allowed_effects.clone().unwrap_or(AllowedEffects {
                 workspace_write: true,
                 host_write: false,
@@ -2004,6 +2055,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = installation.worker_dispatch().unwrap_err();
@@ -2028,6 +2080,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = installation.worker_dispatch().unwrap_err();
@@ -2066,6 +2119,7 @@ mod tests {
                 source_path: "/srv/repo".into(),
                 budget,
                 invariant_set: None,
+                invariant_sets: vec![],
                 capabilities: vec![],
             });
             let err = installation.worker_dispatch().unwrap_err();
@@ -2092,6 +2146,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set,
+            invariant_sets: vec![],
             capabilities,
         };
         installation.worker_dispatch = Some(section(
@@ -2148,6 +2203,7 @@ mod tests {
                 revision: 2,
                 items: vec![" no-todo ".into(), "tests-pass".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec![
                 " artifact_json ".into(),
                 "artifact_json".into(),
@@ -2205,6 +2261,7 @@ mod tests {
                     ),
                 ],
             }),
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let stamped = installation
@@ -2254,6 +2311,7 @@ mod tests {
                     }),
                 ],
             }),
+            invariant_sets: vec![],
             capabilities: vec![],
         };
         // A well-formed binding validates and stays visible on the
@@ -2342,6 +2400,7 @@ mod tests {
                 revision: 1,
                 items,
             }),
+            invariant_sets: vec![],
             capabilities: vec![],
         };
         let bound = |id: &str| {
@@ -2375,6 +2434,87 @@ mod tests {
             bound("tests-pass"),
         ]));
         assert!(installation.worker_dispatch().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `invariant_sets` registry (#688): every declared entry
+    /// validates under the same boundary as the default set, set ids
+    /// are unique across the registry — the default's id included —
+    /// and `workloop_config` carries the registry so
+    /// `adopt --invariant-set` resolves against it.
+    #[test]
+    fn worker_dispatch_validates_the_invariant_set_registry() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-sets");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |invariant_sets: Vec<WorkerInvariantSetSection>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("no-todo".into())],
+            }),
+            invariant_sets,
+            capabilities: vec![],
+        };
+        let entry = |id: &str, items: Vec<InvariantItem>| WorkerInvariantSetSection {
+            id: id.into(),
+            revision: 1,
+            items,
+        };
+        // A registry entry repeating the default's id or a sibling
+        // entry's id refuses — a named resolution could mean two
+        // sets, so the ambiguity fails here rather than at admission.
+        for invariant_sets in [
+            vec![entry("set-1", vec![InvariantItem::Id("a".into())])],
+            vec![
+                entry("set-2", vec![InvariantItem::Id("a".into())]),
+                entry("set-2", vec![InvariantItem::Id("b".into())]),
+            ],
+        ] {
+            installation.worker_dispatch = Some(section(invariant_sets));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("twice"), "{err}");
+        }
+        // A malformed entry fails the same boundary the default set
+        // passes — empty items here name `worker_dispatch.invariant_sets`.
+        installation.worker_dispatch = Some(section(vec![entry("set-2", vec![])]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("invariant_sets"), "{err}");
+        // A valid registry reaches `workloop_config` digested like
+        // the default stamp (#602's canonical-body digest).
+        installation.worker_dispatch = Some(section(vec![
+            entry("set-2", vec![InvariantItem::Id("a".into())]),
+            entry(
+                "set-3",
+                vec![InvariantItem::Bound(
+                    workloop_core::worker_v2::InvariantItemBody {
+                        id: "tests-pass".into(),
+                        proof: workloop_core::worker_v2::InvariantProof {
+                            mechanical: vec!["verification_argv[0]".into()],
+                        },
+                    },
+                )],
+            ),
+        ]));
+        let cfg = installation.workloop_config().unwrap();
+        assert_eq!(cfg.invariant_set.as_ref().unwrap().id, "set-1");
+        assert_eq!(cfg.invariant_sets.len(), 2);
+        let named = &cfg.invariant_sets[1];
+        assert_eq!(named.id, "set-3");
+        let body = workloop_core::worker_v2::InvariantSetBody::new(
+            named.id.clone(),
+            named.revision,
+            named.items.clone(),
+        );
+        assert_eq!(named.digest, body.wire_digest());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

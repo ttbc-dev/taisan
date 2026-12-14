@@ -120,6 +120,7 @@ fn config(placement: PlacementPolicy) -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
