@@ -1144,7 +1144,10 @@ pub struct Execution {
     /// Completed pause spans folded in as each `paused` exit clears
     /// `paused_since_unix_seconds`. Durable so the runtime bound's
     /// pause exclusion survives restarts; rows and records written
-    /// before the field existed decode to zero (#710).
+    /// before the field existed decode to zero (#710). Only spans
+    /// closed after `started` anchors belong to the exclusion — spans
+    /// folded before first dispatch are queue-side waits, and the
+    /// first-dispatch anchor resets this ledger to zero.
     #[serde(default)]
     pub paused_seconds_total: u64,
     /// The role the next admitted Invocation runs as. `None` means

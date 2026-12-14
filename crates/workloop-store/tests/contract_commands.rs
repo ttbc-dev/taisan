@@ -7814,6 +7814,86 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     assert!(e.over_runtime(NOW + limit + 31));
 }
 
+/// #710: pause spans closed *before* the first-dispatch anchor are
+/// queue-side waits — they charge `human_wait_seconds_total` but never
+/// the active-time bound. A `queued` repair pause or a successor created
+/// `paused` parks with `started` unset; on resume the span still folds
+/// durably, and the first admission's anchor discards it — the bound is
+/// `started + runtime_limit`, never `started + limit + <parked span>`.
+#[test]
+fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ppa"), NOW).unwrap());
+    // A queued repair pause / a paused successor: the row parks before
+    // `started` ever anchors.
+    let mut e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.started_unix_seconds, None);
+    e.state = ExecutionState::Paused;
+    e.paused_since_unix_seconds = Some(NOW);
+    apply_effects(
+        &store,
+        &[
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            },
+            Effect::ReleaseSlot {
+                execution_id: e1.clone(),
+            },
+        ],
+    );
+
+    // Parked far past the runtime limit, then resumed — the open span
+    // still folds into the durable total and into human wait…
+    let limit = config().budget.runtime_limit_seconds;
+    let resume_at = NOW + 4 * limit as i64;
+    let resume = req(
+        "ppa-resume",
+        CommandBody::Resume {
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, resume_at).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_seconds_total, 4 * limit, "the parked span folds");
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage")
+            .human_wait_seconds_total,
+        4 * limit,
+        "the pre-dispatch wait is still charged as human wait"
+    );
+
+    // …but the first-dispatch anchor starts the exclusion ledger empty:
+    // the bound is `started + limit`, not `started + limit + parked`.
+    let dispatch_at = resume_at + 5;
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, dispatch_at)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.started_unix_seconds, Some(dispatch_at));
+    assert_eq!(
+        e.paused_seconds_total, 0,
+        "pre-anchor pause time never extends the active bound"
+    );
+    assert_eq!(
+        e.runtime_deadline_unix_seconds(dispatch_at),
+        Some(dispatch_at + limit as i64)
+    );
+    assert!(!e.over_runtime(dispatch_at + limit as i64));
+    assert!(e.over_runtime(dispatch_at + limit as i64 + 1));
+}
+
 /// An outstanding host write defers the paused runtime settle the same
 /// way it defers every other terminal outcome, and the next sweep after
 /// reconciliation records the failure. The pause began after the active

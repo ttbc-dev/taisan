@@ -1,0 +1,154 @@
+# Per-change security review — issue #710 (paused time excluded from the runtime bound)
+
+- **Reviewed head**: PR #727 head `0d9c14b66131a54c110ca119c1045e1352bde112`
+  — the `origin/main...0d9c14b6` diff. The same converge round that
+  lands this record additionally changes the shadow-verdict fix sites
+  (`work.rs` first-dispatch anchor, `domain.rs` field docs,
+  `contract_commands.rs` regression test, `evidence-gates.md` /
+  `lifecycle.md` normative wording); the anchor reset tightens the
+  bound the review below claims, so the claims hold on the landing
+  tree.
+- **Reviewer**: implementer self-review against
+  `docs/security/audit-checklist.md`, plus the machine shadow-review
+  rounds on `c9d6bdb885cd` (verdict `8a02778d`, 2 findings),
+  `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`) — dispositions
+  recorded below.
+- **Scope**: `crates/workloop-core/src/domain.rs`
+  (`paused_seconds_total`, `runtime_deadline_unix_seconds`,
+  `close_pause_span`, `over_runtime`), `crates/workloop-core/src/work.rs`
+  (pause entries/exits, `paused_exhausted_limit`, the first-dispatch
+  anchor), `crates/workloop-exec/src/request_v2.rs` (wire
+  `budget.deadline_unix_seconds` derivation),
+  `crates/workloop-exec/src/supervisor.rs` (executor binding deadline
+  read from the recorded request body), `crates/workloop-core/src/
+  projection.rs` (`supervision` reports the active-time bound),
+  `crates/workloop-store` (v29 `executions.paused_seconds_total`
+  column), `docs/lifecycle.md` + `docs/evidence-gates.md` (normative
+  wording).
+- **Required tier**: `review-policy.md` "Review required" — the diff
+  touches `supervisor.rs`, a named trust-boundary surface;
+  `workloop-store` adds the recommended tier. A record is kept because
+  the tier requires it and findings were produced.
+
+## Invariants checked at the settling code
+
+- **The exclusion ledger is coordinator-side durable state; a Worker
+  cannot inflate its own bound.** `paused_seconds_total` is written
+  only inside Core's command/recovery paths — `paused_requeue_effects`
+  (work.rs resume + recovery-intent requeue), the `release_judgment`
+  requeue, and `paused_limit_effects` — each through `close_pause_span`
+  under an `UpdateExecution` `expected_state` compare-and-set
+  (`work.rs:2261`, `work.rs:3092`, `work.rs:2192`,
+  `domain.rs:1239-1245`). No Worker-writable surface (stdout, `out/`,
+  `handoff.json`) reaches the `executions` row; the span values come
+  from the operator-driven `paused` lifecycle, so the deadline shift
+  a resume produces is authorized human-decision waiting, never
+  attacker-granted runtime.
+- **The anchor reset closes the pre-dispatch extension — verified at
+  the write, not the call graph.** `started` is written once, only
+  inside `admit_queued_role` under `started_seq.is_none()`
+  (`work.rs:3599-3603`); the same commit clears
+  `paused_seconds_total`, so the ledger a first dispatch inherits is
+  exactly the post-anchor spans — zero. Every other writer path keeps
+  `started_seq` set and never clears (re-admissions, `paused` →
+  `queued` requeues all run while `started` is anchored or leave it
+  `None`; the two states are never mixed inside one fold).
+- **The recorded-body deadline is fail-closed and replay-identical.**
+  The binding deadline is `WorkerRequestV2::parse(&body.
+  canonical_body)`'s `budget.deadline_unix_seconds`
+  (`supervisor.rs:3478-3484`): a durable record that fails to parse is
+  a typed `ExecError::Fault` — the launch faults rather than
+  improvising a deadline — and a replayed dispatch re-derives the
+  identical instant from the same durable body, so §8's "restart
+  never refunds runtime" holds literally, not just approximately.
+- **Deadline refusal stays fail-closed.** `build_request_body`
+  derives the wire deadline from `runtime_deadline_unix_seconds(now)`
+  and still refuses `deadline <= now` (`request_v2.rs:1478-1482`) — a
+  resumed Execution inside its active bound dispatches; a spent bound
+  still refuses. The pause shift only ever moves the wall instant
+  later against durably recorded pause time; it cannot borrow against
+  a bound that was not spent.
+- **Arithmetic is bounded and the degenerate direction is
+  conservative.** Every addend uses `saturating_add`; the open-span
+  term clamps `(now - paused_since)` at zero (`domain.rs:1197-1206`,
+  `close_pause_span`), so a backward clock yields a *smaller*
+  exclusion — an earlier deadline, never a later one. Legacy rows and
+  pre-field records decode `paused_seconds_total = 0` (the guarded
+  additive v29 ALTER, `sqlite.rs:1312-1323`): zero exclusion is the
+  conservative side.
+- **Honest accounting boundary preserved.** The anchor reset discards
+  only the bound-relative ledger; the same closed span still charges
+  `WorkUsage.human_wait_seconds_total` through `close_pause_effects`
+  (`work.rs:2289-2303`), so the wait remains on the Work's usage
+  ledger — the two accounts measure different quantities (operator
+  waiting vs bound exclusion) and now disagree only where the
+  contract says they must.
+
+## Findings and dispositions (shadow-review round on `c9d6bdb885cd`)
+
+- **BUG — `build_request_body` refused a resumed Execution**
+  (`request_v2.rs:1479`): the wire deadline was `started +
+  runtime_limit` wall clock, ignoring the recorded exclusion, so a
+  pause spanning the old instant stranded the dispatch. **Resolved** —
+  the body now derives from `runtime_deadline_unix_seconds`, the same
+  active-time bound `over_runtime` enforces; pinned by
+  `a_resumed_request_deadline_excludes_recorded_pause_time`
+  (`request_v2_dispatch.rs`).
+- **BUG — executor binding/supervision deadline not pause-shifted**
+  (`supervisor.rs:3172`, `projection::supervision`): **resolved** —
+  the binding deadline is read verbatim from the durable wire body
+  (fail-closed, replay-identical above) and `supervision(now)` reports
+  the same bound including the still-open span; pinned by
+  `the_supervision_deadline_excludes_recorded_pause_time`
+  (`supervisor_contract.rs`).
+
+## Findings and dispositions (shadow-review rounds on `0d9c14b66131`)
+
+- **BUG — pre-first-dispatch pause folds extend the bound**
+  (`domain.rs:1197`; pause entries `work.rs:4075` queued repair pause,
+  `work.rs:5294` paused successor): with `started` unset the requeue's
+  `close_pause_span` folded the whole parked span into
+  `paused_seconds_total`, and once the first admission anchored
+  `started`, `runtime_deadline_unix_seconds` returned `started +
+  runtime_limit + <pre-dispatch pause>` — the first dispatch was
+  granted `runtime_limit` plus every day the row had parked `paused`
+  before ever running, violating "queue time before first dispatch
+  does not start it". **Resolved** — the anchor resets the exclusion
+  ledger in the same commit that writes `started` (`work.rs:3599-3603`);
+  the fold itself is kept so `human_wait` still records the wait.
+  Regression pin:
+  `the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time`
+  (`contract_commands.rs`) — a `paused`-before-dispatch row parked
+  `4 × runtime_limit` resumes, folds, and dispatches under
+  `started + limit` with the ledger at zero.
+- **DOCS — `evidence-gates.md` claimed "resume never moves its
+  deadline"** (`evidence-gates.md:462`): stale — resume folds the span
+  and the derived wall-clock deadline instant shifts by it.
+  **Resolved** — the Execution-runtime row now describes the derived
+  active-time bound and the shift; `lifecycle.md`'s "Resume retains
+  the original counters and deadline" was corrected the same way and
+  now records that pre-dispatch `paused` time neither consumes nor
+  extends the budget.
+- **SECURITY/DOCS — missing per-change review record**:
+  `supervisor.rs` is a named review-required surface and the diff
+  carried no `docs/security/reviews/` entry. **Resolved** — this file
+  is the record.
+
+## Accepted residues
+
+- `paused_seconds_total` transiently holds pre-anchor folds between a
+  requeue commit and the first admission: inert — the deadline is
+  `None` while `started` is unset — and cleared at the anchor. The
+  span remains honestly recorded on the human-wait ledger throughout.
+- While a pause stays open, the supervision deadline slides forward
+  with `now` — intentional: it names the instant the bound would fire
+  if the pause closed now, and the sweep enforces on that same
+  derived instant.
+- A `paused` → `cancel` row keeps its open span unfolded by design
+  (pinned by
+  `a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded`):
+  a terminal row is never swept, so the marker cannot leak into a
+  later bound check.
+- If a future path anchors `started` outside `admit_queued_role`, the
+  reset must be mirrored — today the `started_seq.is_none()` block is
+  the only writer, greppable by `started_unix_seconds = Some`.

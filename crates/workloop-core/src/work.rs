@@ -3591,10 +3591,15 @@ pub fn admit_queued_role(
     next.state = ExecutionState::Ready;
     next.waiting_reason = None;
     // The runtime budget anchors at first dispatch; a resumed Execution
-    // keeps its original anchor and counters.
+    // keeps its original anchor and counters. Pause spans closed before
+    // this anchor were queue-side waits the bound never measured —
+    // keeping them in `paused_seconds_total` would grant the first
+    // dispatch `runtime_limit` plus all pre-dispatch pause time, so the
+    // exclusion ledger starts empty here (#710).
     if next.started_seq.is_none() {
         next.started_seq = Some(seq);
         next.started_unix_seconds = Some(now_unix_seconds);
+        next.paused_seconds_total = 0;
     }
     next.invocations_used += 1;
     if role == InvocationRole::Review {
