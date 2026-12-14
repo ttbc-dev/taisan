@@ -1992,6 +1992,12 @@ fn an_oversized_task_body_is_refused_before_staging() {
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
+/// #743 regression — verify-156/157 (inv-453): a wire deadline the
+/// earlier bound-chain consumption already spent clamps the
+/// per-command bound to zero at mint. The refusal must classify the
+/// bound honestly — `verify_task.unsatisfiable` naming
+/// `per_command_timeout_ms` and the elapsed deadline — never the
+/// wire-shape class `verify_task.invalid` a forged body answers to.
 #[test]
 fn a_spent_deadline_records_a_bounded_refusal() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
@@ -2017,6 +2023,29 @@ fn a_spent_deadline_records_a_bounded_refusal() {
     assert!(
         result.output.contains("terminated unproven"),
         "the bounded marker output: {}",
+        result.output
+    );
+    // The refusal names its honest class and the offending bound —
+    // never `verify_task.invalid`, which a coordinator-produced task
+    // can only reach through a spent bound, not a shape violation.
+    assert!(
+        result.output.contains("verify_task.unsatisfiable"),
+        "the refusal class names the unsatisfiable bound: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("per_command_timeout_ms"),
+        "the refusal names the offending bound: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains(&(NOW - 10).to_string()),
+        "the refusal names the elapsed deadline input: {}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("verify_task.invalid"),
+        "a spent bound is not a wire-shape violation: {}",
         result.output
     );
 
