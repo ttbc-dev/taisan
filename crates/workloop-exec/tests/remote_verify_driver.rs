@@ -2501,6 +2501,78 @@ fn a_prepared_run_past_the_staging_bound_still_waits_on_the_slot() {
     assert!(matches!(result.result, VerificationOutcome::Pass));
 }
 
+/// #738 (review): the staging bound is the leg spend itself — an
+/// endpoint that keeps answering `pending` with a rewound
+/// `next_offset` can never hold `bound` past the priced transfer
+/// legs, because a single drive pass's frozen `now` cannot see the
+/// wall clock legs spend inside it. The attempt refuses once the
+/// ordinal ledger has spent the priced legs, and every transfer
+/// leg carries the staging bound on the wire so the endpoint's own
+/// deadline enforcement refuses a leg minted past it.
+#[test]
+fn a_rewinding_endpoint_cannot_hold_staging_past_the_priced_legs() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("rewind-staging", argv_set.clone(), vec![], BIG_FILL);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let transfer_id = input_transfer_id(&verification_id);
+    // declare plus a dozen rewinding chunk answers — more than the
+    // priced leg budget the staged bytes mint (request item +
+    // bundle chunks + declare/finalize + slack).
+    let mut script = vec![transfer_pending(&transfer_id, 0)];
+    script.extend(std::iter::repeat_n(transfer_pending(&transfer_id, 0), 12));
+    let (driver, factory) = ScriptedFactory::capable(
+        script,
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("priced transfer legs")),
+        "the refusal names the spent leg bound: {detail}"
+    );
+    assert_ne!(
+        detail["deterministic_refusal"],
+        json!(true),
+        "a spent leg budget is retryable, not a deterministic verdict"
+    );
+    let sent = factory.sent();
+    let prepare_ops: Vec<_> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+        .collect();
+    assert!(
+        prepare_ops.len() <= 11,
+        "the priced leg count caps the attempt's staging spend: {}",
+        prepare_ops.len()
+    );
+    // Every transfer leg carries the staging bound on the wire — the
+    // run deadline only ever rides the launch_config member.
+    let prepare_deadline_ms = detail["prepare_deadline_unix_seconds"].as_i64().unwrap() * 1000;
+    for command in &prepare_ops {
+        assert_eq!(
+            command.payload["deadline_unix_ms"],
+            json!(prepare_deadline_ms),
+            "a transfer leg's wire deadline is the staging bound"
+        );
+        assert_eq!(
+            command.payload["launch_config"]["deadline_unix_seconds"],
+            json!(run.deadline_unix_seconds),
+            "the launch config keeps the run deadline"
+        );
+    }
+}
+
 #[test]
 fn a_limit_exceeded_collect_pulls_the_evidence_chunked() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];

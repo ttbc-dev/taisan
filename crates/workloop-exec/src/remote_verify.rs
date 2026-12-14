@@ -163,13 +163,13 @@ impl DeadlineSource {
     }
 }
 
-/// The coordinator-side staging bound in seconds — whole chunk legs
-/// per staged item plus the declare/finalize legs and resend slack,
-/// each leg's worst case priced at the sealed per-operation bound
-/// (#738). Pricing the transfer itself — instead of folding staging
-/// into the verify window — is what keeps a large source bundle's
-/// staging honest about the wall clock it spends.
-fn staging_budget_seconds(item_bytes: &[u64], limits: &ExecutorLimits) -> i64 {
+/// The transfer legs one attempt's staging window prices — whole
+/// chunk legs per staged item plus the declare/finalize legs and
+/// resend slack. The same count caps the Prepare operations an
+/// attempt may mint: the spend is the bound's own unit, so legs
+/// issued inside a pass can never hold `bound` past the window the
+/// staged bytes bought (#738).
+fn staging_leg_budget(item_bytes: &[u64]) -> u64 {
     let chunk_legs: u64 = item_bytes
         .iter()
         .map(|bytes| {
@@ -178,9 +178,19 @@ fn staging_budget_seconds(item_bytes: &[u64], limits: &ExecutorLimits) -> i64 {
                 .max(1)
         })
         .sum();
-    let legs = chunk_legs + 2 + VERIFY_PREPARE_SLACK_LEGS;
+    chunk_legs + 2 + VERIFY_PREPARE_SLACK_LEGS
+}
+
+/// The coordinator-side staging bound in seconds — the priced leg
+/// count times the sealed per-operation bound (#738). Pricing the
+/// transfer itself — instead of folding staging into the verify
+/// window — is what keeps a large source bundle's staging honest
+/// about the wall clock it spends.
+fn staging_budget_seconds(item_bytes: &[u64], limits: &ExecutorLimits) -> i64 {
     let per_leg_seconds = limits.operation_timeout_ms.div_ceil(1000).max(1);
-    legs.saturating_mul(per_leg_seconds).min(i64::MAX as u64) as i64
+    staging_leg_budget(item_bytes)
+        .saturating_mul(per_leg_seconds)
+        .min(i64::MAX as u64) as i64
 }
 
 /// The wired remote-verification drive carried on the handoff layout:
@@ -833,9 +843,9 @@ fn mint_run(
         // A material refusal derives identically on every attempt —
         // the refusal is durable knowledge, not a retryable fault.
         deterministic_refusal: refusal.is_some(),
-        // The staging bound the `bound`/`prepared` phases refuse
-        // against — minted from the staged bytes, sealed on the row
-        // for every resumed pass (#738).
+        // The staging bound the `bound` phase refuses against —
+        // minted from the staged bytes, sealed on the row for every
+        // resumed pass (#738).
         prepare_deadline_unix_seconds: Some(attempt_inputs.prepare_deadline),
         ..RunDetail::default()
     };
@@ -1189,6 +1199,27 @@ fn fields_for(
     }
 }
 
+/// The deadline triple a staging operation carries (#738): the
+/// minted staging bound when the run detail seals one, so an
+/// endpoint enforcing command deadlines refuses a leg minted past
+/// the transfer window instead of consuming runtime the bound never
+/// authorized. A pre-split row carries no staging bound — its
+/// staging ops keep the sealed run deadline they minted under.
+fn staging_deadline_payload(
+    fields: &ExecutorBindingFields,
+    detail: &RunDetail,
+    now_unix_seconds: i64,
+) -> Value {
+    let mut payload = deadline_payload(fields, now_unix_seconds);
+    if let Some(bound) = detail.prepare_deadline_unix_seconds {
+        let bound_ms = bound.saturating_mul(1000);
+        payload["deadline_unix_ms"] = json!(bound_ms);
+        payload["remaining_ms"] =
+            json!(bound_ms.saturating_sub(now_unix_seconds.saturating_mul(1000)));
+    }
+    payload
+}
+
 /// Write the run row: detail serialized, fresh seq, compare-and-set on
 /// the seq the caller last persisted at — a concurrent supervisor's
 /// write conflicts instead of silently regressing.
@@ -1457,7 +1488,7 @@ fn drive_run(
                     persist_run(store, run, &detail)?;
                     continue;
                 }
-                let mut payload = deadline_payload(&fields, now_unix_seconds);
+                let mut payload = staging_deadline_payload(&fields, &detail, now_unix_seconds);
                 payload["launch_config"] = material.launch_config.clone();
                 payload["launch_config_digest"] = json!(run.launch_config_digest);
                 // The inline-vs-chunked decision is priced from the
@@ -2014,6 +2045,43 @@ fn drive_prepare_transfer(
     let manifest_json = serde_json::to_value(&manifest)
         .map_err(|e| HandoffError::Transport(format!("transfer manifest: {e}")))?;
 
+    // The staging window is priced in legs, so the spend itself is
+    // the bound's unit: the attempt mints no more Prepare operations
+    // than the staged bytes bought, whatever wall clock or re-sent
+    // position a leg's answer takes — a pass's frozen `now` never
+    // sees the time legs spend inside it (#738 review). The ordinal
+    // ledger is the authoritative count: a minted-but-faulted leg
+    // spends the same op a landed one did. A pre-split row mints
+    // under no priced bound — its legs answer to the sealed run
+    // deadline alone. Spending the last priced leg is a refusal of
+    // this attempt's transfer, retryable under the attempt bound —
+    // the next attempt remints its own budget and resumes from the
+    // journaled position.
+    let leg_budget = detail.prepare_deadline_unix_seconds.map(|_| {
+        staging_leg_budget(
+            &material
+                .items
+                .iter()
+                .map(|i| i.body.len() as u64)
+                .collect::<Vec<u64>>(),
+        )
+    });
+    let budget_spent = |detail: &RunDetail| {
+        leg_budget.is_some_and(|b| {
+            detail
+                .op_counts
+                .get(OperationKind::Prepare.as_str())
+                .copied()
+                .unwrap_or(0)
+                >= b
+        })
+    };
+    if budget_spent(detail) {
+        return Ok(PrepareLeg::Refused {
+            reason: "verification staging spent its priced transfer legs".into(),
+        });
+    }
+
     // declare — the journaled position the endpoint already holds
     // replays as `pending`; a `prepared` verdict is the bound-request
     // shortcut answering for a committed request.
@@ -2052,6 +2120,11 @@ fn drive_prepare_transfer(
             }
             if legs >= MAX_TRANSFER_LEGS_PER_PASS {
                 return Ok(PrepareLeg::Pending);
+            }
+            if budget_spent(detail) {
+                return Ok(PrepareLeg::Refused {
+                    reason: "verification staging spent its priced transfer legs".into(),
+                });
             }
             let end = (staged + manifest.chunk_size).min(item.body.len() as u64);
             let body = &item.body[staged as usize..end as usize];
@@ -2103,6 +2176,11 @@ fn drive_prepare_transfer(
     if legs >= MAX_TRANSFER_LEGS_PER_PASS {
         return Ok(PrepareLeg::Pending);
     }
+    if budget_spent(detail) {
+        return Ok(PrepareLeg::Refused {
+            reason: "verification staging spent its priced transfer legs".into(),
+        });
+    }
     match issue_prepare_leg(
         store,
         run,
@@ -2137,7 +2215,7 @@ fn issue_prepare_leg(
     now_unix_seconds: i64,
     transfer: Value,
 ) -> Result<LegAnswer, HandoffError> {
-    let mut payload = deadline_payload(fields, now_unix_seconds);
+    let mut payload = staging_deadline_payload(fields, detail, now_unix_seconds);
     payload["launch_config"] = material.launch_config.clone();
     payload["launch_config_digest"] = json!(run.launch_config_digest);
     payload["transfer"] = transfer;
