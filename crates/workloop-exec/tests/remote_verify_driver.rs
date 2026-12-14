@@ -176,7 +176,10 @@ fn admit(
     (work_id, eid)
 }
 
-fn done_invocation(eid: &ExecutionId, id: &str) -> Invocation {
+/// The done invocation naming its required-artifact kind — the
+/// artifact id is `<invocation>/<kind>`, so a kind pins the identity
+/// the verify run derives.
+fn done_invocation(eid: &ExecutionId, id: &str, kind: &str) -> Invocation {
     Invocation {
         id: InvocationId(id.into()),
         request_id: format!("{}:inv:0", eid.0),
@@ -185,7 +188,7 @@ fn done_invocation(eid: &ExecutionId, id: &str) -> Invocation {
         state: InvocationState::Done,
         process_identity: None,
         required_artifacts: vec![RequiredArtifact {
-            kind: "patch".into(),
+            kind: kind.into(),
             path: "artifact.json".into(),
             expected_digest: None,
         }],
@@ -226,6 +229,28 @@ fn fixture_filled(
     egress: Vec<String>,
     fill_bytes: usize,
 ) -> Fixture {
+    fixture_shaped(
+        tag,
+        argv_set,
+        egress,
+        fill_bytes,
+        &format!("inv-{tag}"),
+        "patch",
+    )
+}
+
+/// The same fixture naming its producing invocation and required-
+/// artifact kind explicitly — regression tests pin the production
+/// identity (`verify/inv-454/artifact.json`, #738).
+#[allow(clippy::too_many_arguments)]
+fn fixture_shaped(
+    tag: &str,
+    argv_set: Vec<Vec<String>>,
+    egress: Vec<String>,
+    fill_bytes: usize,
+    invocation_id: &str,
+    artifact_kind: &str,
+) -> Fixture {
     let root = tmp_root(tag);
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, eid) = admit(&store, &format!("k-{tag}"), argv_set.clone(), vec![]);
@@ -261,7 +286,7 @@ fn fixture_filled(
     let repository = root.join("artifacts.git");
     git(&root, &["init", "--bare", "artifacts.git"]);
 
-    let invocation = done_invocation(&eid, &format!("inv-{tag}"));
+    let invocation = done_invocation(&eid, invocation_id, artifact_kind);
     store
         .transact(|tx| {
             tx.apply(&Effect::InsertInvocation {
@@ -269,7 +294,7 @@ fn fixture_filled(
             })
         })
         .unwrap();
-    let aid = format!("{}/patch", invocation.id.0);
+    let aid = format!("{}/{artifact_kind}", invocation.id.0);
     // The durable artifact ref the bundle builder resolves — the
     // produced commit is pushed under it before any drive runs.
     git(
@@ -824,6 +849,12 @@ fn verify_result_with_env(
 }
 
 fn drive(fixture: &Fixture, remote: &RemoteVerifyDrive) {
+    drive_at(fixture, remote, NOW)
+}
+
+/// A drive pass under an explicit clock — deadline behavior is the
+/// point of the #738 tests, so the pass takes its `now`.
+fn drive_at(fixture: &Fixture, remote: &RemoteVerifyDrive, now_unix_seconds: i64) {
     remote_verify::drive(
         &fixture.store,
         &fixture.layout,
@@ -831,7 +862,7 @@ fn drive(fixture: &Fixture, remote: &RemoteVerifyDrive) {
         &VerifySubject::Handoff(fixture.handoff.clone()),
         &VerifySpec::from(&fixture.seed),
         &recorded(fixture),
-        NOW,
+        now_unix_seconds,
     )
     .unwrap();
 }
@@ -2207,6 +2238,217 @@ fn an_overbound_prepare_without_the_capability_refuses() {
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Inconclusive));
     assert_eq!(result.environment_digest, marker);
+}
+
+// =====================================================================
+// #738: staging time is priced separately from the verify window —
+// the minted deadline covers staging + verify, and `bound`/`prepared`
+// refuse against the coordinator-side staging bound sealed in the
+// run's detail.
+// =====================================================================
+
+/// #738 regression — the production refusal: run
+/// `verify/inv-454/artifact.json` (execution e-2159) refused with
+/// "verification deadline elapsed before the remote run started"
+/// after a ~13 MB source bundle's chunked staging consumed the whole
+/// window the single deadline covered. With the staging budget
+/// minted separately, the same shape holds `prepared` past the old
+/// deadline and still reaches `started`.
+#[test]
+fn staging_past_the_verify_window_still_starts_the_remote_run() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    // The production identity: staged bytes that price a staging
+    // window past `timeout*argv + margin` — the old single deadline.
+    let fixture = fixture_shaped(
+        "e2159",
+        argv_set.clone(),
+        vec![],
+        BIG_FILL,
+        "inv-454",
+        "artifact.json",
+    );
+    let aid = &fixture.handoff.artifact_id;
+    assert_eq!(aid, "inv-454/artifact.json");
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    let transfer_id = input_transfer_id(&verification_id);
+    let (driver, factory) = ScriptedFactory::capable(
+        // The transfer legs all answer; the wire then goes silent —
+        // the run parks `prepared` with the start leg unanswered.
+        vec![
+            transfer_pending(&transfer_id, 0),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            transfer_pending(&transfer_id, u64::MAX / 2),
+            prepared(),
+        ],
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+
+    // The minted budget split: the staging bound is its own window
+    // and the row deadline is staging + the verify window — the
+    // wire request carries no deadline in this fixture.
+    let (timeout, _cap) = handoff::verification_bounds(&fixture.store, aid, NOW).unwrap();
+    let verify_seconds = timeout.as_secs() as i64 * argv_set.len() as i64 + 120;
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let prepare_deadline = detail["prepare_deadline_unix_seconds"]
+        .as_i64()
+        .expect("the staging bound seals on the run detail");
+    assert!(
+        prepare_deadline > NOW + verify_seconds,
+        "the staged bytes price a staging window past the old single deadline: \
+         prepare_deadline={prepare_deadline} mint={NOW} verify_window={verify_seconds}"
+    );
+    assert_eq!(
+        run.deadline_unix_seconds,
+        prepare_deadline + verify_seconds,
+        "the run deadline is staging plus the verify window"
+    );
+    // The endpoint is launched under the same deadline the row seals.
+    let sent = factory.sent();
+    let declare = sent
+        .iter()
+        .find(|c| c.payload["transfer"]["phase"] == "declare")
+        .expect("the declare leg carries the launch config");
+    assert_eq!(
+        declare.payload["launch_config"]["deadline_unix_seconds"].as_i64(),
+        Some(run.deadline_unix_seconds)
+    );
+
+    // The clock the production refusal consumed: past the old single
+    // deadline but inside the staging bound — under the pre-#738
+    // shape this pass refused "verification deadline elapsed before
+    // the remote run started".
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, NOW + verify_seconds + 1);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "staging that outlives the verify window no longer spends it: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+/// #738: the staging bound is a real bound — a `bound` run whose
+/// minted staging window elapses with the prepare unanswered refuses
+/// with the staging note, retryably (`deterministic_refusal` stays
+/// false), and the next pass mints a fresh attempt under its own
+/// verification identity.
+#[test]
+fn a_staging_deadline_elapsed_refuses_retryably() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("staging-bound", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    // A wire that opens sessions but never answers a command.
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "bound", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let prepare_deadline = detail["prepare_deadline_unix_seconds"]
+        .as_i64()
+        .expect("the staging bound seals on the run detail");
+    assert!(
+        prepare_deadline < run.deadline_unix_seconds,
+        "the staging bound sits strictly inside the run deadline"
+    );
+
+    // The wire stays silent past the staging bound — still inside
+    // the run deadline, so under the pre-#738 single deadline this
+    // run would have kept waiting on the endpoint. The refusal is
+    // the staging note, and the requirement's Inconclusive row names
+    // the bound executor.
+    drive_at(&fixture, &remote, prepare_deadline);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail = run.detail.clone().unwrap();
+    assert!(
+        detail.contains("verification staging deadline elapsed before the remote run started"),
+        "the staging refusal names its bound: {detail}"
+    );
+    assert!(
+        !detail.contains("\"deterministic_refusal\":true"),
+        "a spent staging window is retryable, not a deterministic verdict: {detail}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Inconclusive));
+    assert_eq!(
+        result.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    assert!(result.output.contains("staging deadline"));
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "the staging refusal mints no further wire traffic"
+    );
+
+    // Retryable: the next pass mints a fresh attempt under its own
+    // verification identity, bounded like every other retry.
+    drive_at(&fixture, &remote, prepare_deadline + 1);
+    let all = runs(&fixture);
+    assert_eq!(all.len(), 2, "a fresh attempt mints");
+    assert_eq!(all[1].verification_id, format!("verify/{aid}/1"));
+    assert_eq!(all[1].phase, "bound", "{:?}", all[1]);
+}
+
+/// #738: a run row minted before the split carries no
+/// `prepare_deadline_unix_seconds` — the sealed row deadline stands
+/// in for the staging bound, so an in-flight run across the upgrade
+/// keeps exactly the anti-wedge bound it minted under.
+#[test]
+fn a_pre_split_run_row_keeps_the_sealed_deadline_guard() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pre-split", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    // A `prepared` row minted under the pre-split build: no detail,
+    // the row deadline covering every phase.
+    let run = run_row(aid, EXECUTOR, INCARNATION, "prepared");
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = run.clone();
+            row.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+
+    // Inside the sealed window the drive keeps working the run.
+    drive_at(&fixture, &remote, run.deadline_unix_seconds - 1);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "prepared", "{run:?}");
+
+    // At the sealed deadline the run refuses with the pre-split note
+    // — the bound is the row's own deadline, unchanged.
+    drive_at(&fixture, &remote, NOW + 3600);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail = run.detail.clone().unwrap();
+    assert!(
+        detail.contains("verification deadline elapsed before the remote run started"),
+        "the pre-split row keeps its original refusal note: {detail}"
+    );
 }
 
 #[test]
