@@ -40,3 +40,7 @@ scripts/smoke-replay/recording.raw.json
 scripts/smoke-replay/out-*/
 /recording.raw.json
 /out-*/
+
+# Generated review-packet artifact — regenerated locally by the review
+# tooling; tracking it makes the next --uncommitted packet self-referential.
+/.review-target.md
