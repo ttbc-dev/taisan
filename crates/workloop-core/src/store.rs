@@ -1186,7 +1186,10 @@ pub trait ReadView {
         execution_id: &ExecutionId,
     ) -> Result<Vec<Observation>, StoreError>;
     fn observations_for_work(&self, work_id: &WorkId) -> Result<Vec<Observation>, StoreError>;
-    /// System-scope facts not bound to one Work (capability reports).
+    /// Every recorded observation, oldest first — the full ledger the
+    /// sweeps and evidence views scan. A row may still be bound to one
+    /// Work (`subject_work_id`, as scoped capability reports are) or one
+    /// Execution; "all" names the row set, not a scope.
     fn all_observations(&self) -> Result<Vec<Observation>, StoreError>;
 
     /// All outbox rows; `pending`/`unknown` are outstanding effects.

@@ -159,8 +159,10 @@ integrations.
   producer: every unscoped source pass re-reads the credential's
   repository permission bits and records a report whose
   `authorization` axis mirrors the read (issue #355, closed). A
-  scoped `run --work` pass emits none — it must not drive Work
-  outside its scope.
+  scoped `run --work` pass issues a report bounded to the scope —
+  only the Work's required capability set takes the fresh
+  authorization and the `capability_held` re-drive stays in the
+  scoped Work's lane, so it cannot drive Work outside its scope.
 - `check --probe` has no wired adapter probe backend; the stage fails
   closed `capability.unknown` by design.
 - A conforming Worker beyond the in-repo reference:

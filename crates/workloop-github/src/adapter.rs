@@ -1599,17 +1599,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // widen authorization beyond the scope's grant, and a
                 // carried grant can never become usable through a
                 // support bit a pass neither owns nor probed. A probe
-                // that could not prove the bound credential writes
-                // back exactly what it read: the in-scope entry
-                // carries the previous row verbatim too — `support`
-                // included — so the failed probe can neither promote
-                // a carried grant through a fresh support bit nor
-                // downgrade what a stronger report recorded.
+                // that could not prove the bound credential returned
+                // above over an existing report; over an empty ledger
+                // the in-scope entries report `unknown` — there is
+                // nothing to carry.
                 let scoped_refresh = scoped_work
                     .as_ref()
                     .is_none_or(|work| work.binding.required_capabilities.contains(capability));
-                let carries_previous =
-                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                let carries_previous = !scoped_refresh;
                 if carries_previous
                     && let Some(previous) = latest
                         .as_ref()

@@ -788,11 +788,10 @@ fn a_failed_scoped_probe_releases_no_parked_waiter() {
     );
 }
 
-/// A scoped pass whose probe cannot prove the bound credential
-/// refreshes nothing: every entry carries the previous report's value,
-/// so the merged report is byte-identical to it and costs no durable
-/// row — a weaker-credential pass can neither widen authorization nor
-/// poison entries a stronger report recorded.
+/// A scoped pass whose probe cannot prove the bound credential is a
+/// no-op over an existing report: it records nothing and re-drives
+/// nothing, so a weaker-credential pass can neither widen
+/// authorization nor poison entries a stronger report recorded.
 #[test]
 fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -807,17 +806,13 @@ fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
     assert_eq!(capability_reports(&store).len(), 1);
 
     // The ambient identity can no longer attest the bound actor: the
-    // scoped probe proves nothing and every entry carries forward.
+    // scoped probe proves nothing and the pass is a complete no-op.
     adapter.client_mut().clear_viewer();
     adapter
         .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
         .unwrap();
     let reports = capability_reports(&store);
-    assert_eq!(
-        reports.len(),
-        1,
-        "the bounded report repeats the latest — no durable row"
-    );
+    assert_eq!(reports.len(), 1, "an unproven pass records no durable row");
     assert_eq!(
         entry(&reports[0], HostCapability::PushRef).authorization,
         CapabilityState::Authorized
@@ -825,13 +820,14 @@ fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
 }
 
 /// A scoped pass whose probe cannot prove the bound credential
-/// writes back exactly what it read — `support` included, for the
-/// in-scope rows too: a row a previous generation recorded as
+/// leaves the existing report untouched — `support` included, for
+/// the in-scope rows too: a row a previous generation recorded as
 /// `denied` support under an `authorized` grant (a mixed-producer
-/// ledger) stays verbatim, so the failed probe can neither promote
-/// the carried grant to `usable` nor mint the parked publish intent.
+/// ledger) stays byte-identical because the pass returns before the
+/// merge, so the failed probe can neither promote the carried grant
+/// to `usable` nor mint the parked publish intent.
 #[test]
-fn a_failed_scoped_probe_carries_in_scope_rows_verbatim() {
+fn a_failed_scoped_probe_leaves_the_existing_ledger_untouched() {
     let store = SqliteStore::in_memory(1).unwrap();
     let config = config();
     let (work, execution) = submit(&store, &config, "k-1");
@@ -877,12 +873,12 @@ fn a_failed_scoped_probe_carries_in_scope_rows_verbatim() {
         .unwrap();
 
     let reports = capability_reports(&store);
-    assert_eq!(reports.len(), 1, "a verbatim carry records no durable row");
+    assert_eq!(reports.len(), 1, "an unproven pass records no durable row");
     let push_ref = entry(&reports[0], HostCapability::PushRef);
     assert_eq!(
         (push_ref.support, push_ref.authorization),
         (CapabilityState::Denied, CapabilityState::Authorized),
-        "the in-scope row repeats verbatim — support included"
+        "the in-scope row is untouched — support included"
     );
     assert!(
         intents(&store).is_empty(),
