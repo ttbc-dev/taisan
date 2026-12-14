@@ -429,9 +429,12 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     /// Whether the character after a `$` starts an expansion the
     /// evaluator cannot statically evaluate: parameter expansion
     /// (`$VAR`, `${...}`, positional and special parameters), command
-    /// substitution `$(...`, arithmetic `$((...`, or the `$'...'`/`$"..."`
-    /// quoting forms. Inside double quotes only expansion forms are
-    /// unevaluable — `$'`/`$"` are literal there.
+    /// substitution `$(...`, arithmetic `$((...` and the deprecated
+    /// `$[expr]` form, or the `$'...'`/`$"..."` quoting forms. Inside
+    /// double quotes only expansion forms are unevaluable — `$'`/`$"`
+    /// are literal there. `$[` still expands under bash and zsh, so it
+    /// is unevaluable in both positions even though dash leaves it
+    /// literal.
     fn expansion_follows(
         chars: &mut std::iter::Peekable<std::str::Chars>,
         in_quotes: bool,
@@ -439,7 +442,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
         let Some(&c) = chars.peek() else {
             return false;
         };
-        matches!(c, '{' | '(' | '@' | '*' | '#' | '?' | '$' | '!' | '-')
+        matches!(c, '{' | '(' | '[' | '@' | '*' | '#' | '?' | '$' | '!' | '-')
             || c.is_ascii_alphanumeric()
             || c == '_'
             || (!in_quotes && matches!(c, '\'' | '"'))
@@ -1243,6 +1246,27 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
         if let Some(inline) = arg.strip_prefix("--command=") {
             return ShellCommand::Inline(inline);
         }
+        // Options that consume the next word as their value — `-o`/`+o`
+        // set-option names, `-O`/`+O` bash shopt names, and bash's
+        // `--init-file`/`--rcfile`. Skipping only the option would
+        // misread its value as the script operand, so the pair is
+        // consumed together. The `=`-glued spellings carry their own
+        // value and fall through to the single-token advance.
+        if matches!(
+            arg.as_str(),
+            "-o" | "+o" | "-O" | "+O" | "--init-file" | "--rcfile"
+        ) {
+            index += 2;
+            continue;
+        }
+        // The first non-option operand is the script name: option
+        // parsing ends there and every later word is the script's argv,
+        // so a `-c` past this point is not an inline command. A lone
+        // `-`/`+` is an operand the same way, while `+`-spellings
+        // (`+x`, `+o name`) are option forms like their `-` twins.
+        if !arg.starts_with('-') && !arg.starts_with('+') || arg == "-" || arg == "+" {
+            return ShellCommand::NotRequested;
+        }
         index += 1;
     }
     ShellCommand::NotRequested
@@ -1258,7 +1282,12 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
             index += 1;
             break;
         }
-        if is_env_assignment(arg) {
+        // Only `env` (always) and `sudo` (subject to sudoers `setenv`)
+        // interpret a `NAME=value` word as an environment assignment.
+        // For every other wrapper it is the inner program word: it must
+        // reach the operand arm so the inner argv is refused as an
+        // EnvAssignmentPrefix rather than silently stripped.
+        if is_env_assignment(arg) && matches!(name, "env" | "sudo") {
             index += 1;
             continue;
         }
@@ -1614,5 +1643,93 @@ mod tests {
         assert!(evaluate_command("xargs rm", &policy).is_err());
         let policy = GuardPolicy::new(std::env::temp_dir(), vec!["xargs".to_string()], Vec::new());
         assert!(evaluate_command("xargs rm", &policy).is_ok());
+    }
+
+    #[test]
+    fn dollar_bracket_arithmetic_is_unevaluable_inside_double_quotes() {
+        // bash and zsh expand the deprecated `$[expr]` arithmetic form
+        // even inside double quotes: `cat "$[123]"` opens 123. Matching
+        // the literal spelling would admit a forbidden path the deny
+        // matcher never saw.
+        let root = std::env::temp_dir();
+        let policy = GuardPolicy::new(
+            root.clone(),
+            vec!["cat".to_string()],
+            vec!["123".to_string()],
+        );
+        let refusal = evaluate_command("cat \"$[123]\"", &policy)
+            .expect_err("$[...] inside double quotes is unevaluable");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::UnevaluableExpansion { .. }
+        ));
+        // Unquoted is refused too (it was already glob-unevaluable).
+        assert!(evaluate_command("cat $[123]", &policy).is_err());
+        // Single quotes keep the form literal and evaluable.
+        assert!(evaluate_command("cat '$[123]'", &policy).is_ok());
+    }
+
+    #[test]
+    fn shell_c_after_a_script_operand_is_not_an_inline_command() {
+        let root = std::env::temp_dir();
+        // `bash evil.sh -c 'cat f'`: bash runs evil.sh — the `-c` is the
+        // script's argv, not a shell option. Evaluating only the inline
+        // string would admit an unchecked script under a cat-only
+        // allowlist; the invocation must match on the shell instead.
+        let policy = GuardPolicy::new(root.clone(), vec!["cat".to_string()], Vec::new());
+        let refusal = evaluate_command("bash evil.sh -c 'cat f'", &policy)
+            .expect_err("the script operand ends option scanning");
+        assert!(matches!(
+            refusal.reason,
+            RefusalReason::CommandNotAllowed { .. }
+        ));
+        // With the shell itself allowed the invocation is admitted —
+        // the script operand was path-checked like every operand.
+        let policy = GuardPolicy::new(root.clone(), vec!["bash".to_string()], Vec::new());
+        assert!(evaluate_command("bash evil.sh -c 'cat f'", &policy).is_ok());
+        assert!(evaluate_command("bash -- -c 'cat f'", &policy).is_ok());
+        // Options that consume the next word keep their value out of
+        // the operand position, so the `-c` is still found.
+        let policy = GuardPolicy::new(root.clone(), vec!["cat".to_string()], Vec::new());
+        assert!(evaluate_command("bash -O extglob -c 'cat f'", &policy).is_ok());
+        assert!(evaluate_command("bash +o monitor -c 'cat f'", &policy).is_ok());
+        assert!(evaluate_command("bash --init-file rc -c 'cat f'", &policy).is_ok());
+        assert!(evaluate_command("zsh -o shwordsplit -c 'cat f'", &policy).is_ok());
+        // A `-c` before the operand still classifies as inline.
+        assert!(evaluate_command("bash -c 'cat f' arg0", &policy).is_ok());
+    }
+
+    #[test]
+    fn env_assignment_is_stripped_only_for_assignment_wrappers() {
+        let root = std::env::temp_dir();
+        let policy = GuardPolicy::new(root.clone(), vec!["cat".to_string()], Vec::new());
+        // env (always) and sudo (subject to sudoers setenv) interpret a
+        // leading NAME=value as an environment assignment.
+        assert!(evaluate_command("env FOO=bar cat f", &policy).is_ok());
+        assert!(evaluate_command("sudo FOO=bar cat f", &policy).is_ok());
+        // Every other wrapper executes the token as the program name:
+        // evaluating it as `cat` would diverge from what runs, so the
+        // inner argv refuses as an env-assignment prefix instead.
+        for command in [
+            "nohup FOO=bar cat f",
+            "nice FOO=bar cat f",
+            "ionice FOO=bar cat f",
+            "stdbuf FOO=bar cat f",
+            "setsid FOO=bar cat f",
+            "time FOO=bar cat f",
+            "doas FOO=bar cat f",
+            "command FOO=bar cat f",
+            "builtin FOO=bar cat f",
+            "exec FOO=bar cat f",
+            "timeout 5 FOO=bar cat f",
+        ] {
+            let refusal = evaluate_command(command, &policy)
+                .err()
+                .unwrap_or_else(|| panic!("{command} must refuse"));
+            assert!(
+                matches!(refusal.reason, RefusalReason::EnvAssignmentPrefix { .. }),
+                "{command}: {refusal:?}"
+            );
+        }
     }
 }
