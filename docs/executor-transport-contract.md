@@ -594,7 +594,13 @@ and verified handoff ref before it sends `acknowledge`. For report-only roles,
 the coordinator durably stores the validated report and required logs before
 it acknowledges the collection. The executor retains the workspace, out
 directory, staged bodies, and receipts until an `acknowledge` operation
-matches the coordinator's durable collection ID and digest. A lost
+matches the coordinator's durable collection ID and digest — or until the
+collection record's own `collected_at` plus the endpoint's bounded
+retention has passed on the endpoint's clock, where the deadline sweep
+reclaims the staged bodies without an acknowledgement tombstone (#667):
+the request record stays `collected`, and a late `acknowledge` still
+digests against the durable collection identity, commits its tombstone,
+and answers `acknowledged`. A lost
 acknowledgement response does not require another collection. The executor
 keeps a small acknowledgement tombstone and replays the same receipt after
 body cleanup. If the endpoint restarts, it accepts a first acknowledgement
