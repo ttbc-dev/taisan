@@ -2242,9 +2242,10 @@ fn an_overbound_prepare_without_the_capability_refuses() {
 
 // =====================================================================
 // #738: staging time is priced separately from the verify window —
-// the minted deadline covers staging + verify, and `bound`/`prepared`
-// refuse against the coordinator-side staging bound sealed in the
-// run's detail.
+// the minted deadline covers staging + verify, and `bound` refuses
+// against the coordinator-side staging bound sealed in the run's
+// detail (`prepared` waits on the endpoint slot under the run
+// deadline).
 // =====================================================================
 
 /// #738 regression — the production refusal: run
@@ -2449,6 +2450,55 @@ fn a_pre_split_run_row_keeps_the_sealed_deadline_guard() {
         detail.contains("verification deadline elapsed before the remote run started"),
         "the pre-split row keeps its original refusal note: {detail}"
     );
+}
+
+/// #738 (review): the staging bound gates the `bound` phase only —
+/// once the transfer lands, `prepared` waits on the endpoint's
+/// execution slot under the run deadline. A run parked `prepared`
+/// past its staging bound (a busy peer holding the slot, or a start
+/// leg still unanswered) keeps working instead of refusing inside
+/// the verify window.
+#[test]
+fn a_prepared_run_past_the_staging_bound_still_waits_on_the_slot() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("prepared-slot-wait", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // The prepare leg lands and the wire goes quiet — the run parks
+    // `prepared` with the start leg unanswered.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let prepare_deadline = detail["prepare_deadline_unix_seconds"]
+        .as_i64()
+        .expect("the staging bound seals on the run detail");
+    assert!(
+        prepare_deadline < run.deadline_unix_seconds,
+        "the staging bound sits strictly inside the run deadline"
+    );
+
+    // Past the staging bound but inside the run deadline — the slot
+    // wait is bounded by the verify window's own deadline, not the
+    // transfer's. The start leg answers and the run completes.
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, prepare_deadline + 1);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "a parked `prepared` run outlives its staging bound: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
 }
 
 #[test]

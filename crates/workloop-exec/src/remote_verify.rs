@@ -128,9 +128,9 @@ struct AttemptBudgets {
     /// sealed launch config carry: staging plus the verify window.
     deadline_unix_seconds: i64,
     /// The coordinator-side staging bound persisted in the run
-    /// detail — `bound`/`prepared` phases refuse against it so a
-    /// persistently faulting endpoint can hold the run no longer
-    /// than the staged bytes' own transfer window.
+    /// detail — the `bound` phase refuses against it so a
+    /// persistently faulting endpoint can hold the transfer no
+    /// longer than the staged bytes' own window.
     prepare_deadline_unix_seconds: i64,
 }
 
@@ -282,10 +282,10 @@ struct RunDetail {
     /// digests lands `lost` — never a silently repaired seal.
     #[serde(default)]
     limits: Option<ExecutorLimits>,
-    /// The coordinator-side staging bound the `bound`/`prepared`
-    /// phases refuse against (#738): staging time is priced from the
-    /// staged byte count at mint and never borrows from the verify
-    /// window the row deadline covers. `None` is a record minted
+    /// The coordinator-side staging bound the `bound` phase refuses
+    /// against (#738): staging time is priced from the staged byte
+    /// count at mint and never borrows from the verify window the
+    /// row deadline covers. `None` is a record minted
     /// before the split — those runs refuse at the sealed row
     /// deadline exactly as they did when minted, so the anti-wedge
     /// bound holds either way.
@@ -1354,12 +1354,12 @@ fn drive_run(
         match run.phase.as_str() {
             // A run whose staging bound elapsed before the remote run
             // ever started refuses outright — a persistently faulting
-            // endpoint can hold `bound`/`prepared` no longer than the
-            // transfer window the staged bytes priced (#738). A run
-            // minted before the split carries no staging bound: the
-            // sealed row deadline stands in for it, so the anti-wedge
-            // rule holds either way.
-            "bound" | "prepared"
+            // endpoint can hold `bound` no longer than the transfer
+            // window the staged bytes priced (#738). A run minted
+            // before the split carries no staging bound: the sealed
+            // row deadline stands in for it, so the anti-wedge rule
+            // holds either way.
+            "bound"
                 if now_unix_seconds
                     >= detail
                         .prepare_deadline_unix_seconds
@@ -1379,6 +1379,23 @@ fn drive_run(
                     &spec.verification_argv,
                     recorded,
                     note,
+                );
+            }
+            // Once the transfer lands, `prepared` waits on the
+            // endpoint's execution slot under the run deadline alone —
+            // slot backpressure must not spend the staging-priced
+            // window, which can sit inside the verify window a live
+            // peer is entitled to hold.
+            "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
+                return terminal_refused(
+                    store,
+                    remote,
+                    run,
+                    &mut detail,
+                    subject,
+                    &spec.verification_argv,
+                    recorded,
+                    "verification deadline elapsed before the remote run started",
                 );
             }
             "bound" => {
