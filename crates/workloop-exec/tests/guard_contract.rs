@@ -538,6 +538,38 @@ fn backslash_newline_is_a_line_continuation_not_a_literal() {
 }
 
 #[test]
+fn a_line_continuation_after_dollar_still_marks_the_expansion() {
+    let root = Root::new("dollar-continuation");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // The shell removes `\<newline>` while tokenizing, before it reads
+    // what `$` starts: `$\<NL>HOME` is the `$HOME` expansion, and the
+    // same holds inside double quotes and for the `$'...'`/`${...}`
+    // forms. Every spelling must refuse as unevaluable, not analyze a
+    // literal `$`-prefixed word.
+    for command in [
+        "cat $\\\nHOME/secret",
+        "cat \"$\\\nHOME/secret\"",
+        "cat $\\\n'secret'",
+        "cat $\\\n${HOME}/secret",
+        "cat $\\\n\\\n$HOME/secret",
+        "cat pub\\\nlic/file$\\\nD",
+    ] {
+        let refusal = evaluate_command(command, &policy).unwrap_err_or_else(|| {
+            panic!("{command:?} hid an expansion behind a line continuation")
+        });
+        assert!(
+            matches!(refusal.reason, RefusalReason::UnevaluableExpansion { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // A continuation after a `$` that starts no expansion still joins
+    // the literal word: `cat $\<NL>` is `cat $`.
+    assert!(evaluate_command("cat $\\\n", &policy).is_ok());
+    assert!(evaluate_command("cat $\\", &policy).is_err());
+}
+
+#[test]
 fn unquoted_newline_splits_segments() {
     let root = Root::new("newline-segments");
     let policy = guard_policy(root.path(), &["cat"], &[]);

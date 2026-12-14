@@ -439,8 +439,21 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
         chars: &mut std::iter::Peekable<std::str::Chars>,
         in_quotes: bool,
     ) -> bool {
-        let Some(&c) = chars.peek() else {
-            return false;
+        // A `\<newline>` line continuation is removed while the shell
+        // tokenizes — before it reads what `$` starts — so it is
+        // transparent here: the deciding character is the first one
+        // past any run of continuations. The real iterator is left
+        // alone; the backslash arm removes the pairs on its own pass.
+        let mut ahead = chars.clone();
+        let c = loop {
+            match ahead.next() {
+                Some('\\') => match ahead.next() {
+                    Some('\n') => continue,
+                    _ => break '\\',
+                },
+                Some(c) => break c,
+                None => return false,
+            }
         };
         matches!(c, '{' | '(' | '[' | '@' | '*' | '#' | '?' | '$' | '!' | '-')
             || c.is_ascii_alphanumeric()
