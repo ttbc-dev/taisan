@@ -1,24 +1,35 @@
 # Per-change security review — issue #710 (paused time excluded from the runtime bound)
 
-- **Reviewed head**: the PR #727 landing tree — head
-  `304fb12d3720dcc072cc2c5135a6b67d7c446ca2` plus this round's
-  boundary-settle fix. The independently reviewed tree was
-  `0d9c14b66131a54c110ca119c1045e1352bde112`; each delta over it is
-  itemized here and re-verified against the invariants below:
-  `304fb12d` (the shadow-verdict fix sites — `work.rs` first-dispatch
-  anchor, `domain.rs` field docs, `contract_commands.rs` regression
-  test, `evidence-gates.md` / `lifecycle.md` normative wording — plus
-  this record) and the verdict `1c11a780` fix (`domain.rs`
-  `runtime_spent`, the `paused_exhausted_limit` and `admit_queued`
-  settle seams, regression tests, `halt-recovery-policy.md`). The
-  anchor reset tightened the bound the review below claims; the
-  boundary fix widens the *settle* seam to the refusal boundary, so
-  the claims hold on the landing tree.
+- **Reviewed head**: `561c7b92bc46e335890d9b5a382d975a45729435` —
+  the pinned commit this record attests, matching the verdict
+  `689f9a46` snapshot. The independently reviewed tree was
+  `0d9c14b66131a54c110ca119c1045e1352bde112`; every delta over it is
+  a named commit, itemized and re-verified against the invariants
+  below: `304fb12d` (the first shadow-verdict fix sites — `work.rs`
+  first-dispatch anchor, `domain.rs` field docs,
+  `contract_commands.rs` regression test, `evidence-gates.md` /
+  `lifecycle.md` normative wording — plus the first version of this
+  record) and `561c7b92` (the verdict `1c11a780` boundary-settle fix
+  — `domain.rs` `runtime_spent`, the `paused_exhausted_limit` and
+  `admit_queued` settle seams, two regression tests, the
+  `halt-recovery-policy.md` marker, and this record's per-round
+  dispositions). The anchor reset tightened the bound the review
+  below claims; the boundary fix widens the *settle* seam to the
+  refusal boundary, so the claims hold on the reviewed tree. The
+  commit landing this record's own head/verdict update changes only
+  `docs/security/reviews/` — a docs-only delta over the pinned head
+  that touches no reviewed surface — so pinning the parent does not
+  weaken the attestation.
+- **Verdict**: **pass** — every finding across the five verdict
+  rounds on this PR is resolved with a code fix plus regression pin
+  or a doc correction; the residues below are declared and
+  accepted, not silent.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine shadow-review
   rounds on `c9d6bdb885cd` (verdict `8a02778d`, 2 findings),
-  `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`), and
-  `304fb12d3720` (verdict `1c11a780`) — dispositions recorded below.
+  `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`),
+  `304fb12d3720` (verdict `1c11a780`), and `561c7b92bc46` (verdict
+  `689f9a46`) — dispositions recorded below.
 - **Scope**: `crates/workloop-core/src/domain.rs`
   (`paused_seconds_total`, `runtime_deadline_unix_seconds`,
   `close_pause_span`, `over_runtime`, `runtime_spent`),
@@ -187,6 +198,20 @@
   **Resolved** — the head statement above attests the landing tree
   and itemizes each delta over the independently reviewed tree; this
   section records the round's dispositions.
+
+## Findings and dispositions (shadow-review round on `561c7b92bc46`, verdict `689f9a46`)
+
+- **DOCS — the record pinned no reviewed tree and stated no
+  verdict** (`issue-710-pause-exclusion-2026-12-14.md:3`): the head
+  statement named `304fb12d` plus an unspecified in-flight fix, and
+  the record carried no explicit verdict, while
+  `review-policy.md`'s record-keeping requires a reviewed tree at a
+  pinned commit with scope, verdict, findings, and dispositions.
+  **Resolved** — the head statement above now pins the full
+  reviewed commit `561c7b92bc46e335890d9b5a382d975a45729435` with
+  every delta over the independently reviewed tree itemized by
+  named commit, declares the record's own landing a docs-only delta
+  over that pinned tree, and states an explicit verdict.
 
 ## Accepted residues
 
