@@ -143,6 +143,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -3085,6 +3087,7 @@ fn a_lost_fence_fact_is_re_reported() {
                     fenced_class: Some("record_corrupt".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })

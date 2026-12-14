@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `29` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `28`
+//! `PRAGMA user_version` is the format gate: `30` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `29`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -99,11 +99,20 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// the handoff-or-adopted union), and `adopted_artifacts` gains the
 /// `verification_placement` pin column the handoff row already
 /// carried.
-/// `29` adds `executions.paused_seconds_total`, the durable
+/// `29` adds the observation-read indexes the bounded pass requires
+/// (#733): `observations_work` on `subject_work_id`,
+/// `observations_fact_kind` on the serialized `$.kind` tag, and
+/// `observations_change` on the change identity in whichever recorded
+/// slot the fact carries it — so pass-time reads no longer scan and
+/// deserialize the whole append-only log — plus the
+/// `executor_reconcile.settled` flag a terminal-adopted request's
+/// ledger skip keys on. Indexes and one additive column, no new
+/// table.
+/// `30` adds `executions.paused_seconds_total`, the durable
 /// per-Execution pause accumulation the active-time runtime bound
 /// subtracts (#710).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 29;
+pub(crate) const FORMAT_VERSION: i64 = 30;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -258,9 +267,14 @@ const V27_ADDED_TABLES: &[&str] = &[];
 /// verification subjects (#664), and adds the
 /// `adopted_artifacts.verification_placement` column by guarded ALTER.
 const V28_ADDED_TABLES: &[&str] = &[];
-/// The v28 → v29 migration adds no tables — it adds
-/// `executions.paused_seconds_total` by guarded ALTER (#710).
+/// The v28 → v29 migration adds no tables — it installs the
+/// observation-read indexes (`observations_work`,
+/// `observations_fact_kind`, `observations_change`, #733) via the
+/// same `SCHEMA` batch.
 const V29_ADDED_TABLES: &[&str] = &[];
+/// The v29 → v30 migration adds no tables — it adds
+/// `executions.paused_seconds_total` by guarded ALTER (#710).
+const V30_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -856,29 +870,38 @@ impl SqliteStore {
                     .all(|t| present.contains(*t))
             } else if version < 27 {
                 // A v26 file is complete — v27 reshapes
-                // `review_coverage` in place, no new table.
+                // `review_coverage` in place, no new table (v28
+                // reshapes, v29 indexes, v30 adds a column — no new
+                // table either).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
                         !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V30_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
                 // A v27 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
-                // place and alters `adopted_artifacts`, no new table.
+                // place and alters `adopted_artifacts`, no new table;
+                // v29 adds indexes, v30 adds a column, no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V28_ADDED_TABLES.contains(t) && !V29_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V28_ADDED_TABLES.contains(t)
+                            && !V29_ADDED_TABLES.contains(t)
+                            && !V30_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28 file is complete — v29 adds a column, no
-                // new table.
+                // A v28 or v29 file is complete — v29 adds the
+                // observation-read indexes, v30 adds a column, no new
+                // table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V29_ADDED_TABLES.contains(t))
+                    .filter(|t| !V29_ADDED_TABLES.contains(t) && !V30_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1153,6 +1176,24 @@ impl SqliteStore {
                 )
                 .map_err(internal)?;
             }
+            // v29 (#733): the reconcile cursor's `settled` flag — a
+            // terminal-adopted request's operation ledger is never
+            // re-read by a later pass.
+            let has_reconcile_settled: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executor_reconcile') \
+                     WHERE name='settled')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_reconcile_settled {
+                tx.execute_batch(
+                    "ALTER TABLE executor_reconcile ADD COLUMN settled \
+                     INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(internal)?;
+            }
             // A pre-ledger store recorded protection as the bare
             // `pinned` boolean. Reconstruct the ledger row under the
             // unnamed `registered` dependency so the materialized flag
@@ -1304,7 +1345,7 @@ impl SqliteStore {
                 tx.execute_batch("DROP TABLE review_arms_v21")
                     .map_err(internal)?;
             }
-            // v28 → v29: the durable per-Execution pause accumulation
+            // v29 → v30: the durable per-Execution pause accumulation
             // the active-time runtime bound subtracts (#710). Existing
             // rows decode to zero closed paused time — spans that
             // closed before the field existed are never recovered, so
@@ -2147,7 +2188,7 @@ fn executor_operation_from_row(
 }
 
 const EXECUTOR_RECONCILE_COLS: &str =
-    "request_id, consecutive_faults, fenced_class, next_attempt_unix_ms, updated_seq";
+    "request_id, consecutive_faults, fenced_class, next_attempt_unix_ms, updated_seq, settled";
 
 fn executor_reconcile_from_row(
     row: &rusqlite::Row<'_>,
@@ -2158,6 +2199,7 @@ fn executor_reconcile_from_row(
         fenced_class: row.get(2)?,
         next_attempt_unix_ms: row.get(3)?,
         updated_seq: row.get(4)?,
+        settled: row.get::<_, i64>(5)? != 0,
     })
 }
 
@@ -3821,6 +3863,76 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn observations_for_change(
+        &self,
+        change: &ChangeRequestRef,
+    ) -> Result<Vec<Observation>, StoreError> {
+        // The `observations_change` index keys the change identity in
+        // whichever recorded slot the serialized fact carries it —
+        // `$.change`, `$.subject.change`, or `$.target.change`. The
+        // host half is deliberately not in the key: rows written
+        // before host-instance unification carry raw endpoint
+        // spellings only the canonicalized parsed-fact comparison can
+        // match, so callers keep their own `==` on the parsed fact.
+        self.query_all(
+            &format!(
+                "SELECT {OBSERVATION_COLS} FROM observations \
+                 WHERE COALESCE(\
+                     json_extract(fact,'$.change.repository.repository'),\
+                     json_extract(fact,'$.subject.change.repository.repository'),\
+                     json_extract(fact,'$.target.change.repository.repository')) = ?1 \
+                   AND COALESCE(\
+                     json_extract(fact,'$.change.change_request'),\
+                     json_extract(fact,'$.subject.change.change_request'),\
+                     json_extract(fact,'$.target.change.change_request')) = ?2 \
+                 ORDER BY id"
+            ),
+            params![
+                change.repository.repository.as_str(),
+                change.change_request.as_str()
+            ],
+            observation_from_row,
+        )
+    }
+
+    fn observations_of_kind(&self, kind: &str) -> Result<Vec<Observation>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {OBSERVATION_COLS} FROM observations \
+                 WHERE json_extract(fact,'$.kind') = ?1 ORDER BY id"
+            ),
+            params![kind],
+            observation_from_row,
+        )
+    }
+
+    fn observation_for_delivery(
+        &self,
+        delivery: &DeliveryId,
+    ) -> Result<Option<Observation>, StoreError> {
+        let (scope, host) = match &delivery.scope {
+            DeliveryScope::Host { host } => ("host", host.as_str().to_string()),
+            // A Local scope persists an empty host key — see the
+            // insert mapping in `Effect::InsertObservation`.
+            DeliveryScope::Local => ("local", String::new()),
+        };
+        self.query_opt(
+            &format!(
+                "SELECT {OBSERVATION_COLS} FROM observations \
+                 WHERE delivery_scope=?1 AND delivery_host=?2 \
+                   AND delivery_source=?3 AND delivery_event_id=?4 \
+                 ORDER BY id LIMIT 1"
+            ),
+            params![
+                scope,
+                host,
+                delivery.source.as_str(),
+                delivery.event_id.as_str()
+            ],
+            observation_from_row,
+        )
+    }
+
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError> {
         self.query_all(
             "SELECT action_id, work_id, host, repository, role, actor, action, \
@@ -5329,18 +5441,20 @@ impl TxView for Tx<'_> {
                 let n = self.exec(
                     "INSERT INTO executor_reconcile \
                      (request_id, consecutive_faults, fenced_class, \
-                      next_attempt_unix_ms, updated_seq) \
-                     VALUES (?1,?2,?3,?4,?5) \
+                      next_attempt_unix_ms, updated_seq, settled) \
+                     VALUES (?1,?2,?3,?4,?5,?6) \
                      ON CONFLICT(request_id) DO UPDATE SET \
                      consecutive_faults=?2, fenced_class=?3, \
-                     next_attempt_unix_ms=?4, updated_seq=?5 \
-                     WHERE executor_reconcile.updated_seq=?6",
+                     next_attempt_unix_ms=?4, updated_seq=?5, \
+                     settled=?6 \
+                     WHERE executor_reconcile.updated_seq=?7",
                     params![
                         cursor.request_id,
                         cursor.consecutive_faults,
                         cursor.fenced_class,
                         cursor.next_attempt_unix_ms,
                         cursor.updated_seq,
+                        cursor.settled as i64,
                         expected_seq,
                     ],
                 )?;

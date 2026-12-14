@@ -74,6 +74,22 @@ pub struct WorkloopConfig {
     /// stamp when it exists, so configuration drift after admission
     /// can never re-scope what a check judges.
     pub invariant_set: Option<SpecInvariantSet>,
+    /// The additional approved invariant sets `adopt --invariant-set`
+    /// may name for that Work only (#688): with `invariant_set` they
+    /// form the approved registry the flag's id resolves against. An
+    /// id absent from both refuses at admission — never a silent
+    /// stamp.
+    pub invariant_sets: Vec<SpecInvariantSet>,
+    /// The bounded error the `worker_dispatch` invariant-set
+    /// declarations produced at config resolution (#688): `Some`
+    /// when a declared `invariant_set`/`invariant_sets` entry failed
+    /// validation — a malformed declaration rides the config like
+    /// `placement`'s `Result` so the stamping consumers (`submit`,
+    /// `adopt`) refuse the configuration error rather than silently
+    /// dropping a configured set or misreporting it as an unapproved
+    /// id. `None` when the section is absent, declares no sets, or
+    /// validates.
+    pub invariant_set_error: Option<String>,
     pub allowed_effects: AllowedEffects,
     pub budget: ExecutionBudget,
     /// The Work-wide recovery policy stamped at acceptance.
@@ -448,6 +464,31 @@ fn rejected_now(
     }
 }
 
+/// The approved-set gate shared by `submit` and `adopt` (#688): a
+/// malformed `worker_dispatch` invariant-set declaration is a
+/// configuration error, never "no sets" — admission refuses with the
+/// bounded detail rather than silently stamping nothing or
+/// misreporting it as an unapproved set id. `None` lets the command
+/// reach its own checks.
+fn invariant_set_config_gate(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+) -> Option<CommandDecision> {
+    config.invariant_set_error.as_ref().map(|detail| {
+        rejected_now(
+            tx,
+            RejectionCode::ConfigurationInvalid,
+            None,
+            vec![
+                detail.clone(),
+                "repair the installation record's worker_dispatch invariant-set \
+                 declarations, then re-issue the command"
+                    .into(),
+            ],
+        )
+    })
+}
+
 /// The version precondition shared by every existing-Work Command.
 fn check_work(
     tx: &dyn ReadView,
@@ -728,11 +769,6 @@ pub fn current_target(
     } else {
         None
     };
-    let observations = if adopted_binding.is_some() {
-        tx.all_observations()?
-    } else {
-        tx.observations_for_work(work_id)?
-    };
     let (change, target_branch) = match applied_opened_change(tx, work_id)? {
         Some(pair) => pair,
         None => match &adopted_binding {
@@ -746,6 +782,14 @@ pub fn current_target(
             ),
             None => return Ok(None),
         },
+    };
+    // The adopted path cannot subject-scope its reads, so it scopes by
+    // the bound change identity and the branch-state kind instead —
+    // index-driven reads, not the full log (#733).
+    let observations = if adopted_binding.is_some() {
+        tx.observations_for_change(&change)?
+    } else {
+        tx.observations_for_work(work_id)?
     };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
@@ -796,7 +840,14 @@ pub fn current_target(
     // Latest target-branch revision, so a target-only move changes the
     // diff target without any head change. An adopted binding falls
     // back to the host-read revision recorded at bind time.
-    let target_revision = observations
+    let adopted_branch_states;
+    let target_revision_observations: &[Observation] = if adopted_binding.is_some() {
+        adopted_branch_states = tx.observations_of_kind("branch_state")?;
+        &adopted_branch_states
+    } else {
+        &observations
+    };
+    let target_revision = target_revision_observations
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -873,6 +924,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set,
             binding,
         } => decide_adopt(
             tx,
@@ -883,6 +935,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set.as_deref(),
             binding,
         ),
         CommandBody::ClaimResources {
@@ -968,6 +1021,9 @@ fn decide_submit(
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
 ) -> Verdict {
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // Host-instance identity is canonicalized once, at admission, before
     // any claim check or spec binding: the selector path derives source
     // repositories from profile endpoints (`https://api.github.com`)
@@ -1088,6 +1144,7 @@ fn decide_submit(
         binding,
         None,
         None,
+        config.invariant_set.clone(),
     )
 }
 
@@ -1140,6 +1197,7 @@ fn decide_adopt(
     constraints: &[String],
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
+    invariant_set: Option<&str>,
     adopt: &AdoptBinding,
 ) -> Verdict {
     let AdoptBinding {
@@ -1149,6 +1207,9 @@ fn decide_adopt(
         head,
         base,
     } = adopt;
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // The immutable spec is as mandatory as the binding: an adopted
     // Work reviews and fixes toward this goal, so admission without
     // one would converge against nothing.
@@ -1290,7 +1351,7 @@ fn decide_adopt(
     // derives — so a delayed older observation cannot shadow the head
     // the coordinator actually last saw.
     let recorded_head = tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, obs)| {
@@ -1427,6 +1488,59 @@ fn decide_adopt(
         adopted_seq: EventSequence::default(),
     };
 
+    // A named `--invariant-set` id (#688) resolves against the
+    // approved registry — the installation default set plus every
+    // declared `invariant_sets` entry — and stamps that set onto this
+    // Work's spec in place of the default. The flag widens *which*
+    // approved set an adoption carries; a proof-bound set selected
+    // this way keeps its proof bindings verbatim (#664 made the
+    // adopted head a verification subject, so a bound set is
+    // provable either way). An id the registry does not carry is a
+    // typed refusal at admission — the evidence names the refused id
+    // and both recovery paths, never a silent fall-back.
+    let spec_invariant_set = match invariant_set {
+        None => config.invariant_set.clone(),
+        Some(id) => {
+            let registry = || {
+                config
+                    .invariant_set
+                    .iter()
+                    .chain(config.invariant_sets.iter())
+            };
+            match registry().find(|set| set.id == id) {
+                Some(set) => Some(set.clone()),
+                None => {
+                    let approved: Vec<&str> = registry().map(|set| set.id.as_str()).collect();
+                    let approved = if approved.is_empty() {
+                        "none".to_string()
+                    } else {
+                        approved.join(", ")
+                    };
+                    return Ok((
+                        rejected(
+                            tx,
+                            RejectionCode::UnsupportedCapability,
+                            None,
+                            vec![
+                                format!(
+                                    "invariant set {id:?} is not an approved set of this \
+                                     installation (approved: {approved})"
+                                ),
+                                "adopt --invariant-set <id> names an approved invariant \
+                                 set — re-issue with one of the listed ids"
+                                    .into(),
+                                "alternatively run adopt under an alternate --config whose \
+                                 worker_dispatch.invariant_set carries the intended set"
+                                    .into(),
+                            ],
+                        )?,
+                        vec![],
+                    ));
+                }
+            }
+        }
+    };
+
     // The adopted Work's first Invocation is Review — the change's
     // head already exists and only needs converging, never producing.
     admit_work(
@@ -1441,6 +1555,7 @@ fn decide_adopt(
         host_binding,
         Some(Box::new(change_binding)),
         Some(InvocationRole::Review),
+        spec_invariant_set,
     )
 }
 
@@ -1448,7 +1563,10 @@ fn decide_adopt(
 /// snapshot, the Work row, the first queued Execution, issue claims,
 /// and the accepted decision — everything after the per-command
 /// admission validation. `first_role` arms `next_role`; `None` leaves
-/// the default `Coding`.
+/// the default `Coding`. `spec_invariant_set` is the approval-bound
+/// invariant set the spec stamps — the installation default for
+/// `submit`, or the named set `adopt --invariant-set` resolved
+/// against the approved registry (#688).
 #[allow(clippy::too_many_arguments)]
 fn admit_work(
     tx: &mut dyn TxView,
@@ -1462,6 +1580,7 @@ fn admit_work(
     binding: HostBinding,
     change_binding: Option<Box<ChangeBinding>>,
     first_role: Option<InvocationRole>,
+    spec_invariant_set: Option<SpecInvariantSet>,
 ) -> Verdict {
     // The #672 declaration stamps normalized grammar at admission: an
     // unusable writable-path declaration is `invalid_request` here,
@@ -1490,7 +1609,7 @@ fn admit_work(
         verification_writable_paths,
         required_checks: config.required_checks.clone(),
         lanes: config.lanes.clone(),
-        invariant_set: config.invariant_set.clone(),
+        invariant_set: spec_invariant_set,
     };
     let payload_json = serde_json::to_value(&spec_payload).map_err(|e| StoreError::Internal {
         detail: format!("spec payload: {e}"),
@@ -4199,7 +4318,7 @@ fn capability_state(
     // The newest report is the host's complete declaration: a
     // capability absent from it is revoked — falling back to an older
     // report's entry would keep a withdrawn grant usable.
-    let observations = tx.all_observations()?;
+    let observations = tx.observations_of_kind("capability_report")?;
     let mut latest_report: Option<(i64, usize, &Vec<crate::observation::CapabilityEntry>)> = None;
     for (index, o) in observations.iter().enumerate() {
         if let ObservationFact::CapabilityReport {
@@ -4315,12 +4434,10 @@ pub fn handle_observation(
             // the same identity is a producer conflict — like a changed
             // payload under one idempotency key, it is rejected, never
             // silently folded into the recorded row.
-            let stored = store.transact(|tx| {
-                Ok(tx
-                    .all_observations()?
-                    .into_iter()
-                    .find(|o| o.delivery == obs.delivery))
-            })?;
+            let stored = match obs.delivery.as_ref() {
+                Some(delivery) => store.transact(|tx| tx.observation_for_delivery(delivery))?,
+                None => None,
+            };
             let same_fact = stored.is_some_and(|existing| {
                 canonical_json(&serde_json::to_value(&existing.fact).unwrap_or_default())
                     == canonical_json(&serde_json::to_value(&obs.fact).unwrap_or_default())
@@ -4358,6 +4475,27 @@ pub fn reassess_source_gates(
         }
         Ok(())
     })
+}
+
+/// Re-drive the `capability_held` publish evaluation without ingesting
+/// a fact, for a capability pass whose merged report deduped against
+/// the latest recorded report. The report's re-drive is the only
+/// event that releases a Work parked at the capability gate, so
+/// suppressing the observation must not suppress the sweep — a Work
+/// whose merged report repeats the latest (its required set already
+/// authorized by an earlier bounded report) would otherwise stay
+/// parked behind an authorized ledger forever. `bound` is the subject
+/// the suppressed observation would have carried: the scoped Work for
+/// a `run --work` pass, `None` — the host-wide sweep — for an
+/// unscoped one.
+pub fn reassess_capability_waiters(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    host: &HostInstanceId,
+    bound: Option<&WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    store.transact(|tx| redrive_capability_waiters(tx, config, host, bound, now_unix_seconds))
 }
 
 /// Only the observations dedupe index classifies an insert as a replay;
@@ -4419,9 +4557,18 @@ fn assess(
     // turn a capability-blocked publish chain loose: re-drive every
     // Waiting execution on the reported host. `maybe_publish`
     // re-checks each precondition itself, so the sweep is safe on
-    // every report — changed or not.
+    // every report — changed or not. A report carrying a work
+    // subject — one a scoped `run --work` pass issued — bounds the
+    // sweep to that Work, so the diagnostic pass records intents only
+    // inside its scope.
     if let ObservationFact::CapabilityReport { host, .. } = &obs.fact {
-        redrive_capability_waiters(tx, config, host, now_unix_seconds)?;
+        redrive_capability_waiters(
+            tx,
+            config,
+            host,
+            obs.subject_work_id.as_ref(),
+            now_unix_seconds,
+        )?;
     }
     // Material progress resets the equivalent-failure streak and stamps
     // the no-progress clock with its durable basis.
@@ -4685,6 +4832,22 @@ fn assess(
         ObservationFact::HostActionResult {
             status, action_id, ..
         } => {
+            // The #320 review-effect split: verdict posting is a
+            // required effect whose failures park under review-scoped
+            // names, while thread resolve / status comments are
+            // advisory — a failed side effect records a warning on
+            // the decision ledger, never a pause or a transport
+            // charge. The downgrade is scoped to review-lane intents:
+            // the same action kinds under the publication role are
+            // required writes and keep mandatory-receipt semantics.
+            let intent = tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == *action_id);
+            let advisory = intent.as_ref().is_some_and(is_advisory_review_effect);
+            let verdict_post = intent
+                .as_ref()
+                .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
             if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
@@ -4696,7 +4859,14 @@ fn assess(
                 })?;
             }
             if let HostActionStatus::Failed { reason } = status {
-                if is_authorization_verdict(reason) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        format!("advisory review side effect failed ({reason})"),
+                    )?;
+                } else if is_authorization_verdict(reason) {
                     if execution.state == ExecutionState::Waiting {
                         // An authorization/eligibility verdict is terminal
                         // for the intent: retrying cannot change the
@@ -4707,7 +4877,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_authorization_denied",
+                            if verdict_post {
+                                "review_permission_denied"
+                            } else {
+                                "effect_authorization_denied"
+                            },
                             "the stage effect was denied or the actor was ineligible; \
                              human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4738,7 +4912,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_refused",
+                            if verdict_post {
+                                "review_refused"
+                            } else {
+                                "effect_refused"
+                            },
                             "the stage effect was refused; an identical re-issue \
                              buys the same verdict — human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4798,23 +4976,35 @@ fn assess(
                     }
                 }
             }
-            if matches!(status, HostActionStatus::Unsupported { .. })
-                && execution.state == ExecutionState::Waiting
-            {
-                // The operation is outside the host's capability map:
-                // terminal and explicit, never a transport failure and
-                // never retried. Pause for an operator decision instead
-                // of wedging on an effect that can never land or
-                // re-issuing the intent without bound.
-                pause_for_repair(
-                    tx,
-                    &execution,
-                    "unsupported_effect",
-                    "the stage effect is outside the host's capability map; \
-                     human action required",
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
-                )?;
+            if matches!(status, HostActionStatus::Unsupported { .. }) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        "advisory review side effect is outside the host's capability map"
+                            .to_string(),
+                    )?;
+                } else if execution.state == ExecutionState::Waiting {
+                    // The operation is outside the host's capability map:
+                    // terminal and explicit, never a transport failure and
+                    // never retried. Pause for an operator decision instead
+                    // of wedging on an effect that can never land or
+                    // re-issuing the intent without bound.
+                    pause_for_repair(
+                        tx,
+                        &execution,
+                        if verdict_post {
+                            "review_permission_denied"
+                        } else {
+                            "unsupported_effect"
+                        },
+                        "the stage effect is outside the host's capability map; \
+                         human action required",
+                        vec![RepairPrerequisite::OperatorDecision],
+                        now_unix_seconds,
+                    )?;
+                }
             }
             // A terminal settle that deferred on this outstanding effect
             // may complete now — but only when every writer is already
@@ -5673,6 +5863,63 @@ fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
 }
 
+/// Whether the intent's effect is an advisory review side-effect —
+/// the thread bookkeeping and status comments the #320 contract
+/// degrades to a warning rather than a lane block: a failed resolve
+/// or comment cannot change the recorded verdict, so it never pauses
+/// the lane and never holds settlement. The downgrade binds the
+/// review lanes only (`review`/`discussion` role bindings): the same
+/// action kinds recorded under the publication role are required
+/// writes — `comment_create` covers ordinary comments the accepted
+/// profile requires — and keep the authorization pause, refusal
+/// pause, and transport accounting of every other required effect.
+/// Verdict posting (`publish_review_feedback`) and the delivery
+/// effects keep the required mandatory-receipt semantics.
+pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
+    matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
+        && matches!(
+            intent.action,
+            HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
+        )
+}
+
+/// Whether the intent is the review lane's verdict posting — the
+/// required side of the #320 split whose failures park with
+/// review-scoped verdicts rather than the generic stage-effect names.
+fn is_verdict_post_effect(action: &HostAction) -> bool {
+    matches!(action, HostAction::PublishReviewFeedback { .. })
+}
+
+/// A durable warning for a failed advisory review side effect (#320):
+/// the decision ledger records the failure class without pausing the
+/// lane or charging the transport account — the effect was never
+/// Outcome-required.
+fn record_advisory_effect_warning(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    action_id: &str,
+    detail: String,
+) -> Result<(), StoreError> {
+    let usage = tx
+        .work_usage(&execution.work_id)?
+        .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: execution.work_id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "review_side_effect_warning".into(),
+            signature: Some(action_id.to_string()),
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
 /// Whether a failed host-action receipt reports a stale-position
 /// verdict — the lease's own refusal: `stale_head` when the guarded
 /// ref's observed position differs from the recorded one. Terminal
@@ -6423,19 +6670,24 @@ fn assess_artifact(
 
 /// Re-drive `maybe_publish` for every Waiting execution whose Work
 /// binds the reported host. A capability report carries no work or
-/// execution subject, so without this sweep a publish chain blocked
-/// on `capability_held` would wait for an unrelated observation to
-/// re-fire — the level-triggered gap that left authorized work
-/// parked at `waiting` with zero intents.
+/// execution subject of its own, so without this sweep a publish chain
+/// blocked on `capability_held` would wait for an unrelated observation
+/// to re-fire — the level-triggered gap that left authorized work
+/// parked at `waiting` with zero intents. `bound` — the subject Work a
+/// scoped `run --work` report was issued under — narrows the sweep to
+/// that Work, so the scoped pass never records intents for
+/// out-of-scope Works.
 fn redrive_capability_waiters(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     host: &HostInstanceId,
+    bound: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     for work in tx.works()? {
-        if canonical_host_instance(work.binding.repository.host.as_str())
-            != canonical_host_instance(host.as_str())
+        if bound.is_some_and(|w| work.id != *w)
+            || canonical_host_instance(work.binding.repository.host.as_str())
+                != canonical_host_instance(host.as_str())
         {
             continue;
         }
@@ -9188,25 +9440,21 @@ fn terminal_report_outcome(
 /// A `Done` review Invocation whose accepted `WorkerReport`
 /// classified `Invalid` solely for `limit_exceeded` — the durable
 /// permanent collection refusal every lane settles `failed` under
-/// (#670). The newest review Invocation decides: a refusal recorded
-/// under a superseded attempt is stale fact, never the current
-/// lane's verdict. A mixed-reason `Invalid` is not this class — a
-/// second refusal reason is its own evidence question.
+/// (#670). The newest review Invocation bound to the target the lane
+/// currently owes decides: a refusal recorded under a superseded
+/// attempt — or under a superseded head — is stale fact for the
+/// current obligation, never the current lane's verdict. A
+/// mixed-reason `Invalid` is not this class — a second refusal
+/// reason is its own evidence question.
 fn review_limit_exceeded(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     invocations: &[Invocation],
+    target: &DiffTarget,
 ) -> Result<bool, StoreError> {
-    let Some(review) = invocations
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::Review)
-    else {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
         return Ok(false);
     };
-    if review.state != InvocationState::Done {
-        return Ok(false);
-    }
     Ok(matches!(
         check_report_classification(tx, execution_id, review)?,
         Some(ReportClassification::Invalid { ref reasons })
@@ -9236,6 +9484,382 @@ fn review_lane_satisfied(
                 .iter()
                 .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
         }))
+}
+
+/// The #320 reviewer/judge failure taxonomy (`docs/halt-recovery-policy.md`
+/// §6): the recovery action a failed Review Invocation earns, derived
+/// from its durable `WorkerReport` classification plus the envelope's
+/// own `reason_code` — the fact keeps the code exactly so
+/// `auth_unavailable` and `provider_unavailable` no longer collapse
+/// into one flattened `Unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewFailureClass {
+    /// Crash or provider outage — a bounded retry under the Work-wide
+    /// `recovery.unavailable_retries` account buys a fresh attempt;
+    /// exhaustion parks for an operator decision.
+    Transient,
+    /// Authentication/credential failure — a bounded retry buys the
+    /// same verdict until the credential is renewed (#319), so the
+    /// Execution parks scoped to the review.
+    Credential,
+    /// Deterministic provider/worker verdict — an identical re-issue
+    /// buys the same refusal, so the Execution parks rather than
+    /// spending retry budget or settling a generic failure.
+    NonRetryableProvider,
+    // The taxonomy's fourth class — a permission/capability denial —
+    // has no `WorkerReport` encoding: the §6.2 reason set is closed
+    // and the worker cannot express it. Permission denials surface on
+    // the host-effect path instead, where the verdict-posting receipt
+    // parks under the same `review_permission_denied` name.
+}
+
+/// Classify one review Invocation's durable report verdict.
+/// `None` is not a failure disposition — judgment classes
+/// (`success`/`negative`/`unproven`) and the `limit_exceeded`-only
+/// `invalid` that `collection_limit_exceeded` owns.
+fn classify_review_failure(
+    classification: &ReportClassification,
+    reason_code: Option<&str>,
+) -> Option<ReviewFailureClass> {
+    match classification {
+        ReportClassification::Success
+        | ReportClassification::Negative
+        | ReportClassification::Unproven => None,
+        // No report after a confirmed exit — the crash class.
+        ReportClassification::Absent => Some(ReviewFailureClass::Transient),
+        ReportClassification::Unavailable => Some(match reason_code {
+            Some("auth_unavailable") => ReviewFailureClass::Credential,
+            // The request could never be fulfilled — an identical
+            // re-issue buys the same verdict.
+            Some("missing_required_input") => ReviewFailureClass::NonRetryableProvider,
+            // `provider_unavailable` — and pre-#320 facts that carry
+            // no code keep today's retry-eligible reading.
+            _ => ReviewFailureClass::Transient,
+        }),
+        ReportClassification::Failure { code } => Some(match code.as_str() {
+            // Fresh bounds come with each retry, and a worker's own
+            // internal fault may not recur — both stay retry-eligible;
+            // the account still bounds the loop.
+            "deadline_reached"
+            | "max_turns_reached"
+            | "output_limit_reached"
+            | "internal_error" => ReviewFailureClass::Transient,
+            // `provider_refused`, `invalid_request`, `unsupported_role`
+            // — and any future code: a deterministic verdict parks
+            // rather than retrying blind.
+            _ => ReviewFailureClass::NonRetryableProvider,
+        }),
+        ReportClassification::Invalid { reasons } => {
+            // The collection-bound refusal keeps its own terminal
+            // disposition (#670); any other `invalid` is a report the
+            // worker wrote badly — possibly a torn write — so it
+            // stays retry-eligible under the same account.
+            if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") {
+                None
+            } else {
+                Some(ReviewFailureClass::Transient)
+            }
+        }
+    }
+}
+
+/// The `(classification, reason_code, detail)` triple a
+/// `WorkerReport` fact recorded.
+type ReportVerdict = (ReportClassification, Option<String>, Option<String>);
+
+/// The newest `Done` Review Invocation bound to the lane's current
+/// target — its durable report verdict, the `(classification,
+/// reason_code, detail)` its first-accepted `WorkerReport` fact
+/// recorded. `None` when no bound review resolved or its report slot
+/// is still unresolved: a failure recorded for a head the lane no
+/// longer owes is stale fact, never the current head's verdict —
+/// the same superseded-target discipline `bind_review` applies to
+/// gate evidence.
+fn newest_review_report(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+    target: &DiffTarget,
+) -> Result<Option<ReportVerdict>, StoreError> {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
+        return Ok(None);
+    };
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            reason_code,
+            detail,
+            ..
+        } = &observation.fact
+            && invocation_id == &review.id
+        {
+            return Ok(Some((
+                classification.clone(),
+                reason_code.clone(),
+                detail.clone(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest `Done` Review Invocation whose durable request bound
+/// the target the lane currently owes — the freshest verdict *for
+/// this target*. Reviews still in flight supply no verdict and
+/// `Done` reviews bound to a superseded target are stale fact for
+/// the current obligation — both are skipped, so an older review
+/// bound to *this* target still decides even when a newer attempt
+/// is already in flight: the classes the settle parks are exactly
+/// the ones an identical re-issue reproduces.
+fn newest_bound_review<'i>(
+    tx: &dyn ReadView,
+    invocations: &'i [Invocation],
+    target: &DiffTarget,
+) -> Result<Option<&'i Invocation>, StoreError> {
+    for review in invocations
+        .iter()
+        .rev()
+        .filter(|i| i.role == InvocationRole::Review && i.state == InvocationState::Done)
+    {
+        if review_binds_target(tx, review, target)? {
+            return Ok(Some(review));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the review Invocation's durable request bound the target
+/// the lane currently owes. The retained `worker_request_body` wire
+/// record is the only durable proof of which `(change, head, target
+/// revision)` the dispatch examined — the same authority `bind_review`
+/// and the launch record use — and the comparison follows its
+/// identical-target rule: movement in any field invalidates the
+/// binding, and a wire body minted before the revision binding
+/// existed (absent `target_revision`) proves no match. A request
+/// with no retained v2 body — a legacy v1 dispatch — cannot prove
+/// which target it examined, so its verdict keeps the retry-eligible
+/// reading the closed arm ledger still bounds. A recorded body that
+/// fails verification or carries a non-review task is corrupt
+/// durable state — an `Internal` error, never silently unbound.
+fn review_binds_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(body) = tx.worker_request_body(&review.request_id)? else {
+        return Ok(false);
+    };
+    if !body.verifies() {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "worker request body for {} is corrupt or non-v2",
+                review.request_id
+            ),
+        });
+    }
+    let request =
+        WorkerRequestV2::parse(&body.canonical_body).map_err(|e| StoreError::Internal {
+            detail: format!(
+                "worker request body for {} does not parse: {e}",
+                review.request_id
+            ),
+        })?;
+    let TaskBody::CodeReview {
+        target: wire_target,
+        ..
+    } = request.task
+    else {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "review request {} carries a non-review task",
+                review.request_id
+            ),
+        });
+    };
+    Ok(target.change.change_request.as_str() == wire_target.change
+        && target.head.object == wire_target.head
+        && wire_target.target_revision.is_some()
+        && target.target_revision.as_ref().map(|r| r.object.as_str())
+            == wire_target.target_revision.as_deref())
+}
+
+/// The Work-wide transient-review account (#320), counted like
+/// `unavailable_check_results`: every Review Invocation's
+/// first-accepted `WorkerReport` fact classing `Transient` is one
+/// unit, across all executions and heads — `recovery.unavailable_retries`
+/// tolerates that many failures before the park.
+fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, StoreError> {
+    let mut used = 0u32;
+    for execution in tx.executions_for_work(work_id)? {
+        let observations = tx.observations_for_execution(&execution.id)?;
+        let mut reported = std::collections::HashMap::new();
+        for observation in &observations {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                classification,
+                reason_code,
+                ..
+            } = &observation.fact
+            {
+                reported.entry(invocation_id).or_insert(matches!(
+                    classify_review_failure(classification, reason_code.as_deref()),
+                    Some(ReviewFailureClass::Transient)
+                ));
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if invocation.role == InvocationRole::Review
+                && reported.get(&invocation.id).copied().unwrap_or(false)
+            {
+                used += 1;
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Park the Execution on a classified review failure: the named pause
+/// reason records the verdict class durably (plus its `RecoveryDecision`
+/// row), `OperatorDecision` gates the resume, and `next_role = Review`
+/// sends the resumed queue slot straight back into the review rather
+/// than re-producing — the same continuation the arm dispatch's
+/// `Paused` branch records.
+fn park_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    class: ReviewFailureClass,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let classification = match class {
+        ReviewFailureClass::Transient => "review_transient_exhausted",
+        ReviewFailureClass::Credential => "review_credential_denied",
+        ReviewFailureClass::NonRetryableProvider => "review_refused",
+    };
+    pause_for_repair(
+        tx,
+        execution,
+        classification,
+        detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        now_unix_seconds,
+    )?;
+    let Some(mut current) = tx.execution(&execution.id)? else {
+        return Ok(());
+    };
+    if current.next_role != Some(InvocationRole::Review)
+        && matches!(
+            current.state,
+            ExecutionState::Stopping | ExecutionState::Paused
+        )
+    {
+        let mut next = current.clone();
+        next.next_role = Some(InvocationRole::Review);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next.clone(),
+            expected_state: current.state.clone(),
+        })?;
+        current = next;
+    }
+    // Every writer is already resolved (both callers prove it before
+    // reaching here), so the recorded pause settles immediately — the
+    // same writer-stop proof `pause_for_undispositioned_findings` and
+    // `settle_terminal_report` apply.
+    if current.state == ExecutionState::Stopping {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+/// The #320 review-failure disposition for the newest `Done` review
+/// Invocation — the settle seam both `assess_completion` (producing
+/// and adopted works) and `assess_review_arm_discharge` (review-arm
+/// vehicles) share so identical world state earns an identical park.
+/// Returns `true` when this pass recorded a park. A `Transient`
+/// failure inside the retry account returns `false`: the coverage
+/// scan's arm re-drive owns the bounded retry — the account, not the
+/// settle, decides when retries stop.
+fn settle_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    invocations: &[Invocation],
+    target: &DiffTarget,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let Some((classification, reason_code, detail)) =
+        newest_review_report(tx, &execution.id, invocations, target)?
+    else {
+        return Ok(false);
+    };
+    let Some(class) = classify_review_failure(&classification, reason_code.as_deref()) else {
+        return Ok(false);
+    };
+    let detail = detail.unwrap_or_default();
+    let detail = if detail.is_empty() {
+        match class {
+            ReviewFailureClass::Transient => {
+                "transient review failure under bounded retry".to_string()
+            }
+            ReviewFailureClass::Credential => {
+                "review authentication failed; credential renewal required".to_string()
+            }
+            ReviewFailureClass::NonRetryableProvider => {
+                "review refused deterministically; an identical re-issue buys the same verdict"
+                    .to_string()
+            }
+        }
+    } else {
+        detail
+    };
+    if class == ReviewFailureClass::Transient {
+        let used = review_transient_results(tx, &work.id)?;
+        if used <= work.policy.unavailable_retries {
+            // An arming recorded without a minted request — the
+            // `paused` dispatch's `next_role = Review` continuation —
+            // keeps its head covered while this Execution lives: the
+            // coverage scan can never observe the discharged review
+            // as uncovered, so the bounded retry it owes mints here.
+            // Every other dispatch's consumed request already reads
+            // uncovered once its Invocation resolves, and the scan's
+            // re-arm owns the retry for it.
+            let continuation_armed = tx.arms_for_work(&work.id)?.iter().any(|arm| {
+                arm.state == crate::arm::ArmState::Armed
+                    && arm.armed_execution_id.as_ref() == Some(&execution.id)
+                    && arm.armed_request_id.is_none()
+            });
+            if continuation_armed {
+                admit_queued_role(
+                    tx,
+                    config,
+                    &execution.id,
+                    InvocationRole::Review,
+                    now_unix_seconds,
+                )?;
+                return Ok(true);
+            }
+            // Retry budget remains — the coverage scan's re-arm
+            // machinery re-drives the review; no settle record.
+            return Ok(false);
+        }
+        park_review_failure(
+            tx,
+            config,
+            execution,
+            class,
+            &format!(
+                "transient review failures exhausted recovery.unavailable_retries \
+                 ({used} recorded): {detail}"
+            ),
+            now_unix_seconds,
+        )?;
+    } else {
+        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+    }
+    Ok(true)
 }
 
 fn settle_terminal_report(
@@ -9616,7 +10240,7 @@ fn assess_completion(
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
         if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
-            return assess_review_arm_discharge(tx, &work, execution);
+            return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());
     }
@@ -9683,8 +10307,8 @@ fn assess_completion(
     // identical rows settle the same way, under the same defer rule
     // every terminal settle applies. A lane already satisfied by a
     // sealed complete round is never displaced by a later refusal.
-    if review_limit_exceeded(tx, &execution.id, &invocations)?
-        && let Some(target) = current_target(tx, &work.id)?
+    if let Some(target) = current_target(tx, &work.id)?
+        && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
         if defer_terminal_while_outstanding(
@@ -9702,6 +10326,33 @@ fn assess_completion(
             "review collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 reviewer/judge failure taxonomy: the newest `Done`
+    // review's durable class decides — a `Transient` failure inside
+    // the Work-wide `recovery.unavailable_retries` account is left
+    // to the coverage scan's re-arm with no settle record, while
+    // exhaustion and every deterministic class parks the Execution
+    // with a named verdict instead of wedging `waiting` until the
+    // runtime bound or degrading to a generic failure. A lane
+    // already satisfied by a sealed complete round is never
+    // displaced by a later refusal.
+    let review_lane_declared = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .is_some_and(|spec| spec.payload.lanes.code_review);
+    if review_lane_declared
+        && let Some(target) = current_target(tx, &work.id)?
+        && !review_lane_satisfied(tx, &work.id, &target)?
+        && settle_review_failure(
+            tx,
+            config,
+            &work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
+    {
+        return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
@@ -10036,8 +10687,10 @@ fn assess_completion(
 /// no `budget` RecoveryDecision: nothing here spent a bound.
 fn assess_review_arm_discharge(
     tx: &mut dyn TxView,
+    config: &WorkloopConfig,
     work: &Work,
     execution: &Execution,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
@@ -10057,6 +10710,7 @@ fn assess_review_arm_discharge(
             tx,
             &execution.id,
             &tx.invocations_for_execution(&execution.id)?,
+            &target,
         )?
     {
         if defer_terminal_while_outstanding(
@@ -10074,6 +10728,26 @@ fn assess_review_arm_discharge(
             "review arm collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 taxonomy the producing lane's settle applies, under
+    // the same still-owed gate: a `Transient` failure inside the
+    // Work-wide account leaves the vehicle `waiting` for the
+    // coverage re-arm minted under it; exhaustion and every
+    // deterministic class parks the vehicle scoped to the review —
+    // the bound ship's own outcome is untouched either way.
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    if !round.as_ref().is_some_and(|r| r.completeness == "complete")
+        && settle_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
+    {
+        return Ok(());
     }
     let Some(round) = round else {
         return Ok(());
@@ -10442,6 +11116,13 @@ pub fn sweep(
 /// `sweep_conflict` deferral, and the pass continues with the others.
 /// Only an infrastructure failure — the store itself unreadable —
 /// returns `Err` and aborts the phase.
+///
+/// The sweep is the loop's protective enforcement — it records
+/// runtime/budget stops — so it always covers every nonterminal
+/// execution each pass: deferring an execution would let it run past
+/// the bound the pass was meant to enforce, and the stable listing
+/// order has no rotation to guarantee a deferred tail is ever
+/// reached (#733 review).
 pub fn sweep_scoped(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -11467,6 +12148,188 @@ mod lifecycle_tests {
                 ),
                 want,
                 "class {class}"
+            );
+        }
+    }
+
+    /// The #320 review/judge failure taxonomy's full decision table:
+    /// the durable classification plus the envelope's own
+    /// `reason_code` decide bounded retry vs scoped park, with
+    /// judgment classes and the `limit_exceeded`-only refusal owning
+    /// no disposition here.
+    #[test]
+    fn review_failure_taxonomy_decision_table() {
+        use ReportClassification as RC;
+        use ReviewFailureClass as FC;
+        let cases: &[(&RC, Option<&str>, Option<FC>)] = &[
+            // Judgment classes are outcomes, never failures.
+            (&RC::Success, None, None),
+            (&RC::Negative, None, None),
+            (&RC::Unproven, None, None),
+            // No report after a confirmed exit — the crash class.
+            (&RC::Absent, None, Some(FC::Transient)),
+            // The envelope code splits the flattened `unavailable`.
+            (
+                &RC::Unavailable,
+                Some("auth_unavailable"),
+                Some(FC::Credential),
+            ),
+            (
+                &RC::Unavailable,
+                Some("missing_required_input"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Unavailable,
+                Some("provider_unavailable"),
+                Some(FC::Transient),
+            ),
+            // Pre-#320 facts carry no code — retry-eligible reading.
+            (&RC::Unavailable, None, Some(FC::Transient)),
+            // Bounds and worker-internal faults stay retry-eligible;
+            // every other failure code is a deterministic verdict.
+            (
+                &RC::Failure {
+                    code: "deadline_reached".into(),
+                },
+                Some("deadline_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "max_turns_reached".into(),
+                },
+                Some("max_turns_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "output_limit_reached".into(),
+                },
+                Some("output_limit_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "internal_error".into(),
+                },
+                Some("internal_error"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "provider_refused".into(),
+                },
+                Some("provider_refused"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Failure {
+                    code: "invalid_request".into(),
+                },
+                Some("invalid_request"),
+                Some(FC::NonRetryableProvider),
+            ),
+            // `limit_exceeded`-only is #670's own terminal class; any
+            // other `invalid` is a possibly-torn write — retryable.
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into()],
+                },
+                None,
+                None,
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into(), "report.unreadable".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["report.unsafe_path".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+        ];
+        for (classification, reason_code, want) in cases {
+            assert_eq!(
+                classify_review_failure(classification, *reason_code),
+                *want,
+                "{classification:?} / {reason_code:?}"
+            );
+        }
+    }
+
+    /// The #320 advisory downgrade is scoped to review-lane intents:
+    /// the same PostComment/ResolveThread action recorded under the
+    /// publication role is a required write — `comment_create` covers
+    /// ordinary comments the accepted profile requires — and keeps
+    /// mandatory-receipt semantics (pause + transport accounting).
+    #[test]
+    fn advisory_review_effect_requires_a_review_lane_role() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let head = CommitRevision::new(repository.clone(), "h-1").unwrap();
+        let intent = |role: ActorRole, action: HostAction| HostActionIntent {
+            action_id: "act".into(),
+            work_id: WorkId("w".into()),
+            host: host.clone(),
+            repository: repository.clone(),
+            role,
+            actor: HostActorRef {
+                host: host.clone(),
+                actor: crate::identity::HostActorId::trusted("a"),
+            },
+            action,
+            payload_digest: "d".into(),
+            status: HostActionStatus::Pending,
+            authenticated_actor: None,
+            effects: vec![],
+            created_seq: 0,
+        };
+        let comment = || HostAction::PostComment {
+            change: change.clone(),
+            expected_head: head.clone(),
+            marker: "m".into(),
+            body: "b".into(),
+        };
+        let resolve = || HostAction::ResolveThread {
+            change: change.clone(),
+            thread_id: "t".into(),
+            head: head.clone(),
+        };
+        for (role, action, want) in [
+            (ActorRole::Review, comment(), true),
+            (ActorRole::Review, resolve(), true),
+            (ActorRole::Discussion, comment(), true),
+            (ActorRole::Discussion, resolve(), true),
+            (ActorRole::Publication, comment(), false),
+            (ActorRole::Publication, resolve(), false),
+            (
+                ActorRole::Review,
+                HostAction::PublishReviewFeedback {
+                    change: change.clone(),
+                    head: head.clone(),
+                    body: "v".into(),
+                },
+                false,
+            ),
+        ] {
+            let i = intent(role, action);
+            assert_eq!(
+                is_advisory_review_effect(&i),
+                want,
+                "{role:?} {}",
+                i.action.name()
             );
         }
     }

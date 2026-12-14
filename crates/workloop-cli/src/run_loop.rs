@@ -1702,6 +1702,8 @@ mod tests {
             lanes: LanePolicy::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -6846,6 +6848,7 @@ mod tests {
             constraints: vec![],
             verification_argv: vec![],
             verification_writable_paths: vec![],
+            invariant_set: None,
             binding: Box::new(AdoptBinding {
                 change: change_ref(change_id),
                 source_branch: "feat-adopted".into(),

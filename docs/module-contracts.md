@@ -64,7 +64,7 @@ type CheckResult = "pending" | "passed" | "failed" | "unknown";
 type RejectionCode = "invalid_request" | "unauthorized" | "stale_work_version"
 	| "stale_head" | "ineligible" | "ownership_uncertain"
 	| "capacity_exhausted" | "source_unavailable" | "idempotency_conflict"
-	| "resource_conflict" | "unsupported_capability";
+	| "resource_conflict" | "unsupported_capability" | "configuration_invalid";
 
 type Actor = { kind: "human" | "automation"; external_id: string };
 type CommandMeta = { actor: Actor; origin: string; idempotency_key: string };

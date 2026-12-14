@@ -84,6 +84,8 @@ fn config(adapter: &str, repository: RepositoryRef, actor: HostActorRef) -> Work
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,

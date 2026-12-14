@@ -4621,13 +4621,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_placement,
             remote_verification_executor,
         };
-        crate::remote_driver::drive_remote(
+        crate::remote_driver::drive_remote_bounded(
             store,
             &self.config,
             port.as_ref(),
             &env,
             scope,
             now_unix_seconds,
+            clock,
+            deadline,
         )?;
         Ok(())
     }
@@ -4701,6 +4703,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             "report.unverifiable: report collection faulted: {e}"
                         )],
                     },
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
                 }),
@@ -7509,6 +7513,8 @@ mod tests {
                 lanes: Default::default(),
                 required_checks: vec![],
                 invariant_set: None,
+                invariant_sets: vec![],
+                invariant_set_error: None,
                 allowed_effects: AllowedEffects {
                     workspace_write: true,
                     host_write: false,
@@ -7629,6 +7635,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: false,
