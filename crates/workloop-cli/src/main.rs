@@ -226,6 +226,23 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Extend a Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709). Consumed usage stays cumulative; the widened bound lets
+    /// a later `retry` dispatch instead of instantly re-failing, so an
+    /// extension that does not lift the ceiling above consumed
+    /// automatic seconds is `invalid_request` naming that figure.
+    ExtendBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Seconds added to the recorded limit; must be positive.
+        #[arg(long)]
+        seconds: u64,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
+    },
     Cancel {
         #[command(flatten)]
         target: WorkTarget,
@@ -893,6 +910,16 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
             note,
+        })),
+        Commands::ExtendBudget {
+            target,
+            seconds,
+            rationale,
+        } => mutation(request(CommandBody::ExtendBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_seconds: seconds,
+            rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),

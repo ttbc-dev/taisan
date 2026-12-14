@@ -347,10 +347,13 @@ impl Default for ExecutionBudget {
     }
 }
 
-/// The immutable Work-wide recovery policy recorded at acceptance.
-/// Successor Executions and configuration changes cannot reset these
-/// bounds; limits compose — reaching any applicable limit prohibits
-/// another automatic attempt.
+/// The Work-wide recovery policy recorded at acceptance. Successor
+/// Executions and configuration changes cannot reset these bounds;
+/// limits compose — reaching any applicable limit prohibits another
+/// automatic attempt. The single mutation path is the explicitly
+/// authorized operator `extend-budget`, which widens
+/// `automatic_time_limit_seconds` under a recorded `budget_extension`
+/// decision (#709; halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -424,8 +427,8 @@ impl Default for WorkPolicy {
 
 /// The failure classes the recovery policy budgets. Each maps an
 /// observed failure to the documented `recovery.*` budget key on the
-/// Work's frozen `WorkPolicy`; the class is fixed, the configured
-/// limits are per-Work.
+/// Work's `WorkPolicy` recorded at acceptance; the class is fixed,
+/// the configured limits are per-Work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// A definite no-effect host transport failure — bounded retry
@@ -1028,7 +1031,9 @@ pub struct Work {
     /// The last explicitly approved spec revision.
     pub approved_spec: SpecRevision,
     pub source_gate: SourceGate,
-    /// The immutable recovery policy recorded at acceptance.
+    /// The recovery policy recorded at acceptance; fixed against
+    /// successors and config drift except the recorded `extend-budget`
+    /// widening of `automatic_time_limit_seconds` (#709).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -1194,6 +1199,12 @@ impl BudgetLimit {
     }
 }
 
+/// A recorded u64 seconds bound clamped into the i64 wall-clock domain
+/// the deadline arithmetic works in (#709).
+fn bounded_seconds(seconds: u64) -> i64 {
+    seconds.min(i64::MAX as u64) as i64
+}
+
 impl Execution {
     /// The wall-clock instant the active-runtime bound fires under the
     /// pause accounting currently recorded: `started + runtime_limit`
@@ -1204,11 +1215,18 @@ impl Execution {
     /// same active-time bound `over_runtime` enforces — a pause that
     /// spanned the old wall instant must not strand a resumed Execution
     /// at dispatch (#710). `None` while first dispatch has not anchored
-    /// `started`.
+    /// `started`. The terms summed here — the recorded per-Execution
+    /// `runtime_limit_seconds` and `paused_seconds_total` — are u64 and
+    /// can exceed the i64 instant domain, so each is clamped before the
+    /// saturating sum: a bound past i64::MAX reads as "far future",
+    /// never a wrapped or panicking deadline. The Work-wide ceiling
+    /// `extend-budget` widens (#709) is a different field —
+    /// `Work.policy.automatic_time_limit_seconds` — clamped where the
+    /// supervision projection derives it.
     pub fn runtime_deadline_unix_seconds(&self, now_unix_seconds: i64) -> Option<i64> {
         self.started_unix_seconds.map(|s| {
-            s.saturating_add(self.budget.runtime_limit_seconds as i64)
-                .saturating_add(self.paused_seconds_total as i64)
+            s.saturating_add(bounded_seconds(self.budget.runtime_limit_seconds))
+                .saturating_add(bounded_seconds(self.paused_seconds_total))
                 .saturating_add(
                     self.paused_since_unix_seconds
                         .map_or(0, |p| (now_unix_seconds - p).max(0)),
@@ -1852,7 +1870,7 @@ pub struct RecoveryDecision {
     pub execution_id: Option<ExecutionId>,
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
-    /// `automatic_time_limit`.
+    /// `automatic_time_limit`, `budget_extension`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,

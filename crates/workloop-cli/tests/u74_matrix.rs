@@ -65,6 +65,7 @@ const APPLICABLE_ROWS: &[&str] = &[
     "capacity",
     "retry",
     "resume",
+    "extend-budget",
     "cancel",
     "acknowledge",
     "judge-findings",
@@ -152,6 +153,13 @@ const EXPECTED: &[Expected] = &[
         exit: 0,
         status: "accepted",
         kind: "resume",
+        reason: "",
+    },
+    Expected {
+        row: "extend-budget",
+        exit: 0,
+        status: "accepted",
+        kind: "extend_budget",
         reason: "",
     },
     Expected {
@@ -810,6 +818,38 @@ fn scenario(row: &str, root: &Path, path: Path_, md: &str) -> Output {
                     execution_id,
                     "--idempotency-key".into(),
                     "matrix-resume".into(),
+                ],
+            };
+            output_at(root, &as_refs(&args))
+        }
+        "extend-budget" => {
+            let env = submit_at(root, "matrix-extend-setup", "matrix extend work");
+            let work_id = env["work_id"].as_str().unwrap().to_string();
+            let args = match path {
+                Path_::Skill => skill_args(
+                    md,
+                    "extend-budget",
+                    |_| true,
+                    &[
+                        ("<WORK_ID>", &work_id),
+                        ("<N>", "1"),
+                        ("<SECONDS>", "3600"),
+                        ("<TEXT>", "matrix extend rationale"),
+                        ("<KEY>", "matrix-extend"),
+                    ],
+                ),
+                Path_::Direct => vec![
+                    "extend-budget".into(),
+                    "--work".into(),
+                    work_id,
+                    "--expected-version".into(),
+                    "1".into(),
+                    "--seconds".into(),
+                    "3600".into(),
+                    "--rationale".into(),
+                    "matrix extend rationale".into(),
+                    "--idempotency-key".into(),
+                    "matrix-extend".into(),
                 ],
             };
             output_at(root, &as_refs(&args))

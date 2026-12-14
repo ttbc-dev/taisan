@@ -82,7 +82,9 @@ type CommandEffect =
 	| { kind: "execution_created"; execution_id: ExecutionId }
 	| { kind: "resources_claimed"; expires_at?: string }
 	| { kind: "resources_released" }
-	| { kind: "state_changed" };
+	| { kind: "state_changed" }
+	| { kind: "automatic_time_limit_extended"; previous_seconds: number;
+	    new_seconds: number };
 
 type CommandRequest = CommandMeta & (
 	| { kind: "submit"; intent: string; issue_refs: IssueRef[];
@@ -92,6 +94,7 @@ type CommandRequest = CommandMeta & (
 	| (ExistingWork & (
 		| { kind: "retry"; expected_execution_id: ExecutionId }
 		| { kind: "resume"; execution_id: ExecutionId }
+		| { kind: "extend_budget"; additional_seconds: number; rationale: string }
 		| { kind: "cancel"; execution_id?: ExecutionId }
 		| { kind: "acknowledge"; attention_id: string }
 		| { kind: "judge_findings"; expected_head: CommitRevision; decisions: FindingDecision[] }

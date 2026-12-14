@@ -56,7 +56,7 @@ The [v0.3 operational profile](v0.3.md#14-operational-launch-verification-and-ho
 
 The operational acceptance cases OPS-01–OPS-19 in [v0.3 §14.9](v0.3.md#149-operational-acceptance-matrix) extend this loop's failure matrix; they are planned tests, not executed results.
 
-Commands are loop-independent: `submit`, `retry`, `resume`, `cancel`, `judge-findings`, `release-judgment`, `acknowledge`, `check`, and `retention` transact directly against the store and succeed whether or not `run` is live. The loop only progresses already-accepted Work. If the loop is down, Work holds in its recorded state and resumes progress on the next pass — a stopped loop is backpressure, not failure.
+Commands are loop-independent: `submit`, `retry`, `resume`, `extend-budget`, `cancel`, `judge-findings`, `release-judgment`, `acknowledge`, `check`, and `retention` transact directly against the store and succeed whether or not `run` is live. The loop only progresses already-accepted Work. If the loop is down, Work holds in its recorded state and resumes progress on the next pass — a stopped loop is backpressure, not failure.
 
 ## Intake scheduling
 
@@ -181,7 +181,7 @@ Before mutation the caller retains `(origin, actor, idempotency_key)`, the exact
 | Command | Kind | Loop dependency |
 | --- | --- | --- |
 | `submit` | mutation | none — queues durably |
-| `retry`, `resume`, `cancel`, `acknowledge`, `judge-findings`, `release-judgment` | mutation | none — Core judges eligibility; the loop executes consequences |
+| `retry`, `resume`, `extend-budget`, `cancel`, `acknowledge`, `judge-findings`, `release-judgment` | mutation | none — Core judges eligibility; the loop executes consequences |
 | `init`, `check`, `check --probe` | setup | none — per [installation config](installation-config.md) |
 | `work-list`, `work-detail`, `attention`, `capacity`, `command-result`, `retention report` | query | none |
 | `retention cleanup` | mutation | none — bounded two-phase pass per retention policy |
@@ -191,7 +191,7 @@ Before mutation the caller retains `(origin, actor, idempotency_key)`, the exact
 | `intake-runs`, `intake-detail` | query | none — durable intake records |
 | `evidence export`, `evidence artifact` | query | none — read-only `rui-evidence/1` producer over recorded history ([rui evidence protocol v1](rui-evidence-v1.md)) |
 
-`cancel` acceptance records a stop intent; it is never stop proof — the Execution settles through the uncertain-stop path until writer safety is established. `acknowledge` applies to the current Attention version only and releases nothing.
+`cancel` acceptance records a stop intent; it is never stop proof — the Execution settles through the uncertain-stop path until writer safety is established. `acknowledge` applies to the current Attention version only and releases nothing. `extend-budget` adds `--seconds` to the Work's recorded `automatic_time_limit_seconds` — the recorded operator answer to an `automatic_time_exhausted` halt (#709): the decision names the actor, the old and new limits, and the `--rationale` in the recovery ledger, consumed `automatic_seconds_used` stays cumulative, and a later `retry` mints an Execution that can dispatch instead of instantly re-failing the ceiling. An extension whose widened limit does not exceed the `automatic_seconds_used` consumed at decision time cannot deliver that outcome and is `rejected` (`invalid_request`) — the refusal evidence names the consumed figure the next delta must clear.
 
 ## Failure-scenario matrix
 
@@ -249,7 +249,7 @@ Deliverable: `skills/taisan/SKILL.md` — one agent-agnostic skill file followin
 
 The skill collects intent/issues/constraints/verification, invokes `taisan`, and explains the recorded result. It never maintains a queue, launches workers, invents recovery policy, or rewrites preconditions to make a rejection pass. Conversation closure is not cancellation: recorded Work and execution ownership remain inspectable after the agent session ends.
 
-Every [agent-interface](agent-interface.md#workflow-and-authority) row maps onto the contract above: `submit` → accepted-means-queued; `work-list`/`work-detail`/`attention`/`capacity` → recorded state with unavailable sources visible; `retry`/`resume`/`cancel`/`acknowledge` → observed-version interventions with eligibility rejection surfaced; `judge-findings`/`release-judgment` → exact head/finding-set coverage, no conversational approval; `command-result`/replay → unknown-result recovery without fresh keys.
+Every [agent-interface](agent-interface.md#workflow-and-authority) row maps onto the contract above: `submit` → accepted-means-queued; `work-list`/`work-detail`/`attention`/`capacity` → recorded state with unavailable sources visible; `retry`/`resume`/`extend-budget`/`cancel`/`acknowledge` → observed-version interventions with eligibility rejection surfaced; `judge-findings`/`release-judgment` → exact head/finding-set coverage, no conversational approval; `command-result`/replay → unknown-result recovery without fresh keys.
 
 Eligible vs ineligible interventions are a Core judgment surfaced through exit code 1 + `reason.code`; the skill translates them faithfully. S1 mapping: each [S1 row](v0.1.md#acceptance-scenarios) that an operator performs is invocable through either direct CLI or the skill with identical semantics.
 

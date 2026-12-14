@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload,
-    payload_digest,
+    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
+    WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -967,6 +967,20 @@ fn decide(
             *expected_work_version,
             execution_id,
             note.as_deref(),
+            now_unix_seconds,
+        ),
+        CommandBody::ExtendBudget {
+            work_id,
+            expected_work_version,
+            additional_seconds,
+            rationale,
+        } => decide_extend_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_seconds,
+            rationale,
             now_unix_seconds,
         ),
         CommandBody::Cancel {
@@ -2830,6 +2844,173 @@ fn decide_cancel(
             Ok(accept(vec![], work.version))
         }
     }
+}
+
+/// The recorded operator answer to an `automatic_time_exhausted` halt
+/// (#709): extend the Work's recorded `automatic_time_limit_seconds` by an
+/// explicitly authorized amount. Consumed `automatic_seconds_used` is
+/// preserved — the decision writes the policy field and the recovery
+/// ledger, never the usage counters (halt-recovery-policy.md §8 names
+/// this "the existing explicitly-authorized Work-policy-change path"). A
+/// Work need not be exhausted to extend; the ceiling comparison reads
+/// the recorded policy, so the widened bound applies everywhere the next
+/// gate evaluates. The widened bound must exceed the automatic seconds
+/// consumed at decision time — derived the way the ceiling gates read
+/// it, with an Execution's still-open pause charged as human-decision
+/// waiting, never automatic usage: an extension that leaves the ceiling
+/// at-or-below `automatic_seconds_used` cannot deliver the recorded
+/// outcome — a `retry` that can dispatch — so it is refused
+/// `invalid_request` with the consumed figure named in the evidence.
+fn decide_extend_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_seconds: u64,
+    rationale: &str,
+    now_unix_seconds: i64,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_seconds == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a positive additional_seconds".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.automatic_time_limit_seconds;
+    let Some(new_limit) = previous_limit.checked_add(additional_seconds) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget overflows automatic_time_limit_seconds".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The rationale lands verbatim on the durable ledger — bound it
+    // like the resume note: the refusal names a length and a content
+    // digest, never the operator's text.
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-budget-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The usage snapshot rides the decision row for audit; nothing in it
+    // is touched — consumed automatic time stays cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same derivation every ceiling gate reads:
+    // a widened bound at-or-below the automatic seconds already consumed
+    // leaves the next `retry` instantly re-failing the unchanged gate —
+    // the documented outcome needs the new limit strictly above it. The
+    // refusal names the consumed figure so the operator can size the
+    // next delta. The consumed figure charges the Work's still-open
+    // pause as human-decision waiting — what `close_pause_effects` will
+    // persist when it closes — so a paused Work's extension is sized
+    // against the figure the gates will actually read. `usage` itself
+    // stays the recorded row for the ledger's `usage_after`.
+    let consumed_usage = match tx.active_execution(work_id)? {
+        Some(execution) => usage_charging_open_pause(&usage, &execution, now_unix_seconds),
+        None => usage.clone(),
+    };
+    if let Some(used) = automatic_seconds_used(&consumed_usage, now_unix_seconds)
+        && new_limit <= used
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget insufficient: automatic_seconds_used {used} \
+                     already meets the widened limit {new_limit}"
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.automatic_time_limit_seconds = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "automatic_time_limit_seconds {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::AutomaticTimeLimitExtended {
+                previous_seconds: previous_limit,
+                new_seconds: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
 }
 
 fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<String>, StoreError> {
@@ -11250,6 +11431,26 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
     Some(elapsed - usage.human_wait_seconds_total.min(elapsed))
 }
 
+/// `usage` as every ceiling gate reads it once `execution`'s still-open
+/// pause closes: the unclosed span is human-decision waiting — exactly
+/// what `close_pause_effects` will persist on the transition — never
+/// automatic usage. Saturating like the persisted fold; a `paused_since`
+/// ahead of the clock contributes nothing. Read-side only: the recorded
+/// row stays untouched.
+fn usage_charging_open_pause(
+    usage: &WorkUsage,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> WorkUsage {
+    let mut usage = usage.clone();
+    if let Some(paused_since) = execution.paused_since_unix_seconds {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
+    }
+    usage
+}
+
 /// Timed decisions the loop owes the store: runtime limits, recovery
 /// bounds, the Work-wide automatic-time ceiling, and budget exhaustion.
 /// Each is a committed decision checked against the stored limit and
@@ -12035,13 +12236,8 @@ fn fire_requeue_intent(
     // pause would count as automatic time and terminally fail the
     // Execution the design says must be excluded.
     let usage = tx.work_usage(&work.id)?;
-    let automatic_exhausted = usage.is_some_and(|mut usage| {
-        if let Some(paused_since) = execution.paused_since_unix_seconds {
-            usage.human_wait_seconds_total = usage
-                .human_wait_seconds_total
-                .saturating_add((now - paused_since).max(0) as u64);
-        }
-        automatic_seconds_used(&usage, now)
+    let automatic_exhausted = usage.is_some_and(|usage| {
+        automatic_seconds_used(&usage_charging_open_pause(&usage, execution, now), now)
             .is_some_and(|a| a > work.policy.automatic_time_limit_seconds)
     });
     if automatic_exhausted {

@@ -15,6 +15,13 @@ pub type WorkVersion = u64;
 /// stored and digest-bound verbatim — no normalization.
 pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 
+/// The byte bound an `extend-budget --rationale` text is measured
+/// against on its UTF-8 encoding (#709) — the same bound class as the
+/// resume note: operator text that lands verbatim on the durable
+/// recovery ledger is never stored unbounded. The text is stored and
+/// digest-bound verbatim — no normalization.
+pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -95,6 +102,26 @@ pub enum CommandBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// Extend the Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709; recovery-policy.md "Configuration changes for accepted
+    /// Work"; halt-recovery-policy.md §8). `additional_seconds` adds to
+    /// the recorded limit so the decision never needs to restate a
+    /// counter the operator cannot read off the ledger; it must be
+    /// positive and the sum must fit `u64`. The widened limit must
+    /// exceed `automatic_seconds_used` at decision time — an extension
+    /// that cannot lift the ceiling is `invalid_request`, naming the
+    /// consumed figure in the refusal evidence. `rationale` is the
+    /// human justification recorded with the decision — non-blank and
+    /// at most `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes since it
+    /// lands verbatim on the durable ledger. Consumed
+    /// `automatic_seconds_used` is preserved untouched.
+    ExtendBudget {
+        work_id: WorkId,
+        expected_work_version: WorkVersion,
+        additional_seconds: u64,
+        rationale: String,
+    },
     Cancel {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -132,6 +159,7 @@ impl CommandBody {
             | Self::ReleaseResources { .. } => None,
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
+            | Self::ExtendBudget { work_id, .. }
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
@@ -151,6 +179,10 @@ impl CommandBody {
                 ..
             }
             | Self::Resume {
+                expected_work_version,
+                ..
+            }
+            | Self::ExtendBudget {
                 expected_work_version,
                 ..
             }
@@ -244,11 +276,25 @@ pub enum RejectionCode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandEffect {
-    WorkCreated { execution_id: ExecutionId },
-    ExecutionCreated { execution_id: ExecutionId },
-    ResourcesClaimed { expires_at: Option<i64> },
+    WorkCreated {
+        execution_id: ExecutionId,
+    },
+    ExecutionCreated {
+        execution_id: ExecutionId,
+    },
+    ResourcesClaimed {
+        expires_at: Option<i64>,
+    },
     ResourcesReleased,
     StateChanged,
+    /// The Work's recorded `automatic_time_limit_seconds` was extended by
+    /// an operator decision — names the previous and new values so the
+    /// answer is self-describing (halt-recovery-policy.md §8: a policy
+    /// change names old and new values).
+    AutomaticTimeLimitExtended {
+        previous_seconds: u64,
+        new_seconds: u64,
+    },
 }
 
 /// The durable, auditable result of a Command — replayed for a duplicate key.
