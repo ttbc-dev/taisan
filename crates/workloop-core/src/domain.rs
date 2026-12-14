@@ -347,10 +347,13 @@ impl Default for ExecutionBudget {
     }
 }
 
-/// The immutable Work-wide recovery policy recorded at acceptance.
-/// Successor Executions and configuration changes cannot reset these
-/// bounds; limits compose — reaching any applicable limit prohibits
-/// another automatic attempt.
+/// The Work-wide recovery policy recorded at acceptance. Successor
+/// Executions and configuration changes cannot reset these bounds;
+/// limits compose — reaching any applicable limit prohibits another
+/// automatic attempt. The single mutation path is the explicitly
+/// authorized operator `extend-budget`, which widens
+/// `automatic_time_limit_seconds` under a recorded `budget_extension`
+/// decision (#709; halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -424,8 +427,8 @@ impl Default for WorkPolicy {
 
 /// The failure classes the recovery policy budgets. Each maps an
 /// observed failure to the documented `recovery.*` budget key on the
-/// Work's frozen `WorkPolicy`; the class is fixed, the configured
-/// limits are per-Work.
+/// Work's `WorkPolicy` recorded at acceptance; the class is fixed,
+/// the configured limits are per-Work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// A definite no-effect host transport failure — bounded retry
@@ -1028,7 +1031,9 @@ pub struct Work {
     /// The last explicitly approved spec revision.
     pub approved_spec: SpecRevision,
     pub source_gate: SourceGate,
-    /// The immutable recovery policy recorded at acceptance.
+    /// The recovery policy recorded at acceptance; fixed against
+    /// successors and config drift except the recorded `extend-budget`
+    /// widening of `automatic_time_limit_seconds` (#709).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -1862,7 +1867,7 @@ pub struct RecoveryDecision {
     pub execution_id: Option<ExecutionId>,
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
-    /// `automatic_time_limit`.
+    /// `automatic_time_limit`, `budget_extension`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,

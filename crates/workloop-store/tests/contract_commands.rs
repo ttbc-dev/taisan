@@ -9980,7 +9980,9 @@ fn the_unavailable_retry_account_is_policy_configured() {
     let mut cfg = config();
     cfg.policy.unavailable_retries = 1;
     // `check_wedge` under the tightened policy: the configured bound is
-    // stamped into the Work's frozen `WorkPolicy` at acceptance.
+    // stamped into the Work's `WorkPolicy` at acceptance — every field
+    // frozen but the `extend-budget`-widenable
+    // `automatic_time_limit_seconds` (#709).
     let (w, e1) =
         accepted_with_execution(&handle_command(&store, &cfg, &submit("uacfg"), NOW).unwrap());
     seed_completion_evidence_minus_assessment(&store, &w, &e1, "uacfg");
