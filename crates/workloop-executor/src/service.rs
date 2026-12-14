@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -2265,7 +2266,18 @@ impl ExecutorService {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Wait for readiness instead of a fixed sleep: the
+                    // idle loop must not churn accept4/EAGAIN, and the
+                    // poll timeout bounds how late a stop flag is seen
+                    // (#733).
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 200);
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }

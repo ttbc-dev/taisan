@@ -3087,6 +3087,7 @@ fn a_lost_fence_fact_is_re_reported() {
                     fenced_class: Some("record_corrupt".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })

@@ -1,6 +1,6 @@
--- workloop v28 store: current-state tables enforcing structural
+-- workloop v29 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 28` marks the format; a stamped older file with
+-- `PRAGMA user_version = 29` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -48,7 +48,11 @@
 -- row is a durable verification subject — the union cannot be a schema
 -- foreign key, so the write path enforces it — and adds the
 -- adopted_artifacts.verification_placement pin (#664,
--- docs/existing-pr-adoption.md).
+-- docs/existing-pr-adoption.md); v29 adds the observations_fact_kind,
+-- observations_change, and observations_work expression/column indexes
+-- so per-pass scoped reads stop full-scanning the append-only log, and
+-- the executor_reconcile.settled flag marking a terminal-adopted
+-- request whose operation ledger a later pass never re-reads (#733).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -251,6 +255,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS observations_dedupe
 -- retry; keep that lookup from scanning the whole append-only log.
 CREATE INDEX IF NOT EXISTS observations_execution
     ON observations (subject_execution_id);
+
+-- The Work-scoped half of `observations_for_work` (#733): without a
+-- key on `subject_work_id` the OR-ed read degrades to a full-log scan
+-- inside per-item pass loops.
+CREATE INDEX IF NOT EXISTS observations_work
+    ON observations (subject_work_id);
+
+-- Kind-scoped reads (capability reports, host reads, branch states)
+-- filter the serialized `$.kind` tag; key the tag so they read only
+-- matching rows in durable order instead of deserializing the whole
+-- log (#733).
+CREATE INDEX IF NOT EXISTS observations_fact_kind
+    ON observations (json_extract(fact,'$.kind'), id);
+
+-- Change-scoped reads bind on the recorded (repository,
+-- change_request) in whichever slot the fact carries it — `$.change`
+-- (change_head, check, merge_check, change_merged, change_closed),
+-- `$.subject.change` (a host_read of a pr/check/review subject), or
+-- `$.target.change` (mergeability, review, assessment). The host half
+-- stays out of the key: rows written before host-instance unification
+-- carry raw endpoint spellings only the canonicalized Rust comparison
+-- can match (#733).
+CREATE INDEX IF NOT EXISTS observations_change
+    ON observations (
+        COALESCE(
+            json_extract(fact,'$.change.repository.repository'),
+            json_extract(fact,'$.subject.change.repository.repository'),
+            json_extract(fact,'$.target.change.repository.repository')),
+        COALESCE(
+            json_extract(fact,'$.change.change_request'),
+            json_extract(fact,'$.subject.change.change_request'),
+            json_extract(fact,'$.target.change.change_request')),
+        id);
 
 -- Why each held pending outbox intent stayed unattempted in the pass
 -- that last recorded it (skipped / credential_blocked / deferred),
@@ -594,7 +631,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
     consecutive_faults INTEGER NOT NULL,
     fenced_class TEXT,
     next_attempt_unix_ms INTEGER NOT NULL,
-    updated_seq INTEGER NOT NULL
+    updated_seq INTEGER NOT NULL,
+    -- #733: a bound-incarnation terminal proof was adopted while the
+    -- Invocation stood resolved — the reconcile pass skips this
+    -- request's `executor_operations` rows entirely. A fence write
+    -- clears it (the RemoteFence fact owes at-least-once repair).
+    settled INTEGER NOT NULL DEFAULT 0
 );
 
 -- The durable supervisor-authorized remote-verification record

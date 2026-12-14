@@ -4621,13 +4621,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_placement,
             remote_verification_executor,
         };
-        crate::remote_driver::drive_remote(
+        crate::remote_driver::drive_remote_bounded(
             store,
             &self.config,
             port.as_ref(),
             &env,
             scope,
             now_unix_seconds,
+            clock,
+            deadline,
         )?;
         Ok(())
     }

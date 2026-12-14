@@ -769,11 +769,6 @@ pub fn current_target(
     } else {
         None
     };
-    let observations = if adopted_binding.is_some() {
-        tx.all_observations()?
-    } else {
-        tx.observations_for_work(work_id)?
-    };
     let (change, target_branch) = match applied_opened_change(tx, work_id)? {
         Some(pair) => pair,
         None => match &adopted_binding {
@@ -787,6 +782,14 @@ pub fn current_target(
             ),
             None => return Ok(None),
         },
+    };
+    // The adopted path cannot subject-scope its reads, so it scopes by
+    // the bound change identity and the branch-state kind instead —
+    // index-driven reads, not the full log (#733).
+    let observations = if adopted_binding.is_some() {
+        tx.observations_for_change(&change)?
+    } else {
+        tx.observations_for_work(work_id)?
     };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
@@ -837,7 +840,14 @@ pub fn current_target(
     // Latest target-branch revision, so a target-only move changes the
     // diff target without any head change. An adopted binding falls
     // back to the host-read revision recorded at bind time.
-    let target_revision = observations
+    let adopted_branch_states;
+    let target_revision_observations: &[Observation] = if adopted_binding.is_some() {
+        adopted_branch_states = tx.observations_of_kind("branch_state")?;
+        &adopted_branch_states
+    } else {
+        &observations
+    };
+    let target_revision = target_revision_observations
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1341,7 +1351,7 @@ fn decide_adopt(
     // derives — so a delayed older observation cannot shadow the head
     // the coordinator actually last saw.
     let recorded_head = tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, obs)| {
@@ -4290,7 +4300,7 @@ fn capability_state(
     // The newest report is the host's complete declaration: a
     // capability absent from it is revoked — falling back to an older
     // report's entry would keep a withdrawn grant usable.
-    let observations = tx.all_observations()?;
+    let observations = tx.observations_of_kind("capability_report")?;
     let mut latest_report: Option<(i64, usize, &Vec<crate::observation::CapabilityEntry>)> = None;
     for (index, o) in observations.iter().enumerate() {
         if let ObservationFact::CapabilityReport {
@@ -4406,12 +4416,10 @@ pub fn handle_observation(
             // the same identity is a producer conflict — like a changed
             // payload under one idempotency key, it is rejected, never
             // silently folded into the recorded row.
-            let stored = store.transact(|tx| {
-                Ok(tx
-                    .all_observations()?
-                    .into_iter()
-                    .find(|o| o.delivery == obs.delivery))
-            })?;
+            let stored = match obs.delivery.as_ref() {
+                Some(delivery) => store.transact(|tx| tx.observation_for_delivery(delivery))?,
+                None => None,
+            };
             let same_fact = stored.is_some_and(|existing| {
                 canonical_json(&serde_json::to_value(&existing.fact).unwrap_or_default())
                     == canonical_json(&serde_json::to_value(&obs.fact).unwrap_or_default())
@@ -11044,6 +11052,11 @@ pub struct SweepReport {
     /// against them as a `sweep_conflict` deferral and left for the
     /// next pass — one Work's conflict never aborts the phase.
     pub conflicts: Vec<ExecutionId>,
+    /// Executions the pass deadline cut short before their own
+    /// transaction ran — recorded so the pass reports the untouched
+    /// remainder instead of silently dropping it; each waits, durable,
+    /// for the next pass (#733).
+    pub deferred: Vec<ExecutionId>,
 }
 
 /// A per-item store conflict: the world changed under this item's read
@@ -11079,7 +11092,14 @@ pub fn sweep(
     config: &WorkloopConfig,
     now_unix_seconds: i64,
 ) -> Result<SweepReport, StoreError> {
-    sweep_scoped(store, config, now_unix_seconds, None)
+    sweep_scoped(
+        store,
+        config,
+        now_unix_seconds,
+        &mut || now_unix_seconds,
+        None,
+        None,
+    )
 }
 
 /// The sweep restricted to one Work for a diagnostic `--work` pass.
@@ -11090,10 +11110,19 @@ pub fn sweep(
 /// `sweep_conflict` deferral, and the pass continues with the others.
 /// Only an infrastructure failure — the store itself unreadable —
 /// returns `Err` and aborts the phase.
+///
+/// `deadline` is the pass deadline: an execution the sweep has not yet
+/// reached when it expires is recorded in `report.deferred` and waits
+/// for the next pass — the phase never overruns the budget the loop
+/// granted it (#733). `clock` reads the same monotonic-ish time source
+/// the loop uses; `sweep` callers without a deadline pass the fixed
+/// `now` clock.
 pub fn sweep_scoped(
     store: &impl Store,
     config: &WorkloopConfig,
     now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline: Option<i64>,
     scope: Option<&WorkId>,
 ) -> Result<SweepReport, StoreError> {
     let executions = store.transact(|tx| tx.nonterminal_executions())?;
@@ -11102,6 +11131,10 @@ pub fn sweep_scoped(
         if let Some(work_id) = scope
             && listed.work_id != *work_id
         {
+            continue;
+        }
+        if deadline.is_some_and(|d| clock() >= d) {
+            report.deferred.push(listed.id.clone());
             continue;
         }
         report.examined += 1;

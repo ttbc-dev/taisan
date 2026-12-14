@@ -402,6 +402,68 @@ pub enum ObservationFact {
     },
 }
 
+impl ObservationFact {
+    /// The serialized `$.kind` tag — the string the store's kind index
+    /// keys on. `serde(tag = "kind", rename_all = "snake_case")`
+    /// derives it from the variant name; this is the same value without
+    /// re-serializing the fact.
+    pub fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::ProcessState { .. } => "process_state",
+            Self::Artifact { .. } => "artifact",
+            Self::LaunchRefused { .. } => "launch_refused",
+            Self::LaunchGroup { .. } => "launch_group",
+            Self::LaunchAbsenceUnprovable { .. } => "launch_absence_unprovable",
+            Self::DispatchRefused { .. } => "dispatch_refused",
+            Self::RemoteFence { .. } => "remote_fence",
+            Self::WorkerReport { .. } => "worker_report",
+            Self::WorkerReportConflict { .. } => "worker_report_conflict",
+            Self::ClaimedHeadCheck { .. } => "claimed_head_check",
+            Self::HandoffAcknowledged { .. } => "handoff_acknowledged",
+            Self::Issue { .. } => "issue",
+            Self::CapabilityReport { .. } => "capability_report",
+            Self::ChangeHead { .. } => "change_head",
+            Self::BranchState { .. } => "branch_state",
+            Self::ChangeMerged { .. } => "change_merged",
+            Self::ChangeClosed { .. } => "change_closed",
+            Self::MergeCheck { .. } => "merge_check",
+            Self::Mergeability { .. } => "mergeability",
+            Self::Check { .. } => "check",
+            Self::Review { .. } => "review",
+            Self::Assessment { .. } => "assessment",
+            Self::StageEvidence { .. } => "stage_evidence",
+            Self::HostActionResult { .. } => "host_action_result",
+            Self::HostRead { .. } => "host_read",
+        }
+    }
+
+    /// The change-request identity the fact carries at whichever
+    /// recorded slot the serialized form exposes: `$.change`
+    /// (`change_head`, `check`, `merge_check`, `change_merged`,
+    /// `change_closed`), `$.target.change` (`mergeability`, `review`,
+    /// `assessment`), or `$.subject.change` (a `host_read` of a
+    /// change-scoped subject). Facts with no change slot return `None`.
+    /// The store's change-scoped read keys on this identity's
+    /// `(repository, change_request)`; the host half is not part of
+    /// the key — rows written before host-instance unification carry
+    /// raw endpoint spellings only the canonicalized comparison can
+    /// match.
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::ChangeHead { change, .. }
+            | Self::Check { change, .. }
+            | Self::MergeCheck { change, .. }
+            | Self::ChangeMerged { change, .. }
+            | Self::ChangeClosed { change } => Some(change),
+            Self::Mergeability { target, .. }
+            | Self::Review { target, .. }
+            | Self::Assessment { target, .. } => Some(&target.change),
+            Self::HostRead { subject, .. } => subject.change(),
+            _ => None,
+        }
+    }
+}
+
 /// A typed host read subject: the variant names the subject kind, the
 /// fields carry the scoped subject identity. Ordering and equality are
 /// over the full identity — the same display number or branch name on
@@ -434,6 +496,20 @@ pub enum ReadSubject {
 }
 
 impl ReadSubject {
+    /// The change identity the subject carries at `$.change` in the
+    /// serialized form, when it is a change-scoped subject.
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::Pr { change } | Self::Check { change, .. } | Self::Review { change } => {
+                Some(change)
+            }
+            Self::Repository { .. }
+            | Self::Issue { .. }
+            | Self::Head { .. }
+            | Self::Diff { .. } => None,
+        }
+    }
+
     /// A deterministic scoped key for adapter-side bookkeeping (remote
     /// version maps, delivery identities). Repository-scoped identities
     /// stay scoped — display metadata takes no part in it.

@@ -110,7 +110,7 @@ pub fn resolve_change_work(
             return Ok(Some(intent.work_id.clone()));
         }
     }
-    for observation in tx.all_observations()? {
+    for observation in tx.observations_for_change(change)? {
         if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
             && c == change
             && let Some(work_id) = &observation.subject_work_id
