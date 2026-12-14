@@ -1,26 +1,28 @@
 # Per-change security review — issue #710 (paused time excluded from the runtime bound)
 
-- **Reviewed head**: `561c7b92bc46e335890d9b5a382d975a45729435` —
+- **Reviewed head**: `1b1d312dee9c11fc5544df882d24e0bc4012824f` —
   the pinned commit this record attests, matching the verdict
-  `689f9a46` snapshot. The independently reviewed tree was
+  `557ed9cc` snapshot. The independently reviewed tree was
   `0d9c14b66131a54c110ca119c1045e1352bde112`; every delta over it is
   a named commit, itemized and re-verified against the invariants
   below: `304fb12d` (the first shadow-verdict fix sites — `work.rs`
   first-dispatch anchor, `domain.rs` field docs,
   `contract_commands.rs` regression test, `evidence-gates.md` /
   `lifecycle.md` normative wording — plus the first version of this
-  record) and `561c7b92` (the verdict `1c11a780` boundary-settle fix
-  — `domain.rs` `runtime_spent`, the `paused_exhausted_limit` and
+  record), `561c7b92` (the verdict `1c11a780` boundary-settle fix —
+  `domain.rs` `runtime_spent`, the `paused_exhausted_limit` and
   `admit_queued` settle seams, two regression tests, the
   `halt-recovery-policy.md` marker, and this record's per-round
-  dispositions). The anchor reset tightened the bound the review
+  dispositions), and `1b1d312d` (the verdict `689f9a46` record fix —
+  this file only: pinned head, explicit verdict, docs-only landing
+  declaration). The anchor reset tightened the bound the review
   below claims; the boundary fix widens the *settle* seam to the
   refusal boundary, so the claims hold on the reviewed tree. The
-  commit landing this record's own head/verdict update changes only
-  `docs/security/reviews/` — a docs-only delta over the pinned head
-  that touches no reviewed surface — so pinning the parent does not
-  weaken the attestation.
-- **Verdict**: **pass** — every finding across the five verdict
+  commit landing this round's update changes only
+  `docs/security/reviews/` plus a comment in `sqlite.rs` — a
+  comment/docs-only delta over the pinned head that alters no
+  behavior — so pinning the parent does not weaken the attestation.
+- **Verdict**: **pass** — every finding across the six verdict
   rounds on this PR is resolved with a code fix plus regression pin
   or a doc correction; the residues below are declared and
   accepted, not silent.
@@ -28,8 +30,9 @@
   `docs/security/audit-checklist.md`, plus the machine shadow-review
   rounds on `c9d6bdb885cd` (verdict `8a02778d`, 2 findings),
   `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`),
-  `304fb12d3720` (verdict `1c11a780`), and `561c7b92bc46` (verdict
-  `689f9a46`) — dispositions recorded below.
+  `304fb12d3720` (verdict `1c11a780`), `561c7b92bc46` (verdict
+  `689f9a46`), and `1b1d312dee9c` (verdict `557ed9cc`) —
+  dispositions recorded below.
 - **Scope**: `crates/workloop-core/src/domain.rs`
   (`paused_seconds_total`, `runtime_deadline_unix_seconds`,
   `close_pause_span`, `over_runtime`, `runtime_spent`),
@@ -57,8 +60,8 @@
   (work.rs resume + recovery-intent requeue), the `release_judgment`
   requeue, and `paused_limit_effects` — each through `close_pause_span`
   under an `UpdateExecution` `expected_state` compare-and-set
-  (`work.rs:2261`, `work.rs:3092`, `work.rs:2192`,
-  `domain.rs:1239-1245`). No Worker-writable surface (stdout, `out/`,
+  (`work.rs:2265`, `work.rs:3096`, `work.rs:2196`,
+  `domain.rs:1259-1265`). No Worker-writable surface (stdout, `out/`,
   `handoff.json`) reaches the `executions` row; the span values come
   from the operator-driven `paused` lifecycle, so the deadline shift
   a resume produces is authorized human-decision waiting, never
@@ -66,7 +69,7 @@
 - **The anchor reset closes the pre-dispatch extension — verified at
   the write, not the call graph.** `started` is written once, only
   inside `admit_queued_role` under `started_seq.is_none()`
-  (`work.rs:3599-3603`); the same commit clears
+  (`work.rs:3606-3609`); the same commit clears
   `paused_seconds_total`, so the ledger a first dispatch inherits is
   exactly the post-anchor spans — zero. Every other writer path keeps
   `started_seq` set and never clears (re-admissions, `paused` →
@@ -75,25 +78,25 @@
 - **The recorded-body deadline is fail-closed and replay-identical.**
   The binding deadline is `WorkerRequestV2::parse(&body.
   canonical_body)`'s `budget.deadline_unix_seconds`
-  (`supervisor.rs:3478-3484`): a durable record that fails to parse is
+  (`supervisor.rs:3476-3484`): a durable record that fails to parse is
   a typed `ExecError::Fault` — the launch faults rather than
   improvising a deadline — and a replayed dispatch re-derives the
   identical instant from the same durable body, so §8's "restart
   never refunds runtime" holds literally, not just approximately.
 - **Deadline refusal stays fail-closed.** `build_request_body`
   derives the wire deadline from `runtime_deadline_unix_seconds(now)`
-  and still refuses `deadline <= now` (`request_v2.rs:1478-1482`) — a
+  and still refuses `deadline <= now` (`request_v2.rs:1479-1485`) — a
   resumed Execution inside its active bound dispatches; a spent bound
   still refuses. The pause shift only ever moves the wall instant
   later against durably recorded pause time; it cannot borrow against
   a bound that was not spent.
 - **Arithmetic is bounded and the degenerate direction is
   conservative.** Every addend uses `saturating_add`; the open-span
-  term clamps `(now - paused_since)` at zero (`domain.rs:1197-1206`,
+  term clamps `(now - paused_since)` at zero (`domain.rs:1200-1206`,
   `close_pause_span`), so a backward clock yields a *smaller*
   exclusion — an earlier deadline, never a later one. Legacy rows and
   pre-field records decode `paused_seconds_total = 0` (the guarded
-  additive v29 ALTER, `sqlite.rs:1312-1323`): zero exclusion is the
+  additive v29 ALTER, `sqlite.rs:1317-1330`): zero exclusion is the
   conservative side.
 - **The settle seam and the refusal surface read one boundary.** The
   requeue/admission settle (`paused_exhausted_limit`, `admit_queued`)
@@ -113,7 +116,7 @@
 - **Honest accounting boundary preserved.** The anchor reset discards
   only the bound-relative ledger; the same closed span still charges
   `WorkUsage.human_wait_seconds_total` through `close_pause_effects`
-  (`work.rs:2289-2303`), so the wait remains on the Work's usage
+  (`work.rs:2292-2307`), so the wait remains on the Work's usage
   ledger — the two accounts measure different quantities (operator
   waiting vs bound exclusion) and now disagree only where the
   contract says they must.
@@ -212,6 +215,30 @@
   every delta over the independently reviewed tree itemized by
   named commit, declares the record's own landing a docs-only delta
   over that pinned tree, and states an explicit verdict.
+
+## Findings and dispositions (shadow-review round on `1b1d312dee9c`, verdict `557ed9cc`)
+
+- **DOCS — the v29 migration comment overstated the legacy-row
+  bound** (`sqlite.rs:1308`): the comment claimed pre-field rows
+  measure the full wall clock, but a row still paused at migration
+  keeps its open `paused_since` span excluded — it is revived on
+  resume rather than settled for unrecorded time. **Resolved** —
+  the comment now scopes "full wall clock" to closed pre-field
+  spans and states the open span stays excluded.
+- **DOCS — stale code citations in this record**
+  (`issue-710-pause-exclusion-2026-12-14.md:60`): the invariants
+  section's `file:line` cites drifted as the code moved across fix
+  rounds (`review-policy.md` requires every claim cite a real line
+  actually read). **Resolved** — every present-tense citation was
+  re-verified against the pinned head and updated
+  (`close_pause_span` calls `work.rs:2196/2265/3096`, definition
+  `domain.rs:1259-1265`, anchor reset `work.rs:3606-3609`, binding
+  parse `supervisor.rs:3476-3484`, deadline refusal
+  `request_v2.rs:1479-1485`, open-span clamp `domain.rs:1200-1206`,
+  guarded ALTER `sqlite.rs:1317-1330`, `close_pause_effects`
+  `work.rs:2292-2307`). Past-tense citations inside the per-round
+  findings sections are evidence locators for the code as it stood
+  at that round's head and are intentionally left unchanged.
 
 ## Accepted residues
 

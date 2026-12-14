@@ -1306,9 +1306,14 @@ impl SqliteStore {
             }
             // v28 → v29: the durable per-Execution pause accumulation
             // the active-time runtime bound subtracts (#710). Existing
-            // rows decode to zero paused time — the bound then measures
-            // the full wall clock for executions that predate the
-            // field, the conservative side.
+            // rows decode to zero closed paused time — spans that
+            // closed before the field existed are never recovered, so
+            // elapsed history measures the full wall clock, the
+            // conservative side. A row still paused at migration keeps
+            // its open `paused_since` span excluded: the derived bound
+            // slides with the still-open span only, so such a row is
+            // revived on resume rather than settled for time the
+            // ledger never recorded.
             let has_paused_seconds_total: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
