@@ -73,7 +73,7 @@ through their test modes, not through this transport.
 | `/taisan/request.json` | Supervisor writes before spawn; read-only bind | Canonical `WorkerRequest`; its digest is stored with the request |
 | `/taisan/out/` | Fresh per-Invocation directory under the installation state root; read-write bind | `report.json`, `runtime.log` (bounded stream copy), optional `checkpoint.json`, and assessment scratch |
 | `/workspace` | The Execution's managed workspace; read-write bind for `coding`/`fix`, read-only bind for `invariant_check`/`review` | Git worktree on `work/<work_id>`; the only writable source tree for a writer |
-| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file | Never repository-host credentials |
+| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file; absent on `describe` probes, whose grant never stages or mounts it (#580) | Never repository-host credentials |
 | `/taisan/provider-config` | Supervisor-validated, read-only bind | Non-secret model/provider configuration as the `taisan.worker.bindings/1` contract document ([runtime-bindings.md](runtime-bindings.md): model identity, endpoint host, adapter-owned extensions); no credential value and no workspace override |
 
 Provider-config delivery, the runtime credential reference, the

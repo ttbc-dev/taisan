@@ -6,10 +6,12 @@
 //! supervisor spawned.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -616,6 +618,98 @@ pub(crate) fn signal_probe_bound(pid: i32, recorded_lstart: &str) -> ProbeSignal
     plan
 }
 
+/// How much of a probe's stderr the diagnostic capture retains
+/// (#580). stderr is worker-controlled detail for a refused launch —
+/// never part of the declared stdout payload — so the capture keeps a
+/// fixed prefix and drains the rest.
+const PROBE_STDERR_KEEP: usize = 4096;
+
+/// How long the drain may still be catching up after the leader
+/// exited before the capture is reported clipped — a straggler
+/// holding the stderr pipe open must not stall the outcome behind
+/// the leader's proven exit.
+const PROBE_STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the bound-elapsed arm may wait for the waiter thread to
+/// reap the signalled leader before reporting `Bounded` — the
+/// outcome promises the leader reaped, so the call can outlive
+/// `timeout` by at most this teardown grace, once, never per
+/// attempt (#580).
+const PROBE_BOUND_REAP_GRACE: Duration = Duration::from_secs(2);
+
+/// The drain's poll tick: short enough that an abandoned drain
+/// thread exits promptly, long enough that an idle probe's stream
+/// does not busy-loop.
+const PROBE_DRAIN_TICK_MS: i32 = 100;
+
+/// How long the exited arm may wait for an abandoned drain to report
+/// the stderr prefix it already retained — the drain observes
+/// `abandon` within one poll tick, so a few ticks of slack collects
+/// the captured evidence rather than discarding it. This is
+/// post-signal teardown slack, like `PROBE_BOUND_REAP_GRACE`: it
+/// never extends the probe's own running time (#580).
+const PROBE_STDERR_DRAIN_SETTLE: Duration = Duration::from_millis(500);
+
+/// Drain a probe's stderr to EOF, retaining the first
+/// `PROBE_STDERR_KEEP` bytes — past the cap bytes are discarded, so a
+/// verbose probe can neither grow memory nor block on a full pipe.
+/// Each read is polled on a tick so `abandon` is observed even while
+/// no bytes arrive: a straggler that escaped the group (`setsid`)
+/// holding the pipe open past the drain grace must not pin this
+/// thread for its lifetime (#580). Returns `(retained, truncated)`:
+/// `truncated` marks a clipped prefix, a read failure, an abandoned
+/// drain, or any other incomplete capture — an incomplete capture is
+/// never reported as a clean empty stream.
+fn drain_probe_stderr<R: Read + AsRawFd>(mut reader: R, abandon: &AtomicBool) -> (Vec<u8>, bool) {
+    let fd = reader.as_raw_fd();
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        if abandon.load(Ordering::Relaxed) {
+            truncated = true;
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` names the probe's pipe read end, which
+        // `reader` owns for the whole call; polling it does not
+        // mutate it.
+        let ready = unsafe { libc::poll(&mut pfd, 1, PROBE_DRAIN_TICK_MS) };
+        if ready == 0 {
+            continue; // idle tick — re-check the abandon flag
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue; // a signal landing mid-poll is not stream end
+            }
+            truncated = true;
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = PROBE_STDERR_KEEP.saturating_sub(retained.len());
+                let take = room.min(n);
+                retained.extend_from_slice(&buf[..take]);
+                if n > take {
+                    truncated = true;
+                }
+            }
+            // A signal landing mid-read is not stream end.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (retained, truncated)
+}
+
 impl PosixProcessControl {
     /// Capture a reuse-resistant identity for an existing process —
     /// the caller's own pid when claiming the run lease. Returns an
@@ -1111,13 +1205,14 @@ impl ProcessControlPort for PosixProcessControl {
         };
         // Same containment as `spawn`: own process group so a bound can
         // reach the whole tree the leader did not let escape. stderr is
-        // dropped — only the declared stdout payload is evidence.
+        // captured bounded — diagnostic detail for a refused launch,
+        // never part of the declared stdout payload (#580).
         let mut cmd = Command::new(program);
         cmd.args(&argv[1..])
             .current_dir(cwd)
             .process_group(0)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         apply_worker_env(&mut cmd, env);
         // The bound is anchored before the spawn so a retried
         // `ETXTBSY` spends the probe's own budget, never extends it.
@@ -1146,15 +1241,62 @@ impl ProcessControlPort for PosixProcessControl {
                 });
             }
         };
+        // The stderr drain runs beside the waiter: it keeps reading to
+        // EOF past the retention cap, so a probe that writes more than
+        // we keep can neither grow memory nor stall on a full pipe.
+        // `abandon_stderr` releases it on every path that stops caring
+        // — a straggler that escaped the group (`setsid`) would
+        // otherwise pin the thread on its still-open write end for
+        // its whole lifetime.
+        let abandon_stderr = Arc::new(AtomicBool::new(false));
+        let stderr_pipe = child.stderr.take().expect("stderr was piped");
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        {
+            let abandon = abandon_stderr.clone();
+            std::thread::spawn(move || {
+                let _ = stderr_tx.send(drain_probe_stderr(stderr_pipe, &abandon));
+            });
+        }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(output)) => Ok(ProbeOutcome::Exited {
-                stdout: output.stdout,
-                success: output.status.success(),
-            }),
+            Ok(Ok(output)) => {
+                // The leader exited — its own stderr is flushed, but a
+                // straggler can still hold the pipe. The drain wait is
+                // capped by the probe's own deadline rather than the
+                // full grace: a straggler holding the pipe past the
+                // bound can never push the return past `timeout`. Past
+                // the wait the capture is reported clipped, never as a
+                // clean empty stream — the group is signalled so a
+                // same-group straggler cannot keep writing, and the
+                // drain is abandoned so a group-escaped (`setsid`)
+                // straggler cannot pin the drain thread and its fd
+                // either. The abandoned drain reports the prefix it
+                // already retained within one poll tick — that
+                // evidence is collected under a bounded settle rather
+                // than discarded as a bare clipped marker (#580).
+                let drain_budget = PROBE_STDERR_DRAIN_GRACE
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let (stderr, stderr_truncated) = match stderr_rx.recv_timeout(drain_budget) {
+                    Ok(report) => report,
+                    Err(_) => {
+                        signal_probe_bound(pid, &started_at);
+                        abandon_stderr.store(true, Ordering::Relaxed);
+                        stderr_rx
+                            .recv_timeout(PROBE_STDERR_DRAIN_SETTLE)
+                            .unwrap_or((Vec::new(), true))
+                    }
+                };
+                Ok(ProbeOutcome::Exited {
+                    stdout: output.stdout,
+                    success: output.status.success(),
+                    exit_code: output.status.code(),
+                    stderr,
+                    stderr_truncated,
+                })
+            }
             Ok(Err(e)) => {
                 // The wait itself failed and the child's fate is
                 // unknown — the bound still applies: signal whatever of
@@ -1163,6 +1305,7 @@ impl ProcessControlPort for PosixProcessControl {
                 // outlive the bound on a wait-channel error either.
                 signal_probe_bound(pid, &started_at);
                 let _ = self.reap(pid);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 Err(SpawnError::Unknown {
                     reason: format!("wait {program}: {e}"),
                     pgid: Some(pid),
@@ -1181,7 +1324,8 @@ impl ProcessControlPort for PosixProcessControl {
                 // leader were stopped, so an unsignalled wedged probe
                 // reports unknown fate instead.
                 let plan = signal_probe_bound(pid, &started_at);
-                let _ = receiver.recv_timeout(Duration::from_secs(2));
+                let _ = receiver.recv_timeout(PROBE_BOUND_REAP_GRACE);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 match plan {
                     ProbeSignalPlan::Nothing => Err(SpawnError::Unknown {
                         reason: format!(
@@ -1531,12 +1675,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// Resolve the runtime boundary for one contained launch or probe.
     /// `Ok(None)` when no boundary is installed — the contained launch
     /// then binds no credential, provider config, or proxy (the
-    /// v1-compatible empty boundary). `Err` is a typed refusal
-    /// (`credential.*`, `provider_config.*`, `egress.*`) the caller
-    /// carries as a launch repair — never an ambient fallback.
-    fn boundary_grant(&self) -> Result<Option<BoundaryGrant>, String> {
+    /// v1-compatible empty boundary). `stage_credential` is false for
+    /// a caller that never mounts `/taisan/runtime-auth` — the grant
+    /// then skips writing the resolved secret to a staged file at all
+    /// while still resolving it for source masking and provider-config
+    /// validation (#580). `Err` is a typed refusal (`credential.*`,
+    /// `provider_config.*`, `egress.*`) the caller carries as a launch
+    /// repair — never an ambient fallback.
+    fn boundary_grant(&self, stage_credential: bool) -> Result<Option<BoundaryGrant>, String> {
         match &self.runtime_boundary {
-            Some(boundary) => boundary.ensure().map(Some),
+            Some(boundary) if stage_credential => boundary.ensure().map(Some),
+            Some(boundary) => boundary.ensure_without_staging().map(Some),
             None => Ok(None),
         }
     }
@@ -1546,8 +1695,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// runtime boundary becomes sandbox binds. The plan's boundary
     /// fields (`runtime_auth`, `provider_config`, `proxy_sock`) are
     /// filled from the grant here; a proxy grant also relay-wraps the
-    /// inner argv and exports `HTTPS_PROXY`. `Err` is a typed boundary
-    /// refusal; there is no unwrapped fallback.
+    /// inner argv and exports `HTTPS_PROXY`. `mount_runtime_auth`
+    /// keeps the resolved runtime credential out of describe probes —
+    /// a probe runs worker argv whose stderr now feeds a durable
+    /// refusal record, so a mounted credential would be a leak path;
+    /// the probe grant therefore never stages a credential file at
+    /// all (#580). Session launches always stage and mount it. `Err`
+    /// is a typed boundary refusal; there is no unwrapped fallback.
     fn contained_exec(
         &self,
         primitive: &Path,
@@ -1555,13 +1709,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
         inner_argv: &[String],
         inner_cwd: &str,
         env: &WorkerEnv,
+        mount_runtime_auth: bool,
     ) -> Result<(Vec<String>, WorkerEnv), String> {
-        let grant = self.boundary_grant()?;
+        let grant = self.boundary_grant(mount_runtime_auth)?;
         let proxy_granted = grant
             .as_ref()
             .is_some_and(|grant| grant.proxy_sock.is_some());
         if let Some(grant) = &grant {
-            plan.runtime_auth = grant.credential_file.clone();
+            if mount_runtime_auth {
+                plan.runtime_auth = grant.credential_file.clone();
+            }
             plan.provider_config = grant.provider_config.clone();
             plan.proxy_sock = grant.proxy_sock.clone();
             if let Some(source) = &grant.credential_source {
@@ -1658,7 +1815,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 } else {
                     "/tmp"
                 };
-                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env)
+                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env, false)
             }
         }
     }
@@ -2004,11 +2161,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // sandbox wherever a covered bind carries it unless the mount
         // plans shadow it — the same source `contained_exec` masks for
         // launches. Resolved once per pass (only when a verification
-        // sandbox is configured); a boundary refusal fails the
-        // verification closed — recorded `Inconclusive` — rather than
-        // masking nothing.
+        // sandbox is configured); this path only reads the source, so
+        // the grant is non-staging — a consumerless `runtime-auth.*`
+        // copy would be secret material written for nothing (#580).
+        // A boundary refusal fails the verification closed — recorded
+        // `Inconclusive` — rather than masking nothing.
         let credential_source = if layout.verification.is_some() {
-            self.boundary_grant()
+            self.boundary_grant(false)
                 .map(|grant| grant.and_then(|grant| grant.credential_source))
         } else {
             Ok(None)
@@ -2919,8 +3078,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // The probe gets the same containment the launch
                     // will: the workspace bound read-only, the
                     // generated gitconfig, no writable surfaces — and
-                    // the same runtime boundary. A boundary refusal is
-                    // a configuration repair like a refused gate.
+                    // the same runtime boundary minus the session
+                    // credential, which a probe never mounts (#580).
+                    // A boundary refusal is a configuration repair
+                    // like a refused gate.
                     match self.contained_probe(
                         gate,
                         &probe_argv,
@@ -3200,6 +3361,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -3727,8 +3889,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         // launch will: the workspace bound read-only
                         // when it exists, the generated gitconfig, and
                         // no writable surfaces — `describe` answers
-                        // inside the boundary it declares for, runtime
-                        // credential and egress profile included.
+                        // inside the boundary it declares for, egress
+                        // profile included but the session credential
+                        // excluded: a probe never mounts
+                        // `/taisan/runtime-auth` (#580).
                         let probe_workspace = self.workspace_of(&request.work_id);
                         let selected = match self.contained_probe(
                             gate,
@@ -4021,6 +4185,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -4928,7 +5093,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     input: mounts_io.then(|| io_dir.join("input")),
                     out: mounts_io.then(|| io_dir.join("out")),
                     gitconfig: Some(self.launch_scratch(&invocation.id.0).join("gitconfig")),
-                    runtime_auth: None,
+                    // The rebuilt signature must carry the real
+                    // launch's `--ro-bind <staged> /taisan/runtime-auth`
+                    // token — `normalize_signature` folds every
+                    // staging-shaped name to `runtime-auth.*`, so a
+                    // placeholder path that is never written keeps the
+                    // token without materializing a credential file
+                    // for a call that never spawns (#580).
+                    runtime_auth: self
+                        .runtime_boundary
+                        .as_ref()
+                        .filter(|b| b.config().credential_ref.is_some())
+                        .map(|b| b.staging_placeholder()),
                     provider_config: None,
                     proxy_sock: None,
                     toolchain: None,
@@ -4948,6 +5124,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &WorkerEnv::default(),
+                    false,
                 ) {
                     Ok((argv, _)) => signatures.push(argv.join(" ")),
                     Err(reason) => {
@@ -6646,6 +6823,72 @@ pub fn write_artifact(path: &Path, content: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The stderr drain keeps a bounded prefix and keeps reading past
+    /// it: an over-cap stream is consumed to EOF (the child never
+    /// blocks on a full pipe) and reports `truncated`, never a clean
+    /// prefix masquerading as the whole stream.
+    #[test]
+    fn drain_probe_stderr_retains_a_bounded_prefix_and_keeps_draining() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        let body: Vec<u8> = std::iter::repeat_n(b'x', PROBE_STDERR_KEEP + 10_000).collect();
+        std::fs::write(&path, &body).unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained.len(), PROBE_STDERR_KEEP);
+        assert_eq!(retained, &body[..PROBE_STDERR_KEEP]);
+        assert!(truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A short stream is retained whole and reported clean; a read
+    /// failure marks the capture truncated rather than clean.
+    #[test]
+    fn drain_probe_stderr_marks_every_incomplete_capture() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        std::fs::write(&path, b"short\n").unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained, b"short\n");
+        assert!(!truncated);
+
+        // A write-only descriptor's read fails on the first call —
+        // the failure marks the capture truncated, never clean.
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (_, truncated) = drain_probe_stderr(write_only, &AtomicBool::new(false));
+        assert!(truncated, "a read failure is never a clean capture");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A straggler that escaped the group (`setsid`) keeps the pipe
+    /// open past the drain grace — `abandon` releases the blocked
+    /// drain within a poll tick rather than pinning its thread and
+    /// fd for the straggler's lifetime (#580).
+    #[test]
+    fn drain_probe_stderr_abandon_releases_a_blocked_read() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both pipe ends are wrapped in File so they close on
+        // drop; the write end stays open through the drain so the
+        // read blocks until `abandon` fires.
+        let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let _write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let abandon = Arc::new(AtomicBool::new(false));
+        let flag = abandon.clone();
+        let drained = std::thread::spawn(move || drain_probe_stderr(read_end, &flag));
+        std::thread::sleep(Duration::from_millis(2 * PROBE_DRAIN_TICK_MS as u64));
+        abandon.store(true, Ordering::Relaxed);
+        let (retained, truncated) = drained.join().expect("abandon released the drain");
+        assert!(retained.is_empty());
+        assert!(truncated);
+    }
+
     #[test]
     fn failed_ps_status_cannot_prove_absence() {
         use std::os::unix::process::ExitStatusExt;
@@ -7901,6 +8144,65 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
     }
 
+    /// #580: a straggler that survives its leader can hold the stderr
+    /// pipe open past the drain grace — whatever of the group is
+    /// still ours is signalled so the abandoned drain thread and its
+    /// fd cannot be pinned by a worker-controlled process for its
+    /// whole lifetime, and the prefix the drain already retained is
+    /// still reported — the leader's diagnostic detail is not
+    /// discarded with the drain. `truncated` reads honest either way:
+    /// the signal may EOF the pipe before the drain observes the
+    /// abandon flag (a complete capture), or abandon may win.
+    #[test]
+    fn an_exited_probes_stderr_straggler_is_signalled_past_the_grace() {
+        let marker =
+            std::env::temp_dir().join(format!("workloop-probe-straggler-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        // The leader writes its diagnostic and exits at once; the
+        // straggler keeps the group — and the inherited stderr pipe —
+        // alive well past the drain grace. Its stdout is detached so
+        // the waiter does not block on the straggler's own lifetime.
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "(sleep 4; touch \"{}\") 1>/dev/null & echo detail >&2; exit 1",
+                marker.display()
+            ),
+        ];
+        let outcome = PosixProcessControl
+            .run_probe(
+                &argv,
+                Path::new("/tmp"),
+                &WorkerEnv::default(),
+                Duration::from_secs(30),
+            )
+            .expect("a spawned probe reports its outcome");
+        match outcome {
+            ProbeOutcome::Exited {
+                stdout,
+                success,
+                exit_code,
+                stderr,
+                ..
+            } => {
+                assert!(stdout.is_empty() && !success && exit_code == Some(1));
+                assert_eq!(
+                    stderr,
+                    b"detail\n".to_vec(),
+                    "the retained stderr prefix is reported, not discarded with the drain"
+                );
+            }
+            other => panic!("expected an exited probe, got {other:?}"),
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !marker.exists(),
+            "a straggler past the drain grace must be signalled with its group"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
     /// #530: the probe's retry gate reads the probe's own bound. A
     /// program held open for writing refuses every execve, so a call
     /// site that passed no deadline would spend the whole retry count
@@ -8041,6 +8343,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap_err();
         assert!(err.contains("credential.unresolvable"), "{err}");
@@ -8085,6 +8388,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");
@@ -8111,6 +8415,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A describe probe never touches the resolved runtime credential:
+    /// the probe runs worker argv and its stderr feeds a durable
+    /// refusal record, so a read-only credential bind in the sandbox
+    /// would ride that bounded excerpt straight back out — and a
+    /// staged copy with no mount consumer is secret material left on
+    /// disk for nothing (#580). The grant still resolves the credential
+    /// for source masking and validates the provider contract, but no
+    /// `runtime-auth.*` file may exist afterwards. The rest of the
+    /// grant surface — provider config, proxy, relay — still applies.
+    #[test]
+    fn contained_probe_never_mounts_the_session_credential() {
+        // SAFETY: test-only env mutation; the name is unique to this
+        // test so parallel tests cannot observe it.
+        unsafe { std::env::set_var("TAISAN_CONTAINED_PROBE_TOKEN", "sekrit-probe-value") };
+        let dir =
+            std::env::temp_dir().join(format!("taisan-boundary-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_config = dir.join("provider.json");
+        std::fs::write(
+            &provider_config,
+            "{\"format_version\":\"taisan.worker.bindings/1\",\"model\":\"demo\"}\n",
+        )
+        .unwrap();
+        let mut cfg = boundary_config(&dir);
+        cfg.credential_ref = Some("env:TAISAN_CONTAINED_PROBE_TOKEN".into());
+        cfg.provider_config = Some(provider_config.clone());
+        cfg.model_api_hosts = vec!["model.example".into()];
+        let sup = Supervisor::new(
+            crate::scripted::ScriptedProcessControl::new(),
+            dir.clone(),
+            vec![],
+            scripted_config(),
+        )
+        .with_runtime_boundary(crate::boundary::RuntimeBoundary::new(cfg));
+        let (argv, _env) = sup
+            .contained_probe(
+                &Gate::Ready {
+                    primitive: PathBuf::from("/opt/bwrap"),
+                    worker: Some(PathBuf::from("/opt/worker")),
+                },
+                &["/opt/worker".into()],
+                None,
+                &dir.join("gitconfig"),
+                &WorkerEnv::default(),
+            )
+            .unwrap();
+        let joined = argv.join("\n");
+        assert!(
+            !joined.contains("runtime-auth") && !joined.contains("sekrit-probe-value"),
+            "the resolved credential stays out of a describe probe: {joined}"
+        );
+        assert!(joined.contains("/taisan/provider-config"), "{joined}");
+        assert!(joined.contains("/taisan/proxy.sock"), "{joined}");
+        // With no mount consumer the grant stages nothing: a probe
+        // must leave no `runtime-auth.*` file behind.
+        let runtime_dir = dir.join("runtime");
+        let staged: Vec<_> = std::fs::read_dir(&runtime_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("runtime-auth"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            staged.is_empty(),
+            "a describe probe stages no credential file: {staged:?}"
+        );
+        unsafe { std::env::remove_var("TAISAN_CONTAINED_PROBE_TOKEN") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// No boundary installed is the v1-compatible empty boundary:
     /// contained argv carries no credential, provider config, proxy,
     /// or relay — and no proxy variables.
@@ -8133,6 +8511,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");

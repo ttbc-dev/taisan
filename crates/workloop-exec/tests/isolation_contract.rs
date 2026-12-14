@@ -413,6 +413,9 @@ fn a_contained_launch_marks_managed_custody() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     let sup = Supervisor::new(port.clone(), root.clone(), vec!["/bin/sh".into()], config())

@@ -3622,7 +3622,121 @@ fn an_unanswered_declaration_is_a_configuration_repair() {
         "the refusal names the unanswered declaration: {}",
         refusals[0]
     );
+    // #580: the refusal carries the probe's proven failure detail —
+    // `exit 1` where /bin/false exists, a refused spawn where it does
+    // not — plus the spent bounded-attempt count: diagnosable without
+    // repro.
+    assert!(
+        refusals[0].contains("exit 1") || refusals[0].contains("spawn refused"),
+        "the refusal carries the probe's failure detail: {}",
+        refusals[0]
+    );
+    assert!(
+        refusals[0].contains("3 describe attempts exhausted"),
+        "the refusal names the bounded attempts spent: {}",
+        refusals[0]
+    );
     assert!(!pending_ids(&store).contains(&rid));
+}
+
+/// #580: when every bounded describe attempt fails, the refusal
+/// records the probe's own stderr — bounded, single-line — so a
+/// systemd-context failure is diagnosable from the record alone.
+#[test]
+fn a_describe_probe_refusal_carries_the_probes_stderr() {
+    let root = tmp_root("decl-stderr");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (w, _e, rid) = admit(&store, "v2-stderr", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo no such worker: binary missing >&2; exit 3".into(),
+        ],
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    let refusals = launch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("exit 3"),
+        "the refusal names the probe's exit status: {}",
+        refusals[0]
+    );
+    assert!(
+        refusals[0].contains("no such worker: binary missing"),
+        "the refusal carries the probe's stderr detail: {}",
+        refusals[0]
+    );
+    assert!(!pending_ids(&store).contains(&rid));
+}
+
+/// #580: a describe probe that flakes once is retried inside the
+/// bounded budget — the flag file proves the first attempt failed,
+/// and the launch still proceeds on the retry's declaration.
+#[test]
+fn a_flaky_describe_probe_is_retried_and_the_launch_proceeds() {
+    let root = tmp_root("decl-flake");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (w, _e, rid) = admit(&store, "v2-flake", vec![]);
+    // A worker whose first `describe` exits non-zero — every later
+    // call delegates to the real fixture. The flag file records that
+    // the failing attempt actually ran.
+    let flag = root.join("flaked");
+    let wrapper = root.join("flaky-worker.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = describe ] && is_describe=1; done\n\
+             if [ -n \"${{is_describe:-}}\" ] && [ ! -f \"{flag}\" ]; then\n\
+             \ttouch \"{flag}\"\n\techo transient describe flake >&2\n\texit 1\n\
+             fi\nexec \"{bin}\" \"$@\"\n",
+            flag = flag.display(),
+            bin = fixture_bin(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let argv = vec![
+        wrapper.to_string_lossy().into_owned(),
+        "clean-exit".into(),
+        "--wire".into(),
+        "v2".into(),
+    ];
+    let sup = supervisor_v2_argv(&root, &state_root, &src, argv);
+
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    assert!(
+        flag.exists(),
+        "the first describe attempt failed as scripted"
+    );
+    assert!(
+        launch_refusals(&store, &w).is_empty(),
+        "a single flake never refuses the launch"
+    );
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert!(
+        invocation.process_identity.is_some(),
+        "the retry declared and the worker launched: {invocation:?}"
+    );
 }
 
 /// A declaration that answers but does not offer the request's role
@@ -3805,6 +3919,9 @@ fn an_unknown_spawn_outcome_stays_unknown_and_never_starts_a_second_writer() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),
@@ -3879,6 +3996,9 @@ fn a_lost_v2_launch_is_rebound_by_its_transport_signature() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),
@@ -3938,6 +4058,9 @@ fn a_lost_v2_launch_never_binds_a_bare_argv_lookalike() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),

@@ -149,6 +149,9 @@ fn fixture(name: &str) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -173,6 +176,9 @@ fn egress_fixture(name: &str, hosts: &[&str]) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -714,6 +720,9 @@ fn reconnect_recovers_durable_state_without_reissue() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         Arc::new(ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service"));
@@ -795,6 +804,9 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service");
@@ -851,6 +863,9 @@ fn durable_stop_proof_survives_incarnation_change() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service");
@@ -1514,6 +1529,9 @@ fn fixture_with_state_bound(name: &str, bound: u64) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -1791,6 +1809,9 @@ fn an_overbound_bundle_refusal_tombstones_the_claimed_commits() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -2279,6 +2300,9 @@ fn credential_delivery_stages_and_binds() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         Arc::new(ExecutorService::boot_with_port(config.clone(), Arc::new(port)).expect("service"));
@@ -2501,6 +2525,9 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service boots");
@@ -3306,6 +3333,9 @@ fn a_git_workspace_rebuilds_at_the_pinned_head_from_the_bundle() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -3426,6 +3456,9 @@ fn a_reused_torn_start_workspace_reapplies_staged_overlays() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -3954,6 +3987,9 @@ fn verify_fixture(
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
