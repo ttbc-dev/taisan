@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
+use workloop_core::store::Store;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_store::retention::{
     CategoryLimits, CategorySettings, PinState, PlanBounds, RetainedBody,
@@ -132,6 +133,8 @@ fn config() -> WorkloopConfig {
         lanes: workloop_core::domain::LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: workloop_core::domain::AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -575,7 +578,7 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 29, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     drop(store);
     // A stamp-4 file (the worker-request-export format, reclaim tables
@@ -595,13 +598,97 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, 29,
+            version, 31,
             "the stamp-4 upgrade lands on the current format"
         );
     }
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade is a no-op");
     assert!(again.reclaim_plan_open().unwrap().is_none());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A v28 store (pre-#733, lacking the observation-read indexes)
+/// upgrades additively at open: the indexes are installed, the stamp
+/// lands on 31, and every recorded row reads back unchanged.
+#[test]
+fn a_v28_store_upgrades_to_v31_preserving_rows() {
+    let fixture = Fixture::new("v28-upgrade");
+    let db = fixture.root.join("store.db");
+    let work_id;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let d = handle_command(&store, &config(), &submit("v28-submit"), NOW).unwrap();
+        let CommandDecision::Accepted { work_id: w, .. } = d else {
+            panic!("{d:?}")
+        };
+        work_id = w.unwrap();
+        // Seed one observation row so the migration proves the data
+        // survives the index install.
+        let repository = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("local-repo"),
+        );
+        store
+            .transact(|tx| {
+                tx.apply(&workloop_core::store::Effect::InsertObservation {
+                    observation: workloop_core::observation::Observation {
+                        delivery: None,
+                        subject_work_id: Some(work_id.clone()),
+                        subject_execution_id: None,
+                        fact: workloop_core::observation::ObservationFact::ChangeHead {
+                            change: ChangeRequestRef {
+                                repository: repository.clone(),
+                                change_request: ChangeRequestId::trusted("cr-1"),
+                                display_number: Some(1),
+                            },
+                            head: CommitRevision::new(repository, "head-1").unwrap(),
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+    }
+    {
+        // Downgrade to v28: drop the indexes the v28 schema did not
+        // carry and stamp the file at the previous format.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS observations_work; \
+             DROP INDEX IF EXISTS observations_fact_kind; \
+             DROP INDEX IF EXISTS observations_change; \
+             PRAGMA user_version=28;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v28 store opens and upgrades");
+    // Rows survive: the work and the seeded observation read back.
+    let observations = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    assert_eq!(observations.len(), 1);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 31, "the v28 upgrade lands on the current format");
+        for index in [
+            "observations_work",
+            "observations_fact_kind",
+            "observations_change",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='index' AND name=?1)",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "the upgrade installs {index}");
+        }
+    }
 }
 
 /// An interrupted run resumes with its phase-1 operator context

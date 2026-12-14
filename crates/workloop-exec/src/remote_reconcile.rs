@@ -223,10 +223,20 @@ pub(crate) fn remote_slot_busy(
     // same-endpoint candidate so the probe fails closed rather than
     // admit a start over a writer it cannot attribute.
     let bindings = store.transact(|tx| tx.executor_bindings_for_endpoint(endpoint_id))?;
+    // A settled cursor means the bound terminal proof is on record —
+    // the request can never hold a live writer, so its operation
+    // bodies (the big rows, ~380 KB each) are not read at all (#733).
     let request_ids: Vec<String> = bindings
         .iter()
         .map(|b| b.request_id.clone())
         .filter(|id| id != excluding)
+        .filter(|id| {
+            !store
+                .transact(|tx| tx.executor_reconcile(id))
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.settled)
+        })
         .collect();
     let mut ops_by_request: std::collections::BTreeMap<String, Vec<ExecutorOperation>> =
         std::collections::BTreeMap::new();
@@ -908,6 +918,29 @@ fn reconcile_one_inner(
             );
         }
     };
+    // The reconcile cursor reads before the operation ledger: the two
+    // cheap gates it carries decide whether the ~380KB/row bodies are
+    // owed at all this pass (#733).
+    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // A settled request — bound terminal proof adopted while the
+    // Invocation stood resolved — owes the pass nothing; its
+    // `executor_operations` rows are never read again.
+    if prior.as_ref().is_some_and(|c| c.settled) {
+        return Ok(());
+    }
+    // --- persisted backoff gate ------------------------------------------
+    // The same gate as below, moved ahead of the ledger read: inside
+    // the fault window the request is owed nothing, so its operation
+    // bodies stay on disk. A bound stop proof landing mid-window waits
+    // out the remainder — the receipt is durable, and the window is
+    // the bound the fault itself bought.
+    if prior
+        .as_ref()
+        .is_some_and(|c| c.fenced_class.is_none() && now_ms < c.next_attempt_unix_ms)
+    {
+        report.held.push(request_id);
+        return Ok(());
+    }
     let ops = match store.transact(|tx| tx.executor_operations_for_request(&request_id)) {
         Ok(ops) => ops,
         Err(e) => {
@@ -932,7 +965,6 @@ fn reconcile_one_inner(
         Some(r) => store.transact(|tx| tx.execution(&r.execution_id))?,
         None => None,
     };
-    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
     let policy = match &request {
         Some(r) => store
             .transact(|tx| tx.work(&r.work_id))?
@@ -971,7 +1003,15 @@ fn reconcile_one_inner(
         if productive {
             return reset_cursor(store, &request_id, &prior);
         }
-        return Ok(());
+        // The terminal adoption was durable before this pass and
+        // reported nothing — the request owes reconcile no further
+        // reads. Fenced requests never settle: the `RemoteFence` fact
+        // repair duty outlives the adoption.
+        return if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
+            Ok(())
+        } else {
+            settle_request(store, &request_id, &prior)
+        };
     }
 
     // --- durable fence: frozen, fact at-least-once ------------------------
@@ -997,15 +1037,6 @@ fn reconcile_one_inner(
             )?;
         }
         report.fenced.push((request_id, class));
-        return Ok(());
-    }
-
-    // --- persisted backoff gate ------------------------------------------
-    if prior
-        .as_ref()
-        .is_some_and(|c| c.fenced_class.is_none() && now_ms < c.next_attempt_unix_ms)
-    {
-        report.held.push(request_id);
         return Ok(());
     }
 
@@ -1674,6 +1705,36 @@ pub(crate) fn adopt_terminal(
     Ok(())
 }
 
+/// Mark the request settled: the bound terminal proof was already
+/// durable when the pass read it and the adoption pass reported
+/// nothing — the operation ledger is never read for it again (#733).
+/// The mark is bookkeeping on the same CAS cursor: a loss to a
+/// concurrent cursor write defers settling to the next pass, never a
+/// `ledger_conflict` fence.
+fn settle_request(
+    store: &impl Store,
+    request_id: &str,
+    prior: &Option<ExecutorReconcile>,
+) -> Result<(), ExecError> {
+    let expected = prior.as_ref().map_or(0, |c| c.updated_seq);
+    match store.transact(|tx| {
+        tx.apply(&Effect::UpsertExecutorReconcile {
+            cursor: ExecutorReconcile {
+                request_id: request_id.to_string(),
+                consecutive_faults: prior.as_ref().map_or(0, |c| c.consecutive_faults),
+                fenced_class: prior.as_ref().and_then(|c| c.fenced_class.clone()),
+                next_attempt_unix_ms: prior.as_ref().map_or(0, |c| c.next_attempt_unix_ms),
+                updated_seq: expected + 1,
+                settled: true,
+            },
+            expected_seq: expected,
+        })
+    }) {
+        Ok(()) | Err(StoreError::ConstraintConflict { .. }) => Ok(()),
+        Err(e) => Err(ExecError::Store(e)),
+    }
+}
+
 /// A productive step clears the bounded fault count; a fence survives
 /// — the Attention it names stands until a human lifts it.
 pub(crate) fn reset_cursor(
@@ -1695,6 +1756,7 @@ pub(crate) fn reset_cursor(
                 fenced_class: prior.fenced_class.clone(),
                 next_attempt_unix_ms: 0,
                 updated_seq: prior.updated_seq + 1,
+                settled: prior.settled,
             },
             expected_seq: prior.updated_seq,
         })
@@ -1749,6 +1811,7 @@ pub(crate) fn count_fault(
                 fenced_class: None,
                 next_attempt_unix_ms: next_attempt,
                 updated_seq: expected + 1,
+                settled: prior.as_ref().is_some_and(|c| c.settled),
             },
             expected_seq: expected,
         })
@@ -1899,6 +1962,10 @@ pub(crate) fn emit_fence(
                     fenced_class: Some(class.as_str().to_string()),
                     next_attempt_unix_ms: 0,
                     updated_seq: expected + 1,
+                    // A fence un-settles: the request owes the
+                    // `RemoteFence` fact's at-least-once repair on
+                    // every pass until the fact lands.
+                    settled: false,
                 },
                 expected_seq: expected,
             })

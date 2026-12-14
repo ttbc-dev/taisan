@@ -59,6 +59,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -879,7 +881,7 @@ fn a_v13_store_gains_the_executor_tables() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 29, "the upgrade lands on the current format");
+    assert_eq!(version, 31, "the upgrade lands on the current format");
     assert!(
         store
             .transact(|tx| tx.request(&request_id))

@@ -60,6 +60,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -2282,6 +2284,7 @@ fn paused_successor(store: &SqliteStore, w: &WorkId) -> ExecutionId {
                     recovery_deadline_unix_seconds: None,
                     uncertain_since_unix_seconds: None,
                     paused_since_unix_seconds: Some(NOW),
+                    paused_seconds_total: 0,
                     next_role: Some(InvocationRole::Fix),
                     resume_note: None,
                 },

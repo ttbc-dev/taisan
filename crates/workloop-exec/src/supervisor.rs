@@ -3465,23 +3465,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
-        // The binding's absolute deadline anchors at the Execution's
-        // recorded start — written once at first dispatch — plus the
-        // authorized runtime budget: the same anchor the durable
-        // request body's `budget.deadline_unix_seconds` carries, so a
-        // replayed dispatch re-derives the identical binding and a
-        // restart can never refund runtime (contract §8).
-        let deadline_unix_ms = store
-            .transact(|tx| tx.execution(&request.execution_id))?
-            .map(|e| {
-                e.started_unix_seconds
-                    .unwrap_or(now_unix_seconds)
-                    .saturating_add(
-                        i64::try_from(e.budget.runtime_limit_seconds).unwrap_or(i64::MAX),
-                    )
-                    .saturating_mul(1000)
-            })
-            .unwrap_or(now_unix_seconds.saturating_mul(1000));
+        // The binding's absolute deadline is the one the durable
+        // request body itself recorded: the Execution's active-runtime
+        // bound — `started + runtime_limit` shifted by the durably
+        // excluded pause spans (#710) — as `budget.deadline_unix_seconds`
+        // carried it at build time. A replayed dispatch re-derives the
+        // identical binding and a restart can never refund runtime
+        // (contract §8); a body built after a resume carries the
+        // pause-shifted instant the worker was granted.
+        let deadline_unix_ms = WorkerRequestV2::parse(&body.canonical_body)
+            .map(|wire| wire.budget.deadline_unix_seconds)
+            .map_err(|e| {
+                ExecError::Fault(format!(
+                    "recorded worker request body for {} does not parse: {e}",
+                    request.request_id
+                ))
+            })?
+            .saturating_mul(1000);
         // The request's own bound endpoint descriptor carries the
         // limits this request was admitted under (contract §8, #670):
         // sealed at admission, so a config reload never rewrites an
@@ -4621,13 +4621,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_placement,
             remote_verification_executor,
         };
-        crate::remote_driver::drive_remote(
+        crate::remote_driver::drive_remote_bounded(
             store,
             &self.config,
             port.as_ref(),
             &env,
             scope,
             now_unix_seconds,
+            clock,
+            deadline,
         )?;
         Ok(())
     }
@@ -4701,6 +4703,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             "report.unverifiable: report collection faulted: {e}"
                         )],
                     },
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
                 }),
@@ -7509,6 +7513,8 @@ mod tests {
                 lanes: Default::default(),
                 required_checks: vec![],
                 invariant_set: None,
+                invariant_sets: vec![],
+                invariant_set_error: None,
                 allowed_effects: AllowedEffects {
                     workspace_write: true,
                     host_write: false,
@@ -7629,6 +7635,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: false,

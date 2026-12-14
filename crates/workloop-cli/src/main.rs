@@ -199,6 +199,15 @@ enum Commands {
         /// branch.
         #[arg(long)]
         base: String,
+        /// Approve this Work under the named invariant set instead of
+        /// the installation default (#688): the id must resolve
+        /// against the approved registry — the installation's
+        /// `worker_dispatch.invariant_set` plus its declared
+        /// `worker_dispatch.invariant_sets` — or admission refuses.
+        /// The flag selects among approved sets; it never weakens
+        /// what a stamped set requires.
+        #[arg(long)]
+        invariant_set: Option<String>,
     },
     Retry {
         #[command(flatten)]
@@ -807,6 +816,7 @@ fn run(cli: Cli) -> i32 {
             target_branch,
             head,
             base,
+            invariant_set,
         } => {
             if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
                 return usage(
@@ -856,6 +866,7 @@ fn run(cli: Cli) -> i32 {
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
                 verification_writable_paths: verification_writable_path,
+                invariant_set,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch,
@@ -2629,6 +2640,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2908,6 +2921,7 @@ mod tests {
                 revision: 1,
                 items: vec!["no-todo".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec!["artifact_json".into(), "process_control".into()],
         });
         installation.verification_egress_allowlist = vec!["static.crates.io".into()];
@@ -2974,6 +2988,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = build_supervisor(&config(), &installation, &state_root)

@@ -15,6 +15,7 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
+use workloop_core::worker_v2::ReportClassification;
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -76,6 +77,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -1233,6 +1236,80 @@ fn a_refused_armed_review_frees_the_head_for_rearm() {
     assert_eq!(rearmed.state, ArmState::Armed);
 }
 
+#[test]
+fn a_parked_review_failure_keeps_its_head_covered() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-4");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // The #320 park shape: the minted request was consumed, the
+    // review Invocation resolved, and the failure settle parked the
+    // recorded vehicle with `next_role = Review` — the continuation
+    // the resume mint consumes. A failure-class report binds no
+    // `Review` observation, so without the vehicle check the coverage
+    // scan re-arms the deterministically-refused review the taxonomy
+    // already parked.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let mut parked = tx.execution(&execution)?.unwrap();
+            parked.state = ExecutionState::Paused;
+            parked.next_role = Some(InvocationRole::Review);
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: ExecutionState::Ready,
+            })
+        })
+        .unwrap();
+
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "a parked review vehicle must keep its head covered: {outcome:?}"
+    );
+
+    // The vehicle dies before the resume mints — the park frees the
+    // head and a re-emit records a fresh arm.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Paused,
+        ExecutionState::Failed,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 10).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a dead parked vehicle frees the head: {outcome:?}"
+    );
+}
+
 // --- A re-affirmed deferral writes nothing --------------------------------
 
 #[test]
@@ -1776,7 +1853,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 29, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 31, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -1865,7 +1942,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 29,
+            version, 31,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2782,6 +2859,31 @@ fn emit_fact(store: &SqliteStore, w: &WorkId, fact: ObservationFact, at: i64) {
     .unwrap();
 }
 
+/// The same delivery pinned to one Execution — the shape a
+/// `WorkerReport` fact takes, since the report binds the Invocation
+/// it resolves, never the Work's current lane.
+fn emit_fact_on(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    fact: ObservationFact,
+    at: i64,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(eid.clone()),
+            fact,
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
 fn lane_target(head: &str) -> DiffTarget {
     DiffTarget {
         change: change(),
@@ -2827,6 +2929,99 @@ fn resolve_armed_review(
         .unwrap()
         .state;
     set_execution_state(store, execution_id, current, ExecutionState::Waiting);
+}
+
+/// The durable v2 `CodeReview` body a real dispatch records for the
+/// armed request — the only proof of which `(change, head, target
+/// revision)` the review Invocation examined. Bound under the
+/// request id the arm minted.
+fn bind_review_request_body(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    review_invocation_id: &str,
+    head: &str,
+    target_revision: &str,
+) {
+    use workloop_core::worker_v2::*;
+    let repository = WireRepository {
+        host: "test-host".into(),
+        repository: "local-repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: review_invocation_id.into(),
+        request_digest: String::new(),
+        store_id: "store".into(),
+        work_id: w.0.clone(),
+        execution_id: eid.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1_048_576,
+            max_log_bytes: 33_554_432,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![
+                "taisan.worker.request/2".into(),
+                "taisan.worker.report/2".into(),
+            ],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: DiffTarget {
+                change: change().change_request.as_str().to_string(),
+                base: "0".repeat(40),
+                head: head.to_string(),
+                diff_digest: "5".repeat(64),
+                target_revision: Some(target_revision.to_string()),
+            },
+            review_source: ReviewSourceRef {
+                source: "reviewer".into(),
+                bytes: 0,
+                digest: "6".repeat(64),
+                source_revision: "0".repeat(40),
+            },
+        },
+    };
+    request.request_digest = request.digest();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: request.request_id.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: request.to_canonical_bytes(),
+                    body_digest: request.digest(),
+                },
+            })
+        })
+        .unwrap();
 }
 
 fn review_fact(head: &str) -> ObservationFact {
@@ -3089,6 +3284,366 @@ fn a_stale_head_round_does_not_discharge_the_review_arm_successor() {
         "the current target's own round discharges: {settled:?} {report:?}"
     );
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// #320 regression: a review failure settles only the target the
+/// request bound. A deterministic refusal recorded under a request
+/// dispatched against the superseded head is stale fact — the
+/// vehicle stays `waiting`, and the moved head's own review arms and
+/// mints. The same refusal bound to the *current* head still earns
+/// the named park.
+#[test]
+fn a_superseded_head_review_failure_never_parks_the_current_target() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-stale-fail");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    // The target-branch revision every real review dispatch pins
+    // (request_v2 refuses to mint without it) — observed after the
+    // ship settles so the arm mints a successor vehicle.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::BranchState {
+            repository: repo(),
+            branch: "main".into(),
+            state: BranchState::At {
+                revision: rev("tr-1"),
+            },
+        },
+        NOW + 6,
+    );
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    assert_ne!(e2, e1, "the vehicle is a successor, not the dead ship");
+    let request_id = arm.armed_request_id.clone().unwrap();
+    // The dispatch bound sha-1 + tr-1 — the durable body the settle
+    // reads to know which target this review examined.
+    bind_review_request_body(&store, &work, &e2, &request_id, "review-1", "sha-1", "tr-1");
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+
+    // The head moves before the stale review's report lands.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 15,
+    );
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 20,
+    );
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let after = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        ExecutionState::Waiting,
+        "a refusal bound to the superseded head is stale fact — it parks nothing: {after:?} {report:?}"
+    );
+    assert_eq!(
+        after.next_role, None,
+        "no park continuation is minted: {after:?}"
+    );
+
+    // The moved head owes its own review: a fresh arm records, the
+    // waiting vehicle admits it, and the mint happens — never
+    // covered-as-parked by a verdict sha-2 never earned.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 40).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(rearmed.armed_execution_id.as_ref(), Some(&e2));
+    assert!(
+        rearmed.armed_request_id.is_some(),
+        "the current head's review must mint, not wait on a stale park: {rearmed:?}"
+    );
+
+    // The same refusal bound to the current head still earns the
+    // named park — the settle is bound, not disabled.
+    let request_id2 = rearmed.armed_request_id.clone().unwrap();
+    bind_review_request_body(
+        &store,
+        &work,
+        &e2,
+        &request_id2,
+        "review-2",
+        "sha-2",
+        "tr-1",
+    );
+    resolve_armed_review(&store, &e2, &request_id2, "review-2");
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            invocation_id: InvocationId("review-2".into()),
+            request_id: request_id2.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 60,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Paused,
+        "a refusal bound to the current head still parks: {parked:?} {report:?}"
+    );
+    assert_eq!(parked.next_role, Some(InvocationRole::Review));
+    assert!(
+        parked
+            .pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("review refused")),
+        "{parked:?}"
+    );
+    // And the legitimately parked vehicle keeps its head covered —
+    // no fresh arm re-spends a deterministic refusal.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 80).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "the parked vehicle still owns the head it legitimately earned: {outcome:?}"
+    );
+}
+
+/// The same refusal recorded under a request with no retained v2
+/// body — a legacy v1 dispatch — proves no binding at all, so it can
+/// never park the current lane: the verdict keeps the retry-eligible
+/// reading the arm ledger bounds.
+#[test]
+fn a_review_failure_without_a_bound_body_never_parks() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-unbound-fail");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    // No `worker_request_body` — the v1 shape, where nothing proves
+    // which head the review examined.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 20,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let after = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        ExecutionState::Waiting,
+        "an unbound refusal is retry-eligible evidence, never a park: {after:?} {report:?}"
+    );
+    assert_eq!(after.next_role, None, "{after:?}");
+}
+
+/// The bound verdict decides even when a newer retry resolved
+/// `Abandoned` without a report: the abandoned attempt adds no
+/// verdict, so the older review bound to this target still parks —
+/// the classes that park are exactly the ones an identical re-issue
+/// reproduces.
+#[test]
+fn a_bound_review_verdict_parks_after_an_abandoned_retry() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-late-report");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::BranchState {
+            repository: repo(),
+            branch: "main".into(),
+            state: BranchState::At {
+                revision: rev("tr-1"),
+            },
+        },
+        NOW + 6,
+    );
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    bind_review_request_body(&store, &work, &e2, &request_id, "review-1", "sha-1", "tr-1");
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+
+    // The head never moved: coverage re-arms the uncovered head and
+    // mints the retry — the shape a transient-driven re-arm leaves.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 20 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(rearmed.armed_execution_id.as_ref(), Some(&e2));
+    let request_id2 = rearmed.armed_request_id.clone().unwrap();
+    // The retry resolved `Abandoned` without a report — a resolved
+    // non-`Done` newest review is the only shape that reaches the
+    // verdict picker (`assess_completion` defers entirely while any
+    // invocation is unresolved).
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-2".into()),
+                    request_id: request_id2.clone(),
+                    execution_id: e2.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Abandoned,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Waiting);
+
+    // The resolved review's report lands late — after its retry was
+    // already minted and abandoned. Its verdict is still the freshest
+    // bound verdict for this target.
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 40,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 50).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Paused,
+        "a bound verdict parks even while the retry it makes pointless is in flight: {parked:?} {report:?}"
+    );
+    assert_eq!(parked.next_role, Some(InvocationRole::Review));
 }
 
 /// The unarmed default on the lane flavor: a `kind: review_arm`
