@@ -82,6 +82,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -163,6 +165,7 @@ fn seed_shaped(store: &SqliteStore, tag: &str, incarnation: &str, launch: bool) 
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),
@@ -750,6 +753,7 @@ fn fenced_request_mints_nothing() {
                     fenced_class: Some("incarnation_changed".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -791,6 +795,7 @@ fn fenced_request_replays_nothing() {
                     fenced_class: Some("unanswerable".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -829,6 +834,7 @@ fn a_fence_without_its_fact_is_re_reported() {
                     fenced_class: Some("transport_exhausted".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -884,6 +890,7 @@ fn an_unknown_stored_fence_class_still_fences() {
                     fenced_class: Some("v2_fence_class".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1555,6 +1562,7 @@ fn backoff_gate_holds_until_the_slot() {
                     fenced_class: None,
                     next_attempt_unix_ms: (NOW + 600) * 1000,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1727,6 +1735,7 @@ fn ensure_started_refuses_a_fenced_request() {
                     fenced_class: Some("transport_exhausted".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })
@@ -1832,4 +1841,126 @@ fn remote_bound_writer_blocks_local_settle() {
         exec_state(&store, &seeded.execution_id),
         ExecutionState::Stopping
     );
+}
+
+// =====================================================================
+// Bounded reads (#733)
+// =====================================================================
+
+/// The per-pass `executor_operations` read is what a 2.9 GB ledger
+/// costs: a request whose bound terminal proof is adopted while its
+/// Invocation stands resolved owes the pass nothing further. The
+/// cursor records `settled`, and every later pass returns before the
+/// ledger read — nothing reported, nothing sent.
+#[test]
+fn a_terminal_adopted_request_settles_and_later_passes_skip_the_ledger() {
+    let store = rig("settle-terminal");
+    let seeded = seed(&store, "settle-terminal", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let observe = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    attach_receipt(&store, &observe, INCARNATION, stopped(INCARNATION));
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    // The productive adoption pass resolves the writer — settling is
+    // the *next* pass's job.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert!(report.proven.contains(&seeded.request_id));
+    assert_eq!(inv_state(&store, &seeded), InvocationState::Done);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the pass that resolves the writer does not settle"
+    );
+
+    // The adoption is durable and reported — this pass settles.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert!(report.proven.contains(&seeded.request_id));
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a non-productive terminal adoption settles the cursor"
+    );
+
+    // Settled: the pass returns before the ledger read.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 2).unwrap();
+    assert!(report.proven.is_empty());
+    assert!(report.faults.is_empty());
+    assert!(transport.sent.is_empty());
+}
+
+/// A fenced request never settles: the `RemoteFence` fact's
+/// at-least-once repair duty outlives the terminal adoption, so the
+/// ledger read — and the refence gate past it — keep running.
+#[test]
+fn a_fenced_request_never_settles() {
+    let store = rig("fenced-no-settle");
+    let seeded = seed(&store, "fenced-no-settle", INCARNATION);
+    live_writer(&store, &seeded);
+    let observe = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    attach_receipt(&store, &observe, INCARNATION, stopped(INCARNATION));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: Some("transport_exhausted".into()),
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a fenced request keeps its repair duty — never settled"
+    );
+}
+
+/// Inside the persisted backoff window the pass returns before the
+/// operation-ledger read: a ledger row that would fail integrity
+/// verification reports `held`, never a `record_corrupt` fence (#733).
+#[test]
+fn a_backoff_held_request_reports_held_without_reading_the_ledger() {
+    let db = tmp_root("held-before-ledger").join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "held-before-ledger", INCARNATION);
+    live_writer(&store, &seeded);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 1,
+                    fenced_class: None,
+                    next_attempt_unix_ms: (NOW + 600) * 1000,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    drop(store);
+    // Tamper with a durable operation body — a pass that reads the
+    // ledger fences `record_corrupt`; a pass that returns `held`
+    // first never pays for the read.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE executor_operations SET command_body=X'7b7d';")
+        .unwrap();
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.held, vec![seeded.request_id.clone()]);
+    assert!(report.fenced.is_empty());
+    assert!(report.faults.is_empty());
 }

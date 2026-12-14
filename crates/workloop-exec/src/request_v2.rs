@@ -318,6 +318,7 @@ fn adopted_predecessor(
         work_id: work.id.clone(),
         produced: target.head.object.clone(),
         base: binding.base.object.clone(),
+        verification_placement: None,
         manifest_digest: String::new(),
         recorded_seq: 0,
     }))
@@ -969,6 +970,16 @@ pub fn build_request_body(
         }
     }
 
+    // The operator resume note (#704) rides this request as a trailing,
+    // visibly marked constraints entry — the same list the goal body
+    // renders, so the note reaches the worker identically in both
+    // places and the retained goal digest binds it too. Absent a note
+    // the list is the spec's constraints verbatim.
+    let mut constraints = durable.spec.payload.constraints.clone();
+    if let Some(note) = &request.resume_note {
+        constraints.push(format!("operator-resume-note: {note}"));
+    }
+
     // The goal body: the approved intent and constraints rendered as
     // Markdown, retained at its type-tagged digest path. The role is
     // part of the render so a Coding and a Fix goal over one spec are
@@ -976,7 +987,7 @@ pub fn build_request_body(
     let goal_bytes = goal_body_bytes(
         request.role.clone(),
         &durable.spec.payload.intent,
-        &durable.spec.payload.constraints,
+        &constraints,
     );
     let goal_digest = goal_body_digest(&goal_bytes);
     let goal = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
@@ -1083,7 +1094,7 @@ pub fn build_request_body(
         InvocationRole::Coding => TaskBody::Coding {
             goal: goal.expect("coding always builds a goal"),
             issues,
-            constraints: durable.spec.payload.constraints.clone(),
+            constraints,
             verification_argv: durable.spec.payload.verification_argv.clone(),
         },
         InvocationRole::Fix => {
@@ -1224,7 +1235,7 @@ pub fn build_request_body(
                 issues,
                 predecessor: predecessor_ref,
                 origin: Box::new(origin),
-                constraints: durable.spec.payload.constraints.clone(),
+                constraints,
                 verification_argv: durable.spec.payload.verification_argv.clone(),
             }
         }
@@ -1468,15 +1479,17 @@ pub fn build_request_body(
     };
 
     // --- budget ---------------------------------------------------------
-    // The deadline anchors at first dispatch and is the Execution's
-    // recorded runtime limit; `max_runtime_seconds` is what remains.
-    let started = durable
-        .execution
-        .started_unix_seconds
-        .unwrap_or(now_unix_seconds);
+    // The deadline anchors at first dispatch: the Execution's recorded
+    // runtime limit shifted by the durably excluded pause spans — the
+    // same active-time bound `over_runtime` enforces (#710), so a pause
+    // that spanned the old wall instant does not strand a resumed
+    // Execution at dispatch. `max_runtime_seconds` is what remains.
     let runtime_limit =
         i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
-    let deadline = started.saturating_add(runtime_limit);
+    let deadline = durable
+        .execution
+        .runtime_deadline_unix_seconds(now_unix_seconds)
+        .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
     if deadline <= now_unix_seconds {
         return Err(refusal(invalid("request deadline has already elapsed")));
     }

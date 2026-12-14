@@ -338,13 +338,20 @@ fn attention_views(
         .observations_for_work(work_id)?
         .into_iter()
         .filter(|observation| {
-            // A merge-detection check is ordering bookkeeping — evidence
-            // of the read itself, minted fresh every pass — so it must
-            // not count as new Work evidence: its per-pass record would
-            // mint a new occurrence id and resurface an acknowledged
-            // Attention on every pass.
+            // Per-pass bookkeeping — evidence of the read itself, not
+            // new Work evidence — must not count: its per-pass record
+            // would mint a new occurrence id and resurface an
+            // acknowledged Attention on every pass. A merge-detection
+            // check is ordering bookkeeping minted fresh every pass; a
+            // scoped capability report is stamped with its Work only to
+            // bound the `capability_held` re-drive (#454), and its real
+            // consequences (minted intents, stage effects) carry their
+            // own evidence facts.
             observation.subject_execution_id.is_none()
-                && !matches!(observation.fact, ObservationFact::MergeCheck { .. })
+                && !matches!(
+                    observation.fact,
+                    ObservationFact::MergeCheck { .. } | ObservationFact::CapabilityReport { .. }
+                )
         })
         .count();
     let occurrence = format!(
@@ -900,14 +907,103 @@ pub fn attention(
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<QueryResult<Vec<AttentionView>>, StoreError> {
+    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, 0)? {
+        QueryResult::Found {
+            value,
+            as_of,
+            sources,
+        } => Ok(QueryResult::Found {
+            value: value.views,
+            as_of,
+            sources,
+        }),
+        QueryResult::NotFound => Ok(QueryResult::NotFound),
+        QueryResult::Forbidden => Ok(QueryResult::Forbidden),
+        QueryResult::StoreUnavailable => Ok(QueryResult::StoreUnavailable),
+    }
+}
+
+/// What one bounded Attention pass derived (#721): the Attention
+/// versions plus the scan's coverage record — how many Works were
+/// serviced this pass and which ones the per-pass bound left for
+/// later passes.
+#[derive(Debug, Clone)]
+pub struct AttentionScan {
+    pub views: Vec<AttentionView>,
+    /// Works the pass serviced / Works in the store — equal unless
+    /// the bound cut the window.
+    pub works_scanned: usize,
+    pub works_total: usize,
+    /// Works deferred to a later pass by the per-pass bound, in
+    /// service order — the first entry is the Work the next window
+    /// starts at, so a caller persisting a bounded prefix keeps the
+    /// resume anchor.
+    pub deferred: Vec<WorkId>,
+    /// Where the next unscoped window starts — the caller owns
+    /// committing it, so a scan whose reads fail never consumes a
+    /// rotation window: the caller leaves its cursor where it was.
+    pub next_cursor: usize,
+}
+
+/// The bounded Attention derivation the run loop's pass uses (#721):
+/// an unscoped scan services at most `max_works` Works per pass,
+/// rotating least-recently-serviced — `cursor` is the caller-carried
+/// index into the `works()` ordering at which the next window starts,
+/// so the same leading set cannot consume the bound on every pass and
+/// every Work is reached within `ceil(total / max_works)` passes. The
+/// rotation reads `works()`'s `created_seq` order as append-only — a
+/// future Work-deletion path would shift indices under a held cursor.
+/// The cursor is an input only: the position after this window comes
+/// back as `AttentionScan::next_cursor`, which the caller commits
+/// only once the scan's reads — and the transaction they run in —
+/// have succeeded. A scoped scan — and a store that fits the bound —
+/// is unaffected; the unbound dropped-arm scan is global bookkeeping
+/// and still runs on every call.
+pub fn attention_bounded(
+    tx: &dyn ReadView,
+    work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
+    max_works: usize,
+    cursor: usize,
+) -> Result<QueryResult<AttentionScan>, StoreError> {
     let mut out = Vec::new();
     let works: Vec<WorkId> = match work_id {
         Some(w) => vec![w.clone()],
         None => tx.works()?.into_iter().map(|w| w.id).collect(),
     };
-    for w in works {
-        if let Some(e) = current_execution(tx, &w)? {
-            out.extend(derive_attention(tx, &w, &e, now_unix_seconds)?);
+    let works_total = works.len();
+    let (scanned, deferred, next_cursor) = if work_id.is_some() {
+        // A scoped scan is a diagnostic detour: the rotation cursor
+        // tracks unscoped windows only, so it is left untouched.
+        (works, Vec::new(), cursor)
+    } else if works_total <= max_works {
+        (works, Vec::new(), 0)
+    } else {
+        let start = cursor % works_total;
+        let scanned: Vec<WorkId> = works
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(max_works)
+            .cloned()
+            .collect();
+        let next_cursor = (start + scanned.len()) % works_total;
+        // The remainder in service order — wrapping from the window
+        // the next pass opens at — so the first entry is itself the
+        // resume anchor a restarted run re-reads from the report.
+        let deferred = works
+            .iter()
+            .cycle()
+            .skip(next_cursor)
+            .take(works_total - scanned.len())
+            .cloned()
+            .collect();
+        (scanned, deferred, next_cursor)
+    };
+    let works_scanned = scanned.len();
+    for w in &scanned {
+        if let Some(e) = current_execution(tx, w)? {
+            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
         }
     }
     // D4's unbound half: a dropped review arm with no live bound Work
@@ -949,7 +1045,13 @@ pub fn attention(
         }
     }
     Ok(QueryResult::Found {
-        value: out,
+        value: AttentionScan {
+            views: out,
+            works_scanned,
+            works_total,
+            deferred,
+            next_cursor,
+        },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
     })
@@ -1454,10 +1556,11 @@ pub enum WriterState {
 pub struct SupervisionRecord {
     pub execution_id: ExecutionId,
     /// The earliest bound supervision must act on, as a wall-clock
-    /// instant: the Execution's runtime deadline once dispatched, and
-    /// the Work-wide automatic-time deadline once the chain has a first
-    /// dispatch (shifted by recorded human-decision waiting, which the
-    /// ceiling excludes). `None` while neither bound is anchored.
+    /// instant: the Execution's active-runtime deadline once dispatched
+    /// (shifted by durably excluded pause spans, evaluated at `now`),
+    /// and the Work-wide automatic-time deadline once the chain has a
+    /// first dispatch (shifted by recorded human-decision waiting, which
+    /// the ceiling excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1474,17 +1577,16 @@ pub struct SupervisionRecord {
 pub fn supervision(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
+    now_unix_seconds: i64,
 ) -> Result<Option<SupervisionRecord>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    // Durable bounds are u64 and can exceed the i64 instant domain —
-    // an `extend-budget`-widened ceiling is one reachable writer. Clamp
-    // each term and saturate the sum: a bound past i64::MAX reads as
-    // "far future", never a wrapped or panicking deadline.
-    let mut deadline = execution
-        .started_unix_seconds
-        .map(|s| s.saturating_add(bounded_seconds(execution.budget.runtime_limit_seconds)));
+    // `runtime_deadline_unix_seconds` saturates every u64 bound term at
+    // the i64 instant domain — an `extend-budget`-widened ceiling past
+    // i64::MAX reads as "far future", never a wrapped or panicking
+    // deadline (#709).
+    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
@@ -1598,7 +1700,7 @@ pub fn current_read(
     subject: &ReadSubject,
 ) -> Result<Option<RecordedRead>, StoreError> {
     let mut current: Option<RecordedRead> = None;
-    for o in tx.all_observations()? {
+    for o in tx.observations_of_kind("host_read")? {
         let ObservationFact::HostRead {
             subject: s,
             revision,

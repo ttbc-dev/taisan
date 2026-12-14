@@ -64,6 +64,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -595,6 +597,7 @@ fn resume_bypasses_the_pending_limit() {
         &req(
             "resume-a-1",
             CommandBody::Resume {
+                note: None,
                 work_id: wa.clone(),
                 expected_work_version: work_version(&store, &wa),
                 execution_id: ea.clone(),
@@ -792,7 +795,7 @@ fn a_v8_store_upgrades_to_the_current_format_additively() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 27);
+    assert_eq!(version, 31);
 
     // The new table exists and reads empty — the documented default
     // applies until a guarded write lands.

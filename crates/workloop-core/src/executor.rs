@@ -2151,6 +2151,17 @@ pub struct ExecutorReconcile {
     pub next_attempt_unix_ms: i64,
     /// Compare-and-set sequence; `0` on a row not yet committed.
     pub updated_seq: i64,
+    /// The request's reconcile work is done: a bound-incarnation
+    /// terminal receipt was adopted while the Invocation stood
+    /// resolved, so no reconcile pass ever reads its
+    /// `executor_operations` rows again (#733 — the per-pass
+    /// full-body ledger load is what this flag exists to skip). A
+    /// later fence write clears it: a fenced request owes the
+    /// at-least-once `RemoteFence` fact repair every pass.
+    /// `#[serde(default)]` keeps cursors serialized before the
+    /// column existed loadable.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 /// The `phase` vocabulary a [`VerificationRunRecord`] may carry —

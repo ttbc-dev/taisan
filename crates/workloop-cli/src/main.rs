@@ -199,6 +199,15 @@ enum Commands {
         /// branch.
         #[arg(long)]
         base: String,
+        /// Approve this Work under the named invariant set instead of
+        /// the installation default (#688): the id must resolve
+        /// against the approved registry — the installation's
+        /// `worker_dispatch.invariant_set` plus its declared
+        /// `worker_dispatch.invariant_sets` — or admission refuses.
+        /// The flag selects among approved sets; it never weakens
+        /// what a stamped set requires.
+        #[arg(long)]
+        invariant_set: Option<String>,
     },
     Retry {
         #[command(flatten)]
@@ -211,6 +220,11 @@ enum Commands {
         target: WorkTarget,
         #[arg(long)]
         execution: String,
+        /// Operator instruction recorded on the Execution and carried,
+        /// one-shot, as a marked trailing constraints entry in the next
+        /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
+        #[arg(long)]
+        note: Option<String>,
     },
     /// Extend a Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
@@ -816,6 +830,7 @@ fn run(cli: Cli) -> i32 {
             target_branch,
             head,
             base,
+            invariant_set,
         } => {
             if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
                 return usage(
@@ -865,6 +880,7 @@ fn run(cli: Cli) -> i32 {
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
                 verification_writable_paths: verification_writable_path,
+                invariant_set,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch,
@@ -882,10 +898,15 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             expected_execution_id: ExecutionId(expected_execution),
         })),
-        Commands::Resume { target, execution } => mutation(request(CommandBody::Resume {
+        Commands::Resume {
+            target,
+            execution,
+            note,
+        } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
+            note,
         })),
         Commands::ExtendBudget {
             target,
@@ -1087,6 +1108,16 @@ fn run(cli: Cli) -> i32 {
                     state_root.clone(),
                 )
             });
+            // The scheduling state the pass consults (#721) — deferral
+            // streaks and the attention rotation — lives here because
+            // `Pass` is rebuilt per tick: one run's passes share it so
+            // a starved phase escalates within the documented bound,
+            // and a restart re-derives it from the durable tick reports
+            // so the bound holds across processes too.
+            let mut schedule = run_loop::TickSchedule::resumed(&store).unwrap_or_else(|e| {
+                eprintln!("taisan: tick schedule resume: {e}");
+                run_loop::TickSchedule::default()
+            });
             let mut passes_done = 0u32;
             loop {
                 if shutdown_requested() {
@@ -1101,6 +1132,7 @@ fn run(cli: Cli) -> i32 {
                         supervisor: supervisor.as_ref(),
                         host: &mut github,
                         state_root: &state_root,
+                        schedule: &mut schedule,
                     },
                     scope.as_ref(),
                     &mut clock,
@@ -2632,6 +2664,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2779,6 +2813,7 @@ mod tests {
                 supervisor: None,
                 host,
                 state_root: state_root.as_path(),
+                schedule: &mut run_loop::TickSchedule::default(),
             },
             None,
             &mut now,
@@ -2910,6 +2945,7 @@ mod tests {
                 revision: 1,
                 items: vec!["no-todo".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec!["artifact_json".into(), "process_control".into()],
         });
         installation.verification_egress_allowlist = vec!["static.crates.io".into()];
@@ -2976,6 +3012,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = build_supervisor(&config(), &installation, &state_root)

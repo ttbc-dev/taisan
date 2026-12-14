@@ -23,6 +23,7 @@ use workloop_core::executor::{
     VerificationRunRecord, collection_digest,
 };
 use workloop_core::identity::*;
+use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
@@ -36,8 +37,8 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     HostTemplate, VerificationRecordOutcome, WorkloopConfig, admit_queued, admit_queued_role,
-    classify_failure, handle_command, handle_observation, material_progress_basis,
-    record_verification_result, sweep,
+    classify_failure, consume_due_recovery_intents, dispatch_scan, handle_command,
+    handle_observation, material_progress_basis, record_verification_result, sweep,
 };
 use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
@@ -125,6 +126,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -495,6 +498,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
@@ -2531,6 +2535,104 @@ fn an_adopted_review_pins_the_target_head_as_its_workspace_base() {
     assert_eq!(target.target_revision.as_deref(), Some(tip.as_str()));
 }
 
+/// #704: a `resume --note` rides the next Coding request as a marked
+/// trailing `constraints` entry — in `task.constraints` and inside the
+/// retained goal body — while every spec-fixed input stays untouched.
+#[test]
+fn a_resume_note_lands_as_a_marked_trailing_constraint() {
+    let root = tmp_root("resume-note");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid, _req0) = admit(&store, "v2-note", vec![]);
+
+    // Pause the admitted Execution, then resume carrying the bounded
+    // operator instruction.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "v2-note-resume".into(),
+            body: CommandBody::Resume {
+                note: Some("fix only the TS2554 errors".into()),
+                work_id,
+                expected_work_version: 1,
+                execution_id: eid.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+
+    // The next mint consumes the note: the request row carries it, the
+    // Execution row is cleared in the same commit.
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &config(), &eid, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    assert_eq!(admitted.resume_note, None, "the mint consumed the note");
+    let request = store
+        .transact(|tx| tx.request(&format!("{}:inv:1", eid.0)))
+        .unwrap()
+        .expect("the second mint recorded a request row");
+    assert_eq!(
+        request.resume_note.as_deref(),
+        Some("fix only the TS2554 errors")
+    );
+
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-note-1",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding {
+        goal,
+        constraints,
+        verification_argv,
+        issues,
+    } = &wire.task
+    else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert_eq!(
+        constraints.last().map(String::as_str),
+        Some("operator-resume-note: fix only the TS2554 errors"),
+        "the note is the trailing, visibly marked constraints entry"
+    );
+    assert!(issues.is_empty() && verification_argv.is_empty());
+    // The goal body renders the same constraint list — the note is
+    // visible in the worker's Markdown goal too.
+    let resolved = BodyStore::new(state_root.to_path_buf())
+        .resolve_at(store.body_catalog(), CAS_CATEGORY, &goal.body_ref)
+        .unwrap()
+        .expect("goal body resolves");
+    let goal_text = String::from_utf8(resolved.bytes).unwrap();
+    assert!(
+        goal_text.contains("operator-resume-note: fix only the TS2554 errors"),
+        "the retained goal renders the marked note: {goal_text}"
+    );
+}
+
 #[test]
 fn a_restart_replays_the_recorded_invocation_and_stored_body() {
     let root = tmp_root("restart");
@@ -3236,6 +3338,64 @@ fn a_deadline_elapsed_during_launch_preparation_abandons_before_spawn() {
         launch_refusals(&store, &w),
         vec!["request deadline elapsed during launch preparation".to_string()],
         "the spawn-boundary abandon reports its refusal"
+    );
+}
+
+/// #710: the request deadline derives from the Execution's
+/// active-runtime bound — `started + runtime_limit` shifted by the
+/// durably recorded `paused_seconds_total` — not the raw wall instant.
+/// A pause that spanned the old deadline is excluded, so a resumed
+/// Execution whose active budget remains still dispatches, and the
+/// wire budget reports the pause-shifted instant and remainder; the
+/// executor binding re-derives its deadline from this same wire value.
+#[test]
+fn a_resumed_request_deadline_excludes_recorded_pause_time() {
+    let root = tmp_root("pause-deadline");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _produced) = git_source(&root);
+    let (_w, e, rid0) = admit(&store, "v2-pause", vec![]);
+    // Started 2h ago under a 1h limit but paused 90 min durably: the
+    // old `started + limit` wall instant is spent, the active bound
+    // still holds 30 min.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.budget.runtime_limit_seconds = 3600;
+            exec.started_unix_seconds = Some(NOW - 7200);
+            exec.paused_seconds_total = 5400;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid0)
+        .expect("request pending");
+
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-pause-1",
+        NOW,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.budget.deadline_unix_seconds,
+        NOW + 1800,
+        "the wire deadline shifts by the recorded pause span"
+    );
+    assert_eq!(
+        wire.budget.max_runtime_seconds, 1800,
+        "the remaining budget is what the active-time deadline implies"
     );
 }
 
@@ -3974,6 +4134,7 @@ fn a_finished_v2_invocation_records_classified_report_evidence() {
         classification,
         report,
         log,
+        ..
     } = fact
     else {
         unreachable!()
@@ -5948,7 +6109,10 @@ fn multi_requirement_proof_resolves_conjunctively() {
     };
 
     // pass + sibling fail → conjunctive negative: the violated pause
-    // and the machine-minted Negative verdict, no checker.
+    // and the machine-minted Negative verdict, no checker. On a
+    // produced artifact the pause authorizes its own bounded fix
+    // requeue (#713) — the rig never consumes recovery intents, so the
+    // recorded authorization is what persists here.
     {
         let set = multi(&["verification_argv[0]", "verification_argv[1]"]);
         let cfg = stamped_cfg(&set);
@@ -5960,6 +6124,16 @@ fn multi_requirement_proof_resolves_conjunctively() {
             e.state,
             ExecutionState::Paused,
             "the bound failure settles the lane to the repair hold: {e:?}"
+        );
+        assert_eq!(
+            e.repair_prerequisites,
+            vec![RepairPrerequisite::AutomaticRequeue],
+            "the recorded pause authorized its bounded fix round: {e:?}"
+        );
+        assert_eq!(
+            e.next_role,
+            Some(InvocationRole::Fix),
+            "the requeue's armed role is the bounded fix: {e:?}"
         );
         assert!(
             rig.store
@@ -6404,8 +6578,11 @@ fn an_all_mechanical_set_settles_with_no_invariant_check_invocation() {
 
 /// A bound `Fail` is conclusive negative machine evidence (#602): the
 /// lane records the violation — a `Negative` verdict item on the
-/// Core-minted fact — and pauses for the same operator decision a
-/// negative report earns, without an `invariant_check` Invocation.
+/// Core-minted fact — and pauses, without an `invariant_check`
+/// Invocation. On a produced artifact the pause authorizes its own
+/// bounded continuation (#713): `automatic_requeue` — never an
+/// operator hold — with `fix` armed as the recorded continuation and
+/// the failed evidence named in the pause detail.
 #[test]
 fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
     // `verification_argv[1]` is the fixture's `fail` row.
@@ -6427,15 +6604,32 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
         ExecutionState::Paused,
         "the bound failure settles the lane to the repair hold: {e:?}"
     );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the produced artifact's pause authorized its own continuation: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the armed continuation is the bounded fix round: {e:?}"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("vr-a") && r.contains("automatic fix requeue")),
+        "the pause detail names the failed evidence and its continuation: {e:?}"
+    );
     let decisions = rig
         .store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
         .unwrap();
     assert!(
-        decisions
-            .iter()
-            .any(|d| d.classification == "invariant_violation"),
-        "the decision ledger names the violation: {decisions:?}"
+        decisions.iter().any(|d| {
+            d.classification == "invariant_violation"
+                && d.prerequisites == vec![RepairPrerequisite::AutomaticRequeue]
+        }),
+        "the decision ledger names the violation and its authorized requeue: {decisions:?}"
     );
     let (complete, bound_to, verdicts) =
         newest_assessment(&rig.store, &rig.work_id).expect("the settle minted an Assessment");
@@ -6455,6 +6649,246 @@ fn a_mechanical_failure_records_the_violation_and_pauses_the_lane() {
             .iter()
             .all(|i| i.role != InvocationRole::InvariantCheck),
         "the violation never owed a checker: {invocations:?}"
+    );
+}
+
+/// #713 end to end: the `automatic_requeue` pause's scheduled intent
+/// fires without any operator Command, the queued Execution admits a
+/// `fix` Invocation whose `prepublication` origin binds the stored
+/// `Fail` row — the verify output verbatim, materialized read-only in
+/// the writer's staged input — and once the Work-wide fix account is
+/// spent a further failure's requeue settles on `operator_decision`,
+/// the same human gate every other repair class keeps.
+#[test]
+fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
+    // `verification_argv[1]` is the fixture's `fail` row.
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-autoreq", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the pause authorizes its own requeue: {e:?}"
+    );
+
+    // The scheduled requeue intent fires with no operator Command.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "the authorized requeue fired: {scan:?}");
+    assert!(scan.held.is_empty(), "no hold fired on the fire: {scan:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert!(
+        e.pause_reason.is_none() && e.repair_prerequisites.is_empty(),
+        "the requeue cleared the recorded hold: {e:?}"
+    );
+
+    // Dispatch admission mints the armed role: a Fix whose
+    // prepublication origin binds the stored `Fail` row.
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert_eq!(scan.admitted, vec![rig.execution_id.clone()]);
+    let fix_rid = format!("{}:inv:1", rig.execution_id.0);
+
+    // The fix invocation launches — consume builds the durable body —
+    // and its staged input carries the verify output verbatim as the
+    // retained evidence body.
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&request_body(&rig.store, &fix_rid).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Fix);
+    let TaskBody::Fix {
+        predecessor,
+        origin,
+        ..
+    } = &wire.task
+    else {
+        panic!("expected fix task: {:?}", wire.task)
+    };
+    assert_eq!(predecessor.artifact_id, rig.artifact_id);
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("expected prepublication origin: {origin:?}")
+    };
+    assert_eq!(
+        failed_evidence
+            .iter()
+            .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [("vr-a", "verification")],
+        "the fix binds exactly the stored `Fail` row"
+    );
+    let invocation = invocation_for(&rig.store, &fix_rid).expect("fix invocation");
+    let input = invocation_io_root(&rig.sup.workspace_root)
+        .join(&invocation.id.0)
+        .join("input");
+    let evidence = std::fs::read_to_string(input.join("evidence-0.json"))
+        .expect("the failed-evidence body materializes");
+    assert!(
+        evidence.contains("error: lint `needless_borrow` failed"),
+        "the stored verify output is fed back verbatim: {evidence}"
+    );
+    drive_to_done(&rig.sup, &rig.store, &fix_rid);
+
+    // The bound is the escalation: with the Work-wide fix account
+    // already holding one charged fix, the next failure's automatic
+    // requeue meets the spent bound and re-pauses on the operator
+    // hold — never an unbounded loop.
+    rig.store
+        .transact(|tx| {
+            let mut work = tx.work(&rig.work_id)?.unwrap();
+            let expected = work.version;
+            work.policy.max_fix_invocations = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    for _ in 0..80 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+        rig.store
+            .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+            .unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state == ExecutionState::Paused
+            && e.repair_prerequisites
+                .contains(&RepairPrerequisite::OperatorDecision)
+        {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the spent fix bound re-pauses for the operator: {e:?}\n{decisions:?}"
+    );
+    assert!(
+        e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the bound escalation is the operator gate: {e:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the recorded decision names the spent bound: {decisions:?}"
+    );
+}
+
+/// #713: an Execution admitted for a conflict repair keeps the
+/// episode's `conflict_repair` payload on `input.input` — nothing
+/// rewrites the field after `trigger_conflict_repair`. When the bound
+/// verification of the repair's produced artifact then fails, the
+/// `automatic_requeue` arm authorizes a verification-repair fix, not
+/// another conflict repair: the recorded pause must drop the stale
+/// payload so the armed Fix admission falls through `conflict_origin`
+/// and binds the stored `Fail` row. Carrying the payload forward would
+/// mint a `conflict` origin against the pre-repair pair, refuse
+/// `head_stale` on the moved produced commit, and — `DispatchRefused`
+/// re-arms `Fix` — re-issue the identical refusal on every resume.
+#[test]
+fn an_auto_requeue_drops_the_stale_conflict_repair_payload() {
+    let items = bound_only_set("verification_argv[1]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-autoreq-conflict", ic_argv("[]"), true, &cfg, items);
+    // The payload `trigger_conflict_repair` records on the Execution
+    // (work.rs's queued-reenter and successor paths): the source head
+    // is the revision the repair diffed from — not the commit the fix
+    // then produced, so the pair is stale the moment verification
+    // runs against the produced artifact.
+    let conflict_head = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    let conflict_base = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    let episode = ConflictEpisode::new(rig.change.clone(), conflict_head, conflict_base).unwrap();
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.unwrap();
+            let expected_state = e.state.clone();
+            e.input.input = conflict_payload(&episode, &["src/lib.rs".to_string()]);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state,
+            })
+        })
+        .unwrap();
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the pause authorizes its own requeue: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the armed continuation is the bounded fix round: {e:?}"
+    );
+    assert_ne!(
+        e.input.input.get("kind").and_then(|k| k.as_str()),
+        Some("conflict_repair"),
+        "the authorized requeue must not carry the stale conflict payload: {:?}",
+        e.input.input
+    );
+    assert!(
+        e.input.input.get("intent").is_some() && e.input.input.get("verification_argv").is_some(),
+        "the pause restores the spec-shaped input the payload displaced: {:?}",
+        e.input.input
+    );
+    assert!(
+        e.input.input.get("episode_id").is_none(),
+        "the cleared row no longer witnesses the episode for \
+         conflict_episode_already_recorded: {:?}",
+        e.input.input
+    );
+
+    // The fired requeue admits the armed Fix — the minted request
+    // binds the stored `Fail` row under the prepublication origin,
+    // never the stale conflict pair.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "the authorized requeue fired: {scan:?}");
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert_eq!(scan.admitted, vec![rig.execution_id.clone()]);
+    let fix_rid = format!("{}:inv:1", rig.execution_id.0);
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&request_body(&rig.store, &fix_rid).canonical_body).unwrap();
+    let TaskBody::Fix { origin, .. } = &wire.task else {
+        panic!("expected fix task: {:?}", wire.task)
+    };
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("expected prepublication origin, not the stale conflict pair: {origin:?}")
+    };
+    assert_eq!(
+        failed_evidence
+            .iter()
+            .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [("vr-a", "verification")],
+        "the fix binds exactly the stored `Fail` row"
     );
 }
 
@@ -6517,10 +6951,21 @@ fn a_base_exhibited_failure_settles_as_base_degradation() {
             break;
         }
     }
+    let e = execution(&rig.store, &rig.execution_id);
     assert_eq!(
-        execution(&rig.store, &rig.execution_id).state,
+        e.state,
         ExecutionState::Paused,
         "the bound failure settles the lane to the repair hold"
+    );
+    assert!(
+        e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "every failure pre-existing on base is not a defect the produced \
+         change owns — the hold stays an operator decision (#713): {e:?}"
+    );
+    assert_eq!(
+        e.next_role, None,
+        "no continuation is armed for an operator-decision hold: {e:?}"
     );
     let decisions = rig
         .store
@@ -7790,16 +8235,20 @@ fn lifecycle_precedence_negative_over_pending_over_nonpositive() {
 }
 
 // -------------------------------------------------------------------
-// #602 Stage B — adopted Work dispositions (D-2): admission refuses
-// the unsupported combination before any claim; an already-approved
-// adopted Work under a bound set settles the explicit unsupported
-// repair pause; a semantic-only adopted Work is untouched.
+// #664 — adopted-head verification (D-2 lifted): admission accepts
+// `adopt` + proof-bound set; the supervisor sweep mints the
+// provenance row, establishes custody from the configured source
+// mirror, pins placement on the row, and records the same evidence a
+// lane artifact carries; custody the mirror cannot supply records the
+// typed repair-owed marker rather than a silent pending; a head
+// change reverifies the new artifact id.
 // -------------------------------------------------------------------
 
-/// Admission refuses `adopt` + proof-bound set — before any Work,
-/// claim, or external effect exists (D-2).
+/// Admission accepts `adopt` + proof-bound set — the adopted head is
+/// a verification subject under the sweep, so the combination is
+/// provable (#664 supersedes the D-2 refusal).
 #[test]
-fn adopt_with_a_proof_bound_set_is_refused() {
+fn adopt_with_a_proof_bound_set_is_accepted() {
     let store = SqliteStore::in_memory(1).unwrap();
     let root = tmp_root("adopt-bound");
     let (_src, base, head) = git_source(&root);
@@ -7821,6 +8270,7 @@ fn adopt_with_a_proof_bound_set_is_refused() {
                 constraints: vec![],
                 verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -7834,56 +8284,57 @@ fn adopt_with_a_proof_bound_set_is_refused() {
     )
     .unwrap();
     match d {
-        CommandDecision::Rejected { reason, .. } => {
-            assert_eq!(reason, RejectionCode::UnsupportedCapability)
+        CommandDecision::Accepted {
+            work_id: Some(work_id),
+            ..
+        } => {
+            let work = store
+                .transact(|tx| tx.work(&work_id))
+                .unwrap()
+                .expect("the admitted work exists");
+            assert!(
+                work.change_binding.is_some(),
+                "the adopted work records its change binding"
+            );
         }
-        other => panic!("the adopted + bound combination must be refused: {other:?}"),
+        other => panic!("the adopted + bound combination admits (#664): {other:?}"),
     }
-    assert!(
-        store.transact(|tx| tx.works()).unwrap().is_empty(),
-        "refusal happens before any Work exists"
-    );
 }
 
-/// An already-approved adopted Work whose approved spec revision is
-/// upgraded to a bound set (the pre-refusal configuration, replayed)
-/// settles the explicit unsupported repair pause — machine-owned
-/// items on an adopted-head artifact have no verification path, so
-/// no check mints and no semantic fallback runs (D-2).
-#[test]
-fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
-    let root = tmp_root("adopt-upg");
-    let state_root = root.join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-    let store = SqliteStore::in_memory(1).unwrap();
-    let (src, base, head) = git_source(&root);
+/// Drive the `adopt` command the sweep tests verify — one helper
+/// keeps the binding shape identical across them. Returns the admitted
+/// Work id; the caller still owns the source repo the mirror reads.
+fn adopt_bound_work(
+    store: &SqliteStore,
+    change_request: &str,
+    display: u64,
+    head: &str,
+    base: &str,
+) -> WorkId {
     let change = ChangeRequestRef {
         repository: repo(),
-        change_request: ChangeRequestId::trusted("cr-adopt-upg"),
-        display_number: Some(7),
+        change_request: ChangeRequestId::trusted(change_request),
+        display_number: Some(display),
     };
-    // The review lane discharges ahead of the invariant lane — drop
-    // it so the gate itself is what this test exercises.
-    let mut adopt_cfg = config();
-    adopt_cfg.lanes.code_review = false;
     let d = handle_command(
-        &store,
-        &adopt_cfg,
+        store,
+        &stamped_cfg(&bound_only_set("verification_argv[0]")),
         &CommandRequest {
             actor: actor(),
             origin: Origin("cli".into()),
-            idempotency_key: "ic-adopt-upg".into(),
+            idempotency_key: format!("ic-{change_request}"),
             body: CommandBody::Adopt {
                 intent: "converge the adopted change".into(),
                 sources: vec![],
                 constraints: vec![],
-                verification_argv: vec![vec!["cargo".to_string(), "test".to_string()]],
+                verification_argv: vec![vec!["true".to_string()]],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
                     target_branch: "main".into(),
-                    head: CommitRevision::new(repo(), head.clone()).unwrap(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
                     base: CommitRevision::new(repo(), base).unwrap(),
                 }),
             },
@@ -7891,149 +8342,729 @@ fn an_approved_adopted_work_under_a_bound_set_settles_unsupported() {
         NOW,
     )
     .unwrap();
-    let (w, e1) = match d {
+    match d {
         CommandDecision::Accepted {
             work_id: Some(work_id),
-            effect: CommandEffect::WorkCreated { execution_id },
             ..
-        } => (work_id, execution_id),
-        other => panic!("semantic-only adopt is unaffected: {other:?}"),
-    };
-    // The spec revision upgrade re-approves the Work under a bound set
-    // — the shape an installation stamped before the admission refusal
-    // existed.
-    let bound_set = SpecInvariantSet {
-        id: "invariants-1".into(),
-        revision: 1,
-        digest: InvariantSetBody::new("invariants-1", 1, bound_only_set("verification_argv[0]"))
-            .wire_digest(),
-        items: bound_only_set("verification_argv[0]"),
-    };
-    store
-        .transact(|tx| {
-            let mut spec = tx.spec(&w, Some(1))?.expect("spec exists");
-            spec.payload.invariant_set = Some(bound_set);
-            spec.revision = 2;
-            let payload_json = serde_json::to_value(&spec.payload).unwrap();
-            spec.digest = sha256_hex("spec-v1", &canonical_json(&payload_json));
-            spec.recorded_seq = tx.alloc_seq()?;
-            tx.apply(&Effect::InsertSpec { spec })?;
-            let mut work = tx.work(&w)?.expect("work exists");
-            let expected = work.version;
-            work.spec = 2;
-            work.approved_spec = 2;
-            work.version += 1;
-            tx.apply(&Effect::UpdateWork { work, expected })
-        })
-        .unwrap();
-    let sup = supervisor_v2_argv(
-        &root,
-        &state_root,
-        &src,
-        v2_argv("clean-exit", &["--report-mode", "success"]),
-    );
-    publish_predecessor(&layout(&root), &src, "adopted/artifact.json", &head);
-    // Adopt arms `next_role: Review`; the invariant gate reads the
-    // recorded invocations once the lane drives — the same staging
-    // the #653 adopted regression test uses. The request binds the
-    // upgraded spec revision — a stale-revision request refuses at
-    // dispatch before any worker exists — and the id clears the
-    // minted review request's slot.
-    let rid = format!("{}:inv:9", e1.0);
-    store
-        .transact(|tx| {
-            tx.apply(&Effect::InsertRequest {
-                request: InvocationRequest {
-                    placement: None,
-                    request_id: rid.clone(),
-                    work_id: w.clone(),
-                    execution_id: e1.clone(),
-                    role: InvocationRole::InvariantCheck,
-                    spec_revision: 2,
-                    payload: serde_json::json!({"required_artifacts": []}),
-                    adapter_binding: None,
-                },
-            })?;
-            let exec = tx.execution(&e1)?.expect("execution exists");
-            let mut next = exec.clone();
-            next.invocations_used += 1;
-            tx.apply(&Effect::UpdateExecution {
-                execution: next,
-                expected_state: exec.state.clone(),
-            })
-        })
-        .unwrap();
-    std::fs::create_dir_all(sup.workspace_of(&w)).unwrap();
-    store
-        .transact(|tx| {
-            let exec = tx.execution(&e1)?.expect("execution exists");
-            let mut next = exec.clone();
-            next.state = ExecutionState::Ready;
-            tx.apply(&Effect::UpdateExecution {
-                execution: next,
-                expected_state: exec.state.clone(),
-            })
-        })
-        .unwrap();
-    sup.consume_requests(&store, NOW).unwrap();
-    for _ in 0..100 {
-        sup.run_once(&store, NOW).unwrap();
-        if invocation_state(&store, &rid) == Some(InvocationState::Done) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        } => work_id,
+        other => panic!("the adopted + bound combination admits (#664): {other:?}"),
     }
-    assert_eq!(
-        invocation_state(&store, &rid),
-        Some(InvocationState::Done),
-        "the staged check resolved"
-    );
-    // The mechanical settle evaluates on the waiting pass — a finished
-    // check leaves the Execution ready, so park it where publication
-    // re-reads the lane.
-    park_waiting(&store, &e1);
-    for _ in 0..15 {
-        sup.run_once(&store, NOW).unwrap();
-        sweep(&store, &config(), NOW).unwrap();
-        if execution(&store, &e1).state == ExecutionState::Paused {
-            break;
-        }
+}
+
+// -------------------------------------------------------------------
+// #688 — `adopt --invariant-set <id>`: a named approved-registry set
+// stamps the Work's spec in place of the installation default; an id
+// the registry does not carry refuses at admission naming both
+// recovery paths; a named proof-bound set admits verbatim — the flag
+// widens which approved set an adoption carries, never weakens one.
+// -------------------------------------------------------------------
+
+/// A `WorkloopConfig` whose default approved set is proof-bound and
+/// whose registry additionally approves `named` (#688).
+fn stamped_cfg_with_named_set(
+    default_items: &[InvariantItem],
+    named: SpecInvariantSet,
+) -> WorkloopConfig {
+    let mut cfg = stamped_cfg(default_items);
+    cfg.invariant_sets = vec![named];
+    cfg
+}
+
+/// One registry entry — id/revision/items plus the canonical-body
+/// digest the stamp recomputes to.
+fn named_set(id: &str, revision: u64, items: Vec<InvariantItem>) -> SpecInvariantSet {
+    SpecInvariantSet {
+        id: id.into(),
+        revision,
+        digest: InvariantSetBody::new(id, revision, items.clone()).wire_digest(),
+        items,
     }
-    let e = execution(&store, &e1);
-    eprintln!(
-        "DEBUG decisions={:?} state={:?} reason={:?}",
-        store
-            .transact(|tx| tx.recovery_decisions(&w))
-            .unwrap()
-            .iter()
-            .map(|d| (d.classification.clone(), d.detail.clone()))
-            .collect::<Vec<_>>(),
-        e.state,
-        e.pause_reason
+}
+
+/// Drive an `adopt` carrying `invariant_set` — the same shape the
+// sweep tests verify, with the flag's set id as the only variation.
+#[allow(clippy::too_many_arguments)]
+fn adopt_with_named_set(
+    store: &SqliteStore,
+    cfg: &WorkloopConfig,
+    key: &str,
+    change_request: &str,
+    display: u64,
+    head: &str,
+    base: &str,
+    set_id: Option<&str>,
+) -> CommandDecision {
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted(change_request),
+        display_number: Some(display),
+    };
+    handle_command(
+        store,
+        cfg,
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the adopted change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![vec!["true".to_string()]],
+                verification_writable_paths: vec![],
+                invariant_set: set_id.map(String::from),
+                binding: Box::new(AdoptBinding {
+                    change,
+                    source_branch: "feat/adopted".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(repo(), head).unwrap(),
+                    base: CommitRevision::new(repo(), base).unwrap(),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+/// The named approved set stamps the spec (#688): adopt under a
+/// proof-bound installation default succeeds with a semantic-only
+/// registry set, and the spec binds that set's id, revision, items,
+/// and recomputed digest — never the default's.
+#[test]
+fn adopt_with_a_named_invariant_set_stamps_that_set() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-named-set");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-named",
+        "cr-adopt-named",
+        8,
+        &head,
+        &base,
+        Some("semantic-only"),
+    );
+    let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        ..
+    } = d
+    else {
+        panic!("a named registry set admits: {d:?}");
+    };
+    let stamped = store
+        .transact(|tx| Ok(tx.spec(&work_id, Some(1))?.map(|s| s.payload.invariant_set)))
+        .unwrap()
+        .expect("spec exists")
+        .expect("the named set stamps the spec");
+    assert_eq!(stamped.id, "semantic-only");
+    assert_eq!(stamped.revision, 3);
+    assert_eq!(
+        stamped.items,
+        vec![InvariantItem::Id("no-todo".into())],
+        "the stamp carries the named set's items, not the default's"
     );
     assert_eq!(
-        e.state,
-        ExecutionState::Paused,
-        "an adopted bound item settles the explicit unsupported pause: {e:?}"
+        stamped.digest,
+        InvariantSetBody::new("semantic-only", 3, stamped.items.clone()).wire_digest(),
+        "the stamp recomputes to the named set's canonical-body digest"
+    );
+}
+
+/// A named set that is *itself* proof-bound admits verbatim (#688 —
+/// same rule as the default set after the #664 D-2 lift): the flag
+/// widens which approved set an adoption carries, never drops a
+/// stamped item's proof binding.
+#[test]
+fn adopt_with_a_named_proof_bound_set_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-named-bound");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &[InvariantItem::Id("no-todo".into())],
+        named_set("bound-set", 2, bound_only_set("verification_argv[0]")),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-named-bound",
+        "cr-adopt-named-bound",
+        9,
+        &head,
+        &base,
+        Some("bound-set"),
+    );
+    let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        ..
+    } = d
+    else {
+        panic!("a named proof-bound set admits like the default: {d:?}");
+    };
+    let stamped = store
+        .transact(|tx| Ok(tx.spec(&work_id, Some(1))?.map(|s| s.payload.invariant_set)))
+        .unwrap()
+        .expect("spec exists")
+        .expect("the named bound set stamps the spec");
+    assert_eq!(stamped.id, "bound-set");
+    assert!(
+        stamped.items.iter().all(|i| i.proof().is_some()),
+        "proof bindings ride the named stamp verbatim: {:?}",
+        stamped.items
+    );
+}
+
+/// An id the approved registry does not carry refuses at admission
+/// (#688): typed `unsupported_capability`, no Work created, and the
+/// evidence names the refused id plus both recovery paths — the
+/// `--invariant-set` flag and the alternate `--config`.
+#[test]
+fn adopt_with_an_unapproved_invariant_set_is_refused() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-bad-set");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-bad-set",
+        "cr-adopt-bad-set",
+        10,
+        &head,
+        &base,
+        Some("no-such-set"),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("an unapproved set id refuses at admission: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::UnsupportedCapability);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no-such-set"),
+        "the refusal names the refused set id: {evidence}"
     );
     assert!(
-        store
-            .transact(|tx| tx.recovery_decisions(&w))
-            .unwrap()
-            .iter()
-            .any(|d| d.classification == "invariant_verification_unsupported"),
-        "the ledger names the unsupported class"
+        evidence.contains("--invariant-set"),
+        "the refusal names the flag recovery path: {evidence}"
     );
-    // The machine-owned unresolved item minted no further check —
-    // the manually driven one is the only InvariantCheck the lane
-    // ever carried.
-    let checks = store
-        .transact(|tx| tx.invocations_for_execution(&e1))
+    assert!(
+        evidence.contains("--config"),
+        "the refusal names the alternate-config path: {evidence}"
+    );
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created by a refused adoption"
+    );
+}
+
+/// The adoption keeps working when the flag names the default set's
+/// own id (#688): the registry covers `invariant_set` too, so naming
+/// the default is the same stamp as omitting the flag.
+#[test]
+fn adopt_naming_the_default_set_resolves() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-default-id");
+    let (_src, base, head) = git_source(&root);
+    let cfg = stamped_cfg(&bound_only_set("verification_argv[0]"));
+    let d = adopt_with_named_set(
+        &store,
+        &cfg,
+        "ic-adopt-default-id",
+        "cr-adopt-default-id",
+        11,
+        &head,
+        &base,
+        Some("invariants-1"),
+    );
+    match d {
+        CommandDecision::Accepted { .. } => {}
+        other => panic!("naming the default set id resolves: {other:?}"),
+    }
+}
+
+/// A malformed `worker_dispatch` set declaration is a configuration
+/// error, never "no sets" (#688): `adopt` refuses
+/// `configuration_invalid` naming the bounded detail — no silent
+/// stamp, no Work created — whether the flag is carried or not.
+#[test]
+fn a_malformed_invariant_registry_refuses_adopt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("adopt-bad-registry");
+    let (_src, base, head) = git_source(&root);
+    let mut cfg = stamped_cfg_with_named_set(
+        &bound_only_set("verification_argv[0]"),
+        named_set(
+            "semantic-only",
+            3,
+            vec![InvariantItem::Id("no-todo".into())],
+        ),
+    );
+    // `workloop_config` drops both fields and carries the bounded
+    // error when the set declarations fail validation.
+    cfg.invariant_set = None;
+    cfg.invariant_sets = vec![];
+    cfg.invariant_set_error = Some(
+        "installation worker_dispatch.invariant_sets: invariant set id `set-1` is \
+         declared twice — each approved set id names one set"
+            .into(),
+    );
+    for (key, cr, set_id) in [
+        ("ic-adopt-cfg-err", "cr-adopt-cfg-err", None),
+        (
+            "ic-adopt-cfg-err-named",
+            "cr-adopt-cfg-err-named",
+            Some("semantic-only"),
+        ),
+    ] {
+        let d = adopt_with_named_set(&store, &cfg, key, cr, 12, &head, &base, set_id);
+        let CommandDecision::Rejected {
+            reason, evidence, ..
+        } = d
+        else {
+            panic!("a malformed registry refuses adoption: {d:?}");
+        };
+        assert_eq!(reason, RejectionCode::ConfigurationInvalid);
+        let evidence = evidence.join("\n");
+        assert!(
+            evidence.contains("declared twice"),
+            "the refusal names the configuration error: {evidence}"
+        );
+        assert!(
+            !evidence.contains("not an approved set"),
+            "never the misleading approved-id report: {evidence}"
+        );
+    }
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created under a malformed registry"
+    );
+}
+
+/// `submit` refuses the same configuration error (#688): a spec is
+/// never stamped without the set the operator configured.
+#[test]
+fn a_malformed_invariant_registry_refuses_submit() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = stamped_cfg(&bound_only_set("verification_argv[0]"));
+    cfg.invariant_set = None;
+    cfg.invariant_set_error = Some(
+        "installation worker_dispatch.invariant_set.items: must name at least \
+         one invariant"
+            .into(),
+    );
+    let d = handle_command(
+        &store,
+        &cfg,
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-submit-cfg-err".into(),
+            body: CommandBody::Submit {
+                intent: "work under a broken set declaration".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a malformed default refuses submission: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::ConfigurationInvalid);
+    assert!(
+        evidence
+            .join("\n")
+            .contains("must name at least one invariant"),
+        "the refusal names the configuration error"
+    );
+    assert!(
+        store.transact(|tx| tx.works()).unwrap().is_empty(),
+        "no Work is created under a malformed set declaration"
+    );
+}
+
+/// The adopted head verifies like a lane artifact (#664): the sweep
+/// mints the provenance row, fetches custody from the configured
+/// mirror into the durable artifact ref, pins the placement on the
+/// row, and records the declared argv's terminal evidence keyed on
+/// the adopted artifact id. A repeat drive — the restart case —
+/// settles nothing twice.
+#[test]
+fn an_adopted_head_verifies_through_the_sweep() {
+    let root = tmp_root("adopt-verify");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-verify", 7, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let row = store
+        .transact(|tx| tx.adopted_artifact(&artifact_id))
         .unwrap()
-        .iter()
-        .filter(|i| i.role == InvocationRole::InvariantCheck)
-        .count();
-    assert_eq!(checks, 1, "the settle minted no replacement check");
+        .expect("the sweep mints the provenance row");
+    assert_eq!(row.produced, head);
+    assert_eq!(row.base, base);
+    assert!(!row.manifest_digest.is_empty());
+    assert_eq!(
+        row.verification_placement
+            .as_ref()
+            .map(|p| p.executor.as_str()),
+        Some("local"),
+        "the first pass pins the placement on the row"
+    );
+    assert_eq!(
+        git(
+            &layout(&root).repository,
+            &["rev-parse", &artifact_ref(&artifact_id)]
+        ),
+        head,
+        "custody: the durable artifact ref names the adopted head"
+    );
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].requirement, "verification_argv[0]");
+    assert_eq!(results[0].result, VerificationOutcome::Pass);
+    assert_eq!(results[0].produced, head);
+
+    // A re-drive is idempotent: the settled slot records once.
+    sup.drive_handoffs(&store).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&artifact_id))
+            .unwrap()
+            .len(),
+        1,
+        "the restart pass re-verifies nothing"
+    );
+}
+
+/// A mirror that cannot supply the head is never a silent pending
+/// (#664): the sweep's mint fails on custody and every unsettled
+/// requirement records the executor-free operational marker — the
+/// repair-owed disposition the gate reads as `Unavailable`.
+#[test]
+fn an_adopted_head_without_a_mirror_records_the_operational_marker() {
+    let root = tmp_root("adopt-nomirror");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let _ = src;
+    let w = adopt_bound_work(&store, "cr-adopt-nomirror", 9, &head, &base);
+    // A supervisor with a handoff layout but no v2 dispatch profile —
+    // `source_for` resolves nothing, so custody is unmet.
+    let handoff = layout(&root);
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff);
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1, "the custody failure records a marker");
+    assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        results[0].environment_digest,
+        workloop_core::domain::operational_bound_marker(),
+        "the marker is the operational bound, not a resolved environment"
+    );
+    // Repeat passes are quiet: the marker stands and nothing grows.
+    sup.drive_handoffs(&store).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.verification_results(&artifact_id))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A remote-pinned adopted head defers exactly like a remote-pinned
+/// handoff (#664): the placement pins on the provenance row, each
+/// unsettled requirement records the deferred marker bound to the
+/// pinned executor, and no local run ever executes.
+#[test]
+fn a_remote_pinned_adopted_head_defers_like_a_handoff() {
+    let root = tmp_root("adopt-remote");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-remote", 11, &head, &base);
+    let mut handoff = layout(&root);
+    handoff.verification_placement = PlacementTarget::Remote;
+    handoff.remote_verification_executor = Some("verify-exec".into());
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut profile = dispatch_profile(&state_root, &src);
+    profile.verification_egress_hosts = vec![];
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(profile);
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let row = store
+        .transact(|tx| tx.adopted_artifact(&artifact_id))
+        .unwrap()
+        .expect("the sweep mints the provenance row");
+    let pin = row
+        .verification_placement
+        .expect("the remote placement pins on the row");
+    assert_eq!(pin.target, PlacementTarget::Remote);
+    assert_eq!(pin.executor, "verify-exec");
+    let results = store
+        .transact(|tx| tx.verification_results(&artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result, VerificationOutcome::Inconclusive);
+    let class = workloop_core::domain::deferred_marker_class(&results[0].environment_digest)
+        .expect("the deferral marker names a typed class");
+    assert_eq!(
+        results[0].environment_digest,
+        workloop_core::domain::deferred_bound_marker(class, "verify-exec"),
+        "the deferral binds the pinned executor"
+    );
+}
+
+/// A moved head mints a new artifact id and reverifies it (#664):
+/// the recorded `ChangeHead` observation moves the assessed subject,
+/// the new head's row mints, custody lands, and the declared argv's
+/// evidence records against the new id — the old head's Pass never
+/// transfers, and its row stays for audit.
+#[test]
+fn an_adopted_head_change_reverifies_the_new_artifact_id() {
+    let root = tmp_root("adopt-move");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-adopt-move"),
+        display_number: Some(13),
+    };
+    let w = adopt_bound_work(&store, "cr-adopt-move", 13, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    sup.drive_handoffs(&store).unwrap();
+
+    // The head moves: a third commit lands on the source branch and
+    // the refresh records the observed ChangeHead.
+    std::fs::write(src.join("seed.txt"), "moved").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "moved"]);
+    let head2 = git(&src, &["rev-parse", "HEAD"]);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change,
+                head: CommitRevision::new(repo(), head2.clone()).unwrap(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    sup.drive_handoffs(&store).unwrap();
+    let old_id = format!("adopted/{}/{}", w.0, head);
+    let new_id = format!("adopted/{}/{}", w.0, head2);
+    let old_results = store
+        .transact(|tx| tx.verification_results(&old_id))
+        .unwrap();
+    assert_eq!(old_results.len(), 1, "the old head's evidence stays");
+    assert_eq!(old_results[0].result, VerificationOutcome::Pass);
+    let new_row = store
+        .transact(|tx| tx.adopted_artifact(&new_id))
+        .unwrap()
+        .expect("the moved head mints its own provenance row");
+    assert_eq!(new_row.produced, head2);
+    let new_results = store
+        .transact(|tx| tx.verification_results(&new_id))
+        .unwrap();
+    assert_eq!(new_results.len(), 1);
+    assert_eq!(new_results[0].result, VerificationOutcome::Pass);
+    assert_eq!(new_results[0].produced, head2);
+}
+
+/// A live verification run on a superseded adopted head is still
+/// driven (#664): the sweep collects live `adopted/` runs independent
+/// of the current target, so a head move never strands an in-flight
+/// run — the drive reconciles it under the recorded identity. The
+/// seeded run binds a different endpoint than the pinned drive, so
+/// its reconcile records the `pin_mismatch` deferral on the old
+/// artifact id — observable proof the pass visited it — while the new
+/// head mints and drives its own subject.
+#[test]
+fn a_live_run_on_a_superseded_adopted_head_is_still_driven() {
+    let root = tmp_root("adopt-live-run");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-live", 15, &head, &base);
+    let mut handoff = layout(&root);
+    handoff.verification_placement = PlacementTarget::Remote;
+    handoff.remote_verification_executor = Some("executor-a".into());
+    handoff.remote_verify = Some(workloop_exec::remote_verify::RemoteVerifyDrive {
+        port: std::sync::Arc::new(NeverDispatch),
+        endpoint: workloop_core::placement::BoundEndpoint {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            kind: "ssh".into(),
+            host: "executor.internal".into(),
+            port: 22,
+            expected_identity_digest: "e".repeat(64),
+            endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
+            coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
+            allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: ExecutorLimits::default(),
+        },
+        limits: ExecutorLimits {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        },
+        scratch_root: root.join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    });
+    std::fs::create_dir_all(&handoff.workspace_root).unwrap();
+    let mut profile = dispatch_profile(&state_root, &src);
+    profile.verification_egress_hosts = vec![];
+    let sup = fixture_sup(
+        PosixProcessControl,
+        handoff.workspace_root.clone(),
+        v2_argv("clean-exit", &[]),
+        config(),
+    )
+    .with_handoff(handoff)
+    .with_v2_dispatch(profile);
+
+    // First pass: the current head mints, pins remote, and defers.
+    sup.drive_handoffs(&store).unwrap();
+    let old_id = format!("adopted/{}/{}", w.0, head);
+
+    // A run goes live on the head, bound to a different endpoint
+    // than the pinned drive's — the reconcile-visible shape an
+    // in-flight remote run holds.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: format!("verify/{old_id}"),
+                    artifact_id: old_id.clone(),
+                    endpoint_id: "executor-b".into(),
+                    bound_incarnation_id: "boot-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "c".repeat(64),
+                    launch_config_digest: "l".repeat(64),
+                    request_digest: "r".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    // The head moves: the run's artifact id is now the superseded
+    // subject, but the live set still owes it the drive.
+    std::fs::write(src.join("seed.txt"), "moved").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "moved"]);
+    let head2 = git(&src, &["rev-parse", "HEAD"]);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-adopt-live"),
+                    display_number: Some(15),
+                },
+                head: CommitRevision::new(repo(), head2.clone()).unwrap(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    sup.drive_handoffs(&store).unwrap();
+
+    let rows = store
+        .transact(|tx| tx.verification_results(&old_id))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| deferred_marker_class(&r.environment_digest) == Some("pin_mismatch")),
+        "the superseded head's live run still drove — its reconcile \
+         recorded the pin-mismatch deferral: {rows:?}"
+    );
+    let new_id = format!("adopted/{}/{}", w.0, head2);
+    assert!(
+        store
+            .transact(|tx| tx.adopted_artifact(&new_id))
+            .unwrap()
+            .is_some(),
+        "the moved head minted and drove its own subject too"
+    );
 }
 
 /// A semantic-only adopted Work is untouched by the refusal:
@@ -8062,6 +9093,7 @@ fn an_adopted_semantic_set_is_accepted() {
                 constraints: vec![],
                 verification_argv: vec![],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch: "feat/adopted".into(),
@@ -9604,6 +10636,7 @@ fn a_failed_invariant_check_pauses_the_adopted_lane() {
                 constraints: vec![],
                 verification_argv: vec![],
                 verification_writable_paths: vec![],
+                invariant_set: None,
                 binding: Box::new(AdoptBinding {
                     change: change.clone(),
                     source_branch: "feat/adopted".into(),
@@ -11658,6 +12691,8 @@ fn record_worker_report(
                 invocation_id: invocation_id.clone(),
                 request_id: request_id.to_string(),
                 classification,
+                reason_code: None,
+                detail: None,
                 report: None,
                 log: None,
             },
@@ -12095,6 +13130,8 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
                             invocation_id: InvocationId("inv-current".into()),
                             request_id: rid.clone(),
                             classification: classification.clone(),
+                            reason_code: None,
+                            detail: None,
                             report: None,
                             log: None,
                         },

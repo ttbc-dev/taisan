@@ -71,6 +71,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -1680,6 +1682,7 @@ fn a_v1_review_launch_mounts_the_workspace_read_only() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:7", eid.0),
                     work_id: w.clone(),
@@ -1873,6 +1876,7 @@ fn a_contained_assessment_binds_the_workspace_read_only() {
             })?;
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:check", check_eid.0),
                     work_id: check_work.clone(),

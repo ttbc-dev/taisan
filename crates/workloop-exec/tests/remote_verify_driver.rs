@@ -35,7 +35,9 @@ use workloop_core::worker_v2::{
     GoalRef, RequestBase, RequestBudget, RequiredCapabilities, SpecRef, TaskBody,
     WORKER_REQUEST_V2_FORMAT, WireRepository, WorkerRequestBody, WorkerRequestV2, WorkspaceGrant,
 };
-use workloop_exec::handoff::{self, HandoffLayout, HandoffSeed, artifact_ref};
+use workloop_exec::handoff::{
+    self, HandoffLayout, HandoffSeed, VerifySpec, VerifySubject, artifact_ref,
+};
 use workloop_exec::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use workloop_exec::remote_driver::{ProtocolDriver, RemoteSessionFactory};
 use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
@@ -114,6 +116,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -824,8 +828,8 @@ fn drive(fixture: &Fixture, remote: &RemoteVerifyDrive) {
         &fixture.store,
         &fixture.layout,
         remote,
-        &fixture.handoff,
-        &fixture.seed,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&fixture.seed),
         &recorded(fixture),
         NOW,
     )
@@ -1725,8 +1729,8 @@ fn a_stuck_prepare_does_not_retry_forever() {
         &fixture.store,
         &fixture.layout,
         &drive_with(&fixture, driver),
-        &fixture.handoff,
-        &fixture.seed,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&fixture.seed),
         &recorded(&fixture),
         deadline + 1,
     )
@@ -2480,8 +2484,8 @@ fn a_deterministic_refusal_re_derives_and_stands_down_when_still_refused() {
         &fixture.store,
         &fixture.layout,
         &drive,
-        &fixture.handoff,
-        &fixture.seed,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&fixture.seed),
         &recorded(&fixture),
         NOW,
     )

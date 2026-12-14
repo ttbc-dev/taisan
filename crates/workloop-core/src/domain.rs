@@ -665,6 +665,10 @@ pub enum RepairPrerequisite {
     /// The pause itself is the human decision; any resume Command
     /// satisfies it.
     OperatorDecision,
+    /// The pause already authorized its own continuation — the
+    /// scheduled `requeue` intent fires without an operator Command;
+    /// a `resume` Command fires it early (#713).
+    AutomaticRequeue,
     /// A new approved spec revision is required; `resume` alone can
     /// never satisfy it.
     SpecReapproval,
@@ -1047,6 +1051,19 @@ pub struct Work {
 /// provenance table and the fetch source.
 pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
 
+/// The work id an `adopted/<work_id>/<produced>` artifact identity
+/// names. Fail-closed: the prefix must be exact and the id must carry
+/// exactly two more `/`-separated segments — a bare `adopted/` prefix
+/// or a differently shaped id parses to `None` (#664).
+pub fn adopted_artifact_work_id(artifact_id: &str) -> Option<&str> {
+    let rest = artifact_id.strip_prefix(ADOPTED_ARTIFACT_PREFIX)?;
+    let (work_id, produced) = rest.split_once('/')?;
+    if work_id.is_empty() || produced.is_empty() || produced.contains('/') {
+        return None;
+    }
+    Some(work_id)
+}
+
 /// The coordinator-recorded provenance row for one adopted head (#382).
 /// An adopted change's head is produced outside the store's handoff
 /// pipeline, so review/fix dispatch binds this record instead of an
@@ -1054,8 +1071,11 @@ pub const ADOPTED_ARTIFACT_PREFIX: &str = "adopted/";
 /// once per observed head inside the dispatch transaction, and carrying
 /// the coordinator-derived manifest digest of `base..produced`.
 /// `artifact_id` is `adopted/<work_id>/<produced>` — it can never
-/// collide with a real handoff id and rows in `verification_results`,
-/// keyed by real handoff ids, can never reference it.
+/// collide with a real handoff id. Since #664 the row is also the
+/// durable verification subject: `verification_results` and
+/// `verification_runs` may name it, and `verification_placement` is the
+/// same immutable pin the handoff row carries — bound once by the
+/// first verification pass, never repointed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptedArtifact {
     pub artifact_id: String,
@@ -1067,6 +1087,11 @@ pub struct AdoptedArtifact {
     pub produced: String,
     /// The recorded fork point object the diff compares against.
     pub base: String,
+    /// The verification placement pinned on the first verification
+    /// pass (#664) — the durable record every later drive answers to.
+    /// `None` on rows minted before the pin existed.
+    #[serde(default)]
+    pub verification_placement: Option<VerificationPlacement>,
     /// Coordinator-derived manifest digest over `base..produced` in the
     /// bound repository — the wire's binding to the reviewed artifact.
     pub manifest_digest: String,
@@ -1116,10 +1141,27 @@ pub struct Execution {
     /// Set when entering `paused`; elapsed time here counts as
     /// human-decision waiting, not automatic usage.
     pub paused_since_unix_seconds: Option<i64>,
+    /// Completed pause spans folded in as each `paused` exit clears
+    /// `paused_since_unix_seconds`. Durable so the runtime bound's
+    /// pause exclusion survives restarts; rows and records written
+    /// before the field existed decode to zero (#710). Only spans
+    /// closed after `started` anchors belong to the exclusion — spans
+    /// folded before first dispatch are queue-side waits, and the
+    /// first-dispatch anchor resets this ledger to zero.
+    #[serde(default)]
+    pub paused_seconds_total: u64,
     /// The role the next admitted Invocation runs as. `None` means
     /// `Coding`; a judgment containing `fix` dispositions sets `Fix` so
     /// the bounded fix account is charged on the next dispatch.
     pub next_role: Option<InvocationRole>,
+    /// The operator instruction a `resume --note` recorded (#704):
+    /// one-shot — the next Coding/Fix request mint moves it onto the
+    /// durable request row and clears it here in the same commit; a
+    /// resume without `--note` writes `None`, never a stale note.
+    /// `None` reserializes without the member so rows written before
+    /// the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// Which budget bound a next Invocation would exceed. Exhaustion is a
@@ -1129,7 +1171,8 @@ pub struct Execution {
 pub enum BudgetLimit {
     Invocations,
     ReviewRounds,
-    /// The absolute runtime deadline, `started + runtime_limit_seconds`.
+    /// The active-runtime deadline, `started + runtime_limit_seconds`
+    /// plus durably excluded pause time.
     Runtime,
 }
 
@@ -1151,7 +1194,38 @@ impl BudgetLimit {
     }
 }
 
+/// A recorded u64 seconds bound clamped into the i64 wall-clock domain
+/// the deadline arithmetic works in (#709).
+fn bounded_seconds(seconds: u64) -> i64 {
+    seconds.min(i64::MAX as u64) as i64
+}
+
 impl Execution {
+    /// The wall-clock instant the active-runtime bound fires under the
+    /// pause accounting currently recorded: `started + runtime_limit`
+    /// shifted by `paused_seconds_total` plus the span still open at
+    /// `paused_since_unix_seconds`. While a pause stays open the instant
+    /// slides forward with `now`. The durable request body, the executor
+    /// binding deadline, and the supervision record all derive from this
+    /// same active-time bound `over_runtime` enforces — a pause that
+    /// spanned the old wall instant must not strand a resumed Execution
+    /// at dispatch (#710). `None` while first dispatch has not anchored
+    /// `started`. Durable bounds are u64 and can exceed the i64 instant
+    /// domain — an `extend-budget`-widened ceiling is one reachable
+    /// writer — so each term is clamped before the saturating sum: a
+    /// bound past i64::MAX reads as "far future", never a wrapped or
+    /// panicking deadline (#709).
+    pub fn runtime_deadline_unix_seconds(&self, now_unix_seconds: i64) -> Option<i64> {
+        self.started_unix_seconds.map(|s| {
+            s.saturating_add(bounded_seconds(self.budget.runtime_limit_seconds))
+                .saturating_add(bounded_seconds(self.paused_seconds_total))
+                .saturating_add(
+                    self.paused_since_unix_seconds
+                        .map_or(0, |p| (now_unix_seconds - p).max(0)),
+                )
+        })
+    }
+
     /// The budget bound the next Invocation for `role` would exceed, if any.
     /// Checked before any counter increment or request emission, so
     /// `invocations_used`/`review_rounds_used` can never grow past their
@@ -1168,12 +1242,44 @@ impl Execution {
         None
     }
 
-    /// Whether the absolute runtime deadline has passed. The budget
-    /// anchors at first dispatch and is never extended: wall time spent
-    /// `paused` counts against it like any other.
+    /// Whether the active-runtime deadline has passed. The budget
+    /// anchors at first dispatch; wall time spent `paused` — every
+    /// completed span in `paused_seconds_total` plus the span still
+    /// open at `paused_since_unix_seconds` — is human-decision waiting
+    /// and never consumes the bound (#710). A `paused` row carrying no
+    /// `paused_since` subtracts nothing.
     pub fn over_runtime(&self, now_unix_seconds: i64) -> bool {
-        self.started_unix_seconds
-            .is_some_and(|s| now_unix_seconds - s > self.budget.runtime_limit_seconds as i64)
+        self.runtime_deadline_unix_seconds(now_unix_seconds)
+            .is_some_and(|deadline| now_unix_seconds > deadline)
+    }
+
+    /// Whether the bound can still grant a dispatch: the derived
+    /// deadline is at or behind `now` — the same instant
+    /// `build_request_body` refuses (`deadline <= now`, zero
+    /// `max_runtime_seconds`). This is a different question than
+    /// `over_runtime`: a live worker owns the bound through the
+    /// deadline instant, so the sweep keeps the strict `>`; but a
+    /// `queued`/`paused` row that has *reached* the bound can never
+    /// launch again, and requeueing one wedges it — admit mints a
+    /// request the builder refuses, the refusal re-parks the row, and
+    /// the next resume repeats (#710). The requeue and admission
+    /// seams read this spent predicate so a bound with nothing left
+    /// to grant settles `runtime_budget_exhausted` instead.
+    pub fn runtime_spent(&self, now_unix_seconds: i64) -> bool {
+        self.runtime_deadline_unix_seconds(now_unix_seconds)
+            .is_some_and(|deadline| deadline <= now_unix_seconds)
+    }
+
+    /// Close the open pause span: fold `now - paused_since` into the
+    /// durable `paused_seconds_total` and clear `paused_since`. Called
+    /// by every `paused` → `queued` exit so the exclusion survives
+    /// restarts and repeat pause/resume cycles accumulate.
+    pub fn close_pause_span(&mut self, now_unix_seconds: i64) {
+        if let Some(paused_since) = self.paused_since_unix_seconds.take() {
+            self.paused_seconds_total = self
+                .paused_seconds_total
+                .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
+        }
     }
 
     /// Whether this Execution may receive a new Invocation request for
@@ -1269,6 +1375,13 @@ pub struct InvocationRequest {
     /// never retargeted, including while the request stays pending.
     #[serde(default)]
     pub placement: Option<crate::placement::PlacementBinding>,
+    /// The operator resume note this mint consumed from the Execution
+    /// record (#704). Bound to this `request_id` for its whole life —
+    /// the wire body builder appends it to `task.constraints` as the
+    /// trailing marked entry. `None` reserializes without the member so
+    /// rows written before the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 /// A resource a writer may change.

@@ -238,15 +238,20 @@ the optional v2 dispatch profile `worker_dispatch` —
 `invariant_set` (each item a bare invariant id or
 `{"id": …, "proof": {"mechanical": ["verification_argv[N]"]}}`
 binding the item's positive to a bound `pass` record on the exact
-produced commit; #602 — a set carrying bound items cannot be
-carried by an `adopt` submission: adopted artifacts receive no
-verification writes, so the combination is refused at admission
-rather than admitted to settle unsupported; semantic-only adopted
-Works are unaffected), and a `capabilities` floor; present means requests
+produced commit; #602 — adopted artifacts verify through the
+sweep like any produced commit, so a bound set stays provable on
+an `adopt` submission; #664), an optional `invariant_sets` registry
+of further approved sets `adopt --invariant-set <id>` may name
+(#688 — each entry validates under the same boundary as the
+default, and set ids are unique across the registry: a repeated
+id is a configuration error), and a `capabilities` floor; present means requests
 not yet consumed launch through the complete bound-request transport
 ([v0.3 §4, §14.8](v0.3.md)), absent keeps the recorded v1 argv-only
 launch, and a semantically malformed section refuses `taisan run`'s
-supervisor composition (structural errors still fail at load) — and the
+supervisor composition — its malformed invariant-set declarations
+additionally refuse `submit`/`adopt` as `configuration_invalid`
+rather than stamping a spec under a set that failed validation
+(structural errors still fail at load) — and the
 `budget`/`policy`/`retention`/`loop` overrides. The profile's
 `[worker]` section is the declaration `check` stage 5 validates;
 `worker_argv` in the installation record is the launch source

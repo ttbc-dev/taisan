@@ -386,7 +386,7 @@ pub(crate) fn arm_review_tx(
         .unwrap_or(now_unix_seconds);
     let claim_work = resolve_change_work(tx, &req.change)?;
     let claim_seen_at = tx
-        .all_observations()?
+        .observations_for_change(&req.change)?
         .iter()
         .filter(|o| {
             matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
@@ -1351,7 +1351,7 @@ fn resolve_bound_work(
             return Ok(Some((intent.work_id.clone(), None)));
         }
     }
-    for o in tx.all_observations()? {
+    for o in tx.observations_for_change(change)? {
         if let ObservationFact::ChangeHead { change: c, .. } = &o.fact
             && c.change_request == change.change_request
             && c.repository == change.repository
@@ -1527,7 +1527,7 @@ pub(crate) fn latest_observed_head(
     change: &ChangeRequestRef,
 ) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1604,9 +1604,43 @@ pub(crate) fn armed_review_outstanding(
             {
                 return Ok(true);
             }
-            Ok(tx
-                .invocation_for_request(request_id)?
-                .is_some_and(|i| i.state.is_unresolved_writer()))
+            let Some(invocation) = tx.invocation_for_request(request_id)? else {
+                return Ok(false);
+            };
+            if invocation.state.is_unresolved_writer() {
+                return Ok(true);
+            }
+            // The request resolved: coverage is still owed while the
+            // recorded vehicle carries a live `next_role = Review`
+            // continuation — the #320 failure parks (deterministic
+            // refusal, denied credential, exhausted transient budget)
+            // all resume through the same review mint, so the parked
+            // vehicle owns the head the way the `paused` vehicle
+            // below does. Without it the scan would re-arm a
+            // deterministically-refused review until the D7 bound. A
+            // vehicle resolved without a continuation (in-budget
+            // transient retry, still owed to the scan's re-arm) or a
+            // terminal one covers nothing.
+            let Some(execution_id) = &arm.armed_execution_id else {
+                return Ok(false);
+            };
+            // The top-level gate already proved a recorded vehicle is
+            // non-terminal; here only the continuation marker
+            // distinguishes a parked review from a discharged one.
+            let Some(execution) = tx.execution(execution_id)? else {
+                return Ok(false);
+            };
+            if execution.next_role != Some(InvocationRole::Review) {
+                return Ok(false);
+            }
+            if let (Some(work_id), Some(armed_seq)) = (&arm.bound_work_id, arm.armed_seq) {
+                for round in tx.rounds_for_work(work_id)? {
+                    if round.target.head == *head && round.seq > armed_seq {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
         }
         None => {
             // The `paused` vehicle records `next_role = Review` and

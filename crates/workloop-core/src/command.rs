@@ -10,6 +10,11 @@ pub struct CommandId(pub String);
 
 pub type WorkVersion = u64;
 
+/// The byte bound a `resume --note` text is measured against on its
+/// UTF-8 encoding (#704). A note is already valid UTF-8 by type; it is
+/// stored and digest-bound verbatim — no normalization.
+pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -53,6 +58,14 @@ pub enum CommandBody {
         /// Same #672 declaration `submit` carries.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         verification_writable_paths: Vec<String>,
+        /// The approved-registry set id `adopt --invariant-set` names
+        /// (#688): admission stamps that set onto this Work's spec in
+        /// place of the installation default, and an id the registry
+        /// does not carry refuses. Omitted by bodies recorded before
+        /// the member existed; default keeps their replay bytes
+        /// identical.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invariant_set: Option<String>,
         /// The exact binding the admission freezes; boxed to keep the
         /// enum compact.
         binding: Box<AdoptBinding>,
@@ -73,6 +86,14 @@ pub enum CommandBody {
         work_id: WorkId,
         expected_work_version: WorkVersion,
         execution_id: ExecutionId,
+        /// Operator instruction for the resumed round (#704): bounded
+        /// UTF-8 text recorded on the Execution and consumed one-shot by
+        /// the next Coding/Fix request mint. Bodies recorded before the
+        /// member existed parse with `None`, and an absent note
+        /// reserializes to the same canonical bytes — the stored
+        /// payload digest still verifies on replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Extend the Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
@@ -233,6 +254,10 @@ pub enum RejectionCode {
     /// The Work's required capabilities are not declared as supported by
     /// the installation, or a capability report denies them.
     UnsupportedCapability,
+    /// The installation's configuration failed validation — the
+    /// command cannot be decided against a broken approval bound
+    /// until the record is repaired.
+    ConfigurationInvalid,
 }
 
 /// What an accepted Command changed; recorded with the decision.
@@ -348,6 +373,42 @@ mod tests {
         );
     }
 
+    /// #704: a Resume body recorded before `note` existed parses and
+    /// re-serializes to identical canonical bytes — its stored digest
+    /// must still verify on replay instead of conflicting over a
+    /// materialized `null` member.
+    #[test]
+    fn a_pre_note_resume_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "resume",
+            "work_id": "w-1",
+            "expected_work_version": 3,
+            "execution_id": "e-1",
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(&body, CommandBody::Resume { note: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent note member must not materialize on re-serialization"
+        );
+    }
+
+    /// A declared note round-trips verbatim.
+    #[test]
+    fn a_resume_body_with_note_round_trips() {
+        let declared = serde_json::json!({
+            "kind": "resume",
+            "work_id": "w-1",
+            "expected_work_version": 3,
+            "execution_id": "e-1",
+            "note": "fix only the TS2554 errors",
+        });
+        let body: CommandBody =
+            serde_json::from_value(declared.clone()).expect("declared body parses");
+        assert_eq!(serde_json::to_value(&body).unwrap(), declared);
+    }
+
     /// A declared writable set round-trips verbatim.
     #[test]
     fn a_submit_body_with_writable_paths_round_trips() {
@@ -362,5 +423,56 @@ mod tests {
         let body: CommandBody =
             serde_json::from_value(declared.clone()).expect("declared body parses");
         assert_eq!(serde_json::to_value(&body).unwrap(), declared);
+    }
+
+    /// #688: an Adopt body recorded before `invariant_set` existed
+    /// parses and re-serializes to identical canonical bytes — its
+    /// stored digest must still verify on replay instead of
+    /// conflicting over a materialized `null` member.
+    #[test]
+    fn a_pre_invariant_set_adopt_body_reserializes_identically() {
+        let legacy = serde_json::json!({
+            "kind": "adopt",
+            "intent": "converge the existing change",
+            "sources": [],
+            "constraints": [],
+            "verification_argv": [],
+            "binding": {
+                "change": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "change_request": "cr-1",
+                    "display_number": null
+                },
+                "source_branch": "feat",
+                "target_branch": "main",
+                "head": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "object": "a".repeat(40)
+                },
+                "base": {
+                    "repository": {
+                        "host": "example-host",
+                        "repository": "repo"
+                    },
+                    "object": "b".repeat(40)
+                }
+            }
+        });
+        let body: CommandBody = serde_json::from_value(legacy.clone()).expect("legacy body parses");
+        assert!(matches!(
+            &body,
+            CommandBody::Adopt { invariant_set, .. } if invariant_set.is_none()
+        ));
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            legacy,
+            "absent invariant_set member must not materialize on re-serialization"
+        );
     }
 }

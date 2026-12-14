@@ -148,6 +148,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -1240,6 +1242,7 @@ fn insert_remote_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: Some(remote_placement()),
                     request_id: request_id.clone(),
                     work_id: seeded.work_id.clone(),
@@ -1690,6 +1693,7 @@ fn a_peer_holding_the_execution_slot_defers_the_dispatch() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: Some(remote_placement()),
                     request_id: waiter_request.clone(),
                     work_id: occupier.work_id.clone(),

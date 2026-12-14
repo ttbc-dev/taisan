@@ -1753,7 +1753,11 @@ pub enum ReportClassification {
     /// a negative result and from absence of findings.
     Unavailable,
     /// A typed Worker failure (`refused`, `limit_reached`, `failed`):
-    /// no automatic outer retry is authorized by the report.
+    /// no automatic outer retry is authorized by the report itself —
+    /// a bounded re-drive runs only under an explicit Work-wide
+    /// policy account (the #320 review taxonomy spends
+    /// `recovery.unavailable_retries`), never from the report's own
+    /// authority.
     Failure { code: String },
     /// The report exists but is malformed, oversized, wrong
     /// version/identity/role/digest, or carries unknown

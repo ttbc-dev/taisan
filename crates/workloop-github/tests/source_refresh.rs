@@ -72,6 +72,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -663,6 +665,7 @@ fn an_unchanged_reread_reaffirms_the_gate_and_rescues_the_pause() {
             origin: Origin("cli".into()),
             idempotency_key: "k-rescue-held".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e.clone(),
@@ -707,6 +710,7 @@ fn an_unchanged_reread_reaffirms_the_gate_and_rescues_the_pause() {
             origin: Origin("cli".into()),
             idempotency_key: "k-rescue-go".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e.clone(),
@@ -764,6 +768,7 @@ fn a_real_content_move_keeps_the_pause_held() {
             origin: Origin("cli".into()),
             idempotency_key: "k-held-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w,
                 expected_work_version: version,
                 execution_id: e.clone(),
@@ -856,6 +861,7 @@ fn a_source_less_spec_reapproval_pause_releases_on_resume() {
             origin: Origin("cli".into()),
             idempotency_key: "k-nosrc-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e.clone(),
@@ -921,6 +927,7 @@ fn an_unapproved_spec_holds_resume_even_with_a_matching_gate() {
             origin: Origin("cli".into()),
             idempotency_key: "k-specdrift-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e.clone(),

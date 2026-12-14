@@ -2055,8 +2055,313 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
             }
         }
+        self.drive_adopted_verifications(
+            store,
+            layout,
+            scope,
+            clock,
+            deadline,
+            &credential_source,
+            &mut placement_conflict,
+        )?;
         if let Some(detail) = placement_conflict {
             return Err(ExecError::Fault(detail));
+        }
+        Ok(())
+    }
+
+    /// The adopted-head half of the verification drive (#664): an
+    /// adopted Work whose approved spec binds proof items owes its
+    /// adopted head the same verification a handoff gets — custody
+    /// first (the durable artifact ref names the head inside the
+    /// handoff repository), then the shared verify loop under the
+    /// provenance row's own placement pin. A subject whose row is not
+    /// yet minted is minted here from the configured source mirror;
+    /// when the mirror is missing or lacks the objects, every
+    /// unsettled requirement records the operational marker the
+    /// runner itself would write — repair-owed unavailability, never
+    /// a silent pending-forever. Custody fetch failures fall through
+    /// to `run_verifications`, which records the marker its own
+    /// runner produces for a missing ref (local `operational`,
+    /// remote `artifact_unavailable` bound to the pinned executor).
+    /// Live runs on an older adopted head are still owed their
+    /// acknowledge (#602 Stage D, R3's adopted twin).
+    #[allow(clippy::too_many_arguments)]
+    fn drive_adopted_verifications(
+        &self,
+        store: &impl Store,
+        layout: &crate::handoff::HandoffLayout,
+        scope: Option<&WorkId>,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        credential_source: &crate::handoff::CredentialMaskSource,
+        placement_conflict: &mut Option<String>,
+    ) -> Result<(), ExecError> {
+        let live: std::collections::BTreeSet<String> = store
+            .transact(|tx| tx.live_verification_runs())?
+            .into_iter()
+            .filter(|r| r.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX))
+            .map(|r| r.artifact_id)
+            .collect();
+        for work in store.transact(|tx| tx.works())? {
+            if deadline_reached(clock, deadline) {
+                break;
+            }
+            if let Some(work_id) = scope
+                && work.id != *work_id
+            {
+                continue;
+            }
+            if work.provenance != WorkProvenance::Adopted && work.change_binding.is_none() {
+                continue;
+            }
+            // The drive reads the spec the gate assesses — the Work's
+            // approved revision, never live configuration.
+            let Some(approved) =
+                store.transact(|tx| tx.spec(&work.id, Some(work.approved_spec)))?
+            else {
+                continue;
+            };
+            let proof_owed = approved.payload.lanes.invariant_check
+                && approved
+                    .payload
+                    .invariant_set
+                    .as_ref()
+                    .is_some_and(|s| s.items.iter().any(|i| i.proof().is_some()));
+            let spec = crate::handoff::VerifySpec {
+                verification_argv: approved.payload.verification_argv.clone(),
+                verification_egress_hosts: Vec::new(),
+                verification_writable_paths: approved
+                    .payload
+                    .verification_writable_paths
+                    .clone()
+                    .unwrap_or_default(),
+            };
+            let prefix = format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0);
+            let mut artifact_ids: Vec<String> = live
+                .iter()
+                .filter(|id| id.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let target = store.transact(|tx| workloop_core::work::current_target(tx, &work.id))?;
+            if proof_owed && let Some(target) = &target {
+                let current = format!("{prefix}{}", target.head.object);
+                if !artifact_ids.contains(&current) {
+                    artifact_ids.push(current);
+                }
+            }
+            for artifact_id in artifact_ids {
+                if deadline_reached(clock, deadline) {
+                    break;
+                }
+                self.drive_adopted_subject(
+                    store,
+                    layout,
+                    &work,
+                    &spec,
+                    &artifact_id,
+                    credential_source,
+                    clock,
+                    placement_conflict,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drive one adopted verification subject: mint or load the
+    /// provenance row, best-effort establish custody, then run the
+    /// shared verify loop. Error handling matches the handoff sweep —
+    /// a compare-and-set conflict or a transport failure is the next
+    /// pass's work, a placement conflict is permanent and reported
+    /// after the pass, a store or filesystem failure aborts it.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_adopted_subject(
+        &self,
+        store: &impl Store,
+        layout: &crate::handoff::HandoffLayout,
+        work: &Work,
+        spec: &crate::handoff::VerifySpec,
+        artifact_id: &str,
+        credential_source: &crate::handoff::CredentialMaskSource,
+        clock: &mut dyn FnMut() -> i64,
+        placement_conflict: &mut Option<String>,
+    ) -> Result<(), ExecError> {
+        let result = (|| -> Result<(), crate::handoff::HandoffError> {
+            let mut row = store.transact(|tx| tx.adopted_artifact(artifact_id))?;
+            if row.is_none() {
+                // The provenance row the dispatch path would mint on a
+                // review/fix build — minted here instead when the Work
+                // never reached a dispatch: the manifest digest reads
+                // the configured source mirror exactly like
+                // `mint_adopted_artifact`. A mirror that is missing or
+                // still lacks the objects leaves custody unmet, so
+                // every unsettled requirement records the operational
+                // marker — repair-owed unavailability, not a silent
+                // pending.
+                let minted = self.mint_adopted_row(store, work, artifact_id);
+                match minted {
+                    Ok(artifact) => row = Some(artifact),
+                    Err(crate::handoff::HandoffError::Transport(_)) => {
+                        self.record_adopted_custody_failure(
+                            store,
+                            artifact_id,
+                            spec,
+                            artifact_id.rsplit('/').next().unwrap_or_default(),
+                        )?;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut subject =
+                crate::handoff::VerifySubject::Adopted(row.expect("row established above"));
+            // Custody is best-effort before the drive: a failed fetch
+            // leaves the ref unmet and the runner below records the
+            // typed marker it owns — a local subject's operational
+            // custody marker, a remote subject's executor-bound
+            // `artifact_unavailable` deferral.
+            if let Some(source) = self
+                .v2
+                .as_ref()
+                .and_then(|d| d.source_for(&work.binding.repository))
+                .filter(|s| s.path.is_dir())
+            {
+                let _ = crate::handoff::ensure_adopted_custody(
+                    layout,
+                    &source.path,
+                    artifact_id,
+                    subject.produced().unwrap_or_default(),
+                    subject.base(),
+                );
+            }
+            crate::handoff::run_verifications(
+                store,
+                layout,
+                &mut subject,
+                spec,
+                credential_source,
+                clock,
+            )
+        })();
+        match result {
+            Ok(()) => {}
+            Err(crate::handoff::HandoffError::Transport(_)) => {}
+            Err(crate::handoff::HandoffError::Store(StoreError::ConstraintConflict { .. })) => {}
+            Err(crate::handoff::HandoffError::PlacementConflict(detail)) => {
+                if placement_conflict.is_none() {
+                    *placement_conflict = Some(detail);
+                }
+            }
+            Err(crate::handoff::HandoffError::Store(e)) => return Err(ExecError::Store(e)),
+            Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
+        }
+        Ok(())
+    }
+
+    /// Mint the adopted provenance row the sweep owes a subject —
+    /// same derivation `mint_adopted_artifact` performs inside the
+    /// dispatch build, run against the Work's bound source mirror.
+    /// `Store`/`Io` faults propagate; a missing mirror or missing
+    /// objects is a `Transport` failure — custody the next pass may
+    /// still meet once the mirror lands them.
+    fn mint_adopted_row(
+        &self,
+        store: &impl Store,
+        work: &Work,
+        artifact_id: &str,
+    ) -> Result<AdoptedArtifact, crate::handoff::HandoffError> {
+        let produced = artifact_id
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                crate::handoff::HandoffError::Transport(format!(
+                    "adopted artifact id {artifact_id} names no head"
+                ))
+            })?
+            .to_string();
+        let base = work
+            .change_binding
+            .as_ref()
+            .map(|b| b.base.object.clone())
+            .unwrap_or_default();
+        let source = self
+            .v2
+            .as_ref()
+            .and_then(|d| d.source_for(&work.binding.repository))
+            .filter(|s| s.path.is_dir())
+            .ok_or_else(|| {
+                crate::handoff::HandoffError::Transport(
+                    "no repository source is configured for this work".into(),
+                )
+            })?;
+        let manifest_digest = crate::handoff::canonical_manifest_digest(
+            &source.path,
+            work.binding.repository.repository.as_str(),
+            &base,
+            &produced,
+        )?;
+        let mut artifact = AdoptedArtifact {
+            artifact_id: artifact_id.to_string(),
+            work_id: work.id.clone(),
+            produced,
+            base,
+            verification_placement: None,
+            manifest_digest,
+            recorded_seq: 0,
+        };
+        store.transact(|tx| {
+            artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: artifact.clone(),
+            })
+        })?;
+        Ok(artifact)
+    }
+
+    /// Record the custody-failure marker the runner would own (#664):
+    /// one operational `Inconclusive` per unsettled requirement —
+    /// pre-pin rows name no executor, so the marker is the
+    /// executor-free operational form rather than a deferred
+    /// placement marker.
+    fn record_adopted_custody_failure(
+        &self,
+        store: &impl Store,
+        artifact_id: &str,
+        spec: &crate::handoff::VerifySpec,
+        produced: &str,
+    ) -> Result<(), crate::handoff::HandoffError> {
+        let recorded: std::collections::HashMap<String, VerificationResult> = store
+            .transact(|tx| tx.verification_results(artifact_id))?
+            .into_iter()
+            .map(|r| (r.requirement.clone(), r))
+            .collect();
+        for (i, argv) in spec.verification_argv.iter().enumerate() {
+            if argv.is_empty() {
+                continue;
+            }
+            let requirement = format!("verification_argv[{i}]");
+            if recorded.get(&requirement).is_some_and(|r| {
+                r.argv == *argv
+                    && r.produced == produced
+                    && (matches!(
+                        r.result,
+                        VerificationOutcome::Pass | VerificationOutcome::Fail
+                    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+            }) {
+                continue;
+            }
+            crate::handoff::record_operational(
+                store,
+                artifact_id,
+                &requirement,
+                argv,
+                produced,
+                "adopted-head custody unmet: the configured source mirror \
+                 is absent or does not carry the head objects"
+                    .to_string(),
+            )?;
         }
         Ok(())
     }
@@ -3160,23 +3465,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
-        // The binding's absolute deadline anchors at the Execution's
-        // recorded start — written once at first dispatch — plus the
-        // authorized runtime budget: the same anchor the durable
-        // request body's `budget.deadline_unix_seconds` carries, so a
-        // replayed dispatch re-derives the identical binding and a
-        // restart can never refund runtime (contract §8).
-        let deadline_unix_ms = store
-            .transact(|tx| tx.execution(&request.execution_id))?
-            .map(|e| {
-                e.started_unix_seconds
-                    .unwrap_or(now_unix_seconds)
-                    .saturating_add(
-                        i64::try_from(e.budget.runtime_limit_seconds).unwrap_or(i64::MAX),
-                    )
-                    .saturating_mul(1000)
-            })
-            .unwrap_or(now_unix_seconds.saturating_mul(1000));
+        // The binding's absolute deadline is the one the durable
+        // request body itself recorded: the Execution's active-runtime
+        // bound — `started + runtime_limit` shifted by the durably
+        // excluded pause spans (#710) — as `budget.deadline_unix_seconds`
+        // carried it at build time. A replayed dispatch re-derives the
+        // identical binding and a restart can never refund runtime
+        // (contract §8); a body built after a resume carries the
+        // pause-shifted instant the worker was granted.
+        let deadline_unix_ms = WorkerRequestV2::parse(&body.canonical_body)
+            .map(|wire| wire.budget.deadline_unix_seconds)
+            .map_err(|e| {
+                ExecError::Fault(format!(
+                    "recorded worker request body for {} does not parse: {e}",
+                    request.request_id
+                ))
+            })?
+            .saturating_mul(1000);
         // The request's own bound endpoint descriptor carries the
         // limits this request was admitted under (contract §8, #670):
         // sealed at admission, so a config reload never rewrites an
@@ -4316,13 +4621,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_placement,
             remote_verification_executor,
         };
-        crate::remote_driver::drive_remote(
+        crate::remote_driver::drive_remote_bounded(
             store,
             &self.config,
             port.as_ref(),
             &env,
             scope,
             now_unix_seconds,
+            clock,
+            deadline,
         )?;
         Ok(())
     }
@@ -4396,6 +4703,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             "report.unverifiable: report collection faulted: {e}"
                         )],
                     },
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
                 }),
@@ -7204,6 +7513,8 @@ mod tests {
                 lanes: Default::default(),
                 required_checks: vec![],
                 invariant_set: None,
+                invariant_sets: vec![],
+                invariant_set_error: None,
                 allowed_effects: AllowedEffects {
                     workspace_write: true,
                     host_write: false,
@@ -7324,6 +7635,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: false,

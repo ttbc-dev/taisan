@@ -146,7 +146,9 @@ fn populate(db: &Path) {
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
+        resume_note: None,
     };
     let effects = vec![
         Effect::InsertWork {
@@ -161,6 +163,7 @@ fn populate(db: &Path) {
         },
         Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: "req-c1".into(),
                 work_id: work.id.clone(),
@@ -251,6 +254,7 @@ fn populate(db: &Path) {
         },
         Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: "req-f1".into(),
                 work_id: work.id.clone(),
@@ -577,6 +581,21 @@ fn help_documents_the_supported_protocol() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("rui-evidence/1"), "{text}");
+}
+
+#[test]
+fn resume_help_documents_the_note_flag() {
+    let output = Command::new(bin())
+        .args(["resume", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    // The full doc comment, not a truncated first line: clap reads `///`
+    // lines only — a `//` continuation truncates the help mid-sentence.
+    assert!(text.contains("--note"), "{text}");
+    assert!(text.contains("one-shot"), "{text}");
+    assert!(text.contains("2048"), "{text}");
 }
 
 // --- sanitized/shared export profiles and leak regression ---------------
