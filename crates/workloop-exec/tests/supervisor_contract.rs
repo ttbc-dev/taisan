@@ -3395,6 +3395,9 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
                     "adapter_version":"1.0.0","runtime_version":"fixture-1.0.0"}"#
                     .to_vec(),
                 success: true,
+                exit_code: Some(0),
+                stderr: Vec::new(),
+                stderr_truncated: false,
             })
         }
     }

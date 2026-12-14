@@ -796,6 +796,9 @@ impl ProcessControlPort for ScriptedProcessControl {
                     .to_string()
                     .into_bytes(),
                     success: true,
+                    exit_code: Some(0),
+                    stderr: Vec::new(),
+                    stderr_truncated: false,
                 })
             }
         }
