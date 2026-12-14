@@ -13650,6 +13650,129 @@ fn a_denied_stage_effect_is_terminal_not_a_transport_retry() {
     );
 }
 
+/// Regression (#320): the advisory side-effect downgrade binds the
+/// review lanes only. The same `post_comment` action recorded under
+/// the publication role is a required write — `comment_create` covers
+/// ordinary comments the accepted profile requires — so its denied
+/// verdict pauses the lane under `effect_authorization_denied` rather
+/// than degrading to a warning, while a review-lane `post_comment`
+/// records `review_side_effect_warning` and never pauses.
+#[test]
+fn a_denied_comment_pauses_under_publication_and_warns_under_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cm1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let comment = || HostAction::PostComment {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        },
+        expected_head: rev("head-1"),
+        marker: "workloop".into(),
+        body: "note".into(),
+    };
+    let intent = |action_id: &str, role: ActorRole| HostActionIntent {
+        action_id: action_id.into(),
+        work_id: w.clone(),
+        host: host(),
+        repository: repo(),
+        role,
+        actor: publisher(),
+        action: comment(),
+        payload_digest: format!("digest-{action_id}"),
+        status: HostActionStatus::Pending,
+        authenticated_actor: None,
+        effects: vec![],
+        created_seq: 0,
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: intent("act-review-comment", ActorRole::Review),
+            },
+            Effect::InsertHostActionIntent {
+                intent: intent("act-pub-comment", ActorRole::Publication),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let classifications = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .recovery_decisions(&w)?
+                    .into_iter()
+                    .map(|d| (d.classification, d.signature))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+
+    // The review lane's failed comment is advisory: a durable warning,
+    // no pause, no transport charge.
+    emit(ObservationFact::HostActionResult {
+        action_id: "act-review-comment".into(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "denied".into(),
+        },
+        effects: vec![],
+    });
+    let decisions = classifications(&store);
+    assert!(
+        decisions
+            .iter()
+            .any(|(c, s)| c == "review_side_effect_warning"
+                && s.as_deref() == Some("act-review-comment")),
+        "the review-lane failure records a warning: {decisions:?}"
+    );
+    let e = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "an advisory failure never pauses the lane"
+    );
+
+    // The publication lane's identical action is a required write: the
+    // denied verdict pauses with the stage-effect classification.
+    emit(ObservationFact::HostActionResult {
+        action_id: "act-pub-comment".into(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "denied".into(),
+        },
+        effects: vec![],
+    });
+    let e = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    let decisions = classifications(&store);
+    assert!(
+        !decisions
+            .iter()
+            .any(|(c, s)| c == "review_side_effect_warning"
+                && s.as_deref() == Some("act-pub-comment")),
+        "a required write never degrades to the advisory warning: {decisions:?}"
+    );
+}
+
 /// A stale-position refusal is terminal for the *intent* but never a
 /// transport failure (#455): the remote's fresh position is recorded
 /// before the receipt, so the re-issue mints immediately — bound to the

@@ -1233,6 +1233,80 @@ fn a_refused_armed_review_frees_the_head_for_rearm() {
     assert_eq!(rearmed.state, ArmState::Armed);
 }
 
+#[test]
+fn a_parked_review_failure_keeps_its_head_covered() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-4");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // The #320 park shape: the minted request was consumed, the
+    // review Invocation resolved, and the failure settle parked the
+    // recorded vehicle with `next_role = Review` — the continuation
+    // the resume mint consumes. A failure-class report binds no
+    // `Review` observation, so without the vehicle check the coverage
+    // scan re-arms the deterministically-refused review the taxonomy
+    // already parked.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let mut parked = tx.execution(&execution)?.unwrap();
+            parked.state = ExecutionState::Paused;
+            parked.next_role = Some(InvocationRole::Review);
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: ExecutionState::Ready,
+            })
+        })
+        .unwrap();
+
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "a parked review vehicle must keep its head covered: {outcome:?}"
+    );
+
+    // The vehicle dies before the resume mints — the park frees the
+    // head and a re-emit records a fresh arm.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Paused,
+        ExecutionState::Failed,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 10).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a dead parked vehicle frees the head: {outcome:?}"
+    );
+}
+
 // --- A re-affirmed deferral writes nothing --------------------------------
 
 #[test]

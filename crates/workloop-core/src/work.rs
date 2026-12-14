@@ -4657,14 +4657,17 @@ fn assess(
             // names, while thread resolve / status comments are
             // advisory — a failed side effect records a warning on
             // the decision ledger, never a pause or a transport
-            // charge.
-            let effect_kind = tx
+            // charge. The downgrade is scoped to review-lane intents:
+            // the same action kinds under the publication role are
+            // required writes and keep mandatory-receipt semantics.
+            let intent = tx
                 .action_intents()?
                 .into_iter()
-                .find(|i| i.action_id == *action_id)
-                .map(|i| i.action);
-            let advisory = effect_kind.as_ref().is_some_and(is_advisory_review_effect);
-            let verdict_post = effect_kind.as_ref().is_some_and(is_verdict_post_effect);
+                .find(|i| i.action_id == *action_id);
+            let advisory = intent.as_ref().is_some_and(is_advisory_review_effect);
+            let verdict_post = intent
+                .as_ref()
+                .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
             if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
@@ -5684,14 +5687,20 @@ fn is_authorization_verdict(reason: &str) -> bool {
 /// the thread bookkeeping and status comments the #320 contract
 /// degrades to a warning rather than a lane block: a failed resolve
 /// or comment cannot change the recorded verdict, so it never pauses
-/// the lane and never holds settlement. Verdict posting
-/// (`publish_review_feedback`) and the delivery effects keep the
-/// required mandatory-receipt semantics.
-pub(crate) fn is_advisory_review_effect(action: &HostAction) -> bool {
-    matches!(
-        action,
-        HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
-    )
+/// the lane and never holds settlement. The downgrade binds the
+/// review lanes only (`review`/`discussion` role bindings): the same
+/// action kinds recorded under the publication role are required
+/// writes — `comment_create` covers ordinary comments the accepted
+/// profile requires — and keep the authorization pause, refusal
+/// pause, and transport accounting of every other required effect.
+/// Verdict posting (`publish_review_feedback`) and the delivery
+/// effects keep the required mandatory-receipt semantics.
+pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
+    matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
+        && matches!(
+            intent.action,
+            HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
+        )
 }
 
 /// Whether the intent is the review lane's verdict posting — the
@@ -11867,6 +11876,77 @@ mod lifecycle_tests {
                 classify_review_failure(classification, *reason_code),
                 *want,
                 "{classification:?} / {reason_code:?}"
+            );
+        }
+    }
+
+    /// The #320 advisory downgrade is scoped to review-lane intents:
+    /// the same PostComment/ResolveThread action recorded under the
+    /// publication role is a required write — `comment_create` covers
+    /// ordinary comments the accepted profile requires — and keeps
+    /// mandatory-receipt semantics (pause + transport accounting).
+    #[test]
+    fn advisory_review_effect_requires_a_review_lane_role() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let head = CommitRevision::new(repository.clone(), "h-1").unwrap();
+        let intent = |role: ActorRole, action: HostAction| HostActionIntent {
+            action_id: "act".into(),
+            work_id: WorkId("w".into()),
+            host: host.clone(),
+            repository: repository.clone(),
+            role,
+            actor: HostActorRef {
+                host: host.clone(),
+                actor: crate::identity::HostActorId::trusted("a"),
+            },
+            action,
+            payload_digest: "d".into(),
+            status: HostActionStatus::Pending,
+            authenticated_actor: None,
+            effects: vec![],
+            created_seq: 0,
+        };
+        let comment = || HostAction::PostComment {
+            change: change.clone(),
+            expected_head: head.clone(),
+            marker: "m".into(),
+            body: "b".into(),
+        };
+        let resolve = || HostAction::ResolveThread {
+            change: change.clone(),
+            thread_id: "t".into(),
+            head: head.clone(),
+        };
+        for (role, action, want) in [
+            (ActorRole::Review, comment(), true),
+            (ActorRole::Review, resolve(), true),
+            (ActorRole::Discussion, comment(), true),
+            (ActorRole::Discussion, resolve(), true),
+            (ActorRole::Publication, comment(), false),
+            (ActorRole::Publication, resolve(), false),
+            (
+                ActorRole::Review,
+                HostAction::PublishReviewFeedback {
+                    change: change.clone(),
+                    head: head.clone(),
+                    body: "v".into(),
+                },
+                false,
+            ),
+        ] {
+            let i = intent(role, action);
+            assert_eq!(
+                is_advisory_review_effect(&i),
+                want,
+                "{role:?} {}",
+                i.action.name()
             );
         }
     }
