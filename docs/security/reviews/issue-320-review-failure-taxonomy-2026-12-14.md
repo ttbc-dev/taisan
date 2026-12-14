@@ -1,13 +1,16 @@
 # Per-change security review — issue #320 (review invocation failure taxonomy)
 
-- **Reviewed head**: `6fab14c1f840` — the commit containing all
-  reviewed code including the shadow-review fixes recorded below;
-  this record file is the only unpinned content (it is the artifact
-  under revision, matching the established convention).
+- **Reviewed head**: the PR-head commit carrying the verdict
+  `cf96c6419592` fixes recorded below (the `bounded_detail_text`
+  byte bound and the contract/record wording amendments); code
+  content last independently reviewed at `6fab14c1f840`, and this
+  record file is the only unpinned content (it is the artifact under
+  revision, matching the established convention).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus independent shadow-review
   rounds on the PR (verdicts `bfec2c291f50` on `7328404d8818`,
-  `d7d7f8e7165f` on `6fab14c1f840` — dispositions recorded below).
+  `d7d7f8e7165f` on `6fab14c1f840`, `cf96c6419592` on
+  `34ae51e29e0f` — dispositions recorded below).
 - **Scope**: the review-invocation failure path —
   `crates/workloop-core/src/observation.rs` (`reason_code`/`detail` on
   the `WorkerReport` fact, `observation.rs:163-180`),
@@ -25,8 +28,7 @@
   `work.rs:4652-4828`, advisory split `work.rs:5686-5711`, arm
   discharge `work.rs:10345-10399`),
   `crates/workloop-core/src/arm.rs` (armed-vehicle coverage
-  `arm.rs:1584-1663`), `crates/workloop-core/src/domain.rs`
-  (`AutomaticRequeue` removal), plus the covering tests in
+  `arm.rs:1584-1663`), plus the covering tests in
   `crates/workloop-store/tests/` and `crates/workloop-core/src/work.rs`.
 - **Required tier**: `review-policy.md` "Review required" — the diff
   touches `supervisor.rs`, a named trust-boundary surface, and adds a
@@ -51,7 +53,8 @@
   not exist.
 - **Worker-controlled `detail` is bounded before persistence and
   never parsed.** `bounded_detail_text` trims to at most
-  `DETAIL_TAIL_BYTES` (512) chars (`report_v2.rs:118-124`). The remote
+  `DETAIL_TAIL_BYTES` (512) bytes of UTF-8, never splitting a
+  codepoint (`report_v2.rs:118-134`). The remote
   collection path tails the already-bounded, digest-verified
   materialized `log` body (`remote_driver.rs:3006-3014`) — staged
   bodies are total-bounded by `limits.max_output_bytes` and
@@ -104,11 +107,13 @@
   `None`/`None` — exactly the reading `classify_review_failure` gives
   a codeless `unavailable` (transient, `work.rs:9279-9281`). Pinned
   by `observation.rs::tests::a_pre_reason_code_worker_report_fact_decodes_with_none_fields`.
-- **The park's resume gate got strictly stronger, never weaker.**
-  `RepairPrerequisite::AutomaticRequeue` is removed (`domain.rs`);
-  every #320 park records `OperatorDecision`
-  (`work.rs:9407-9414`), so no review failure can resume itself on a
-  timer.
+- **Every #320 park is human-gated.** `park_review_failure` records
+  `RepairPrerequisite::OperatorDecision` (`work.rs:9407-9414`), so
+  no review failure can resume itself on a timer. `domain.rs` is not
+  part of this diff: `RepairPrerequisite::AutomaticRequeue` exists
+  only on `main` via #713 (landed after this branch's merge-base),
+  and the #320 parks never mint it — the resume gate this change
+  introduces is the operator decision alone.
 
 ## Findings and dispositions (independent review round)
 
@@ -141,10 +146,39 @@
   already shipped in `6fab14c1f840`, so the record did not
   substantiate review of the shipped diff. **Resolved** — the pin
   now names the commit containing all reviewed code.
+- **`failure`-class Transient retries contradicted the §6.1 wording**
+  (verdict `cf96c6419592`, `work.rs:9283-9291`): the taxonomy
+  re-drives `deadline_reached`/`max_turns_reached`/
+  `output_limit_reached`/`internal_error` failure reports while §6.1
+  read "no automatic outer retry is authorized by the report" and
+  the `ReportClassification::Failure` comment repeated it. The
+  behavior is the owner-approved #320 design (bounded retry of the
+  transient class under a Work-wide account), so the contract text
+  was scoped rather than the code: §6.1 and the enum comment now
+  state the report itself authorizes no retry — the re-drive is an
+  explicit Work-wide policy account, never the report's authority.
+- **Review retries expanded `recovery.unavailable_retries`
+  undocumented** (verdict `cf96c6419592`, `work.rs:9353-9380`):
+  `recovery-policy.md` described the key as bounding only
+  invariant-check re-issues after `unavailable` reports.
+  **Resolved** — the key's row now documents both consumers of the
+  shared Work-wide account (#456 checks, #320 review transients).
+- **`bounded_detail_text` bounded chars, not bytes** (verdict
+  `cf96c6419592`, `report_v2.rs:118`): `chars().take(512)` let a
+  multi-byte tail persist up to ~2 KiB against a stated 512-byte
+  bound. **Resolved** — the truncation now accumulates whole
+  codepoints up to `DETAIL_TAIL_BYTES` bytes; pinned by
+  `report_v2.rs::tests::bounded_detail_text_bounds_bytes_not_chars`.
+- **The record claimed an `AutomaticRequeue` removal the diff never
+  made** (verdict `cf96c6419592`, this record): the variant exists
+  only on `main` via #713, which landed after this branch's
+  merge-base; `domain.rs` is not in this diff. **Resolved** — the
+  scope list and resume-gate bullet now assert only what the diff
+  substantiates (`OperatorDecision` on every #320 park).
 
 ## Accepted residues
 
-- `detail` carries up to 512 chars of worker-written prose (log tail
+- `detail` carries up to 512 bytes of worker-written prose (log tail
   or wire reason) into the operator-facing `pause_reason` — bounded
   and never parsed, but not content-scrubbed: terminal control
   sequences in a forged log tail could render for the operator who

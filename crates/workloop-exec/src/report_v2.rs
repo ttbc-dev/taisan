@@ -120,7 +120,17 @@ pub(crate) fn bounded_detail_text(text: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.chars().take(DETAIL_TAIL_BYTES as usize).collect())
+    // The bound is bytes, not chars — a multi-byte tail must not
+    // persist more than DETAIL_TAIL_BYTES, and the cut never splits
+    // a codepoint.
+    let mut bounded = String::new();
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > DETAIL_TAIL_BYTES as usize {
+            break;
+        }
+        bounded.push(ch);
+    }
+    Some(bounded)
 }
 
 fn log_tail_detail(path: &Path) -> Option<String> {
@@ -402,4 +412,28 @@ pub fn collect(
         report: report_evidence,
         log: log_evidence,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_detail_text_bounds_bytes_not_chars() {
+        // 4-byte chars: 512 of them are ~2 KiB as chars but must
+        // persist at most DETAIL_TAIL_BYTES.
+        let text = "\u{1F600}".repeat(600);
+        let bounded = bounded_detail_text(&text).unwrap();
+        assert!(bounded.len() <= DETAIL_TAIL_BYTES as usize);
+        assert_eq!(bounded.chars().count(), 128);
+        // A cut that would split a codepoint lands on the boundary.
+        let mixed = format!("{}{}", "a".repeat(511), "\u{1F600}");
+        let bounded = bounded_detail_text(&mixed).unwrap();
+        assert_eq!(bounded.len(), 511);
+        // ASCII still reaches the full bound.
+        let ascii = "x".repeat(DETAIL_TAIL_BYTES as usize + 10);
+        let bounded = bounded_detail_text(&ascii).unwrap();
+        assert_eq!(bounded.len(), DETAIL_TAIL_BYTES as usize);
+        assert_eq!(bounded_detail_text("  \n "), None);
+    }
 }
