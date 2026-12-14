@@ -393,55 +393,15 @@ fn scoped_observation_reads_match_the_full_scan_filter() {
     );
 }
 
-/// The timed sweep honors the pass deadline between items: an
-/// execution it has not reached when the deadline expires is reported
-/// as deferred — never silently dropped — and waits for the next pass.
+/// The timed sweep is the loop's protective enforcement and covers
+/// every nonterminal execution each pass — it is never deadline-gated
+/// (#733 review): deferring an execution would let it run past the
+/// bound the pass was meant to enforce.
 #[test]
-fn sweep_scoped_defers_unreached_items_at_the_deadline() {
+fn sweep_scoped_examines_the_whole_nonterminal_set() {
     let store = SqliteStore::in_memory(2).unwrap();
-    let (_w1, e1) = submit(&store, "dl-1");
-    let (_w2, e2) = submit(&store, "dl-2");
-    // The first in-phase check reads a clock still inside the budget;
-    // every later check reads a clock past it.
-    let mut calls = 0u32;
-    let mut clock = move || {
-        calls += 1;
-        if calls <= 1 { NOW } else { NOW + 3600 }
-    };
-    let report =
-        workloop_core::work::sweep_scoped(&store, &config(), NOW, &mut clock, Some(NOW + 60), None)
-            .unwrap();
-    assert_eq!(
-        report.examined, 1,
-        "one execution is swept before the deadline"
-    );
-    assert_eq!(
-        report.deferred,
-        vec![e2.clone()],
-        "the unreached execution is reported, not dropped"
-    );
-    // The deferred execution is untouched — still nonterminal and
-    // still the item the next pass picks up.
-    assert_eq!(
-        store
-            .transact(|tx| tx.execution(&e1))
-            .unwrap()
-            .unwrap()
-            .state,
-        ExecutionState::Queued
-    );
-    assert_eq!(
-        store
-            .transact(|tx| tx.execution(&e2))
-            .unwrap()
-            .unwrap()
-            .state,
-        ExecutionState::Queued
-    );
-    // No deadline means the whole set is swept — the diagnostic and
-    // test callers' unbudgeted shape is unchanged.
-    let report =
-        workloop_core::work::sweep_scoped(&store, &config(), NOW, &mut clock, None, None).unwrap();
+    let (_w1, _e1) = submit(&store, "dl-1");
+    let (_w2, _e2) = submit(&store, "dl-2");
+    let report = workloop_core::work::sweep_scoped(&store, &config(), NOW, None).unwrap();
     assert_eq!(report.examined, 2);
-    assert!(report.deferred.is_empty());
 }

@@ -5,6 +5,16 @@
   additions: this record and the `schema.sql` version-header correction
   (v28 → v29). Neither alters a reviewed security surface, so the pin
   covers every claim below except this record's own content.
+  A second converge round merged #734 at `31ea3f9b`; a third lands the
+  follow-up PR #736 (the pin tracks that PR's current head rather than
+  a fixed SHA — the head moves as converge rounds push): it removes
+  the `sweep_scoped` tick-deadline gate in `work.rs` and its
+  `run_loop.rs` caller (the protective sweep runs unconditionally),
+  records the exemption in `docs/execution-loop.md` and
+  `docs/loop-requirements.md` R51/R143, and updates this record's
+  deadline claim. The post-merge head's reviewed claims stand — the
+  follow-up only narrows where deadlines apply, weakening no check the
+  record verifies.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine shadow-review
   round on `09cf6ba6` (verdict `ceec9ed3af19`, 2 findings) —
@@ -16,6 +26,7 @@
   plus the adjacent execution surfaces the same mechanism touches:
   `crates/workloop-exec/src/remote_reconcile.rs`,
   `crates/workloop-exec/src/remote_driver.rs`,
+  `crates/workloop-core/src/work.rs` (`sweep_scoped`),
   `crates/workloop-core/src/executor.rs` (`ExecutorReconcile.settled`),
   and the recommended-tier store changes in
   `crates/workloop-store/src/{schema.sql,sqlite.rs}`.
@@ -53,15 +64,22 @@ the `RemoteFence` fact repair — clears `settled` on every emission.
   sits in front of `accept`, before any stream exists; session auth,
   framed-channel bounds, and per-command binding checks are downstream
   and unchanged.
-- **Tick deadlines only shorten a pass, never extend a run.**
-  `remote_sweep_scoped` (`supervisor.rs:4624-4634`) forwards the pass's
-  own measured clock and absolute deadline to `drive_remote_bounded`
-  (`remote_driver.rs:1146-1211`); a reached deadline appends the
-  unreached `request_id` to `report.deferred` and the binding's durable
-  state resumes next pass — no binding loses work, and no execution
-  gains runtime beyond what reconcile/sweep already enforced (the
-  deadline invariant's conservative direction: enforcement can only
-  consume authorized time).
+- **Tick deadlines defer productive work only, never protective
+  enforcement.** `remote_sweep_scoped` (`supervisor.rs:4624-4634`)
+  forwards the pass's own measured clock and absolute deadline to
+  `drive_remote_bounded` (`remote_driver.rs:1146-1211`); a reached
+  deadline appends the unreached `request_id` to `report.deferred` and
+  the binding's durable state resumes next pass — reconcile and
+  collection are productive work, so deferring them delays progress but
+  never extends an execution's authorized runtime. The *protective*
+  timed sweep is deliberately not deadline-gated: `sweep_scoped`
+  (`work.rs:11098-11130`) examines every nonterminal execution each
+  pass because deferring a runtime/budget stop decision would let the
+  execution run past its bound, and the stable listing order has no
+  rotation to guarantee a deferred tail is ever reached — the same
+  reason the coordinator-side enforcement contract (AGENTS.md:
+  deadline enforcement is monotonic and conservative) requires it to
+  run on every tick.
 - **`settled` never silences a request that could still act.** Settle
   fires only on the terminal-adoption path when the pass produced no
   work (`remote_reconcile.rs:1003-1012`), i.e. after the
@@ -116,3 +134,22 @@ the `RemoteFence` fact repair — clears `settled` on every emission.
   touches `Review required` surfaces (`supervisor.rs`, `egress.rs`,
   `service.rs`) with no record under `docs/security/reviews/`.
   **Resolved** — this record.
+
+## Findings and dispositions (shadow-review round on `31ea3f9b`)
+
+- **BUG — protective timed sweep deferred at the tick deadline**
+  (`work.rs:11128-11140`): an earlier `sweep_scoped` deadline gate let
+  a deadline consumed by prior phases defer every nonterminal
+  execution's stop/budget decision, and the stable listing order has
+  no rotation, so the same tail could defer indefinitely. **Resolved**
+  — the gate is removed: `sweep_scoped` always examines the whole
+  nonterminal set; `SweepReport.deferred`, the `sweep_deferred` tick
+  reason, and the deadline deferral test are reverted. The remote
+  drive keeps its deadline check — that work is productive, not
+  protective.
+- **DOCS — record's deadline claim omitted `sweep_scoped`**
+  (`docs/security/reviews/issue-733-pass-bounds-2026-12-14.md`): the
+  deadline claim predated the sweep revert and the scope list omitted
+  `work.rs`. **Resolved** — the claim now distinguishes productive
+  (deferrable) from protective (never deferrable) phases and names
+  `sweep_scoped` in scope.

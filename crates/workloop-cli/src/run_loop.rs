@@ -1265,15 +1265,7 @@ pub fn run_pass<H: HostDriver>(
             // `service_review_arms` is the no-event fallback that
             // releases or drops deferrals the assessment path did not
             // already re-evaluate this pass.
-            let result = sweep_scoped(
-                pass.store,
-                pass.config,
-                now,
-                &mut *clock,
-                Some(deadline),
-                scope,
-            )
-            .and_then(|r| {
+            let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
                 workloop_core::arm::service_review_arms(
                     pass.store,
                     pass.config,
@@ -1298,17 +1290,11 @@ pub fn run_pass<H: HostDriver>(
                                 .map(|id| format!("{id}:arm_eval_failed")),
                         )
                         .collect();
-                    p.deferred = r
-                        .deferred
-                        .iter()
-                        .map(|id| format!("{}:tick.deadline", id.0))
-                        .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={} sweep_deferred={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
                         r.stops_recorded,
                         r.terminal_failures,
                         r.completed,
-                        r.deferred.len(),
                         arms.scanned,
                         arms.armed,
                         arms.deferred,
