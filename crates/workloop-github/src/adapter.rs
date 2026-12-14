@@ -1574,6 +1574,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // ambient identity, exactly as before the probe.
         self.client.set_credential(None);
         let latest = latest_capability_entries(store, &host)?;
+        // A scoped pass whose probe could not prove the bound
+        // credential is a no-op over an existing report: every merged
+        // entry would carry or synthesize nothing the pass confirmed,
+        // and recording it or re-driving waiters on it would release
+        // parked publishes on carried grants the pass never proved —
+        // a revoked credential's stale `authorized` kept current by
+        // verbatim carry. An empty ledger still gets the honest
+        // `unknown` synthesis the unscoped failure path records; a
+        // partial ledger (a capability first declared after the last
+        // report) defers that synthesis to the next proving pass.
+        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+            return Ok(());
+        }
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
@@ -1640,14 +1653,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // already recorded its grant) would otherwise stay parked
             // behind an authorized ledger forever. The re-drive takes
             // the suppressed observation's bound: the scoped Work for
-            // a bounded pass, host-wide for an unscoped one.
-            workloop_core::work::reassess_capability_waiters(
-                store,
-                config,
-                &host,
-                scoped_work.as_ref().map(|work| &work.id),
-                now_unix_seconds,
-            )?;
+            // a bounded pass, host-wide for an unscoped one. A pass
+            // that proved nothing re-drives nothing: the released rows
+            // are always ones this pass freshly confirmed.
+            if permissions.is_some() {
+                workloop_core::work::reassess_capability_waiters(
+                    store,
+                    config,
+                    &host,
+                    scoped_work.as_ref().map(|work| &work.id),
+                    now_unix_seconds,
+                )?;
+            }
             return Ok(());
         }
         self.ingest(

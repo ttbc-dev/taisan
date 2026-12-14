@@ -693,6 +693,101 @@ fn a_deduped_unscoped_pass_still_redrives_host_wide_waiters() {
     );
 }
 
+/// A scoped pass whose probe cannot prove the bound credential is a
+/// no-op over an existing report: it records nothing and triggers no
+/// re-drive, so a parked publish is never released on a carried grant
+/// the pass could not confirm. A later pass that does prove the
+/// credential still re-drives on the dedupe.
+#[test]
+fn a_failed_scoped_probe_releases_no_parked_waiter() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The recorded report denies the required write capability while
+    // every other row stands authorized — both waiters are held.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    // w2's scoped pass confirms the grant and releases w2's lane;
+    // w1 stays parked behind the now-authorized ledger.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "the bounded sweep released w2 only"
+    );
+
+    // w1's own pass proves nothing — the ambient identity cannot
+    // attest the bound actor (a rotated or revoked credential is the
+    // natural cause). The pass is a no-op: recording the carried rows
+    // or re-driving on them would release w1 on a grant this pass
+    // could not confirm.
+    adapter.client_mut().clear_viewer();
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, Some(&w1))
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an unproven pass records no report"
+    );
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "an unproven pass releases nothing: {:?}",
+        intents(&store)
+    );
+
+    // Once the probe can attest again, the deduped pass still owes w1
+    // the re-drive — the grant is freshly confirmed.
+    adapter.client_mut().set_viewer("pub-agent");
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 3, None, Some(&w1))
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 2);
+    assert!(
+        intents(&store)
+            .iter()
+            .any(|i| i.work_id == w1 && matches!(i.action, HostAction::PushRef { .. })),
+        "a proving pass releases the parked waiter: {:?}",
+        intents(&store)
+    );
+}
+
 /// A scoped pass whose probe cannot prove the bound credential
 /// refreshes nothing: every entry carries the previous report's value,
 /// so the merged report is byte-identical to it and costs no durable
