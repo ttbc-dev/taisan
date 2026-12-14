@@ -1686,6 +1686,7 @@ fn run(cli: Cli) -> i32 {
                         workloop_intake::IntakeReleaseError::UnknownRun { .. } => "unknown_run",
                         workloop_intake::IntakeReleaseError::NotActive { .. } => "run_not_active",
                         workloop_intake::IntakeReleaseError::OwnerAlive { .. } => "owner_alive",
+                        workloop_intake::IntakeReleaseError::OwnerUnknown { .. } => "owner_unknown",
                         workloop_intake::IntakeReleaseError::Store(_) => {
                             return emit(envelope::error_envelope(
                                 Some(identity()),

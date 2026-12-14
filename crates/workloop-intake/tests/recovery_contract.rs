@@ -21,7 +21,7 @@ use workloop_intake::{
     IntakeReleaseError, RecoveryOutcome, STALL_MARGIN_SECONDS, new_lease_owner, recover_intake,
     release_intake_run, run_is_stalled,
 };
-use workloop_store::sqlite::{RunLeaseGrant, RunLeaseOwner, SqliteStore};
+use workloop_store::sqlite::{RunLeaseError, RunLeaseGrant, RunLeaseOwner, SqliteStore};
 
 const NOW: i64 = 1_700_000_000;
 
@@ -912,28 +912,45 @@ fn operator_release_closes_the_run_and_frees_the_lease() {
     assert!(matches!(grant, RunLeaseGrant::Acquired));
 }
 
-/// An uninspectable owner is releasable — the operator's recorded
-/// authority covers what inspection cannot prove gone.
+/// An uninspectable owner is NOT releasable — inspection failure is
+/// never death proof (#326): the release fails closed with
+/// `owner_unknown`, the run stays `open`, and its lease row survives
+/// untouched, the same rule the lease acquire and the recovery sweep
+/// apply. The owner pid `-1` makes `ps` itself fail, so inspection
+/// reports `Unknown` rather than `Stopped`.
 #[test]
-fn operator_release_covers_an_uninspectable_owner() {
+fn operator_release_refuses_an_uninspectable_owner() {
     let store = SqliteStore::in_memory(1).unwrap();
-    insert_run(
-        &store,
-        run_record("r-unk", IntakeRunState::Open, -1, "bogus-start"),
-    );
-    let report = release_intake_run(&store, &actor(), "r-unk", NOW).unwrap();
-    match report.outcome {
-        RecoveryOutcome::Recovered { final_state } => {
-            assert_eq!(final_state, IntakeRunState::Interrupted)
-        }
-        other => panic!("expected Recovered, got {other:?}"),
+    let run = run_record("r-unk", IntakeRunState::Open, -1, "bogus-start");
+    let owner = lease_owner(&run);
+    insert_run(&store, run);
+    store
+        .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    match release_intake_run(&store, &actor(), "r-unk", NOW).unwrap_err() {
+        IntakeReleaseError::OwnerUnknown { run_id, .. } => assert_eq!(run_id, "r-unk"),
+        other => panic!("expected OwnerUnknown, got {other:?}"),
     }
     let run = store
         .transact_deferred(|tx| tx.intake_run("r-unk"))
         .unwrap()
         .unwrap();
-    assert_eq!(run.state, IntakeRunState::Interrupted);
-    assert_eq!(run.detail_code.as_deref(), Some("operator_release"));
+    assert_eq!(run.state, IntakeRunState::Open);
+    assert_eq!(run.detail_code, None);
+    assert_eq!(run.finished_unix_seconds, None);
+    // The lease row survives the refusal: a fresh owner hits the
+    // recorded owner — whose inspection fails closed `Unavailable` —
+    // instead of acquiring a free row.
+    let (new_pid, new_started) = live_owner();
+    let new_owner = RunLeaseOwner {
+        pid: new_pid,
+        started_at: new_started,
+        nonce: format!("nonce-{new_pid}"),
+    };
+    match store.acquire_intake_lease(&new_owner, |r| PosixProcessControl.inspect(r), NOW) {
+        Err(RunLeaseError::Unavailable { .. }) => {}
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
 }
 
 /// `release_intake_run` frees the lease only when the run actually

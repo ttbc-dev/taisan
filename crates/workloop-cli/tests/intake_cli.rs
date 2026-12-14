@@ -793,7 +793,7 @@ fn an_in_flight_intake_leaves_submit_run_and_queries_free() {
 /// for a wedged single-flight marker: an `open` run whose owner is
 /// proven gone closes `interrupted` under `operator_release`, and
 /// every refusal class is a bounded code — `unknown_run`,
-/// `run_not_active`, `owner_alive`.
+/// `run_not_active`, `owner_alive`, `owner_unknown`.
 #[test]
 fn intake_release_closes_a_dead_owned_run_and_refuses_the_rest() {
     let dir = root("release");
@@ -908,6 +908,42 @@ fn intake_release_closes_a_dead_owned_run_and_refuses_the_rest() {
         &dir,
         Some(&profile),
         &["intake-detail", "--run", "intake-live"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "open", "{env}");
+
+    // Retire the live-owned marker so the single-active backstop
+    // admits the next fixture run — a release under a live owner is
+    // exactly what `owner_alive` refused, so the close is written
+    // directly like a recovery sweep would.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateIntakeRun {
+                run_id: "intake-live".into(),
+                state: IntakeRunState::Interrupted,
+                detail_code: Some("owner_lost".into()),
+                finished_unix_seconds: Some(now),
+                expected_state: IntakeRunState::Open,
+            })
+        })
+        .unwrap();
+
+    // A run whose owner inspection fails — pid `-1` makes `ps` itself
+    // error — refuses `owner_unknown`: an unproven owner is never
+    // released, and the marker stays `open`.
+    insert_run("intake-uninspectable", -1, "bogus-start", "cli-unk");
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-uninspectable"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "owner_unknown", "{env}");
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-uninspectable"],
     );
     assert_eq!(env["result"]["run"]["state"], "open", "{env}");
 }

@@ -1375,6 +1375,11 @@ pub enum IntakeReleaseError {
     /// invocation is never torn down by an outside release; stop the
     /// owner or let recovery prove it gone first.
     OwnerAlive { run_id: String, owner_pid: i32 },
+    /// The run's recorded owner cannot be inspected — an unproven
+    /// owner is never treated as gone, the same fail-closed rule the
+    /// lease acquire and the recovery sweep apply. Retry once
+    /// inspection succeeds, or let recovery prove the owner gone.
+    OwnerUnknown { run_id: String, reason: String },
     /// The close or reconcile write faulted.
     Store(StoreError),
 }
@@ -1391,6 +1396,12 @@ impl std::fmt::Display for IntakeReleaseError {
                 "intake run {run_id}'s owner pid {owner_pid} is alive; \
                  stop the owner or let recovery prove it gone"
             ),
+            Self::OwnerUnknown { run_id, reason } => write!(
+                f,
+                "intake run {run_id}'s owner cannot be inspected ({reason}); \
+                 an unproven owner is never released — retry or let recovery \
+                 prove it gone"
+            ),
             Self::Store(e) => write!(f, "store: {e}"),
         }
     }
@@ -1400,9 +1411,11 @@ impl std::error::Error for IntakeReleaseError {}
 
 /// The explicit operator release path for a parked or stalled intake
 /// run (#326). The named run must still be `open`/`admitting` — a
-/// terminal run refuses — and its recorded owner must not be
-/// provably alive: an uninspectable or proven-gone owner is released
-/// under the operator's recorded authority. Every unresolved
+/// terminal run refuses — and its recorded owner must be proven
+/// gone: a provably-alive owner refuses `owner_alive` and an
+/// uninspectable one fails closed `owner_unknown`, the same rule the
+/// lease acquire and the recovery sweep apply — release never tears
+/// down a marker under unproven death. Every unresolved
 /// candidate is reconciled against the command ledger exactly as a
 /// recovery close does — a saved decision fixes the terminal status,
 /// an absent decision marks the candidate `interrupted` — and the
@@ -1434,11 +1447,20 @@ pub fn release_intake_run(
         started_at: run.owner_started_at.clone(),
         pgid: None,
     };
-    if let ProcessEvidence::Alive { .. } = PosixProcessControl.inspect(&identity) {
-        return Err(IntakeReleaseError::OwnerAlive {
-            run_id: run.run_id,
-            owner_pid: run.owner_pid,
-        });
+    match PosixProcessControl.inspect(&identity) {
+        ProcessEvidence::Stopped { .. } => {}
+        ProcessEvidence::Alive { .. } => {
+            return Err(IntakeReleaseError::OwnerAlive {
+                run_id: run.run_id,
+                owner_pid: run.owner_pid,
+            });
+        }
+        ProcessEvidence::Unknown { reason } => {
+            return Err(IntakeReleaseError::OwnerUnknown {
+                run_id: run.run_id,
+                reason,
+            });
+        }
     }
     let report = reconcile_and_close_run(
         store,
