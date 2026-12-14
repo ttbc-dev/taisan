@@ -645,6 +645,105 @@ fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
     );
 }
 
+/// A scoped pass whose probe cannot prove the bound credential
+/// writes back exactly what it read — `support` included, for the
+/// in-scope rows too: a row a previous generation recorded as
+/// `denied` support under an `authorized` grant (a mixed-producer
+/// ledger) stays verbatim, so the failed probe can neither promote
+/// the carried grant to `usable` nor mint the parked publish intent.
+#[test]
+fn a_failed_scoped_probe_carries_in_scope_rows_verbatim() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, execution) = submit(&store, &config, "k-1");
+    park_on_capability_gate(&store, &config, &work, &execution);
+    // A previous-generation report denied support for the Work's
+    // required capability while the grant stood authorized — the
+    // mixed-producer row a stronger report may leave behind.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Supported
+                        },
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(intents(&store).is_empty(), "the denied row holds the gate");
+
+    // The ambient identity cannot attest the bound actor: the scoped
+    // probe proves nothing.
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1, "a verbatim carry records no durable row");
+    let push_ref = entry(&reports[0], HostCapability::PushRef);
+    assert_eq!(
+        (push_ref.support, push_ref.authorization),
+        (CapabilityState::Denied, CapabilityState::Authorized),
+        "the in-scope row repeats verbatim — support included"
+    );
+    assert!(
+        intents(&store).is_empty(),
+        "a failed probe mints no intents: {:?}",
+        intents(&store)
+    );
+}
+
+/// A scoped pass on an empty ledger whose probe cannot prove the
+/// bound credential has no previous rows to carry: the synthesized
+/// entries record the adapter's declared support with `unknown`
+/// authorization — unconfirmed is never a guessed grant, and nothing
+/// becomes usable off a failed probe.
+#[test]
+fn a_failed_scoped_probe_with_no_previous_report_records_unknown() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, execution) = submit(&store, &config, "k-1");
+    park_on_capability_gate(&store, &config, &work, &execution);
+
+    // The ambient identity cannot attest the bound actor: the scoped
+    // probe proves nothing.
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1, "the first bounded report is recorded");
+    for e in &reports[0] {
+        assert_eq!(
+            e.authorization,
+            CapabilityState::Unknown,
+            "a failed probe grants nothing: {e:?}"
+        );
+        assert!(!e.usable());
+    }
+    assert!(intents(&store).is_empty());
+}
+
 /// A scope naming no Work this transport serves emits no report at
 /// all — the bounded report has nothing to bind its probe to.
 #[test]
