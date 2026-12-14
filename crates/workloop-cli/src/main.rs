@@ -1063,6 +1063,16 @@ fn run(cli: Cli) -> i32 {
                     state_root.clone(),
                 )
             });
+            // The scheduling state the pass consults (#721) — deferral
+            // streaks and the attention rotation — lives here because
+            // `Pass` is rebuilt per tick: one run's passes share it so
+            // a starved phase escalates within the documented bound,
+            // and a restart re-derives it from the durable tick reports
+            // so the bound holds across processes too.
+            let mut schedule = run_loop::TickSchedule::resumed(&store).unwrap_or_else(|e| {
+                eprintln!("taisan: tick schedule resume: {e}");
+                run_loop::TickSchedule::default()
+            });
             let mut passes_done = 0u32;
             loop {
                 if shutdown_requested() {
@@ -1077,6 +1087,7 @@ fn run(cli: Cli) -> i32 {
                         supervisor: supervisor.as_ref(),
                         host: &mut github,
                         state_root: &state_root,
+                        schedule: &mut schedule,
                     },
                     scope.as_ref(),
                     &mut clock,
@@ -2755,6 +2766,7 @@ mod tests {
                 supervisor: None,
                 host,
                 state_root: state_root.as_path(),
+                schedule: &mut run_loop::TickSchedule::default(),
             },
             None,
             &mut now,
