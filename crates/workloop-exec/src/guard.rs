@@ -1274,14 +1274,16 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
             return ShellCommand::Inline(inline);
         }
         // Options that consume the next word as their value — `-o`/`+o`
-        // set-option names, `-O`/`+O` bash shopt names, and bash's
-        // `--init-file`/`--rcfile`. Skipping only the option would
-        // misread its value as the script operand, so the pair is
-        // consumed together. The `=`-glued spellings carry their own
-        // value and fall through to the single-token advance.
+        // set-option names, `-O`/`+O` bash shopt names, bash's
+        // `--init-file`/`--rcfile`, and zsh's `--emulate` emulation
+        // name. Skipping only the option would misread its value as
+        // the script operand — option parsing ends there and a later
+        // `-c` is never evaluated — so the pair is consumed together.
+        // The `=`-glued spellings carry their own value and fall
+        // through to the single-token advance.
         if matches!(
             arg.as_str(),
-            "-o" | "+o" | "-O" | "+O" | "--init-file" | "--rcfile"
+            "-o" | "+o" | "-O" | "+O" | "--init-file" | "--rcfile" | "--emulate"
         ) {
             index += 2;
             continue;

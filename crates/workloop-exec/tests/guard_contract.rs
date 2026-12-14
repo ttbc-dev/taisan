@@ -186,6 +186,39 @@ fn an_attached_dash_c_string_is_the_inline_command() {
 }
 
 #[test]
+fn a_shell_option_value_is_not_the_script_operand() {
+    let root = Root::new("shell-option-value");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+    // zsh's `--emulate` takes the next word as the emulation name.
+    // Reading `sh` as the script operand ends option parsing there and
+    // leaves the real `-c` string unevaluated.
+    let refusal = evaluate_command("zsh --emulate sh -c 'cat secret/file'", &policy)
+        .expect_err("the -c string past --emulate's value must be evaluated");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // Every value-taking spelling gets the same treatment.
+    for command in [
+        "zsh --emulate sh -c 'cat public/file'",
+        "bash --rcfile cfg -c 'cat public/file'",
+        "bash --init-file cfg -c 'cat public/file'",
+        "sh -o errexit -c 'cat public/file'",
+        "bash -O nullglob -c 'cat public/file'",
+    ] {
+        assert!(evaluate_command(command, &policy).is_ok(), "{command}");
+    }
+    for command in [
+        "bash --rcfile cfg -c 'cat secret/file'",
+        "bash -O nullglob -c 'cat secret/file'",
+        "sh -o errexit -c 'cat secret/file'",
+    ] {
+        evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the shell deny"));
+    }
+}
+
+#[test]
 fn an_unparseable_shell_string_refuses_and_missing_inline_refuses() {
     let root = Root::new("shell-refuse");
     let policy = guard_policy(root.path(), &["cat"], &[]);
