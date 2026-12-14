@@ -633,20 +633,36 @@ impl IntakeDriver {
     /// wait is the invocation's own work — the selector exchange is
     /// capped by the configured adapter timeout (≤ 300 s by profile
     /// validation) and admission is a bounded loop of store writes. A
-    /// thread that already outlived its declared bound has broken
-    /// that premise — it may never finish, so it detaches exactly
-    /// like a tick-classified stall instead of being joined.
+    /// thread that outlives its declared bound has broken that
+    /// premise — it may never finish — so the wait itself stops at
+    /// the bound and the thread detaches exactly like a
+    /// tick-classified stall instead of being joined.
     pub fn finish(&mut self, now_unix_seconds: i64) {
+        // Wait out only the remaining declared bound: a healthy
+        // thread's join still returns the moment it ends — the
+        // immediate-exit paths (`run --once`, abort) call finish
+        // right after a spawn, inside the bound — while a runaway
+        // thread that never finishes, the exact wedge the stall
+        // classification exists for (#326), consumes the bound and
+        // detaches below instead of gating the exit path on an
+        // unbounded join.
+        let mut remaining_ms = self
+            .invocation_bound_unix_seconds
+            .map(|bound| bound.saturating_sub(now_unix_seconds).saturating_mul(1_000))
+            .unwrap_or(0);
+        while remaining_ms > 0 && self.invocation.as_ref().is_some_and(|h| !h.is_finished()) {
+            let slice = remaining_ms.min(50);
+            std::thread::sleep(std::time::Duration::from_millis(slice as u64));
+            remaining_ms -= slice;
+        }
         let finished = self.invocation.as_ref().is_some_and(|h| h.is_finished());
-        if !finished
-            && self
-                .invocation_bound_unix_seconds
-                .is_some_and(|bound| now_unix_seconds > bound)
-        {
-            // A still-running invocation past its bound is a stall
-            // even if no tick classified it — joining it here would
-            // hang every bounded exit path (#326). It moves to the
-            // stalled list; the drain below detaches it.
+        if !finished && self.invocation_bound_unix_seconds.is_some() {
+            // The bound either already read expired at entry or the
+            // wait above just consumed it — a still-running
+            // invocation is past its declared bound either way, a
+            // stall even if no tick classified it. Joining it here
+            // would hang every bounded exit path (#326). It moves to
+            // the stalled list; the drain below detaches it.
             let handle = self.invocation.take().expect("checked is_some");
             self.invocation_bound_unix_seconds = None;
             eprintln!(
@@ -1521,6 +1537,81 @@ pending_queue_limit = {limit}
         assert!(
             done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "finish() blocked on a never-finishing invocation past its bound"
+        );
+    }
+
+    /// The other half of the bound rule (#326): an invocation whose
+    /// bound has NOT yet expired at `finish()` time — the shape the
+    /// immediate-exit paths produce, calling finish right after a
+    /// spawn — still must not hang on a thread that never finishes.
+    /// The wait consumes only what remains of the declared bound,
+    /// then the thread detaches as a stall.
+    #[test]
+    fn finish_detaches_a_never_finishing_invocation_inside_its_bound() {
+        let dir = root("stall-finish-inside-bound");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(600));
+            unreachable!("the test never waits this long")
+        }));
+        driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
+        // Bound still two seconds out — an unconditional join would
+        // hang; the bounded wait detaches after ~2 s.
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW + 2);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            driver.finish(TICK_NOW);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "finish() blocked on a never-finishing invocation inside its bound"
+        );
+    }
+
+    /// A healthy invocation inside its bound is still joined, not
+    /// detached — the bounded wait returns as soon as the thread
+    /// ends, and the outcome reports through the ordinary join.
+    #[test]
+    fn finish_joins_a_healthy_invocation_inside_its_bound() {
+        let dir = root("finish-join-inside-bound");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            InvocationOutcome {
+                run_id: None,
+                state: None,
+                detail_code: None,
+                launched: false,
+                accepted: 0,
+                replayed: 0,
+                rejected: 0,
+                capacity_deferred: 0,
+                unknown: 0,
+                interrupted: 0,
+                error: None,
+            }
+        }));
+        driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW + 300);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            driver.finish(TICK_NOW);
+            let _ = done_tx.send(());
+            driver
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "finish() did not return promptly for a thread that finished inside its bound"
+        );
+        let driver = handle.join().unwrap();
+        assert!(
+            driver.invocation.is_none() && driver.stalled_invocations.is_empty(),
+            "a healthy thread is joined and reported, never detached as a stall"
         );
     }
 }
