@@ -1163,8 +1163,11 @@ pub const STALL_MARGIN_SECONDS: i64 = 120;
 /// used when a run's recorded request payload cannot be parsed for
 /// its `deadline_unix_ms` (a run record with an unreadable request is
 /// already anomalous; the maximum declared bound keeps the
-/// classification conservative).
-const MAX_REQUEST_TIMEOUT_SECONDS: i64 = 300;
+/// classification conservative). Derived from the selector protocol's
+/// deadline-ahead bound — the same maximum profile validation
+/// enforces — so the fallback can never drift below a valid run's
+/// declared bound.
+const MAX_REQUEST_TIMEOUT_SECONDS: i64 = protocol::MAX_DEADLINE_AHEAD_MS / 1_000;
 
 /// Whether an `open`/`admitting` run outlived its declared bound
 /// (#326): once `now` passes the recorded `deadline_unix_ms` plus

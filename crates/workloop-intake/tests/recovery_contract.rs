@@ -717,12 +717,15 @@ fn run_is_stalled_obeys_the_declared_bound() {
     // A terminal row is never a stall however old the bound.
     let done = run_with_deadline("r-d", IntakeRunState::Completed, pid, &started, deadline_ms);
     assert!(!run_is_stalled(&done, NOW));
-    // An unreadable request payload falls back to `created + 300s`:
-    // stale only after the conservative outer bound.
+    // An unreadable request payload falls back to `created +` the
+    // protocol's maximum adapter bound: stale only after the
+    // conservative outer bound.
     let mut opaque = run_record("r-o", IntakeRunState::Open, pid, &started);
     opaque.created_unix_seconds = NOW - 100;
     assert!(!run_is_stalled(&opaque, NOW));
-    let outer = opaque.created_unix_seconds + 300 + STALL_MARGIN_SECONDS;
+    let outer = opaque.created_unix_seconds
+        + workloop_selector::protocol::MAX_DEADLINE_AHEAD_MS / 1_000
+        + STALL_MARGIN_SECONDS;
     assert!(!run_is_stalled(&opaque, outer));
     assert!(run_is_stalled(&opaque, outer + 1));
 }

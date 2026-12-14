@@ -614,8 +614,10 @@ pub enum IntakeCandidateStatus {
     Replayed,
     /// Ordinary final rejection; `status_reason` carries the code.
     Rejected,
-    /// Refused for capacity before any decision was recorded;
-    /// deferrable, never a saved rejection.
+    /// Refused transiently — capacity exhaustion or another
+    /// condition-derived refusal such as a live issue-claim
+    /// `ineligible` — before any decision was recorded; deferrable,
+    /// never a saved rejection.
     CapacityDeferred,
     /// A submit's outcome is undetermined; reconcile via the command
     /// ledger under `replay_key`.

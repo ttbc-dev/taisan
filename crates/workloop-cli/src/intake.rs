@@ -473,12 +473,29 @@ impl IntakeDriver {
     /// not suppress the due decision — each due is evaluated and the
     /// refusal the coordinator returns is the recorded evidence the
     /// stall exists, rather than the schedule being silently skipped.
-    /// Read through the driver's own connection; a store fault
-    /// suppresses the tick (fail closed).
-    fn durable_active(store: &SqliteStore, now_unix_seconds: i64) -> bool {
+    /// A run recorded by an invocation this driver already classified
+    /// stalled is a stall record too, even while its declared bound
+    /// has not yet lapsed — that bound is sampled inside the thread,
+    /// after spawn, so it always sits later than the driver's
+    /// invocation bound and would otherwise re-suppress the very tick
+    /// that classified the stall. Read through the driver's own
+    /// connection; a store fault suppresses the tick (fail closed).
+    fn durable_active(
+        store: &SqliteStore,
+        now_unix_seconds: i64,
+        stalled_owners: &[RunLeaseOwner],
+    ) -> bool {
         store
             .transact_deferred(|tx| tx.active_intake_run())
-            .map(|r| r.is_some_and(|run| !workloop_intake::run_is_stalled(&run, now_unix_seconds)))
+            .map(|r| {
+                r.is_some_and(|run| {
+                    !stalled_owners.iter().any(|owner| {
+                        run.owner_pid == owner.pid
+                            && run.owner_started_at == owner.started_at
+                            && run.owner_nonce == owner.nonce
+                    }) && !workloop_intake::run_is_stalled(&run, now_unix_seconds)
+                })
+            })
             .unwrap_or(true)
     }
 
@@ -533,10 +550,19 @@ impl IntakeDriver {
         // A stalled invocation or a stall-classified durable run is
         // not a valid in-flight run: it does not suppress the due
         // decision — the spawned invocation's bounded refusal is the
-        // recorded evidence the stall still exists (#326).
+        // recorded evidence the stall still exists (#326). The run a
+        // stalled invocation recorded counts as stalled by owner
+        // attribution: its declared bound lags the invocation bound,
+        // so without the exclusion it would re-suppress the very tick
+        // that classified the stall.
+        let stalled_owners: Vec<RunLeaseOwner> = self
+            .stalled_invocations
+            .iter()
+            .map(|(_, owner)| owner.clone())
+            .collect();
         let active = self.invocation.is_some()
             || !self.orphaned_invocations.is_empty()
-            || Self::durable_active(store, now_unix_seconds);
+            || Self::durable_active(store, now_unix_seconds, &stalled_owners);
         let decision = self.scheduler.tick(now_unix_seconds, settings, active);
         if let (TickDecision::Due { trigger }, Some(config)) = (decision, resolved)
             && let Some(selector) = config.selector.clone()
@@ -1329,6 +1355,127 @@ pending_queue_limit = {limit}
             1,
             "the refused invocation mints no run of its own: {runs:?}"
         );
+    }
+
+    /// Regression (#326): the two stall bounds must agree on the same
+    /// tick. A run recorded by an invocation the driver just
+    /// classified stalled keeps a declared deadline still ahead — it
+    /// was sampled inside the thread, after spawn, so it lags the
+    /// driver's invocation bound — and `run_is_stalled` alone would
+    /// keep counting it active. Owner-exact attribution makes the
+    /// durable run a stall record too, so the due is evaluated on the
+    /// same tick rather than silently skipped.
+    #[test]
+    fn a_stalled_invocations_run_does_not_resuppress_the_due() {
+        let dir = root("stall-owned-due");
+        let selector = selector_empty_success_script(&dir);
+        let profile = dir.join("config.toml");
+        std::fs::write(&profile, enabled_profile_toml(&selector, 4)).unwrap();
+        let store = SqliteStore::open(&dir.join("workloop.db"), 4).unwrap();
+        let mut driver = driver_for(&profile, &dir);
+
+        // The durable run the stalled invocation recorded — declared
+        // deadline still ahead, so `run_is_stalled` alone keeps
+        // counting it active; its owner is the invocation the tick
+        // classifies stalled.
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        let run = IntakeRun {
+            run_id: "intake-stall-owned".into(),
+            trigger: IntakeTrigger::ScheduledInterval,
+            selector_id: AdapterId::trusted("test-sel"),
+            selector_version: 1,
+            policy_revision: 7,
+            settings_revision: None,
+            state: IntakeRunState::Open,
+            detail_code: None,
+            request_payload: format!("{{\"deadline_unix_ms\":{}}}", (TICK_NOW + 4000) * 1000)
+                .into_bytes(),
+            request_digest: "d".repeat(64),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at.clone(),
+            owner_nonce: owner.nonce.clone(),
+            created_unix_seconds: TICK_NOW - 10,
+            finished_unix_seconds: None,
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
+            .unwrap();
+        store
+            .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), TICK_NOW)
+            .unwrap();
+
+        driver.invocation_owner = Some(owner);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(600));
+            unreachable!("the test never waits this long")
+        }));
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW - 1);
+
+        // One tick: the invocation crosses its bound and moves to the
+        // stalled list — and its still in-bound run does not
+        // re-suppress the due decision, so a fresh invocation spawns.
+        driver.maybe_tick(&store, TICK_NOW);
+        assert_eq!(driver.stalled_invocations.len(), 1);
+        assert!(
+            driver.invocation.is_some(),
+            "a stalled invocation's own run does not re-suppress the due decision"
+        );
+        driver.finish(&store, TICK_NOW);
+
+        // The stall record stays untouched under its live owner —
+        // the spawned invocation's bounded refusal is the evidence.
+        let run = store
+            .transact_deferred(|tx| tx.intake_run("intake-stall-owned"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, IntakeRunState::Open);
+        let runs = store.transact_deferred(|tx| tx.intake_runs()).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "the refused invocation mints no run of its own: {runs:?}"
+        );
+    }
+
+    /// The owner exclusion is exact: an in-bound run under a live
+    /// owner still counts as active — only a run whose recorded owner
+    /// matches a still-stalled invocation stops suppressing.
+    #[test]
+    fn durable_active_excludes_only_the_stalled_invocations_run() {
+        let store = SqliteStore::in_memory(4).unwrap();
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        let run = IntakeRun {
+            run_id: "intake-inbound".into(),
+            trigger: IntakeTrigger::ScheduledInterval,
+            selector_id: AdapterId::trusted("test-sel"),
+            selector_version: 1,
+            policy_revision: 7,
+            settings_revision: None,
+            state: IntakeRunState::Open,
+            detail_code: None,
+            request_payload: format!("{{\"deadline_unix_ms\":{}}}", (TICK_NOW + 4000) * 1000)
+                .into_bytes(),
+            request_digest: "d".repeat(64),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at.clone(),
+            owner_nonce: owner.nonce.clone(),
+            created_unix_seconds: TICK_NOW - 10,
+            finished_unix_seconds: None,
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
+            .unwrap();
+
+        // In-bound and unclassified: the run counts as active.
+        assert!(IntakeDriver::durable_active(&store, TICK_NOW, &[]));
+        // An owner that merely shares the pid is not this run's owner —
+        // only the exact nonce match is excluded.
+        let other = workloop_intake::new_lease_owner().unwrap();
+        assert!(IntakeDriver::durable_active(&store, TICK_NOW, &[other]));
+        // Its producer classified stalled: the run is a stall record.
+        assert!(!IntakeDriver::durable_active(&store, TICK_NOW, &[owner]));
     }
 
     /// Regression (#326): the no-begin-marker wedge — an intake
