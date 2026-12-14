@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `27` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `26`
+//! `PRAGMA user_version` is the format gate: `28` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `27`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -25,7 +25,7 @@ use std::time::Duration;
 use workloop_core::arm::{
     ArmDecision, ArmHold, ArmState, BindingProvenance, ChangeBinding, ReviewArm,
 };
-use workloop_core::command::{CommandDecision, CommandId};
+use workloop_core::command::{CommandDecision, CommandId, RejectionCode};
 use workloop_core::domain::*;
 use workloop_core::identity::{
     AdapterId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryId,
@@ -93,8 +93,14 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (#693).
 /// `27` widens `review_coverage.class` for the `declined` coverage
 /// class (`docs/review-arming.md` §6, #694).
+/// `28` releases parked claim-conflict refusals (#326): `ineligible`
+/// rejections recorded before `CommandDecision::Rejected.transient`
+/// existed would replay a superseded exclusion marker forever — the
+/// upgrade transaction deletes those ledger rows and repairs their
+/// linked candidates to `capacity_deferred`. No table or column
+/// changes.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 27;
+pub(crate) const FORMAT_VERSION: i64 = 28;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -243,6 +249,11 @@ const V26_ADDED_TABLES: &[&str] = &["artifact_verify_envs", "verification_baseli
 /// renaming the table aside before `SCHEMA` recreates it and copying
 /// the rows back, the same reshape `review_arms` took at v25.
 const V27_ADDED_TABLES: &[&str] = &[];
+/// The v27 → v28 migration adds no tables — it deletes parked
+/// claim-conflict `ineligible` refusals persisted before the
+/// `transient` flag existed and repairs their linked intake
+/// candidates (#326), all row-level work the name check cannot see.
+const V28_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -516,7 +527,10 @@ impl SqliteStore {
             // ledger, v22's verification record, v23's
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
-            // and v23 each add a column, not a table). A
+            // and v23 each add a column, not a table), and a
+            // v26–v27 file nothing at all (v27 reshapes a table in
+            // place and v28 is a row-level cleanup — no table
+            // changes). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -546,6 +560,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -568,6 +583,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -589,6 +605,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -609,6 +626,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -628,6 +646,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -646,6 +665,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -663,6 +683,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -684,6 +705,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -705,6 +727,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -724,6 +747,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -740,6 +764,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -757,6 +782,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -770,6 +796,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -782,6 +809,7 @@ impl SqliteStore {
                             && !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -793,20 +821,26 @@ impl SqliteStore {
                         !V25_ADDED_TABLES.contains(t)
                             && !V26_ADDED_TABLES.contains(t)
                             && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
                 // A v25 file lacks only v26's baseline record.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V26_ADDED_TABLES.contains(t) && !V27_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V26_ADDED_TABLES.contains(t)
+                            && !V27_ADDED_TABLES.contains(t)
+                            && !V28_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
             } else {
-                // A v26 file is complete — v27 reshapes
-                // `review_coverage` in place, no new table.
+                // A v26–v27 file is complete — v27 reshapes
+                // `review_coverage` in place and v28 is a row-level
+                // cleanup; neither adds a table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V27_ADDED_TABLES.contains(t))
+                    .filter(|t| !V27_ADDED_TABLES.contains(t) && !V28_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1200,6 +1234,60 @@ impl SqliteStore {
                      decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
                      FROM review_coverage_v26; \
                      DROP TABLE review_coverage_v26",
+                )
+                .map_err(internal)?;
+            }
+            // v27 → v28 (#326): release parked claim-conflict
+            // refusals. Before `CommandDecision::Rejected.transient`
+            // existed, a live issue-claim `ineligible` rejection was
+            // persisted like any durable decision and would replay the
+            // superseded exclusion marker verbatim forever — the same
+            // stale marker `live_issue_claim` releases at the
+            // admission gates, parked in the command ledger. The
+            // produced evidence strings are the discriminator from
+            // fact-based `ineligible` rejections, which keep their
+            // durable record. Each linked candidate repairs to
+            // `capacity_deferred` — the honest status for a refusal
+            // that was never a decision about the proposal's facts —
+            // before its ledger row deletes (the row's `command_id`
+            // is a foreign key target, so the link drops first).
+            let mut parked_commands: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT command_id, decision FROM commands")
+                    .map_err(internal)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(internal)?;
+                for row in rows {
+                    let (command_id, blob) = row.map_err(internal)?;
+                    if let Ok(CommandDecision::Rejected {
+                        reason: RejectionCode::Ineligible,
+                        transient: false,
+                        evidence,
+                        ..
+                    }) = serde_json::from_str::<CommandDecision>(&blob)
+                        && evidence.iter().any(|e| {
+                            e.starts_with("issue ")
+                                && (e.contains(" already claimed by ")
+                                    || e.contains(" now owned by "))
+                        })
+                    {
+                        parked_commands.push(command_id);
+                    }
+                }
+            }
+            for command_id in &parked_commands {
+                tx.execute(
+                    "UPDATE intake_candidates SET status='capacity_deferred', \
+                     command_id=NULL, work_id=NULL, committed_seq=NULL \
+                     WHERE command_id=?1",
+                    params![command_id],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "DELETE FROM commands WHERE command_id=?1",
+                    params![command_id],
                 )
                 .map_err(internal)?;
             }

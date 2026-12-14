@@ -1182,9 +1182,11 @@ fn run(cli: Cli) -> i32 {
                     }
                 }
             }
-            // No hidden child outlives the run: a still-running
-            // invocation is joined here, bounded by the configured
-            // adapter timeout.
+            // A still-running invocation waits out at most its
+            // declared bound here: a finished thread is joined, a
+            // past-bound one detaches rather than gating the exit
+            // path, and its durable leftovers reconcile on the next
+            // start's owner proof.
             if let Some(driver) = intake_driver.as_mut() {
                 driver.finish(&store, now());
             }

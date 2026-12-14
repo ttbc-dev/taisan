@@ -10276,7 +10276,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -10341,7 +10341,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10393,7 +10393,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10493,7 +10493,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -10553,7 +10553,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 27, "the upgrade lands on the current format");
+    assert_eq!(version, 28, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -14918,12 +14918,165 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 27, "the upgrade lands on the current format");
+        assert_eq!(version, 28, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
+}
+
+/// #326 upgrade path: a claim-conflict `ineligible` refusal persisted
+/// before `CommandDecision::Rejected.transient` existed is a parked
+/// exclusion marker — it would replay verbatim forever even after the
+/// claim released. The v28 upgrade deletes that ledger row (linked
+/// candidates repair to `capacity_deferred`) so the same replay
+/// identity re-decides fresh, while a fact-based `ineligible` keeps
+/// its durable record.
+#[test]
+fn a_pre_v28_store_releases_parked_claim_conflict_refusals() {
+    let root = temp_root("cutover-v28-parked");
+    let db = root.join("store.db");
+    let request = submit("k-parked");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // The row exactly as pre-change code persisted it: a rejected
+        // `ineligible` decision with no `transient` member and the
+        // claim-conflict evidence string, keyed to this request's
+        // replay identity so a resubmission would replay it.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                request.origin.0,
+                "human",
+                "op",
+                request.idempotency_key,
+                payload_digest(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                canonical_payload(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                "cmd-parked",
+                "{\"status\":\"rejected\",\"command_id\":\"cmd-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_owner\",\"current_version\":null,\"evidence\":[\"issue i_7 already claimed by w_owner\"],\"committed_at\":4}",
+                4,
+            ],
+        )
+        .unwrap();
+        // A fact-based `ineligible` refusal is durable by contract and
+        // must survive the cleanup.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-fact', 'd', X'00', 'cmd-fact', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-fact\",\"reason\":\"ineligible\",\"current_work_id\":\"w_x\",\"current_version\":null,\"evidence\":[\"retry requires a confirmed failed Execution\"],\"committed_at\":5}', 5)",
+            [],
+        )
+        .unwrap();
+        // A run row and the two link-bearing candidate statuses
+        // pointing at the parked decision.
+        conn.execute_batch(
+            "INSERT INTO intake_runs (run_id, trigger, selector_id, \
+             selector_version, policy_revision, state, request_payload, \
+             request_digest, owner_pid, owner_started_at, owner_nonce, \
+             created_unix_seconds, recorded_seq) \
+             VALUES ('r-parked', 'manual', 'sel', 1, 0, 'interrupted', X'00', 'd', \
+             1, 't', 'n', 0, 0); \
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) VALUES \
+             ('r-parked', 0, 'pk-1', 'proposal/sel:pk-1', X'00', 'd', \
+             'rejected', 'ineligible', 'cmd-parked', NULL, 4, 0), \
+             ('r-parked', 1, 'pk-2', 'proposal/sel:pk-2', X'00', 'd', \
+             'replayed', 'ineligible', 'cmd-parked', NULL, 4, 0); \
+             PRAGMA user_version=27;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 28, "the upgrade lands on the current format");
+        let parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "the parked claim-conflict refusal is released");
+        let fact: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-fact'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 1, "a fact-based ineligible keeps its durable record");
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, command_id, work_id, committed_seq \
+                 FROM intake_candidates ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap();
+        let mut repaired = 0;
+        for row in rows {
+            let (status, command_id, work_id, committed_seq) = row.unwrap();
+            assert_eq!(status, "capacity_deferred");
+            assert!(
+                command_id.is_none() && work_id.is_none() && committed_seq.is_none(),
+                "a released decision's candidate carries no decision links"
+            );
+            repaired += 1;
+        }
+        assert_eq!(repaired, 2);
+    }
+    // The same replay identity re-decides fresh — the parked refusal
+    // is gone — and the new decision replays durably from now on.
+    let decision = handle_command(&store, &config(), &request, NOW).unwrap();
+    accepted(&decision);
+    let replayed = handle_command(&store, &config(), &request, NOW).unwrap();
+    match (&decision, &replayed) {
+        (
+            CommandDecision::Accepted {
+                command_id: first, ..
+            },
+            CommandDecision::Accepted {
+                command_id: second, ..
+            },
+        ) => assert_eq!(
+            first, second,
+            "the fresh decision replays under the same key"
+        ),
+        _ => panic!("expected accepted decisions, got {decision:?} then {replayed:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #577: a produce that settles `invalid:nothing_produced` can never

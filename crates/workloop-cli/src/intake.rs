@@ -626,21 +626,25 @@ impl IntakeDriver {
         self.work_config.clone()
     }
 
-    /// Join a still-running invocation before the driver exits —
-    /// `run --once`, `--work`, shutdown, tick-limit, and abort exits
-    /// all leave through here so no hidden selector child can outlive
-    /// the process. `join` itself has no timeout; what bounds the
-    /// wait is the invocation's own work — the selector exchange is
-    /// capped by the configured adapter timeout (≤ 300 s by profile
-    /// validation) and admission is a bounded loop of store writes. A
-    /// thread that outlives its declared bound has broken that
-    /// premise — it may never finish — so the wait itself stops at
-    /// the bound and the thread detaches exactly like a
-    /// tick-classified stall instead of being joined. Every thread
-    /// that provably finished — the just-joined invocation or a
-    /// stalled one — has its leftovers closed through the ordinary
-    /// exact-owner orphan reconcile before exit, the same contract
-    /// `invocation_alive` upholds on a tick.
+    /// Join the invocation thread before the driver exits — `run
+    /// --once`, `--work`, shutdown, tick-limit, and abort exits all
+    /// leave through here — but never past its declared bound.
+    /// `join` itself has no timeout; what bounds the wait is the
+    /// invocation's own work — the selector exchange is capped by the
+    /// configured adapter timeout (≤ 300 s by profile validation) and
+    /// admission is a bounded loop of store writes. A thread that
+    /// outlives its declared bound has broken that premise — it may
+    /// never finish — so the wait itself stops at the bound and the
+    /// thread detaches exactly like a tick-classified stall instead
+    /// of being joined. Process exit ends a detached thread; its
+    /// durable run and lease leftovers reconcile on the next start's
+    /// owner proof exactly like a dead owner's, while its adapter
+    /// child is bounded by the exchange's own deadline only for as
+    /// long as the thread runs. Every thread that provably finished —
+    /// the just-joined invocation or a stalled one — has its
+    /// leftovers closed through the ordinary exact-owner orphan
+    /// reconcile before exit, the same contract `invocation_alive`
+    /// upholds on a tick.
     pub fn finish(&mut self, store: &SqliteStore, now_unix_seconds: i64) {
         // Wait out only the remaining declared bound: a healthy
         // thread's join still returns the moment it ends — the
