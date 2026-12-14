@@ -7835,7 +7835,9 @@ fn repair_rank(class: RequirementLifecycle) -> u8 {
 /// `bound-marker-v1:deferred:<class>` row names its class —
 /// `session_unavailable`/`slot_busy` (transient backpressure) stay
 /// pending while pin/drive/artifact classes are repair-owed
-/// `unavailable`; exhausted attempts resolve
+/// `unavailable`; a refusal recorded before the remote run ever
+/// started is transient coordinator-side slowness — freed, never an
+/// attempt (#726); exhausted attempts resolve
 /// through the recorded row, identical to the local read). Rows: deadline marker →
 /// unproven; refused-enforcement digest → unavailable; conflict
 /// marker → contested; any other bound marker → unavailable; a
@@ -7864,7 +7866,15 @@ fn mechanical_requirement_lifecycle(
         if attempts.last().is_some_and(|r| !r.is_terminal()) {
             return RequirementLifecycle::Pending;
         }
-        let exhausted = attempts.len() >= MAX_VERIFY_ATTEMPTS
+        // Attempt accounting counts only runs the remote may have
+        // executed: a refusal recorded before the remote run ever
+        // started is transient coordinator-side slowness — retry-
+        // eligible, never exhausting the bound (#726).
+        let spent = attempts
+            .iter()
+            .filter(|r| !r.refused_before_remote_start())
+            .count();
+        let exhausted = spent >= MAX_VERIFY_ATTEMPTS
             || attempts
                 .last()
                 .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal());

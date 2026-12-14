@@ -20,11 +20,12 @@ use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, Comman
 use workloop_core::domain::*;
 use workloop_core::executor::{
     CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorChunkV1, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, OperationKind,
-    TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord, VerifyCommandEvidence,
-    VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1, collection_digest, input_transfer_id,
-    item_content_digest, output_transfer_id, request_collection_id, verify_argv_digest,
-    verify_command_set_digest, verify_environment_digest, verify_result_set_digest,
+    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_VERIFY_ATTEMPTS,
+    OperationKind, TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord,
+    VerifyCommandEvidence, VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1,
+    collection_digest, input_transfer_id, item_content_digest, output_transfer_id,
+    request_collection_id, verify_argv_digest, verify_command_set_digest,
+    verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
@@ -2469,15 +2470,22 @@ fn a_pre_split_run_row_keeps_the_sealed_deadline_guard() {
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "prepared", "{run:?}");
 
-    // At the sealed deadline the run refuses with the pre-split note
-    // — the bound is the row's own deadline, unchanged.
+    // At the sealed deadline the run refuses — the bound is the row's
+    // own deadline, unchanged. The first pass spent a start ordinal
+    // on a faulted send, so the refusal cannot claim the remote never
+    // started: the note names the deadline alone and the row stays
+    // attempt-consuming (#726).
     drive_at(&fixture, &remote, NOW + 3600);
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "refused", "{run:?}");
     let detail = run.detail.clone().unwrap();
     assert!(
-        detail.contains("verification deadline elapsed before the remote run started"),
-        "the pre-split row keeps its original refusal note: {detail}"
+        detail.contains("verification deadline elapsed"),
+        "the pre-split row keeps its sealed deadline refusal: {detail}"
+    );
+    assert!(
+        !run.refused_before_remote_start(),
+        "a spent start keeps the refusal attempt-consuming: {detail}"
     );
 }
 
@@ -2730,6 +2738,118 @@ fn an_inline_prepare_cannot_outspend_the_priced_leg_budget() {
         prepares(),
         8,
         "the two staged items price 2 chunk legs + 2 + 4 slack — the ninth mint never reaches the wire"
+    );
+}
+
+// =====================================================================
+// #726: a run refused before the remote run ever started — the
+// `bound`/`prepared` deadline miss — is transient coordinator-side
+// slowness: it frees the attempt bound and the drive keeps owing the
+// bounded retry. A refusal after a start ordinal was spent keeps the
+// attempt — bound honesty.
+// =====================================================================
+
+/// #726: pre-launch deadline refusals never exhaust the attempt
+/// bound — the production shape (`verify/inv-451/artifact.json{,/1,/2}`)
+/// minted under the #721 starvation window. The raw run-row count runs
+/// past `MAX_VERIFY_ATTEMPTS` while every refusal carries
+/// `refused_before_remote_start`, and the drive still mints a fresh
+/// attempt on the next pass.
+#[test]
+fn pre_launch_deadline_refusals_free_the_attempt_bound() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("prelaunch-free", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    // A wire that opens sessions but never answers a command — every
+    // attempt's staging window elapses inside `bound`.
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+
+    let mut now = NOW;
+    for _ in 0..MAX_VERIFY_ATTEMPTS + 1 {
+        // The mint pass: a fresh attempt binds under its own identity.
+        drive_at(&fixture, &remote, now);
+        let run = runs(&fixture).pop().expect("a run row exists");
+        assert_eq!(run.phase, "bound", "{run:?}");
+        let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+        let prepare_deadline = detail["prepare_deadline_unix_seconds"]
+            .as_i64()
+            .expect("the staging bound seals on the run detail");
+        // The refusal pass: the staging window elapses with the remote
+        // run never started — transient, freed.
+        drive_at(&fixture, &remote, prepare_deadline);
+        let run = runs(&fixture).pop().expect("a run row exists");
+        assert_eq!(run.phase, "refused", "{run:?}");
+        assert!(
+            run.refused_before_remote_start(),
+            "a pre-launch deadline refusal is freed: {run:?}"
+        );
+        let result = result_for(&fixture, "verification_argv[0]").unwrap();
+        assert_eq!(
+            result.environment_digest,
+            handoff::placement_bound_marker(EXECUTOR),
+            "the freed refusal still records the executor-bound marker"
+        );
+        now = prepare_deadline + 1;
+    }
+
+    // MAX_VERIFY_ATTEMPTS rows deep and every one freed — the bound
+    // never spent, so the next pass mints a fresh attempt under its
+    // own verification identity instead of standing down.
+    drive_at(&fixture, &remote, now);
+    let all = runs(&fixture);
+    assert_eq!(
+        all.len(),
+        MAX_VERIFY_ATTEMPTS + 2,
+        "freed refusals never exhaust the bound: {all:?}"
+    );
+    let fresh = all.last().unwrap();
+    assert_eq!(
+        fresh.verification_id,
+        format!("verify/{aid}/{}", all.len() - 1),
+        "the identity ordinal still counts every row"
+    );
+    assert_eq!(fresh.phase, "bound", "{fresh:?}");
+}
+
+/// #726 (bound honesty): a `prepared` run whose start operation was
+/// already minted when its send faulted may have started remotely —
+/// its deadline refusal drops the never-started claim and stays
+/// attempt-consuming.
+#[test]
+fn a_deadline_refusal_after_a_spent_start_stays_attempt_consuming() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("spent-start", argv_set.clone(), vec![]);
+    // The prepare answers, then the wire faults the start leg — the
+    // ordinal is spent and persisted before send, so whether the
+    // endpoint began the run is unknowable.
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["op_counts"]["start"].as_u64(),
+        Some(1),
+        "the start ordinal spent before send: {detail}"
+    );
+
+    // At the run deadline the refusal cannot claim the remote never
+    // started — the note names the deadline alone and the attempt is
+    // consumed.
+    drive_at(&fixture, &remote, run.deadline_unix_seconds);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    assert!(
+        !run.refused_before_remote_start(),
+        "a spent start keeps the refusal attempt-consuming: {run:?}"
+    );
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["note"].as_str(),
+        Some("verification deadline elapsed"),
+        "the note drops the never-started claim: {detail}"
     );
 }
 
