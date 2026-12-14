@@ -636,8 +636,12 @@ impl IntakeDriver {
     /// thread that outlives its declared bound has broken that
     /// premise — it may never finish — so the wait itself stops at
     /// the bound and the thread detaches exactly like a
-    /// tick-classified stall instead of being joined.
-    pub fn finish(&mut self, now_unix_seconds: i64) {
+    /// tick-classified stall instead of being joined. Every thread
+    /// that provably finished — the just-joined invocation or a
+    /// stalled one — has its leftovers closed through the ordinary
+    /// exact-owner orphan reconcile before exit, the same contract
+    /// `invocation_alive` upholds on a tick.
+    pub fn finish(&mut self, store: &SqliteStore, now_unix_seconds: i64) {
         // Wait out only the remaining declared bound: a healthy
         // thread's join still returns the moment it ends — the
         // immediate-exit paths (`run --once`, abort) call finish
@@ -663,36 +667,43 @@ impl IntakeDriver {
             // stall even if no tick classified it. Joining it here
             // would hang every bounded exit path (#326). It moves to
             // the stalled list; the drain below detaches it.
-            let handle = self.invocation.take().expect("checked is_some");
             self.invocation_bound_unix_seconds = None;
-            eprintln!(
-                "taisan: intake invocation stalled: exceeded its bound \
-                 without completing — detaching it instead of joining \
-                 so shutdown stays bounded; its run and lease are \
-                 reconciled once the thread provably ends, or after \
-                 the owner process is gone via `taisan intake-release`"
-            );
-            if let Some(owner) = self.invocation_owner.take() {
-                self.stalled_invocations.push((handle, owner));
-            } else {
-                drop(handle);
+            if let Some(handle) = self.invocation.take() {
+                eprintln!(
+                    "taisan: intake invocation stalled: exceeded its bound \
+                     without completing — detaching it instead of joining \
+                     so shutdown stays bounded; its run and lease are \
+                     reconciled once the thread provably ends, or after \
+                     the owner process is gone via `taisan intake-release`"
+                );
+                if let Some(owner) = self.invocation_owner.take() {
+                    self.stalled_invocations.push((handle, owner));
+                } else {
+                    drop(handle);
+                }
             }
         }
         if let Some(handle) = self.invocation.take() {
+            self.invocation_bound_unix_seconds = None;
             match handle.join() {
                 Ok(outcome) => {
                     eprintln!("taisan: intake invocation finished: {}", outcome.summary())
                 }
                 Err(_) => eprintln!("taisan: intake invocation thread panicked"),
             }
+            if let Some(owner) = self.invocation_owner.take() {
+                self.orphaned_invocations.push(owner);
+            }
         }
         // Stalled threads already outlived their declared bound — one
         // may never finish, and joining it here would hang every
         // bounded exit path. Finished handles are still joined so the
-        // outcome reports; a still-running one detaches — process exit
-        // ends it, and its durable run/lease leftovers reconcile on
-        // the next start's owner proof exactly like a dead owner.
-        for (handle, _) in self.stalled_invocations.drain(..) {
+        // outcome reports and their owners go through the ordinary
+        // orphan reconcile below; a still-running one detaches —
+        // process exit ends it, and its durable run/lease leftovers
+        // reconcile on the next start's owner proof exactly like a
+        // dead owner.
+        for (handle, owner) in self.stalled_invocations.drain(..) {
             if !handle.is_finished() {
                 continue;
             }
@@ -703,7 +714,9 @@ impl IntakeDriver {
                 ),
                 Err(_) => eprintln!("taisan: stalled intake invocation thread panicked"),
             }
+            self.orphaned_invocations.push(owner);
         }
+        self.reconcile_orphans(store, now_unix_seconds);
     }
 }
 
@@ -931,7 +944,7 @@ mod tests {
         // One settings tick reaps the thread, reconciles its run and
         // lease, then finds intake due and spawns a fresh invocation.
         driver.maybe_tick(&store, TICK_NOW);
-        driver.finish(TICK_NOW);
+        driver.finish(&store, TICK_NOW);
 
         let orphan = store
             .transact_deferred(|tx| tx.intake_run("intake-orphan-ended"))
@@ -1295,7 +1308,7 @@ pending_queue_limit = {limit}
             driver.invocation.is_some(),
             "the stalled marker no longer suppresses the scheduled due"
         );
-        driver.finish(TICK_NOW);
+        driver.finish(&store, TICK_NOW);
 
         let stalled = store
             .transact_deferred(|tx| tx.intake_run("intake-stalled"))
@@ -1345,7 +1358,7 @@ pending_queue_limit = {limit}
             driver.invocation.is_some(),
             "a lease without a begin marker does not suppress the due decision"
         );
-        driver.finish(TICK_NOW);
+        driver.finish(&store, TICK_NOW);
 
         // Single-flight holds: no run was minted beside the held
         // lease, and the lease row itself is untouched.
@@ -1501,9 +1514,10 @@ pending_queue_limit = {limit}
             workloop_intake::new_lease_owner().unwrap(),
         ));
 
+        let store = SqliteStore::in_memory(4).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            driver.finish(TICK_NOW);
+            driver.finish(&store, TICK_NOW);
             let _ = done_tx.send(());
         });
         assert!(
@@ -1529,9 +1543,10 @@ pending_queue_limit = {limit}
         driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
         driver.invocation_bound_unix_seconds = Some(TICK_NOW - 1);
 
+        let store = SqliteStore::in_memory(4).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            driver.finish(TICK_NOW);
+            driver.finish(&store, TICK_NOW);
             let _ = done_tx.send(());
         });
         assert!(
@@ -1560,9 +1575,10 @@ pending_queue_limit = {limit}
         // hang; the bounded wait detaches after ~2 s.
         driver.invocation_bound_unix_seconds = Some(TICK_NOW + 2);
 
+        let store = SqliteStore::in_memory(4).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            driver.finish(TICK_NOW);
+            driver.finish(&store, TICK_NOW);
             let _ = done_tx.send(());
         });
         assert!(
@@ -1598,9 +1614,10 @@ pending_queue_limit = {limit}
         driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
         driver.invocation_bound_unix_seconds = Some(TICK_NOW + 300);
 
+        let store = SqliteStore::in_memory(4).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            driver.finish(TICK_NOW);
+            driver.finish(&store, TICK_NOW);
             let _ = done_tx.send(());
             driver
         });
@@ -1612,6 +1629,126 @@ pending_queue_limit = {limit}
         assert!(
             driver.invocation.is_none() && driver.stalled_invocations.is_empty(),
             "a healthy thread is joined and reported, never detached as a stall"
+        );
+    }
+
+    /// Regression: a normal join used to leave
+    /// `invocation_bound_unix_seconds` set, so a repeated `finish()`
+    /// entered the stall-detach branch with `self.invocation` already
+    /// `None` and panicked on `expect("checked is_some")`. After
+    /// `finish()` the driver holds no stale reap state — a second call
+    /// is a bounded no-op.
+    #[test]
+    fn finish_is_safe_to_call_a_second_time() {
+        let dir = root("finish-twice");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.invocation = Some(std::thread::spawn(|| InvocationOutcome {
+            run_id: None,
+            state: None,
+            detail_code: None,
+            launched: false,
+            accepted: 0,
+            replayed: 0,
+            rejected: 0,
+            capacity_deferred: 0,
+            unknown: 0,
+            interrupted: 0,
+            error: None,
+        }));
+        driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW + 300);
+        let store = SqliteStore::in_memory(4).unwrap();
+
+        driver.finish(&store, TICK_NOW);
+        assert!(driver.invocation.is_none());
+        assert!(driver.invocation_bound_unix_seconds.is_none());
+        driver.finish(&store, TICK_NOW);
+    }
+
+    /// Regression: a stalled thread that provably finished before the
+    /// exit path ran must not have its owner discarded — the
+    /// exact-owner orphan reconcile closes its `open` run and releases
+    /// the lease, the same contract `invocation_alive` upholds on a
+    /// tick, instead of leaving both for the next process start (#326).
+    #[test]
+    fn finish_reconciles_a_stalled_thread_that_ended() {
+        let dir = root("stall-finish-reconcile");
+        let profile = write_profile(&dir, 3);
+        let store = SqliteStore::in_memory(4).unwrap();
+        let mut driver = driver_for(&profile, &dir);
+
+        // The durable markers the stalled invocation left: an open run
+        // and the intake lease under the same recorded owner.
+        let owner = workloop_intake::new_lease_owner().unwrap();
+        let run = IntakeRun {
+            run_id: "intake-stall-finished".into(),
+            trigger: IntakeTrigger::ScheduledInterval,
+            selector_id: AdapterId::trusted("test-sel"),
+            selector_version: 1,
+            policy_revision: 7,
+            settings_revision: None,
+            state: IntakeRunState::Open,
+            detail_code: None,
+            request_payload: b"{}".to_vec(),
+            request_digest: "d".repeat(64),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at.clone(),
+            owner_nonce: owner.nonce.clone(),
+            created_unix_seconds: TICK_NOW - 10,
+            finished_unix_seconds: None,
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
+            .unwrap();
+        store
+            .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), TICK_NOW)
+            .unwrap();
+
+        // A stalled thread that provably ended before the exit path
+        // ran — its leftovers must not outlive the process.
+        driver.stalled_invocations.push((
+            std::thread::spawn(|| InvocationOutcome {
+                run_id: None,
+                state: None,
+                detail_code: None,
+                launched: false,
+                accepted: 0,
+                replayed: 0,
+                rejected: 0,
+                capacity_deferred: 0,
+                unknown: 0,
+                interrupted: 0,
+                error: Some("simulated hang ended".into()),
+            }),
+            owner.clone(),
+        ));
+        while !driver.stalled_invocations[0].0.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        driver.finish(&store, TICK_NOW);
+
+        let run = store
+            .transact_deferred(|tx| tx.intake_run("intake-stall-finished"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, IntakeRunState::Interrupted);
+        assert_eq!(
+            run.detail_code.as_deref(),
+            Some("invocation_orphaned"),
+            "the shutdown reap routes through the exact-owner reconcile"
+        );
+        assert!(
+            store
+                .acquire_intake_lease(
+                    &workloop_intake::new_lease_owner().unwrap(),
+                    |r| PosixProcessControl.inspect(r),
+                    TICK_NOW,
+                )
+                .is_ok(),
+            "the lease is released once the stalled thread provably ends"
         );
     }
 }

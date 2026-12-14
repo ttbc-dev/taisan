@@ -1105,7 +1105,7 @@ fn run(cli: Cli) -> i32 {
                 // the process boundary either.
                 let join_invocation = |driver: &mut Option<intake::IntakeDriver>| {
                     if let Some(driver) = driver.as_mut() {
-                        driver.finish(now());
+                        driver.finish(&store, now());
                     }
                 };
                 let payload = match serde_json::to_string(&report) {
@@ -1137,7 +1137,7 @@ fn run(cli: Cli) -> i32 {
                     // otherwise its selector child is orphaned past the
                     // process boundary.
                     if let Some(driver) = intake_driver.as_mut() {
-                        driver.finish(now());
+                        driver.finish(&store, now());
                     }
                     return emit(envelope::error_envelope(
                         Some(identity()),
@@ -1186,7 +1186,7 @@ fn run(cli: Cli) -> i32 {
             // invocation is joined here, bounded by the configured
             // adapter timeout.
             if let Some(driver) = intake_driver.as_mut() {
-                driver.finish(now());
+                driver.finish(&store, now());
             }
             // The run's terminal result is exactly one envelope — kind
             // `run`, carrying the final work-list — no matter how many
