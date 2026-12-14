@@ -8716,9 +8716,16 @@ fn invariant_lane_gate(
     // time alone (#738).
     if !unjudged
         && !hold
-        && !evidence_pending
         && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)?
     {
+        // Machine evidence the judgment lacked can still land — the
+        // terminal waits for it, and so does the v1 publish the
+        // suppressed terminal would otherwise fall through to (#738
+        // review): the gate must not convert a held "could not prove"
+        // into an authorized publish while the run is still owed.
+        if evidence_pending {
+            return Ok(false);
+        }
         fail_terminal(
             tx,
             execution,

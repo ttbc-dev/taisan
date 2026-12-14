@@ -183,6 +183,21 @@ fn staging_leg_budget(item_bytes: &[u64]) -> u64 {
     chunk_legs + 2 + VERIFY_PREPARE_SLACK_LEGS
 }
 
+/// The attempt's priced Prepare-leg spend is exhausted — its ordinal
+/// ledger already minted at least the leg count the staging window
+/// priced for these staged bytes, whatever wire shape the legs took
+/// (#738). A pre-split row mints under no priced bound — its legs
+/// answer to the sealed run deadline alone.
+fn staging_budget_spent(detail: &RunDetail, item_bytes: &[u64]) -> bool {
+    detail.prepare_deadline_unix_seconds.is_some()
+        && detail
+            .op_counts
+            .get(OperationKind::Prepare.as_str())
+            .copied()
+            .unwrap_or(0)
+            >= staging_leg_budget(item_bytes)
+}
+
 /// The coordinator-side staging bound in seconds — the priced leg
 /// count times the sealed per-operation bound (#738). Pricing the
 /// transfer itself — instead of folding staging into the verify
@@ -1589,6 +1604,29 @@ fn drive_run(
                     }
                     continue;
                 }
+                // The inline Prepare spends the same priced legs the
+                // chunked legs do — one op per pass still cannot
+                // outspend the leg count the window priced (#738
+                // review).
+                if staging_budget_spent(
+                    &detail,
+                    &material
+                        .items
+                        .iter()
+                        .map(|i| i.body.len() as u64)
+                        .collect::<Vec<u64>>(),
+                ) {
+                    return terminal_refused(
+                        store,
+                        remote,
+                        run,
+                        &mut detail,
+                        subject,
+                        &spec.verification_argv,
+                        recorded,
+                        "verification staging spent its priced transfer legs",
+                    );
+                }
                 // One inline Prepare is one bounded leg of the same
                 // staging spend — a leg that cannot finish inside the
                 // priced window does not mint; the pass defers and the
@@ -2078,25 +2116,8 @@ fn drive_prepare_transfer(
     // transfer is a new journal that re-stages from zero under its
     // own priced budget; the journaled-position resume above holds
     // across passes within an attempt, not across attempts.
-    let leg_budget = detail.prepare_deadline_unix_seconds.map(|_| {
-        staging_leg_budget(
-            &material
-                .items
-                .iter()
-                .map(|i| i.body.len() as u64)
-                .collect::<Vec<u64>>(),
-        )
-    });
-    let budget_spent = |detail: &RunDetail| {
-        leg_budget.is_some_and(|b| {
-            detail
-                .op_counts
-                .get(OperationKind::Prepare.as_str())
-                .copied()
-                .unwrap_or(0)
-                >= b
-        })
-    };
+    let item_bytes: Vec<u64> = material.items.iter().map(|i| i.body.len() as u64).collect();
+    let budget_spent = |detail: &RunDetail| staging_budget_spent(detail, &item_bytes);
     if budget_spent(detail) {
         return Ok(PrepareLeg::Refused {
             reason: "verification staging spent its priced transfer legs".into(),

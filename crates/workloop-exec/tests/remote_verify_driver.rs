@@ -2654,6 +2654,56 @@ fn a_resumed_pass_mints_only_the_legs_that_fit_the_staging_window() {
     );
 }
 
+/// #738 (review): the priced leg budget caps an attempt's total
+/// staging spend regardless of wire shape. A run on the inline
+/// Prepare arm mints one leg per resumed `bound` pass — without the
+/// budget check that arm never refused, so a stuck endpoint could
+/// hold the phase for one bounded leg per pass forever. The staged
+/// request+bundle price 8 legs; the ninth mint refuses the attempt.
+#[test]
+fn an_inline_prepare_cannot_outspend_the_priced_leg_budget() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("inline-leg-budget", argv_set.clone(), vec![]);
+    // An empty script faults every issued op — the minted leg still
+    // spends the priced budget, and the run stays `bound` for the
+    // next pass's retry.
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    let remote = drive_with(&fixture, driver);
+    let prepares = || {
+        factory
+            .sent()
+            .iter()
+            .filter(|c| c.operation_kind == OperationKind::Prepare)
+            .count()
+    };
+    for _ in 0..12 {
+        drive_at(&fixture, &remote, NOW);
+        if runs(&fixture).pop().unwrap().phase == "refused" {
+            break;
+        }
+    }
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("priced transfer legs")),
+        "the refusal names the spent leg bound: {detail}"
+    );
+    assert_ne!(
+        detail["deterministic_refusal"],
+        json!(true),
+        "a spent leg budget is retryable, not a deterministic verdict"
+    );
+    assert_eq!(
+        prepares(),
+        8,
+        "the two staged items price 2 chunk legs + 2 + 4 slack — the ninth mint never reaches the wire"
+    );
+}
+
 #[test]
 fn a_limit_exceeded_collect_pulls_the_evidence_chunked() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
