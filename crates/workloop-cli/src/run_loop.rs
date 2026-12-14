@@ -74,6 +74,23 @@ pub const RECOVERY_ITEMS_PER_TICK: usize = 16;
 /// earlier phase's workload outgrows the tick.
 pub const STARVATION_BOUND: u32 = 3;
 
+/// host_outbox's own bound (#744): produced work can never land while
+/// its intents wait in the outbox, so the phase must never report
+/// `tick.deadline` for two consecutive passes with items outstanding —
+/// it escalates after a single deferral, not the general bound.
+pub const OUTBOX_STARVATION_BOUND: u32 = 1;
+
+/// The consecutive `tick.deadline` deferrals a gated phase tolerates
+/// before its guaranteed slot: the host outbox escalates after one
+/// (#744), every other gated phase keeps [`STARVATION_BOUND`].
+fn starvation_bound(index: usize) -> u32 {
+    if PHASES[index] == "host_outbox" {
+        OUTBOX_STARVATION_BOUND
+    } else {
+        STARVATION_BOUND
+    }
+}
+
 /// Owner-approved per-pass bound on Attention derivation (#721): an
 /// unscoped pass derives at most this many Works, rotating over the
 /// store's `works()` order so the per-Work derivation cost is bounded
@@ -249,7 +266,7 @@ impl TickSchedule {
                 match phase.status.as_str() {
                     "deferred" => {
                         schedule.deferrals[index] += 1;
-                        if schedule.deferrals[index] >= STARVATION_BOUND {
+                        if schedule.deferrals[index] >= starvation_bound(index) {
                             // The bound is all the gate reads: a
                             // longer streak escalates the same way.
                             streak_open[index] = false;
@@ -284,7 +301,8 @@ impl TickSchedule {
             // a phase did not strictly need.
             for (index, open) in streak_open.iter().enumerate() {
                 if *open {
-                    schedule.deferrals[index] = schedule.deferrals[index].max(STARVATION_BOUND);
+                    schedule.deferrals[index] =
+                        schedule.deferrals[index].max(starvation_bound(index));
                 }
             }
         }
@@ -294,7 +312,7 @@ impl TickSchedule {
     /// The deadline a gated phase runs under this pass, or `None` when
     /// the pass defers it. Inside the tick deadline the phase runs
     /// under `deadline` and its streak clears. Past the deadline the
-    /// phase defers while its streak is under [`STARVATION_BOUND`];
+    /// phase defers while its streak is under [`starvation_bound`];
     /// once the streak reaches the bound the phase is guaranteed the
     /// slot and runs under a fresh bounded slice of one tick measured
     /// from now — its per-item deadline checks then drain up to the
@@ -307,7 +325,7 @@ impl TickSchedule {
         if now < deadline {
             self.deferrals[index] = 0;
             Some(deadline)
-        } else if self.deferrals[index] >= STARVATION_BOUND {
+        } else if self.deferrals[index] >= starvation_bound(index) {
             self.deferrals[index] = 0;
             Some(now + tick_seconds)
         } else {
@@ -2134,56 +2152,132 @@ mod tests {
         "completed",
     ];
 
-    /// #721: a phase deferred `STARVATION_BOUND` passes in a row is
+    /// #721: a phase deferred its bound's worth of passes in a row is
     /// guaranteed the next slot — the gate escalates it to a fresh
     /// bounded slice instead of deferring forever, and the streak then
-    /// restarts so a still-overloaded pass defers again.
+    /// restarts so a still-overloaded pass defers again. #744 tightens
+    /// the bound for `host_outbox` alone: produced work can never land
+    /// while its intents wait, so it escalates after a single
+    /// deferral rather than the general `STARVATION_BOUND`.
     #[test]
-    fn starved_gated_phases_escalate_after_the_bound() {
+    fn starved_gated_phases_escalate_after_their_bounds() {
         let store = SqliteStore::in_memory(2).unwrap();
         let settings = settings();
         let mut schedule = TickSchedule::default();
         let mut host = FixtureGithub::new();
         let calls = std::cell::Cell::new(0u32);
-        for pass_index in 0..STARVATION_BOUND {
-            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
-            assert_eq!(
-                statuses(&report),
-                DEFERRED_PASS,
-                "pass {pass_index} defers every gated phase: {:?}",
-                report.phases
-            );
-        }
-        // The bound is reached: every gated phase escalates and runs —
-        // the publication and recovery phases can never starve longer
-        // than `STARVATION_BOUND` consecutive passes.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "the first blown pass defers every gated phase: {:?}",
+            report.phases
+        );
+        // host_outbox tolerates exactly one deferral: the next pass
+        // escalates it while every other gated phase's streak is
+        // still under the general bound.
+        let mut outbox_escalated = DEFERRED_PASS;
+        outbox_escalated[4] = "completed";
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            outbox_escalated,
+            "host_outbox escalates after a single deferral: {:?}",
+            report.phases
+        );
+        // Its streak restarts: the next blown pass defers it again —
+        // the guarantee is a bounded deferral, not a lifted deadline.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "host_outbox's streak restarts after escalation: {:?}",
+            report.phases
+        );
+        // The general bound is reached: every remaining gated phase
+        // escalates and runs — and host_outbox, one deferral deep
+        // again, escalates on the same pass.
         let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         assert!(
             report.phases.iter().all(|p| p.status != "deferred"),
             "the escalated pass runs every gated phase: {:?}",
             report.phases
         );
-        for index in [4, 6, 7] {
-            assert_eq!(
-                report.phases[index].status, "completed",
-                "the starved phase {} ran: {:?}",
-                PHASES[index], report.phases
-            );
-        }
         assert!(
             report.deadline_exceeded,
             "an escalated pass still reports the overrun honestly: {:?}",
             report.phases
         );
-        // Escalation resets the streak: the next blown pass defers
-        // again — the guarantee is a bounded deferral, not a lifted
-        // deadline.
         let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         assert_eq!(
             statuses(&report),
             DEFERRED_PASS,
-            "the streak restarts after escalation: {:?}",
+            "the streaks restart after escalation: {:?}",
             report.phases
+        );
+    }
+
+    /// #744's load-scale evidence: with an outstanding intent every
+    /// pass and the deadline blown at the first gate, `host_outbox`
+    /// never reports `deferred`/`tick.deadline` twice in a row — the
+    /// alternating escalate/defer pattern drains the backlog a bounded
+    /// slice at a time.
+    #[test]
+    fn host_outbox_never_defers_two_consecutive_passes_with_outstanding_items() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit(&store, "k-outbox-streak");
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut streak = 0u32;
+        let mut seeded = 0u32;
+        let mut applied = 0usize;
+        for pass in 0..8 {
+            // Keep at least one intent outstanding: the criterion binds
+            // only while the outbox owes the pass real work.
+            let outstanding = store
+                .transact(|tx| tx.action_intents())
+                .unwrap()
+                .iter()
+                .any(|i| matches!(i.status, HostActionStatus::Pending));
+            if !outstanding {
+                seeded += 1;
+                insert_outbox_intent(
+                    &store,
+                    &w,
+                    push_intent(&format!("work/streak-{seeded}"), "head-1"),
+                    HostActionStatus::Pending,
+                );
+            }
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            let outbox = &report.phases[4];
+            assert_eq!(outbox.phase, "host_outbox");
+            if outbox.status == "deferred" {
+                streak += 1;
+                assert_eq!(
+                    outbox.reason.as_deref(),
+                    Some("tick.deadline"),
+                    "the deferral is the deadline, not another reason: {outbox:?}"
+                );
+                assert!(
+                    streak < 2,
+                    "host_outbox deferred {streak} passes in a row with outstanding items at pass {pass}: {:?}",
+                    report.phases
+                );
+            } else {
+                streak = 0;
+            }
+            applied = store
+                .transact(|tx| tx.action_intents())
+                .unwrap()
+                .iter()
+                .filter(|i| i.status == HostActionStatus::Applied)
+                .count();
+        }
+        assert!(
+            applied >= 2,
+            "the escalated slots drained work between deferrals: {applied} applied"
         );
     }
 
@@ -2205,7 +2299,7 @@ mod tests {
         let mut schedule = TickSchedule::default();
         let mut host = FixtureGithub::new();
         let calls = std::cell::Cell::new(0u32);
-        for _ in 0..STARVATION_BOUND {
+        for _ in 0..OUTBOX_STARVATION_BOUND {
             run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         }
         assert_eq!(
@@ -2566,8 +2660,8 @@ mod tests {
         }
         for index in [0, 1, 2, 3, 4, 6, 7] {
             assert!(
-                worst[index] <= STARVATION_BOUND,
-                "{} deferred {} passes in a row, beyond the bound",
+                worst[index] <= starvation_bound(index),
+                "{} deferred {} passes in a row, beyond its bound",
                 PHASES[index],
                 worst[index]
             );
@@ -2663,24 +2757,35 @@ mod tests {
             report.phases
         );
         // A shorter trailing streak resumes mid-count: two deferred
-        // reports seed a streak of two, and the next blown pass is
-        // the bound's third — the pass after escalates.
+        // reports seed a streak of two — the next blown pass is the
+        // general bound's third while host_outbox, already at its
+        // own bound of one, escalates immediately.
         let store2 = SqliteStore::in_memory(2).unwrap();
         for _ in 0..STARVATION_BOUND - 1 {
             append_report(&store2, &DEFERRED_PASS, "pass_aborted", &[], None);
         }
         let mut resumed = TickSchedule::resumed(&store2).unwrap();
         let calls = std::cell::Cell::new(0u32);
+        let mut outbox_escalated = DEFERRED_PASS;
+        outbox_escalated[4] = "completed";
         let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
         assert_eq!(
             statuses(&report),
-            DEFERRED_PASS,
-            "the seeded streak still needs one more deferral: {:?}",
+            outbox_escalated,
+            "host_outbox's restored streak is already at its bound: {:?}",
             report.phases
         );
+        // The general phases now reach their bound and escalate;
+        // host_outbox's reset streak defers once again.
+        let mut general_escalated = DEFERRED_PASS;
+        for status in general_escalated.iter_mut() {
+            *status = "completed";
+        }
+        general_escalated[4] = "deferred";
         let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
-        assert!(
-            report.phases.iter().all(|p| p.status != "deferred"),
+        assert_eq!(
+            statuses(&report),
+            general_escalated,
             "the resumed streak reaches the bound: {:?}",
             report.phases
         );
@@ -2757,7 +2862,8 @@ mod tests {
         let resumed = TickSchedule::resumed(&store3).unwrap();
         for index in [0, 1, 2, 3, 4, 6, 7] {
             assert_eq!(
-                resumed.deferrals[index], STARVATION_BOUND,
+                resumed.deferrals[index],
+                starvation_bound(index),
                 "{}'s unresolved streak restores as at-bound",
                 PHASES[index]
             );

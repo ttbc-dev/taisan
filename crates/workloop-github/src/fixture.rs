@@ -2404,8 +2404,12 @@ impl FixtureGithub {
         workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
-        // into this installation's facts.
+        // into this installation's facts. `members` keeps every Work
+        // bound to the change: the production adapter's change-keyed
+        // worklist (#744) services all of them with one remote read,
+        // so the fixture records the same per-member evidence.
         let mut owners: BTreeMap<String, (WorkId, ChangeRequestRef)> = BTreeMap::new();
+        let mut members: BTreeMap<String, Vec<WorkId>> = BTreeMap::new();
         for intent in store.transact(|tx| tx.action_intents())? {
             if let Some(work_id) = scope
                 && intent.work_id != *work_id
@@ -2417,6 +2421,12 @@ impl FixtureGithub {
                     change.change_request.as_str().to_string(),
                     (intent.work_id.clone(), change.clone()),
                 );
+                let bound = members
+                    .entry(change.change_request.as_str().to_string())
+                    .or_default();
+                if !bound.contains(&intent.work_id) {
+                    bound.push(intent.work_id.clone());
+                }
             };
             match &intent.action {
                 HostAction::UpdateChangeRequest { change, .. }
@@ -2447,7 +2457,13 @@ impl FixtureGithub {
         for (work_id, change) in recorded_change_pairs(store, scope)? {
             owners
                 .entry(change.change_request.as_str().to_string())
-                .or_insert((work_id, change));
+                .or_insert((work_id.clone(), change.clone()));
+            let bound = members
+                .entry(change.change_request.as_str().to_string())
+                .or_default();
+            if !bound.contains(&work_id) {
+                bound.push(work_id);
+            }
         }
         for (change_id, head) in &self.changes {
             let Some((work_id, change)) = owners.get(change_id) else {
@@ -2546,21 +2562,46 @@ impl FixtureGithub {
         // candidate list does, so a mid-pass deadline defers the same
         // tail; the service sequence breaks the same-second tie so
         // the rotation keeps moving once every pair is serviced.
-        let mut merge_services: Vec<((i64, i64), WorkId, ChangeRequestRef, bool)> = Vec::new();
-        for (owner_work, change) in owners.values() {
-            let change_id = change.change_request.as_str();
-            let checked =
-                latest_recorded_merge_check(store, owner_work, change)?.unwrap_or((i64::MIN, 0));
-            merge_services.push((
-                checked,
-                owner_work.clone(),
-                change.clone(),
-                self.merged_changes.contains(change_id),
-            ));
+        // One entry per change — the same change-keyed worklist the
+        // production adapter derives (#744): the member list is every
+        // bound Work, and one check records the service on all of them.
+        struct MergeService {
+            key: (i64, i64),
+            change: ChangeRequestRef,
+            members: Vec<WorkId>,
+            merged: bool,
         }
-        merge_services.sort_by_key(|(checked, ..)| *checked);
+        let mut merge_services: Vec<MergeService> = Vec::new();
+        for (change_id, (_, change)) in &owners {
+            let bound = members
+                .get(change_id)
+                .expect("every owned change carries its member list");
+            let key = bound
+                .iter()
+                .map(|member| {
+                    latest_recorded_merge_check(store, member, change)
+                        .map(|record| record.unwrap_or((i64::MIN, 0)))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .min()
+                .unwrap_or((i64::MIN, 0));
+            merge_services.push(MergeService {
+                key,
+                change: change.clone(),
+                members: bound.clone(),
+                merged: self.merged_changes.contains(change_id.as_str()),
+            });
+        }
+        merge_services.sort_by_key(|service| service.key);
         let mut detections = 0usize;
-        for (_, owner_work, change, merged) in merge_services {
+        for MergeService {
+            change,
+            members,
+            merged,
+            ..
+        } in merge_services
+        {
             let change_id = change.change_request.as_str();
             if !merged {
                 // The bounded merge-detection mirror: the check runs in
@@ -2578,27 +2619,6 @@ impl FixtureGithub {
                 }
                 detections += 1;
                 report.merge_detections += 1;
-                // A closed-unmerged change reports the close the same
-                // way the production merge-detection read does (#578);
-                // the service cursor below still records the check.
-                if self.closed_changes.contains(change_id)
-                    && !change_currently_closed(store, &owner_work, &change)?
-                {
-                    self.emit(
-                        store,
-                        config,
-                        Observation {
-                            delivery: None,
-                            subject_work_id: Some(owner_work.clone()),
-                            subject_execution_id: None,
-                            fact: ObservationFact::ChangeClosed {
-                                change: change.clone(),
-                            },
-                            observed_unix_seconds: now,
-                        },
-                        now,
-                    )?;
-                }
                 // The same fallback the production adapter applies: a head
                 // that cannot build a revision still consumed the check,
                 // so the ordering record binds the last recorded head —
@@ -2606,44 +2626,74 @@ impl FixtureGithub {
                 let reported = self.changes.get(change_id).and_then(|object| {
                     CommitRevision::new(change.repository.clone(), object.clone()).ok()
                 });
-                let head = match reported {
-                    Some(head) => Some(head),
-                    None => latest_recorded_head(store, &owner_work, &change)?.and_then(|object| {
-                        CommitRevision::new(change.repository.clone(), object).ok()
-                    }),
-                };
-                let Some(head) = head else { continue };
-                self.emit(
-                    store,
-                    config,
-                    Observation {
-                        delivery: Some(DeliveryId {
-                            scope: DeliveryScope::Host {
-                                host: change.repository.host.clone(),
+                for member in &members {
+                    // A closed-unmerged change reports the close the same
+                    // way the production merge-detection read does (#578);
+                    // the service cursor below still records the check.
+                    if self.closed_changes.contains(change_id)
+                        && !change_currently_closed(store, member, &change)?
+                    {
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(member.clone()),
+                                subject_execution_id: None,
+                                fact: ObservationFact::ChangeClosed {
+                                    change: change.clone(),
+                                },
+                                observed_unix_seconds: now,
                             },
-                            source: "fixture.merge".into(),
-                            event_id: format!(
-                                "merge-check:{}:{}@{}#{check_epoch}",
-                                owner_work.0, change_id, head.object
-                            ),
+                            now,
+                        )?;
+                    }
+                    let head = match reported.clone() {
+                        Some(head) => Some(head),
+                        None => latest_recorded_head(store, member, &change)?.and_then(|object| {
+                            CommitRevision::new(change.repository.clone(), object).ok()
                         }),
-                        subject_work_id: Some(owner_work.clone()),
-                        subject_execution_id: None,
-                        fact: ObservationFact::MergeCheck {
-                            change: change.clone(),
-                            head: head.clone(),
+                    };
+                    let Some(head) = head else { continue };
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: Some(DeliveryId {
+                                scope: DeliveryScope::Host {
+                                    host: change.repository.host.clone(),
+                                },
+                                source: "fixture.merge".into(),
+                                event_id: format!(
+                                    "merge-check:{}:{}@{}#{check_epoch}",
+                                    member.0, change_id, head.object
+                                ),
+                            }),
+                            subject_work_id: Some(member.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::MergeCheck {
+                                change: change.clone(),
+                                head: head.clone(),
+                            },
+                            observed_unix_seconds: now,
                         },
-                        observed_unix_seconds: now,
-                    },
-                    now,
-                )?;
+                        now,
+                    )?;
+                }
                 continue;
             }
             // A recorded managed merge re-reads the fresh target base and
             // the open siblings on it; the recorded merge itself is the
             // fallback for a head or base the fixture no longer serves,
-            // mirroring the production base-hint fallback.
-            let recorded = latest_recorded_merge(store, &owner_work, &change)?;
+            // mirroring the production base-hint fallback. Any bound
+            // Work's recorded merge is the group's durable evidence.
+            let mut recorded = None;
+            for member in &members {
+                if let Some(evidence) = latest_recorded_merge(store, member, &change)? {
+                    recorded = Some(evidence);
+                    break;
+                }
+            }
             let target_branch = recorded
                 .as_ref()
                 .map(|(.., target)| target.clone())
@@ -2653,9 +2703,81 @@ impl FixtureGithub {
                         .map(|(_, target)| target.clone())
                 })
                 .unwrap_or_else(|| "main".to_string());
-            if scanned_targets.contains_key(&target_branch) {
+            let Some(head_object) = recorded
+                .as_ref()
+                .map(|(head, ..)| head.object.clone())
+                .or_else(|| self.changes.get(change_id).cloned())
+            else {
+                continue;
+            };
+            let Ok(head) = CommitRevision::new(change.repository.clone(), head_object) else {
+                continue;
+            };
+            if let Some(scanned_base) = scanned_targets.get(&target_branch) {
                 // This pass already scanned the target; another merge on
-                // the same branch adds no new base or sibling set.
+                // the same branch adds no new base or sibling set. Every
+                // bound Work still lacking the merge record receives it
+                // and every member's cursor advances — the same coverage
+                // the production adapter records (#744).
+                let scanned_base = scanned_base.clone();
+                for member in &members {
+                    if latest_recorded_merge(store, member, &change)?.is_none() {
+                        let evidence_base = recorded
+                            .as_ref()
+                            .map(|(_, base, _)| base.clone())
+                            .unwrap_or_else(|| scanned_base.clone());
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: Some(DeliveryId {
+                                    scope: DeliveryScope::Host {
+                                        host: change.repository.host.clone(),
+                                    },
+                                    source: "fixture.merge".into(),
+                                    event_id: format!(
+                                        "merge:{}:{}@{}:{}",
+                                        member.0, change_id, head.object, evidence_base.object
+                                    ),
+                                }),
+                                subject_work_id: Some(member.clone()),
+                                subject_execution_id: None,
+                                fact: ObservationFact::ChangeMerged {
+                                    change: change.clone(),
+                                    head: head.clone(),
+                                    base: evidence_base,
+                                    target_branch: target_branch.clone(),
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                    }
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: Some(DeliveryId {
+                                scope: DeliveryScope::Host {
+                                    host: change.repository.host.clone(),
+                                },
+                                source: "fixture.merge".into(),
+                                event_id: format!(
+                                    "merge-check:{}:{}@{}#{check_epoch}",
+                                    member.0, change_id, head.object
+                                ),
+                            }),
+                            subject_work_id: Some(member.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::MergeCheck {
+                                change: change.clone(),
+                                head: head.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                }
                 continue;
             }
             if let Some(d) = deadline
@@ -2668,13 +2790,6 @@ impl FixtureGithub {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
-            let Some(head_object) = recorded
-                .as_ref()
-                .map(|(head, ..)| head.object.clone())
-                .or_else(|| self.changes.get(change_id).cloned())
-            else {
-                continue;
-            };
             let Some(base_object) = self
                 .branches
                 .get(&(change.repository.to_string(), target_branch.clone()))
@@ -2683,21 +2798,26 @@ impl FixtureGithub {
             else {
                 continue;
             };
-            let Ok(head) = CommitRevision::new(change.repository.clone(), head_object) else {
-                continue;
-            };
             let Ok(base) = CommitRevision::new(change.repository.clone(), base_object) else {
                 continue;
             };
             // The same rule the production adapter now applies: only a
-            // merge not yet recorded mints evidence. A recorded merge's
-            // base is the durable proof — re-emitting it with this
-            // pass's fresh base would re-stamp the history — but the
-            // fresh base still drives the sibling scan below.
-            if recorded.is_none() {
+            // merge not yet recorded mints evidence — minted for every
+            // bound Work still lacking it. A recorded merge's base is
+            // the durable proof — re-emitting it with this pass's fresh
+            // base would re-stamp the history — but the fresh base
+            // still drives the sibling scan below.
+            for member in &members {
+                if latest_recorded_merge(store, member, &change)?.is_some() {
+                    continue;
+                }
+                let evidence_base = recorded
+                    .as_ref()
+                    .map(|(_, recorded_base, _)| recorded_base.clone())
+                    .unwrap_or_else(|| base.clone());
                 let execution_id = store.transact(|tx| {
                     Ok(tx
-                        .executions_for_work(&owner_work)?
+                        .executions_for_work(member)?
                         .into_iter()
                         .max_by_key(|e| e.ordinal)
                         .map(|e| e.id))
@@ -2713,15 +2833,15 @@ impl FixtureGithub {
                             source: "fixture.merge".into(),
                             event_id: format!(
                                 "merge:{}:{}@{}:{}",
-                                owner_work.0, change_id, head.object, base.object
+                                member.0, change_id, head.object, evidence_base.object
                             ),
                         }),
-                        subject_work_id: Some(owner_work.clone()),
+                        subject_work_id: Some(member.clone()),
                         subject_execution_id: execution_id,
                         fact: ObservationFact::ChangeMerged {
                             change: change.clone(),
                             head: head.clone(),
-                            base: base.clone(),
+                            base: evidence_base,
                             target_branch: target_branch.clone(),
                         },
                         observed_unix_seconds: now,
@@ -2733,33 +2853,36 @@ impl FixtureGithub {
             merge_scans += 1;
             scanned_targets.insert(target_branch.clone(), base.clone());
             // A consumed scan slot stamps the same durable service
-            // cursor a detection read does: the pair sorts behind the
-            // never-serviced remainder next pass instead of leading
-            // the queue again and starving the deferred tail.
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: Some(DeliveryId {
-                        scope: DeliveryScope::Host {
-                            host: change.repository.host.clone(),
+            // cursor a detection read does — on every bound Work: the
+            // change sorts behind the never-serviced remainder next
+            // pass instead of leading the queue again and starving
+            // the deferred tail.
+            for member in &members {
+                self.emit(
+                    store,
+                    config,
+                    Observation {
+                        delivery: Some(DeliveryId {
+                            scope: DeliveryScope::Host {
+                                host: change.repository.host.clone(),
+                            },
+                            source: "fixture.merge".into(),
+                            event_id: format!(
+                                "merge-check:{}:{}@{}#{check_epoch}",
+                                member.0, change_id, head.object
+                            ),
+                        }),
+                        subject_work_id: Some(member.clone()),
+                        subject_execution_id: None,
+                        fact: ObservationFact::MergeCheck {
+                            change: change.clone(),
+                            head: head.clone(),
                         },
-                        source: "fixture.merge".into(),
-                        event_id: format!(
-                            "merge-check:{}:{}@{}#{check_epoch}",
-                            owner_work.0, change_id, head.object
-                        ),
-                    }),
-                    subject_work_id: Some(owner_work.clone()),
-                    subject_execution_id: None,
-                    fact: ObservationFact::MergeCheck {
-                        change: change.clone(),
-                        head: head.clone(),
+                        observed_unix_seconds: now,
                     },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
+                    now,
+                )?;
+            }
             // The same candidate ordering the production adapter
             // applies: a settled recorded verdict for the current
             // `(head, base)` pair is final for the episode and never
