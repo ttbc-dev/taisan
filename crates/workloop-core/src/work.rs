@@ -2855,7 +2855,9 @@ fn decide_cancel(
 /// Work need not be exhausted to extend; the ceiling comparison reads
 /// the recorded policy, so the widened bound applies everywhere the next
 /// gate evaluates. The widened bound must exceed the automatic seconds
-/// consumed at decision time: an extension that leaves the ceiling
+/// consumed at decision time — derived the way the ceiling gates read
+/// it, with an Execution's still-open pause charged as human-decision
+/// waiting, never automatic usage: an extension that leaves the ceiling
 /// at-or-below `automatic_seconds_used` cannot deliver the recorded
 /// outcome — a `retry` that can dispatch — so it is refused
 /// `invalid_request` with the consumed figure named in the evidence.
@@ -2919,8 +2921,16 @@ fn decide_extend_budget(
     // leaves the next `retry` instantly re-failing the unchanged gate —
     // the documented outcome needs the new limit strictly above it. The
     // refusal names the consumed figure so the operator can size the
-    // next delta.
-    if let Some(used) = automatic_seconds_used(&usage, now_unix_seconds)
+    // next delta. The consumed figure charges the Work's still-open
+    // pause as human-decision waiting — what `close_pause_effects` will
+    // persist when it closes — so a paused Work's extension is sized
+    // against the figure the gates will actually read. `usage` itself
+    // stays the recorded row for the ledger's `usage_after`.
+    let consumed_usage = match tx.active_execution(work_id)? {
+        Some(execution) => usage_charging_open_pause(&usage, &execution, now_unix_seconds),
+        None => usage.clone(),
+    };
+    if let Some(used) = automatic_seconds_used(&consumed_usage, now_unix_seconds)
         && new_limit <= used
     {
         return Ok((
@@ -11312,6 +11322,26 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
     Some(elapsed - usage.human_wait_seconds_total.min(elapsed))
 }
 
+/// `usage` as every ceiling gate reads it once `execution`'s still-open
+/// pause closes: the unclosed span is human-decision waiting — exactly
+/// what `close_pause_effects` will persist on the transition — never
+/// automatic usage. Saturating like the persisted fold; a `paused_since`
+/// ahead of the clock contributes nothing. Read-side only: the recorded
+/// row stays untouched.
+fn usage_charging_open_pause(
+    usage: &WorkUsage,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> WorkUsage {
+    let mut usage = usage.clone();
+    if let Some(paused_since) = execution.paused_since_unix_seconds {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
+    }
+    usage
+}
+
 /// Timed decisions the loop owes the store: runtime limits, recovery
 /// bounds, the Work-wide automatic-time ceiling, and budget exhaustion.
 /// Each is a committed decision checked against the stored limit and
@@ -12097,13 +12127,8 @@ fn fire_requeue_intent(
     // pause would count as automatic time and terminally fail the
     // Execution the design says must be excluded.
     let usage = tx.work_usage(&work.id)?;
-    let automatic_exhausted = usage.is_some_and(|mut usage| {
-        if let Some(paused_since) = execution.paused_since_unix_seconds {
-            usage.human_wait_seconds_total = usage
-                .human_wait_seconds_total
-                .saturating_add((now - paused_since).max(0) as u64);
-        }
-        automatic_seconds_used(&usage, now)
+    let automatic_exhausted = usage.is_some_and(|usage| {
+        automatic_seconds_used(&usage_charging_open_pause(&usage, execution, now), now)
             .is_some_and(|a| a > work.policy.automatic_time_limit_seconds)
     });
     if automatic_exhausted {

@@ -16952,6 +16952,87 @@ fn an_insufficient_extension_is_rejected_naming_consumed_usage() {
     accepted(&d);
 }
 
+/// #709: the sufficiency check reads consumed automatic time the way
+/// the ceiling gates will once the Work's still-open pause closes —
+/// the unclosed span is human-decision waiting, never automatic usage.
+/// While a Work is paused, an extension clearing the pause-excluding
+/// figure is accepted, a still-insufficient one is refused naming that
+/// same figure, and the recorded usage row is untouched.
+#[test]
+fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "xj1", Some(NOW - 2000));
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    let limit = exhaust_automatic_time(&store, &work_id, 3600);
+    // Elapsed since first dispatch is `limit + 3600`; the open pause
+    // covers the last 2000s of it, so the figure the gates will read
+    // once the pause folds is `limit + 1600`.
+    let used = limit + 1600;
+
+    // A widening that lands between the real consumed figure and the
+    // pause-inflated one is refused — naming the real figure.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj2",
+            &work_id,
+            work_version(&store, &work_id),
+            1000,
+            "does not clear the real consumed figure",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the pause-excluding figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Clearing the real figure is accepted — the open pause is not
+    // automatic usage.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj3",
+            &work_id,
+            work_version(&store, &work_id),
+            2000,
+            "clears the consumed ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    // The charge was read-side only: the recorded usage row — and the
+    // snapshot riding the ledger — keeps the un-inflated stored values.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "the open pause is not folded early"
+    );
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert_eq!(
+        row.usage_after,
+        serde_json::to_value(&usage).unwrap(),
+        "the ledger snapshot carries the recorded row, not the derivation"
+    );
+}
+
 /// #709: an extension that carries the recorded ceiling to or past the
 /// i64 deadline domain saturates the derived supervision deadline — the
 /// widened bound reads as "far future", never a wrapped instant or a

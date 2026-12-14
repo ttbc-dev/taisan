@@ -967,9 +967,10 @@ Still open for the owner — none blocks downstream implementation:
   hold/release (a dedicated `hold`/`release-hold` pair or a flag on
   existing decisions) is #396's concrete shape; the semantics are
   settled here.
-- **Concrete budget-expansion command (#710).** #709 shipped
-  `extend-budget` — the §8 invariants hold for it; any further
-  recorded budget-expansion surface belongs to #710.
+- **Concrete budget-expansion command (#579).** #709 shipped
+  `extend-budget` and #710 landed the pause exclusion — the §8
+  invariants hold for both; the remaining recorded budget-expansion
+  surface is #579's transport retry account extension.
 - **Assisted-apply defaults.** The reference defaults every assisted
   class to propose-only; whether any class graduates to a
   recommended-on default after #397's evidence is an acceptance-time
