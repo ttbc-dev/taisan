@@ -7722,6 +7722,101 @@ fn pending_bound_evidence_holds_the_unproven_assessment_settle() {
     assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
 }
 
+/// #738: a bound-marker row whose outcome field reads `pass` carries
+/// no proof authority (D-7) — it is corrupt evidence, not a settled
+/// verdict, so it cannot close out the slot a retryable run still
+/// owes. The pending-evidence read must see through it to the live
+/// lifecycle: the unproven assessment settle holds until the bounded
+/// attempts exhaust, then proceeds.
+#[test]
+fn a_marker_bound_row_does_not_settle_pending_evidence() {
+    let rig = assess_rig(
+        "ic-unproven-hold-marker",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    // The deadline marker records that no environment ever resolved —
+    // the `pass` in its outcome field is not a verdict — while the
+    // run behind it stays retryable.
+    seed_verification_row(
+        &rig.store,
+        "vr-marker",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    // The sibling slots carry resolved-environment verdicts, so the
+    // marker-bound row is the only thing between the pending read
+    // and the retryable run behind it.
+    for (id, index, argv) in [
+        (
+            "vr-clippy",
+            "verification_argv[1]",
+            &["cargo", "clippy"][..],
+        ),
+        ("vr-doc", "verification_argv[2]", &["cargo", "doc"][..]),
+    ] {
+        seed_verification_row(
+            &rig.store,
+            id,
+            &rig.artifact_id,
+            index,
+            argv,
+            &rig.produced,
+            "env-resolved",
+            VerificationOutcome::Pass,
+        );
+    }
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a marker-bound row is not settled evidence: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
 /// A requirement naming a slot the spec never declared has no
 /// supported verification path — the explicit `unsupported` repair
 /// pause, never a semantic fallback and never a checker mint.

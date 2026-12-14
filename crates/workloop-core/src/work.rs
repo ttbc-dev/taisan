@@ -7772,14 +7772,18 @@ fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool,
             continue;
         }
         let requirement = format!("verification_argv[{index}]");
-        // A recorded verdict (or a contested slot) is evidence the
-        // run owes nothing further — the same settled-row rule the
-        // drive applies (#602 Stage C, M11).
+        // A verdict under a resolved environment — or a contested
+        // slot — is evidence the run owes nothing further (#602
+        // Stage C, M11). A bound-marker row carries no proof
+        // authority even when its outcome field reads a verdict
+        // (D-7): it falls through to the lifecycle, which reads the
+        // live run behind it.
         if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
-            matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) || crate::domain::is_conflict_bound_marker(&r.environment_digest)
+            crate::domain::is_conflict_bound_marker(&r.environment_digest)
+                || (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !is_bound_marker(&r.environment_digest))
         }) {
             continue;
         }
