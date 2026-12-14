@@ -415,10 +415,10 @@ struct RunMaterial {
 }
 
 /// The material build's two outcomes: the sealed staging inputs, or a
-/// deterministic refusal — a task the validator declines (a spent
-/// bound zeroes the per-command timeout) or a bundle over the
-/// inline-item bound re-derives identically on every attempt, so the
-/// refusal mints terminal rather than faulting the pass.
+/// deterministic refusal — a resolved bound the request's own budget
+/// cannot satisfy, a task the validator declines, or a bundle over
+/// the inline-item bound re-derives identically on every attempt, so
+/// the refusal mints terminal rather than faulting the pass.
 enum Material {
     Ready(RunMaterial),
     Refused {
@@ -1036,11 +1036,21 @@ fn build_material(
         }
     };
 
-    // A task the validator declines is a deterministic refusal — a
-    // spent request deadline zeroes the per-command bound, and any
+    // A bound the request's own budget cannot satisfy is not a
+    // wire-shape violation — `verify_task.invalid` names a malformed
+    // body a peer could forge, but a zero resolved bound here is the
+    // request's spent deadline clamping the per-command timeout to
+    // zero (#743). Classify it before the validator sees the task:
+    // `verify_task.unsatisfiable`, naming the bound and the input
+    // that zeroed it.
+    if let Some(reason) = unsatisfiable_bounds_reason(&task, deadline) {
+        return Ok(refused(task, launch_config, reason, &[]));
+    }
+
+    // A task the validator declines is a deterministic refusal — any
     // declaration outside the wire bounds (an over-long element or
     // identity, an over-sized argv or command set, a malformed egress
-    // host) lands here too. The refusal mints terminal instead of
+    // host) lands here. The refusal mints terminal instead of
     // faulting the pass: no retry repairs a bound that can only
     // shrink further.
     if let Err(e) = task.validate() {
@@ -1119,6 +1129,41 @@ fn build_material(
         deadline_unix_seconds: budgets.deadline_unix_seconds,
         prepare_deadline_unix_seconds: budgets.prepare_deadline_unix_seconds,
     })
+}
+
+/// The honest classification a zero resolved bound earns (#743): the
+/// wire validator's `verify_task.invalid` names a shape violation in
+/// a staged body, but a bound the coordinator's own inputs resolved
+/// to zero means the request's budget left nothing — a spent wire
+/// deadline clamps the per-command timeout to zero
+/// (`handoff::verification_bounds`). The refusal is
+/// `verify_task.unsatisfiable` and names the offending bound plus
+/// the input that zeroed it, so the terminated evidence
+/// distinguishes a spent bound from a malformed task.
+fn unsatisfiable_bounds_reason(task: &VerifyTaskV1, deadline: &DeadlineSource) -> Option<String> {
+    let name = if task.bounds.per_command_timeout_ms == 0 {
+        "per_command_timeout_ms"
+    } else if task.bounds.output_cap_bytes == 0 {
+        "output_cap_bytes"
+    } else {
+        return None;
+    };
+    let cause = match deadline {
+        DeadlineSource::Mint {
+            wire_deadline: Some(wire_deadline),
+            now_unix_seconds,
+            ..
+        } if name == "per_command_timeout_ms" && *wire_deadline <= *now_unix_seconds => {
+            format!(
+                " — the request deadline {wire_deadline} is already elapsed \
+                 at mint (now {now_unix_seconds})"
+            )
+        }
+        _ => String::new(),
+    };
+    Some(format!(
+        "verify task refused: verify_task.unsatisfiable: {name} resolved to 0{cause}"
+    ))
 }
 
 /// The normalized egress host set the task declares — lowercased and
