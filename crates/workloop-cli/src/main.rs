@@ -308,9 +308,11 @@ enum Commands {
     },
     /// Operator release of a parked or stalled intake run (#326):
     /// reconciles its unresolved candidates against the command
-    /// ledger, closes the run `interrupted`/`completed` with an
-    /// `operator_release` detail, and releases the intake lease still
-    /// naming the run's recorded owner. Refused when the run is
+    /// ledger, closes the run `interrupted` with an `operator_release`
+    /// detail — or `completed` when every candidate reconciled, which
+    /// carries no detail code by the terminal field rule — and
+    /// releases the intake lease still naming the run's recorded
+    /// owner. Refused when the run is
     /// unknown, already terminal, or owned by a provably-live
     /// process — the explicit release path the recovery sweep cannot
     /// take on unproven owner liveness.
@@ -1647,9 +1649,11 @@ fn run(cli: Cli) -> i32 {
         }
         Commands::IntakeRelease { run } => {
             // The operator release path for a wedged single-flight
-            // marker (#326): the run row itself is the durable record
-            // (`operator_release` detail), so the verb reports through
-            // the query envelope like `intake` does.
+            // marker (#326): the run row itself is the durable record —
+            // `operator_release` detail on an `interrupted` close, none
+            // on a `completed` one (the store's terminal field rule) —
+            // so the verb reports through the query envelope like
+            // `intake` does.
             let identity = || {
                 envelope::query_identity("intake_release", &actor, cli.idempotency_key.as_deref())
             };
