@@ -981,6 +981,7 @@ fn decide(
             *expected_work_version,
             *additional_seconds,
             rationale,
+            now_unix_seconds,
         ),
         CommandBody::Cancel {
             work_id,
@@ -2853,7 +2854,11 @@ fn decide_cancel(
 /// this "the existing explicitly-authorized Work-policy-change path"). A
 /// Work need not be exhausted to extend; the ceiling comparison reads
 /// the recorded policy, so the widened bound applies everywhere the next
-/// gate evaluates.
+/// gate evaluates. The widened bound must exceed the automatic seconds
+/// consumed at decision time: an extension that leaves the ceiling
+/// at-or-below `automatic_seconds_used` cannot deliver the recorded
+/// outcome — a `retry` that can dispatch — so it is refused
+/// `invalid_request` with the consumed figure named in the evidence.
 fn decide_extend_budget(
     tx: &mut dyn TxView,
     req: &CommandRequest,
@@ -2861,6 +2866,7 @@ fn decide_extend_budget(
     expected_version: WorkVersion,
     additional_seconds: u64,
     rationale: &str,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
@@ -2903,16 +2909,38 @@ fn decide_extend_budget(
             vec![],
         ));
     }
-    let seq = tx.alloc_seq()?;
-    let mut next_work = work.clone();
-    next_work.policy.automatic_time_limit_seconds = new_limit;
-    next_work.version += 1;
-    let next_version = next_work.version;
     // The usage snapshot rides the decision row for audit; nothing in it
     // is touched — consumed automatic time stays cumulative.
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same derivation every ceiling gate reads:
+    // a widened bound at-or-below the automatic seconds already consumed
+    // leaves the next `retry` instantly re-failing the unchanged gate —
+    // the documented outcome needs the new limit strictly above it. The
+    // refusal names the consumed figure so the operator can size the
+    // next delta.
+    if let Some(used) = automatic_seconds_used(&usage, now_unix_seconds)
+        && new_limit <= used
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget insufficient: automatic_seconds_used {used} \
+                     already meets the widened limit {new_limit}"
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.automatic_time_limit_seconds = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
     let actor_kind = match req.actor.kind {
         ActorKind::Human => "human",
         ActorKind::Automation => "automation",

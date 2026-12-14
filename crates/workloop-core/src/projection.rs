@@ -1582,10 +1582,12 @@ pub fn supervision(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    // `runtime_deadline_unix_seconds` saturates every u64 bound term at
-    // the i64 instant domain — an `extend-budget`-widened ceiling past
-    // i64::MAX reads as "far future", never a wrapped or panicking
-    // deadline (#709).
+    // `runtime_deadline_unix_seconds` already saturates its recorded
+    // per-Execution u64 terms at the i64 instant domain; the Work-wide
+    // ceiling below — `automatic_time_limit_seconds`, the bound
+    // `extend-budget` widens (#709) — is clamped the same way: a bound
+    // past i64::MAX reads as "far future", never a wrapped or panicking
+    // deadline.
     let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,

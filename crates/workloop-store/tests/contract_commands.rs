@@ -16859,6 +16859,99 @@ fn extend_budget_applies_to_a_work_that_is_not_exhausted() {
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
 }
 
+/// #709: an extension that does not lift the recorded ceiling above the
+/// automatic seconds already consumed cannot deliver the command's
+/// outcome — the retried successor would instantly re-fail the unchanged
+/// gate — so it is a recorded `invalid_request` naming the consumed
+/// figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xh1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    // Elapsed since first dispatch minus zero recorded human waiting.
+    let used = limit + 100;
+
+    // Strictly below consumed: refused, and the refusal names the
+    // consumed figure in-band.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh2",
+            &work_id,
+            work_version(&store, &work_id),
+            50,
+            "not enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Exactly at consumed: the widened bound leaves the next retry with
+    // no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh3",
+            &work_id,
+            work_version(&store, &work_id),
+            100,
+            "brings the limit exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous limit.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh4",
+            &work_id,
+            work_version(&store, &work_id),
+            200,
+            "enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
 /// #709: an extension that carries the recorded ceiling to or past the
 /// i64 deadline domain saturates the derived supervision deadline — the
 /// widened bound reads as "far future", never a wrapped instant or a

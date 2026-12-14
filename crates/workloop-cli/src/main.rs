@@ -229,7 +229,9 @@ enum Commands {
     /// Extend a Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
     /// (#709). Consumed usage stays cumulative; the widened bound lets
-    /// a later `retry` dispatch instead of instantly re-failing.
+    /// a later `retry` dispatch instead of instantly re-failing, so an
+    /// extension that does not lift the ceiling above consumed
+    /// automatic seconds is `invalid_request` naming that figure.
     ExtendBudget {
         #[command(flatten)]
         target: WorkTarget,

@@ -1215,11 +1215,14 @@ impl Execution {
     /// same active-time bound `over_runtime` enforces — a pause that
     /// spanned the old wall instant must not strand a resumed Execution
     /// at dispatch (#710). `None` while first dispatch has not anchored
-    /// `started`. Durable bounds are u64 and can exceed the i64 instant
-    /// domain — an `extend-budget`-widened ceiling is one reachable
-    /// writer — so each term is clamped before the saturating sum: a
-    /// bound past i64::MAX reads as "far future", never a wrapped or
-    /// panicking deadline (#709).
+    /// `started`. The terms summed here — the recorded per-Execution
+    /// `runtime_limit_seconds` and `paused_seconds_total` — are u64 and
+    /// can exceed the i64 instant domain, so each is clamped before the
+    /// saturating sum: a bound past i64::MAX reads as "far future",
+    /// never a wrapped or panicking deadline. The Work-wide ceiling
+    /// `extend-budget` widens (#709) is a different field —
+    /// `Work.policy.automatic_time_limit_seconds` — clamped where the
+    /// supervision projection derives it.
     pub fn runtime_deadline_unix_seconds(&self, now_unix_seconds: i64) -> Option<i64> {
         self.started_unix_seconds.map(|s| {
             s.saturating_add(bounded_seconds(self.budget.runtime_limit_seconds))

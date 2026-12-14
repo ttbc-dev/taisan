@@ -101,8 +101,11 @@ pub enum CommandBody {
     /// Work"; halt-recovery-policy.md §8). `additional_seconds` adds to
     /// the recorded limit so the decision never needs to restate a
     /// counter the operator cannot read off the ledger; it must be
-    /// positive and the sum must fit `u64`. `rationale` is the human
-    /// justification recorded with the decision. Consumed
+    /// positive and the sum must fit `u64`. The widened limit must
+    /// exceed `automatic_seconds_used` at decision time — an extension
+    /// that cannot lift the ceiling is `invalid_request`, naming the
+    /// consumed figure in the refusal evidence. `rationale` is the
+    /// human justification recorded with the decision. Consumed
     /// `automatic_seconds_used` is preserved untouched.
     ExtendBudget {
         work_id: WorkId,
