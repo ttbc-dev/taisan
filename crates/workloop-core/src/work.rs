@@ -1997,6 +1997,37 @@ fn decide_retry(
             vec![],
         ));
     }
+    // The Work-wide automatic-time ceiling gates retry at decision
+    // time (#741): it is monotonic, so a successor minted past it can
+    // only be terminated by the same bound at admission — a
+    // dead-letter Execution burning an ordinal, a version bump, and
+    // operator attention. The boundary is `>=`, deliberately stricter
+    // than the dispatch seam's `>`: at `used == limit` zero automatic
+    // seconds remain and the successor could never dispatch. The
+    // source Execution is terminal, so no open pause needs charging
+    // into human-decision waiting here — the recorded usage row is
+    // exact. The repair is a widened bound (extend-budget) or new
+    // Work; the refusal names both.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    if let Some(automatic) = automatic_seconds_used(&usage, now_unix_seconds)
+        && automatic >= work.policy.automatic_time_limit_seconds
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![format!(
+                    "automatic-time ceiling consumed ({automatic} s used of {} s limit); \
+                     extend the budget (extend-budget) or resubmit as new Work",
+                    work.policy.automatic_time_limit_seconds
+                )],
+            ),
+            vec![],
+        ));
+    }
     // The successor Execution re-acquires the Work's source claims;
     // they were released at terminal settlement. A newer Work owning
     // any of them blocks the retry.
