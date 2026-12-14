@@ -1002,7 +1002,7 @@ fn gates(
     if !valid_component(&work.id.0) {
         return Err(invalid("work id is not a safe path/ref component".into()));
     }
-    for res in workloop_core::work::work_resources(&work, &store_id) {
+    for res in workloop_core::work::work_resources(&*tx, &work)? {
         let held = match tx.reservation(&res.key())? {
             Some(r) => {
                 matches!(

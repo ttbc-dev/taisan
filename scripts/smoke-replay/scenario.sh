@@ -109,13 +109,11 @@ if [ "$MODE" = capture ]; then
     [ -n "${SMOKE_GH_TOKEN:-}" ] || die "capture requires SMOKE_GH_TOKEN in the environment"
     [[ "$WORKNUM" =~ ^[0-9]+$ ]] && [ "$WORKNUM" -gt 0 ] \
         || die "capture requires an explicit positive --work-num (use 1 on a fresh coordinator)"
-    # No remote ref auto-discovery: the operator names the branch, and
-    # lookup failures are explicit rather than silently choosing one.
+    # No remote ref auto-discovery: the work branch is derived from the
+    # store identity after submit, and the collision check below names
+    # that ref explicitly rather than silently choosing another.
     if ! GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/main" >/dev/null; then
         die "remote $REPO has no refs/heads/main or the lookup failed"
-    fi
-    if GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/work/w-$WORKNUM" >/dev/null 2>&1; then
-        die "refs/heads/work/w-$WORKNUM already exists on $REPO"
     fi
     LOGIN=$(GH_TOKEN="$SMOKE_GH_TOKEN" gh api user --jq .login) \
         || die "gh api user failed — check SMOKE_GH_TOKEN"
@@ -461,7 +459,28 @@ if [ "$MODE" = capture ] && [ "$SUBMIT_WORK" != "w-$WORKNUM" ]; then
     die "explicit --work-num $WORKNUM conflicts with submitted work id $SUBMIT_WORK"
 fi
 WORKNUM=${SUBMIT_WORK#w-}
-WORK_BRANCH="work/$SUBMIT_WORK"
+# The publish ref is namespaced by the store's durable identity:
+# `work/<store-id>/<work-id>` (#470). The store the submit just created
+# carries it — the same identity request validation binds as
+# `request.store_id` — and it is checked as a safe ref component
+# before it is ever interpolated into a ref name; the interpolated
+# name is then validated against git's own ref rules.
+INSTALL_ID=$(python3 - "$DB" <<'PY'
+import sqlite3, sys
+row = sqlite3.connect(sys.argv[1]).execute(
+    "SELECT value FROM store_meta WHERE key='store_id'").fetchone()
+print(row[0] if row else "")
+PY
+) || die "could not read store_id from $DB"
+[[ "$INSTALL_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || die "store_id '$INSTALL_ID' is not a safe ref component"
+WORK_BRANCH="work/$INSTALL_ID/$SUBMIT_WORK"
+git check-ref-format "refs/heads/$WORK_BRANCH" \
+    || die "derived work branch 'work/$INSTALL_ID/$SUBMIT_WORK' is not a valid ref name"
+if [ "$MODE" = capture ] \
+    && GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/$WORK_BRANCH" >/dev/null 2>&1; then
+    die "refs/heads/$WORK_BRANCH already exists on $REPO"
+fi
 note "submitted work=$SUBMIT_WORK branch=$WORK_BRANCH"
 
 # --- run ---------------------------------------------------------------

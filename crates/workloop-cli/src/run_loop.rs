@@ -6924,9 +6924,10 @@ mod tests {
         assert_eq!(binding.adopted_by.external_id, "op");
         // The writer reservation is the change's own source branch —
         // republish lands there, never on `work/<id>` (#382).
-        let install = store.transact(|tx| tx.store_id()).unwrap();
         assert!(
-            workloop_core::work::work_resources(&work, &install)
+            store
+                .transact(|tx| workloop_core::work::work_resources(tx, &work))
+                .unwrap()
                 .iter()
                 .any(|r| matches!(
                     r,

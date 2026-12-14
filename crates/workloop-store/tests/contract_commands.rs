@@ -250,7 +250,7 @@ fn seed_change(store: &SqliteStore, work_id: &WorkId, head: &str, observed_at: i
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::OpenChangeRequest {
-                        source_branch: publish_ref(&store, &work_id),
+                        source_branch: publish_ref(store, work_id),
                         target_branch: "main".into(),
                         title: "seed".into(),
                         body: String::new(),
@@ -279,7 +279,7 @@ fn seed_change(store: &SqliteStore, work_id: &WorkId, head: &str, observed_at: i
                         effects: vec![NormalizedEffectFact::ChangeOpened {
                             change: change(),
                             head: rev(head),
-                            source_branch: publish_ref(&store, &work_id),
+                            source_branch: publish_ref(store, work_id),
                             target_branch: "main".into(),
                         }],
                     },
@@ -6828,7 +6828,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
         (
             format!("act-{key}-push"),
             HostAction::PushRef {
-                branch: publish_ref(&store, &w),
+                branch: publish_ref(store, w),
                 produced: rev("artifact-digest"),
                 expected_prior: None,
             },
@@ -6836,7 +6836,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
         (
             format!("act-{key}-open"),
             HostAction::OpenChangeRequest {
-                source_branch: publish_ref(&store, &w),
+                source_branch: publish_ref(store, w),
                 target_branch: "main".into(),
                 title: key.into(),
                 body: String::new(),
@@ -6874,7 +6874,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
             effects: vec![NormalizedEffectFact::ChangeOpened {
                 change: change(),
                 head: rev("sha-1"),
-                source_branch: publish_ref(&store, &w),
+                source_branch: publish_ref(store, w),
                 target_branch: "main".into(),
             }],
         },
@@ -15691,5 +15691,80 @@ fn a_degraded_baseline_attributes_nothing() {
     assert_eq!(
         split.degraded.as_deref(),
         Some("verification.base_unresolvable: ...")
+    );
+}
+
+/// The writer reservation names the ref the publish chain will
+/// actually mint — one derivation, never two. An in-flight Work whose
+/// newest recorded `push_ref` intent still targets the pre-#470
+/// `work/<work-id>` ref keeps its reservation on that recorded ref —
+/// an external claim there is detected and workspace preparation
+/// accepts the reservation the Execution actually holds — never on a
+/// namespaced name the Work will not write. A Work with no recorded
+/// push reserves the namespaced `work/<install-id>/<work-id>` (#470).
+#[test]
+fn the_writer_reservation_covers_the_minted_publish_ref() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w_legacy, _e_legacy) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-legacy"), NOW).unwrap(),
+    );
+    let (w_fresh, _e_fresh) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-fresh"), NOW).unwrap(),
+    );
+
+    // Prior history: w_legacy's in-flight publish recorded its push
+    // before the namespace — the recorded ref wins over any later
+    // derivation so a republish lands where the Work already publishes.
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-legacy-push".into(),
+                work_id: w_legacy.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", w_legacy.0),
+                    produced: rev("produced-legacy"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_legacy)),
+        format!("work/{}", w_legacy.0),
+        "the reservation covers the recorded publish ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_fresh)),
+        publish_ref(&store, &w_fresh),
+        "a Work without a recorded push reserves the namespaced ref"
     );
 }

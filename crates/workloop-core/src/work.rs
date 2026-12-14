@@ -523,22 +523,28 @@ fn mint_publish_branch(
     Ok(publish_branch(work, &tx.store_id()?))
 }
 
-/// The `{workspace, (repository, branch)}` pair a Work's Executions reserve.
-/// The branch reservation binds the Work's recorded repository — the
-/// binding, not a caller-supplied path.
-pub fn work_resources(work: &Work, install: &StoreId) -> Vec<WriteResource> {
-    vec![
+/// The `{workspace, (repository, branch)}` pair a Work's Executions
+/// reserve. The branch reservation binds the Work's recorded
+/// repository — the binding, not a caller-supplied path — and names
+/// the ref the publish chain would mint next, so the claim covers the
+/// ref actually written: an adopted Work's reservation is the change's
+/// own source branch (#382); every other Work reserves the newest
+/// recorded `push_ref` target when one exists — an in-flight publish
+/// is never retargeted mid-flight — else the namespaced
+/// `work/<install-id>/<id>` derivation (#470).
+pub fn work_resources(tx: &dyn ReadView, work: &Work) -> Result<Vec<WriteResource>, StoreError> {
+    let intents = tx.action_intents()?;
+    let work_intents: Vec<&HostActionIntent> =
+        intents.iter().filter(|i| i.work_id == work.id).collect();
+    Ok(vec![
         WriteResource::Workspace {
             workspace_id: format!("ws-{}", work.id.0),
         },
         WriteResource::Branch {
             repository: work.binding.repository.clone(),
-            // An adopted Work's writer reservation is the change's own
-            // source branch — republish lands there (#382); every other
-            // Work reserves its namespaced publish ref (#470).
-            branch: publish_branch(work, install),
+            branch: mint_publish_branch(tx, work, &work_intents)?,
         },
-    ]
+    ])
 }
 
 /// The latest head observed for the Work's change request, ordered by
@@ -1922,7 +1928,7 @@ fn decide_retry(
         }
     }
     // Acceptance-time reservation pre-check; dispatch rechecks atomically.
-    let resources = work_resources(&work, &tx.store_id()?);
+    let resources = work_resources(&*tx, &work)?;
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())?
             && !is_expired(&existing, now_unix_seconds)
@@ -3541,7 +3547,7 @@ pub fn admit_queued_role(
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution
     // retains its claims) is already-held, not a conflict.
-    let resources = work_resources(&work, &tx.store_id()?);
+    let resources = work_resources(&*tx, &work)?;
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())? {
             if matches!(
