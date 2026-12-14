@@ -11,11 +11,19 @@
   `uploadpack.allowAnySHA1InWant` to the handoff module git profile —
   the declared allowance the custody invariant already assumed — and
   corrects the residue wording below; the invariant's behavioral
-  claims are unchanged.
+  claims are unchanged. A third converge round (verdict `6323343748`
+  on `02ad82ccd2cd`) merges `origin/main` — re-expressing the #713
+  auto-requeue gate's adopted-head test as the `adopted/` artifact-id
+  prefix check, the union test the lane classifier already uses — and
+  narrows the mechanism wording below to the scopes actually
+  stripped; the `remote_export.rs` `GIT_CONFIG` comment's propagation
+  claim is corrected the same way. The invariants' behavioral claims
+  remain unchanged.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine shadow-review
-  rounds on `a0a6d4e6` (verdict `d36fec71`, 4 findings) and
-  `86d767800f32` (verdict `fe3088be`, 2 findings) — dispositions
+  rounds on `a0a6d4e6` (verdict `d36fec71`, 4 findings),
+  `86d767800f32` (verdict `fe3088be`, 2 findings), and `02ad82ccd2cd`
+  (verdict `6323343748`, 2 findings) — dispositions
   recorded below.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs` (adopted-head
   verification sweep), `crates/workloop-exec/src/handoff.rs`
@@ -182,12 +190,17 @@
   the custody fetch declares the same
   `uploadpack.allowAnySHA1InWant` allowance the workspace
   `SourceObject` gate and the export profile carry (`handoff.rs`
-  `GIT_CONFIG`) — a declared contract, since git strips client
-  `-c`/env-scope config for a locally-spawned upload-pack and the
-  negotiated protocol v2 serves any object the mirror holds anyway.
-  On a mirror or transport that genuinely refuses the want, custody
-  is unmet and the typed marker records — fail-closed. **Accepted
-  residue.**
+  `GIT_CONFIG`) — a declared contract, not a guaranteed one: verified
+  on git 2.54.0 (`GIT_TRACE` shows the spawn's `unset` list), a
+  locally-spawned `git-upload-pack` runs with both
+  `GIT_CONFIG_PARAMETERS` (the `-c` scope) and `GIT_CONFIG_COUNT`
+  (the inline env scope) stripped from its environment, so neither
+  client scope reaches the server. What does reach it is file-path
+  env config (`GIT_CONFIG_GLOBAL`) and the serving repository's own
+  config, and the negotiated protocol v2 serves any object the
+  mirror holds anyway. On a mirror or transport that applies none of
+  these and refuses the want, custody is unmet and the typed marker
+  records — fail-closed. **Accepted residue.**
 - **Sweep cost is O(works) per pass** (`supervisor.rs:2107`): the
   same shape as the handoff sweep; each item honors
   `deadline_reached` so a large work set degrades to bounded
@@ -212,6 +225,30 @@
   entry above asserted the `SourceObject` allowance applies to the
   custody fetch. **Resolved** — the entry now states the actual
   mechanism.
+
+## Findings and dispositions (shadow-review round on `02ad82ccd2cd`)
+
+- **BUG — `LaneArtifact.adopted` removed while `origin/main` gained a
+  use** (`work.rs`): #713 added `!artifact.adopted` to the
+  `invariant_violation` pause gate after this branch's merge-base;
+  this change removed the field, so the textually-clean merge no
+  longer compiled (E0609). **Resolved** — `origin/main` merged; the
+  gate re-expresses the adopted-head test as the
+  `ADOPTED_ARTIFACT_PREFIX` check on `artifact_id`, the union test
+  the post-#664 model already uses: the removed field was true
+  exactly on the adopted-provenance arm that mints `adopted/` ids,
+  and a handoff id can never carry the prefix.
+- **DOCS — mechanism rationale inaccurate on env scope**: the residue
+  entry's umbrella `-c`/env-scope wording and the
+  `remote_export.rs` `GIT_CONFIG` comment's claim that `-c`
+  propagates through `GIT_CONFIG_PARAMETERS` did not state the
+  verified mechanism. **Resolved** — verified on git 2.54.0: both
+  `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT` are stripped from a
+  locally-spawned upload-pack's environment (a v0 want for an
+  unadvertised object is refused under either client scope), while
+  file-path env config (`GIT_CONFIG_GLOBAL`) and the serving
+  repository's own config still apply; protocol v2 serves any object
+  the source holds. Both texts now say that.
 
 ## Accepted residues
 

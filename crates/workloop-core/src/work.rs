@@ -7854,11 +7854,12 @@ fn mechanical_lane_settle(
         // observations only, never VerificationResult rows). Every other
         // class keeps the operator hold: an all-pre-existing failure
         // (`invariant_base_degradation` — the change is not the
-        // defect), and an adopted-head artifact — no producing writer
-        // this Execution owns means nothing was produced to repair
-        // (adopted Works carry no proof-bound items by admission, so
-        // the arm is defensive).
-        if classification == "invariant_violation" && !artifact.adopted {
+        // defect), and an adopted-head artifact — the head is
+        // externally produced and this Execution owns no producing
+        // writer, so there is nothing a re-queued round could repair.
+        if classification == "invariant_violation"
+            && !artifact.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX)
+        {
             let evidence = negative_result_ids
                 .iter()
                 .copied()
