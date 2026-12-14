@@ -2506,9 +2506,11 @@ fn a_prepared_run_past_the_staging_bound_still_waits_on_the_slot() {
 /// `next_offset` can never hold `bound` past the priced transfer
 /// legs, because a single drive pass's frozen `now` cannot see the
 /// wall clock legs spend inside it. The attempt refuses once the
-/// ordinal ledger has spent the priced legs, and every transfer
-/// leg carries the staging bound on the wire so the endpoint's own
-/// deadline enforcement refuses a leg minted past it.
+/// ordinal ledger has spent the priced legs. The bound is
+/// coordinator-side only: a leg's wire deadline is the run
+/// deadline the binding authorizes — the endpoint enforces only
+/// the RequestRecord deadline it seals from the launch config,
+/// never an operation payload's `deadline_unix_ms`.
 #[test]
 fn a_rewinding_endpoint_cannot_hold_staging_past_the_priced_legs() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
@@ -2556,14 +2558,15 @@ fn a_rewinding_endpoint_cannot_hold_staging_past_the_priced_legs() {
         "the priced leg count caps the attempt's staging spend: {}",
         prepare_ops.len()
     );
-    // Every transfer leg carries the staging bound on the wire — the
-    // run deadline only ever rides the launch_config member.
-    let prepare_deadline_ms = detail["prepare_deadline_unix_seconds"].as_i64().unwrap() * 1000;
+    // Every transfer leg reports the binding's deadline on the wire —
+    // the same run deadline the sealed launch config carries; the
+    // staging bound never rides an operation payload.
+    let run_deadline_ms = run.deadline_unix_seconds * 1000;
     for command in &prepare_ops {
         assert_eq!(
             command.payload["deadline_unix_ms"],
-            json!(prepare_deadline_ms),
-            "a transfer leg's wire deadline is the staging bound"
+            json!(run_deadline_ms),
+            "a transfer leg's wire deadline is the binding's run deadline"
         );
         assert_eq!(
             command.payload["launch_config"]["deadline_unix_seconds"],

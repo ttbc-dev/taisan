@@ -1201,27 +1201,6 @@ fn fields_for(
     }
 }
 
-/// The deadline triple a staging operation carries (#738): the
-/// minted staging bound when the run detail seals one, so an
-/// endpoint enforcing command deadlines refuses a leg minted past
-/// the transfer window instead of consuming runtime the bound never
-/// authorized. A pre-split row carries no staging bound — its
-/// staging ops keep the sealed run deadline they minted under.
-fn staging_deadline_payload(
-    fields: &ExecutorBindingFields,
-    detail: &RunDetail,
-    now_unix_seconds: i64,
-) -> Value {
-    let mut payload = deadline_payload(fields, now_unix_seconds);
-    if let Some(bound) = detail.prepare_deadline_unix_seconds {
-        let bound_ms = bound.saturating_mul(1000);
-        payload["deadline_unix_ms"] = json!(bound_ms);
-        payload["remaining_ms"] =
-            json!(bound_ms.saturating_sub(now_unix_seconds.saturating_mul(1000)));
-    }
-    payload
-}
-
 /// Write the run row: detail serialized, fresh seq, compare-and-set on
 /// the seq the caller last persisted at — a concurrent supervisor's
 /// write conflicts instead of silently regressing.
@@ -1490,7 +1469,7 @@ fn drive_run(
                     persist_run(store, run, &detail)?;
                     continue;
                 }
-                let mut payload = staging_deadline_payload(&fields, &detail, now_unix_seconds);
+                let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["launch_config"] = material.launch_config.clone();
                 payload["launch_config_digest"] = json!(run.launch_config_digest);
                 // The inline-vs-chunked decision is priced from the
@@ -2220,7 +2199,7 @@ fn issue_prepare_leg(
     now_unix_seconds: i64,
     transfer: Value,
 ) -> Result<LegAnswer, HandoffError> {
-    let mut payload = staging_deadline_payload(fields, detail, now_unix_seconds);
+    let mut payload = deadline_payload(fields, now_unix_seconds);
     payload["launch_config"] = material.launch_config.clone();
     payload["launch_config_digest"] = json!(run.launch_config_digest);
     payload["transfer"] = transfer;
