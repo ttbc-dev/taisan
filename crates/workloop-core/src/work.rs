@@ -492,33 +492,91 @@ pub fn publish_branch(work: &Work, install: &StoreId) -> String {
         .unwrap_or_else(|| format!("work/{}/{}", install.as_str(), work.id.0))
 }
 
-/// The ref the newest recorded `push_ref` intent targets. An in-flight
+/// The ref the newest live `push_ref` intent targets. An in-flight
 /// publish keeps its recorded ref across a namespace change — the
 /// change request must name the ref actually pushed, and a republish
-/// lands where the Work already publishes.
+/// lands where the Work already publishes. Only `pending`/`unknown`/
+/// `applied` intents are live: a `failed`, `unsupported`, or `retired`
+/// push never landed and cannot pin the next mint — a dead
+/// pre-namespace push on `work/<work-id>` must not re-issue the
+/// colliding ref after the namespace change (#470).
 fn recorded_push_branch<'a>(work_intents: &[&'a HostActionIntent]) -> Option<&'a str> {
     work_intents
         .iter()
-        .rfind(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .rfind(|i| {
+            matches!(i.action, HostAction::PushRef { .. })
+                && matches!(
+                    i.status,
+                    HostActionStatus::Pending
+                        | HostActionStatus::Applied
+                        | HostActionStatus::Unknown { .. }
+                )
+        })
         .and_then(|i| match &i.action {
             HostAction::PushRef { branch, .. } => Some(branch.as_str()),
             _ => None,
         })
 }
 
+/// The publish ref an Execution of the Work already reserves when no
+/// `push_ref` intent was ever recorded. A pre-namespace in-flight
+/// Execution claims the legacy `work/<work-id>` ref before its first
+/// publish is minted; the held reservation is the recorded claim, so
+/// the mint keeps the ref the Execution actually covers — retargeting
+/// would demand a reservation it does not hold at the workspace gate
+/// and write a ref no reservation covers (#470). Any recorded
+/// `push_ref` history — even dead — disqualifies the hold: a reserved
+/// ref whose push already failed stays burned, and the mint moves on.
+fn held_publish_branch(tx: &dyn ReadView, work: &Work) -> Result<Option<String>, StoreError> {
+    let executions = tx.executions_for_work(&work.id)?;
+    let mut held: Vec<String> = tx
+        .reservations()?
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id }
+                    if executions.iter().any(|e| e.id == *execution_id)
+            )
+        })
+        .filter_map(|r| match &r.resource {
+            WriteResource::Branch { repository, branch }
+                if repository == &work.binding.repository =>
+            {
+                Some(branch.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // Deterministic under repeated derivation: several distinct held
+    // branch claims cannot arise under the single-active-Execution
+    // rule, and the smallest wins if they ever did.
+    held.sort();
+    held.dedup();
+    Ok(held.into_iter().next())
+}
+
 /// The branch the next publish-chain intent targets: the adopted
-/// binding's source branch, else the ref the newest recorded
-/// `push_ref` intent already targets, else the namespaced derivation
-/// of [`publish_branch`].
+/// binding's source branch, else the ref the newest live recorded
+/// `push_ref` intent already targets, else — before any publish was
+/// ever recorded — the ref a live Execution already reserves, else
+/// the namespaced derivation of [`publish_branch`].
 fn mint_publish_branch(
     tx: &dyn ReadView,
     work: &Work,
     work_intents: &[&HostActionIntent],
 ) -> Result<String, StoreError> {
-    if work.change_binding.is_none()
-        && let Some(branch) = recorded_push_branch(work_intents)
-    {
-        return Ok(branch.to_string());
+    if work.change_binding.is_none() {
+        if let Some(branch) = recorded_push_branch(work_intents) {
+            return Ok(branch.to_string());
+        }
+        if !work_intents
+            .iter()
+            .any(|i| matches!(i.action, HostAction::PushRef { .. }))
+            && let Some(branch) = held_publish_branch(tx, work)?
+        {
+            return Ok(branch);
+        }
     }
     Ok(publish_branch(work, &tx.store_id()?))
 }
@@ -529,8 +587,10 @@ fn mint_publish_branch(
 /// the ref the publish chain would mint next, so the claim covers the
 /// ref actually written: an adopted Work's reservation is the change's
 /// own source branch (#382); every other Work reserves the newest
-/// recorded `push_ref` target when one exists — an in-flight publish
-/// is never retargeted mid-flight — else the namespaced
+/// live recorded `push_ref` target when one exists — an in-flight
+/// publish is never retargeted mid-flight and a failed or retired
+/// push never pins — else, while no publish was ever recorded, the
+/// ref a live Execution already reserves, else the namespaced
 /// `work/<install-id>/<id>` derivation (#470).
 pub fn work_resources(tx: &dyn ReadView, work: &Work) -> Result<Vec<WriteResource>, StoreError> {
     let intents = tx.action_intents()?;

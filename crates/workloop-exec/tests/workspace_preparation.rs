@@ -2307,6 +2307,59 @@ fn preparation_honors_the_recorded_publish_ref_reservation() {
     assert_eq!(prepared.path, ws_path(&root, &w));
 }
 
+/// The pre-namespace in-flight Execution that was admitted before
+/// its first publish is minted holds the legacy `work/<work-id>`
+/// reservation — the only recorded claim the Work has. With no
+/// `push_ref` intent recorded, the derivation keeps the held ref:
+/// preparation accepts the reservation the Execution actually holds
+/// rather than demanding the namespaced key it never reserved (#470).
+#[test]
+fn preparation_honors_the_held_publish_ref_reservation() {
+    let root = tmp_root("held-ref");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-held", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    // Prior history: the Execution was admitted before the namespace
+    // and before its first publish — its claim covers `work/<work-id>`,
+    // not the namespaced derivation, and no `push_ref` intent exists.
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    let namespaced = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
+    };
+    let held = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: held.key(),
+                    resource: held.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })
+        })
+        .unwrap();
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws_path(&root, &w));
+}
+
 #[test]
 fn a_cancelled_execution_fails_closed() {
     let root = tmp_root("cancelled");

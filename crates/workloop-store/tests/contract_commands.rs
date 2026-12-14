@@ -15768,3 +15768,204 @@ fn the_writer_reservation_covers_the_minted_publish_ref() {
         "a Work without a recorded push reserves the namespaced ref"
     );
 }
+
+/// A dead `push_ref` intent never pins the mint-next ref: the Work
+/// whose pre-#470 `work/<work-id>` push failed — or was retired with
+/// its Execution — re-derives the namespaced ref instead of
+/// re-issuing the burned ref on every republish. Dead history never
+/// masks a live intent either: with an older `applied` push still
+/// recorded, the newest live target keeps pinning (#470).
+#[test]
+fn a_dead_push_intent_never_pins_the_publish_ref() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let (w_failed, _e_failed) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-dead"), NOW).unwrap(),
+    );
+    let (w_retired, _e_retired) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-retired"), NOW).unwrap(),
+    );
+    let (w_live, _e_live) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-live"), NOW).unwrap(),
+    );
+
+    let push =
+        |work_id: &WorkId, seq: i64, status: HostActionStatus| Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: format!("act-push-{seq}"),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("produced-x"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: seq,
+            },
+        };
+    apply_effects(
+        &store,
+        &[
+            push(
+                &w_failed,
+                1,
+                HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+            ),
+            push(
+                &w_retired,
+                2,
+                HostActionStatus::Retired {
+                    reason: "execution terminal".into(),
+                },
+            ),
+            push(&w_live, 3, HostActionStatus::Applied),
+            // A failed republish never masks the applied push that
+            // landed: the newest live intent still pins the ref.
+            push(
+                &w_live,
+                4,
+                HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+            ),
+        ],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_failed)),
+        publish_ref(&store, &w_failed),
+        "a failed push's ref is burned — the mint moves to the namespaced ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_retired)),
+        publish_ref(&store, &w_retired),
+        "a retired push's ref is burned — the mint moves to the namespaced ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_live)),
+        format!("work/{}", w_live.0),
+        "the newest live intent still pins the ref it landed on"
+    );
+}
+
+/// Before any `push_ref` was ever recorded, the Execution's held
+/// branch reservation is the Work's recorded claim: a pre-namespace
+/// in-flight Execution keeps the legacy `work/<work-id>` ref it
+/// holds, so the workspace gate accepts the reservation actually
+/// held and the publish lands where the claim already covers (#470).
+/// Any recorded push history — even dead — disqualifies the hold: a
+/// reserved ref whose push already failed stays burned.
+#[test]
+fn a_held_reservation_pins_the_publish_ref_until_first_push() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let (w_held, e_held) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-held"), NOW).unwrap(),
+    );
+    let (w_burned, e_burned) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-burned"), NOW).unwrap(),
+    );
+
+    let hold = |work_id: &WorkId, execution_id: &ExecutionId| {
+        let resource = WriteResource::Branch {
+            repository: repo(),
+            branch: format!("work/{}", work_id.0),
+        };
+        Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: execution_id.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        }
+    };
+    apply_effects(
+        &store,
+        &[
+            hold(&w_held, &e_held),
+            hold(&w_burned, &e_burned),
+            // The reserved ref is burned once a push targeting it is
+            // recorded dead — the mint escapes to the namespaced ref
+            // rather than re-issuing the collision forever.
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-burned".into(),
+                    work_id: w_burned.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w_burned.0),
+                        produced: rev("produced-burned"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_held)),
+        format!("work/{}", w_held.0),
+        "the held reservation is the recorded claim — the mint keeps it"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_burned)),
+        publish_ref(&store, &w_burned),
+        "dead push history disqualifies the held ref — the mint moves on"
+    );
+}

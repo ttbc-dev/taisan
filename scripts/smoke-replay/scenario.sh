@@ -477,9 +477,16 @@ PY
 WORK_BRANCH="work/$INSTALL_ID/$SUBMIT_WORK"
 git check-ref-format "refs/heads/$WORK_BRANCH" \
     || die "derived work branch 'work/$INSTALL_ID/$SUBMIT_WORK' is not a valid ref name"
-if [ "$MODE" = capture ] \
-    && GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/$WORK_BRANCH" >/dev/null 2>&1; then
-    die "refs/heads/$WORK_BRANCH already exists on $REPO"
+if [ "$MODE" = capture ]; then
+    # Fail closed: a 404 is proof of absence, an existing ref is the
+    # collision this check refuses, and any other lookup failure
+    # (auth, network, 5xx) is an explicit error — never silent
+    # absence proceeding against a possibly existing branch.
+    if REF_LOOKUP=$(GH_TOKEN="$SMOKE_GH_TOKEN" gh api "repos/$REPO/git/ref/heads/$WORK_BRANCH" 2>&1 >/dev/null); then
+        die "refs/heads/$WORK_BRANCH already exists on $REPO"
+    elif ! printf '%s' "$REF_LOOKUP" | grep -qE 'HTTP 404|"status": ?"404"'; then
+        die "ref lookup for refs/heads/$WORK_BRANCH on $REPO failed: $REF_LOOKUP"
+    fi
 fi
 note "submitted work=$SUBMIT_WORK branch=$WORK_BRANCH"
 
