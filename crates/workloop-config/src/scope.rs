@@ -212,7 +212,14 @@ pub fn path_permitted(
 }
 
 /// Whether two path-entry sets overlap: equal entries or one containing
-/// the other, after canonicalization. Empty entries are ignored.
+/// the other, after canonicalization. A glob entry contributes its
+/// resolved literal prefix — the subtree every match is confined to —
+/// so an allowed `**/*.pem` overlaps a forbidden `secret`: a path like
+/// `secret/key.pem` satisfies both. The check is conservative on the
+/// overlap side (a prefix that merely contains the other entry reports
+/// overlap even when the wildcard's language does not actually reach
+/// it) but never misses a real intersection: two disjoint regions
+/// cannot share a path. Empty entries are ignored.
 pub fn scope_entries_overlap(root: impl AsRef<Path>, first: &[String], second: &[String]) -> bool {
     let root = root.as_ref();
     let first = canonical_entries(root, first);
@@ -443,12 +450,27 @@ fn canonical_entries(root: &Path, entries: &[String]) -> Vec<PathBuf> {
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             if has_glob(entry) {
-                canonicalize_pattern(&canonical_root, entry)
+                match_region(&canonicalize_pattern(&canonical_root, entry))
             } else {
                 canonicalize_path(&canonical_root, Path::new(entry))
             }
         })
         .collect()
+}
+
+/// The subtree a canonicalized pattern's matches are confined to: the
+/// resolved components before the first wildcard. A pattern never
+/// produces a match outside this region, so region containment is the
+/// necessary condition for two entries' languages to intersect.
+fn match_region(pattern: &Path) -> PathBuf {
+    let mut region = PathBuf::new();
+    for component in pattern.components() {
+        if has_glob(&component.as_os_str().to_string_lossy()) {
+            break;
+        }
+        region.push(component.as_os_str());
+    }
+    region
 }
 
 fn has_glob(entry: &str) -> bool {

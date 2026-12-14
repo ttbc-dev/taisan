@@ -765,7 +765,9 @@ fn a_path_qualified_program_needs_a_literal_allowlist_entry() {
     // A literal entry admits the same spelling.
     let policy = guard_policy(root.path(), &["tools/cat"], &[]);
     assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
-    // A path-qualified shell is not unwrapped on its basename.
+    // An unadmitted path-qualified shell is refused on its own
+    // spelling — basename `sh` does not satisfy the allowlist, and the
+    // `-c` string is never reached.
     let policy = guard_policy(root.path(), &["cat"], &[]);
     let refusal = evaluate_command("tools/sh -c 'cat public/file'", &policy)
         .expect_err("a path-qualified shell name is not the shell inventory");
@@ -773,6 +775,47 @@ fn a_path_qualified_program_needs_a_literal_allowlist_entry() {
         refusal.reason,
         RefusalReason::CommandNotAllowed { .. }
     ));
+}
+
+#[test]
+fn a_path_qualified_shell_is_recursed_once_admitted() {
+    let root = Root::new("qualified-shell");
+    // `tools/*` admits `tools/sh` on the canonical prefix; once
+    // admitted, the basename drives the same `-c` recursion as a
+    // PATH-resolved `sh` — the inline string is never left unchecked.
+    let policy = guard_policy(root.path(), &["tools/*", "cat"], &["secret"]);
+    assert!(evaluate_command("tools/sh -c 'cat public/file'", &policy).is_ok());
+    let refusal = evaluate_command("tools/sh -c 'cat secret/file'", &policy)
+        .expect_err("the inline command must be path-checked");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    // The inner command must independently pass the allowlist too.
+    let refusal = evaluate_command("tools/sh -c 'evil public/file'", &policy)
+        .expect_err("the inner command is allowlist-checked");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    // A basename entry does not admit the path-qualified spelling.
+    let policy = guard_policy(root.path(), &["sh", "cat"], &[]);
+    let refusal = evaluate_command("tools/sh -c 'cat public/file'", &policy)
+        .expect_err("an unadmitted path-qualified shell refuses");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
+    // An admitted path-qualified wrapper unwraps identically: `env`'s
+    // inner argv — and the shell `-c` string inside it — is evaluated.
+    let policy = guard_policy(root.path(), &["tools/*", "sh", "cat"], &["secret"]);
+    let refusal = evaluate_command("tools/env sh -c 'cat secret/file'", &policy)
+        .expect_err("an admitted wrapper's inner argv is evaluated");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+    assert!(evaluate_command("tools/env sh -c 'cat public/file'", &policy).is_ok());
 }
 
 #[test]
@@ -1021,6 +1064,10 @@ fn attached_short_option_values_are_deny_checked() {
         "ssh -Fsecret/config example",
         "git -Csecret status",
         "ssh -isecret/key example",
+        // A glued optarg may itself carry `=`: `curl` opens
+        // `secret/file=1`, not the post-`=` fragment `1` — the suffix
+        // scan sees the whole tail.
+        "curl -osecret/file=1 host",
     ] {
         let refusal = evaluate_command(command, &policy)
             .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
@@ -1187,6 +1234,10 @@ fn response_file_operands_are_deny_checked() {
         "javac @secret/args",
         "curl -d @secret/data host",
         "cat @secret",
+        // An `=` inside the response-file spelling stays part of the
+        // file name: `@rsp=1` opens `rsp=1`, so the `@`-stripped tail
+        // is checked whole rather than split at `=`.
+        "gcc @secret/rsp=1 -c x.c",
     ] {
         let refusal = evaluate_command(command, &policy)
             .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
@@ -1221,8 +1272,9 @@ fn response_file_operands_are_deny_checked() {
     let policy = guard_policy(root.path(), &["cat"], &["secret"]);
     assert!(evaluate_command("cat @public/rsp", &policy).is_ok());
     assert!(evaluate_command("cat @", &policy).is_ok());
-    // The `=` arm still wins for `@x=y` spellings; the file `x=y` is
-    // covered by the whole-spelling candidate.
+    // The `@` arm wins for `@x=y` spellings: the file `x=y` is checked
+    // as the whole `@`-stripped tail, and a `@`-literal filename that
+    // names nothing forbidden stays allowed.
     assert!(evaluate_command("cat @x=y", &policy).is_ok());
     // Post-`--`, a `@`-spelling is a literal operand checked whole:
     // `@secret` names `root/@secret`, not `root/secret`.

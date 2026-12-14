@@ -773,15 +773,28 @@ fn evaluate_segment(
     }
     let name = program_name(program);
     // A path-qualified program word (`./tool`, `/abs/tool`) resolves
-    // the file directly — it never goes through PATH — so it is neither
-    // unwrapped nor allowlisted on its basename: only a literal
-    // allowlist entry admits it.
+    // the file directly — it never goes through PATH — so it is
+    // admitted only on its own spelling: a literal entry or a
+    // `/`-bearing canonical wildcard prefix, never its basename.
     let path_qualified = program.contains('/');
+    if path_qualified {
+        // Admission first, then the basename's semantics: once the
+        // operator admits `tools/sh`, the word is a shell invocation
+        // like a PATH-resolved `sh`, so its `-c` string recurses the
+        // same way — and `tools/env` unwraps the same way. An admitted
+        // shell or wrapper must never carry an inner command the
+        // evaluator never inspects.
+        evaluate_allowlist(segment, segment_index, &name, policy)?;
+    }
 
-    if !path_qualified && SHELL_COMMAND_SHELLS.contains(&name.as_str()) {
+    if SHELL_COMMAND_SHELLS.contains(&name.as_str()) {
         match shell_inline_command(&segment.argv[1..]) {
             ShellCommand::NotRequested => {
-                return evaluate_allowlist(segment, segment_index, &name, policy);
+                return if path_qualified {
+                    Ok(())
+                } else {
+                    evaluate_allowlist(segment, segment_index, &name, policy)
+                };
             }
             ShellCommand::Missing => {
                 return Err(refusal(
@@ -850,7 +863,7 @@ fn evaluate_segment(
         }
     }
 
-    if !path_qualified && UNWRAPPABLE_WRAPPERS.contains(&name.as_str()) {
+    if UNWRAPPABLE_WRAPPERS.contains(&name.as_str()) {
         if depth >= policy.wrapper_depth() {
             return Err(refusal(
                 segment,
@@ -892,6 +905,9 @@ fn evaluate_segment(
         return evaluate_segment(&inner, segment_index, depth + 1, policy);
     }
 
+    if path_qualified {
+        return Ok(());
+    }
     evaluate_allowlist(segment, segment_index, &name, policy)
 }
 
@@ -991,7 +1007,6 @@ fn check_paths(
     if policy.forbidden_paths.is_empty() {
         return Ok(());
     }
-    let name = program_name(segment.argv.first().map(String::as_str).unwrap_or_default());
     let deny = |candidate: &str| -> Result<(), CommandRefusal> {
         let candidate_path = Path::new(candidate);
         match path_forbidden_rule(&policy.root, candidate_path, &policy.forbidden_paths) {
@@ -1051,20 +1066,35 @@ fn check_paths(
             }
             continue;
         }
-        // An `=`-attached option value (`--opt=value`, `-o=value`)
-        // carries an operand for every command, not only the wrapper
-        // inventory — the evaluator cannot attribute it to a known
-        // option, so the value is checked more aggressively than a
-        // bare operand. It denies only when it lands on a forbidden
-        // rule; an empty value contributes nothing.
-        if token.starts_with('-')
+        // A `@`-prefixed operand names a response file in tool grammars
+        // that support it (`gcc @rsp`, `javac @args`, `curl -d @data`):
+        // the tool opens the path after the `@`, which stays a literal
+        // component of the spelling (`@secret` never matches a `secret`
+        // rule). The arm runs before any `=` split — the response file
+        // is the whole `@`-stripped tail, `=` and all (`@rsp=1` opens
+        // `rsp=1`). Both the whole spelling and the stripped name are
+        // candidates — the same posture as `=` operands below.
+        if let Some(file) = token.strip_prefix('@')
+            && !file.is_empty()
+        {
+            deny(token)?;
+            deny(file)?;
+            continue;
+        }
+        // An `=`-attached long-option value (`--opt=value`) carries an
+        // operand for every command, not only the wrapper inventory —
+        // the evaluator cannot attribute it to a known option, so the
+        // value is checked more aggressively than a bare operand. It
+        // denies only when it lands on a forbidden rule; an empty value
+        // contributes nothing. Single-dash spellings do not split
+        // here: a glued optarg may itself contain `=` (`-osecret/x=1`),
+        // and splitting would name only the post-`=` tail — the
+        // suffix scan below emits the whole tail instead.
+        if token.starts_with("--")
             && let Some((head, value)) = token.split_once('=')
             && !value.is_empty()
         {
             deny(value)?;
-            // A short-option optarg keeps the `=` (`-o=path` hands the
-            // tool `=path` literally), so the un-stripped remainder is
-            // a candidate too — a rule may name a leading-`=` path.
             deny(&token[head.len()..])?;
             continue;
         }
@@ -1077,25 +1107,25 @@ fn check_paths(
         // verbatim (`cat p=q` opens a file named `p=q`). The evaluator
         // cannot attribute the value to a known grammar, so both the
         // whole spelling and a non-empty value are candidates — the
-        // same posture as `=`-attached option values above.
-        if let Some((_, value)) = token.split_once('=') {
+        // same posture as `=`-attached option values above. Dash forms
+        // never reach here: they are option spellings, handled above
+        // (`--`) and below (single-dash scan).
+        if !token.starts_with('-')
+            && let Some((_, value)) = token.split_once('=')
+        {
             deny(token)?;
             if !value.is_empty() {
                 deny(value)?;
             }
             continue;
         }
-        // A path operand attached to a `-`-form wrapper option
-        // (`doas -C/path`, `time -o/path`, `env -C/path`) is checked on
-        // its value; the option's own spelling is not a path. The
-        // `=`-spellings are already handled above.
-        if let Some(value) = attached_path_operand(&name, token) {
-            deny(value)?;
-            continue;
-        }
         // A single-dash token may carry an attached option value
         // (`-opath`, `-Ipath`, `-Cpath`), and the option name is not
-        // always one char (`-MFdep`, `-include`, `-classpath`). The
+        // always one char (`-MFdep`, `-include`, `-classpath`). A glued
+        // optarg may itself contain `=` (`-osecret/x=1` opens
+        // `secret/x=1`), so `=`-carrying single-dash tokens land here
+        // rather than the `=` arms above — the suffix scan checks the
+        // whole tail, not just the post-`=` fragment. The
         // evaluator cannot distinguish a cluster (`-xvf`) from an
         // option-with-value, so every suffix beginning inside the
         // option-name region — the run between `-` and the first `/`,
@@ -1143,19 +1173,6 @@ fn check_paths(
                 continue;
             }
         }
-        // A `@`-prefixed operand names a response file in tool grammars
-        // that support it (`gcc @rsp`, `javac @args`, `curl -d @data`):
-        // the tool opens the path after the `@`, which stays a literal
-        // component of the spelling (`@secret` never matches a `secret`
-        // rule). Both the whole spelling and the `@`-stripped name are
-        // candidates — the same posture as `=` operands above.
-        if let Some(file) = token.strip_prefix('@')
-            && !file.is_empty()
-        {
-            deny(token)?;
-            deny(file)?;
-            continue;
-        }
         if !path_candidate(token) {
             continue;
         }
@@ -1165,34 +1182,6 @@ fn check_paths(
         deny(token)?;
     }
     Ok(())
-}
-
-/// The path operand attached to a `-`-form wrapper option, when the
-/// option is known to take a path value: `env -CPATH`,
-/// `sudo -DPATH`/`-RPATH`, `doas -CPATH` (config file), and
-/// `time -oPATH` (output file). The value is matched against the
-/// forbidden rules even though unwrap refuses the resolution-root-
-/// shifting options outright — a forbidden value names the better
-/// refusal reason, and a path that stays (`doas -C`, `time -o`) is
-/// checked rather than silently skipped. `=`-spellings with a non-empty
-/// value are handled by the generic `=`-check above; an empty one
-/// (`-C=`, `-o=`) still reaches here and yields `"="` as the candidate.
-fn attached_path_operand<'a>(name: &str, token: &'a str) -> Option<&'a str> {
-    let value = match name {
-        "env" => token.strip_prefix("-C"),
-        "sudo" => token
-            .strip_prefix("-D")
-            .or_else(|| token.strip_prefix("-R")),
-        "doas" => token.strip_prefix("-C"),
-        "time" => token.strip_prefix("-o"),
-        _ => None,
-    }?;
-    // A bare option token (`-C`, `-o`) takes its value from the next
-    // token, which is already an ordinary candidate.
-    if value.is_empty() {
-        return None;
-    }
-    Some(value)
 }
 
 fn path_candidate(token: &str) -> bool {

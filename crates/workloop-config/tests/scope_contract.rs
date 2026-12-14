@@ -344,6 +344,45 @@ fn overlap_helpers_compare_canonical_entries_not_string_prefixes() {
 }
 
 #[test]
+fn overlap_helpers_treat_a_glob_entry_as_its_match_region() {
+    let root = Root::new("overlap-glob");
+    // A glob entry's matchable region is its resolved literal prefix:
+    // `**/*.pem` matches `secret/key.pem`, so it overlaps the `secret`
+    // rule even though no literal path component is shared.
+    assert!(allowed_forbidden_overlap(
+        root.path(),
+        &["**/*.pem".to_string()],
+        &["secret".to_string()]
+    ));
+    // A glob confined to a disjoint subtree still reports no overlap:
+    // `public/*.pem` cannot reach under `secret`.
+    assert!(!allowed_forbidden_overlap(
+        root.path(),
+        &["public/*.pem".to_string()],
+        &["secret".to_string()]
+    ));
+    // Symmetrically, a literal allowed entry overlaps a glob forbidden
+    // rule whose region contains it.
+    assert!(allowed_forbidden_overlap(
+        root.path(),
+        &["secret".to_string()],
+        &["**/id_rsa".to_string()]
+    ));
+    // Two globs whose regions touch report overlap; disjoint regions
+    // do not.
+    assert!(scope_entries_overlap(
+        root.path(),
+        &["a/**/x".to_string()],
+        &["a/b/**".to_string()]
+    ));
+    assert!(!scope_entries_overlap(
+        root.path(),
+        &["a/**/x".to_string()],
+        &["b/**".to_string()]
+    ));
+}
+
+#[test]
 fn path_scope_evaluates_the_same_matrix_and_reports_conflicts() {
     let root = Root::new("path-scope");
     std::os::unix::fs::symlink(root.path().join("secret"), root.path().join("link")).unwrap();
