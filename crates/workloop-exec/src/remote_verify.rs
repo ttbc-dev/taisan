@@ -705,7 +705,9 @@ struct AttemptMaterial {
     verification_id: String,
     deadline: i64,
     /// The coordinator-side staging bound minted with the run — the
-    /// `bound`/`prepared` phases refuse against it (#738).
+    /// `bound` phase refuses against it; `prepared` answers to the
+    /// run deadline so slot backpressure never spends the staged
+    /// window (#738).
     prepare_deadline: i64,
     material: Material,
 }
