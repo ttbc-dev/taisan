@@ -80,6 +80,24 @@ pub const STARVATION_BOUND: u32 = 3;
 /// passes.
 pub const ATTENTION_WORKS_PER_TICK: usize = 32;
 
+/// How much of the Attention remainder a tick report names (#721):
+/// the deferred list is diagnostic — the rotation itself re-anchors
+/// on the first entry — so the report carries only the service-order
+/// prefix the next pass scans, keeping the durable record bounded by
+/// the per-tick limit instead of by the store's whole Work set.
+pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
+
+/// How far back a restart reads durable `tick_report` records to
+/// re-derive the schedule (#721). The window must see past a tail of
+/// passes that never consulted a streak — aborted, shutdown or
+/// scoped reports — and past passes whose attention phase did not
+/// complete, so it is deliberately far wider than
+/// `STARVATION_BOUND`. A streak still open at the horizon restores
+/// as at-bound: under-restoring could defer a starved phase past the
+/// documented bound, while over-restoring costs one bounded
+/// escalated slot — the safe direction for an anti-starvation bound.
+pub const RESUME_REPORT_SCAN_BOUND: usize = 128;
+
 /// Per-run scheduling state the driver carries across passes (#721):
 /// the consecutive `tick.deadline` deferral streak of each phase and
 /// the Attention scan's rotation cursor — an index into the store's
@@ -99,17 +117,30 @@ impl TickSchedule {
     /// Rebuild the streaks and the rotation from the newest durable
     /// `tick_report` records (#721). The reports each pass committed
     /// are the same record the in-memory streak counted: a trailing
-    /// `deferred` continues the streak, a `skipped` phase was never
-    /// consulted so it neither counts nor clears, and any phase that
-    /// ran ends the streak. The rotation re-anchors on the newest
-    /// unscoped pass's own `deferred` remainder — its first entry is
-    /// exactly where the next window should start. A store with no
-    /// reports starts cold, the same place a first-ever run starts.
+    /// `deferred` continues the streak, a phase whose report shows
+    /// the gate ran ends it, and a `skipped` phase the gate never
+    /// consulted neither counts nor clears. The rotation re-anchors
+    /// on the newest unscoped pass whose attention phase completed —
+    /// its `deferred` remainder is in service order, so the first
+    /// entry is exactly where the next window starts. The scan looks
+    /// past `skipped` tails up to [`RESUME_REPORT_SCAN_BOUND`]
+    /// reports; a streak still open at the horizon restores as
+    /// at-bound (escalating early is the safe direction for an
+    /// anti-starvation bound), and a store with no anchor report
+    /// starts cold, the same place a first-ever run starts.
     pub fn resumed(store: &SqliteStore) -> Result<Self, StoreError> {
         let mut schedule = Self::default();
-        let reports = store.recent_events("tick_report", STARVATION_BOUND as usize)?;
+        let reports = store.recent_events("tick_report", RESUME_REPORT_SCAN_BOUND)?;
         let mut streak_open = [true; PHASES.len()];
+        // The cursor is a position, not a streak: only the newest
+        // unscoped report whose attention phase completed says where
+        // the rotation stands. Scoped, aborted and failed passes
+        // leave it where the last completed unscoped pass put it.
+        let mut cursor_open = true;
         for payload in &reports {
+            if !streak_open.iter().any(|open| *open) && !cursor_open {
+                break;
+            }
             let Ok(report) = serde_json::from_str::<TickReport>(payload) else {
                 // A report the run itself wrote is always valid JSON;
                 // anything else is not evidence of a streak either way.
@@ -120,39 +151,46 @@ impl TickSchedule {
                     continue;
                 }
                 match phase.status.as_str() {
-                    "deferred" => schedule.deferrals[index] += 1,
-                    "skipped" => {}
+                    "deferred" => {
+                        schedule.deferrals[index] += 1;
+                        if schedule.deferrals[index] >= STARVATION_BOUND {
+                            // The bound is all the gate reads: a
+                            // longer streak escalates the same way.
+                            streak_open[index] = false;
+                        }
+                    }
+                    "skipped" if skipped_before_the_gate(phase) => {}
                     _ => streak_open[index] = false,
                 }
             }
-        }
-        // The cursor is a position, not a streak: only the newest
-        // unscoped report whose attention phase completed says where
-        // the rotation stands. Scoped and aborted passes leave it
-        // where the last completed unscoped pass put it.
-        for payload in &reports {
-            let Ok(report) = serde_json::from_str::<TickReport>(payload) else {
-                continue;
-            };
-            if report.scope.is_some() {
+            if !cursor_open || report.scope.is_some() {
                 continue;
             }
-            let Some(attention) = report
+            if let Some(attention) = report
                 .phases
                 .iter()
                 .find(|p| p.phase == "attention_derivation")
-            else {
-                continue;
-            };
-            if attention.status != "completed" {
-                continue;
+                && attention.status == "completed"
+            {
+                cursor_open = false;
+                if let Some(first) = attention.deferred.first() {
+                    let works = store.transact(|tx| tx.works())?;
+                    schedule.attention_cursor =
+                        works.iter().position(|w| &w.id.0 == first).unwrap_or(0);
+                }
             }
-            if let Some(first) = attention.deferred.first() {
-                let works = store.transact(|tx| tx.works())?;
-                schedule.attention_cursor =
-                    works.iter().position(|w| &w.id.0 == first).unwrap_or(0);
+        }
+        if reports.len() == RESUME_REPORT_SCAN_BOUND {
+            // The window cut before the streak resolved — the true
+            // count could be anything at or above what was observed.
+            // Restoring it as at-bound never starves a phase past the
+            // documented bound; the worst case is one escalated slot
+            // a phase did not strictly need.
+            for (index, open) in streak_open.iter().enumerate() {
+                if *open {
+                    schedule.deferrals[index] = schedule.deferrals[index].max(STARVATION_BOUND);
+                }
             }
-            break;
         }
         Ok(schedule)
     }
@@ -181,6 +219,28 @@ impl TickSchedule {
             None
         }
     }
+}
+
+/// Whether a `skipped` phase report left the deferral streak
+/// untouched. Only the pre-gate skips — the pass aborted or shut down
+/// before the phase's slot, or a scoped pass skipped it — report a
+/// phase the gate never consulted. Every other `skipped` reason ran
+/// the gate first, which cleared the streak that pass. Anything not
+/// proven to be post-gate — an unknown or absent reason — is treated
+/// as pre-gate: preserving a streak can only escalate a phase early,
+/// while dropping one could starve it past the bound. A `skipped`
+/// reason introduced ahead of the gate joins this set by staying
+/// unlisted below.
+fn skipped_before_the_gate(phase: &PhaseReport) -> bool {
+    let Some(reason) = phase.reason.as_deref() else {
+        return true;
+    };
+    !(reason == "config_error"
+        || reason == "retention_disabled"
+        || reason == "cadence"
+        || reason.starts_with("already_running")
+        || reason.starts_with("lock.unavailable")
+        || reason.starts_with("store_error"))
 }
 
 /// Set by the SIGINT/SIGTERM handler, read at every phase boundary.
@@ -1352,7 +1412,9 @@ pub fn run_pass<H: HostDriver>(
     // `ATTENTION_WORKS_PER_TICK` Works derive per pass, rotating
     // least-recently-serviced over the store's ordering so a growing
     // installation cannot let this one phase consume the whole tick
-    // budget; the unscanned remainder is named in `deferred`.
+    // budget; `deferred` names the service-order prefix of the
+    // remainder — its first entry is the next window's resume anchor
+    // — and `reason` carries the full remainder count.
     {
         let name = PHASES[8];
         if aborted {
@@ -1361,18 +1423,30 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else {
             let now = clock();
-            let cursor = &mut pass.schedule.attention_cursor;
+            let cursor = pass.schedule.attention_cursor;
             let result = pass.store.transact_deferred(|tx| {
                 projection::attention_bounded(tx, scope, now, ATTENTION_WORKS_PER_TICK, cursor)
             });
             push!(match result {
                 Ok(QueryResult::Found { value, .. }) => {
+                    // The rotation commits only on a committed scan:
+                    // a failed or rolled-back pass leaves the cursor
+                    // where it was so the next pass retries the same
+                    // window instead of silently skipping it.
+                    pass.schedule.attention_cursor = value.next_cursor;
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
-                    p.deferred = value.deferred.iter().map(|w| w.0.clone()).collect();
+                    p.deferred = value
+                        .deferred
+                        .iter()
+                        .take(ATTENTION_REPORT_DEFERRED_BOUND)
+                        .map(|w| w.0.clone())
+                        .collect();
                     p.reason = Some(format!(
-                        "works_scanned={}/{}",
-                        value.works_scanned, value.works_total
+                        "works_scanned={}/{} deferred={}",
+                        value.works_scanned,
+                        value.works_total,
+                        value.deferred.len()
                     ));
                     p
                 }
@@ -2116,7 +2190,20 @@ mod tests {
             );
             assert_eq!(
                 attention.reason.as_deref(),
-                Some(format!("works_scanned={ATTENTION_WORKS_PER_TICK}/{total}").as_str())
+                Some(
+                    format!(
+                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{total} deferred={}",
+                        total - ATTENTION_WORKS_PER_TICK
+                    )
+                    .as_str()
+                )
+            );
+            // The remainder is named in service order: its first
+            // entry is the next window's resume anchor.
+            assert_eq!(
+                attention.deferred.first(),
+                Some(&works[schedule.attention_cursor].0),
+                "the deferred head anchors the next window: {attention:?}"
             );
             if pass == 1 {
                 assert_ne!(
@@ -2142,6 +2229,150 @@ mod tests {
             total,
             "ceil(total/bound) passes cover every Work"
         );
+    }
+
+    /// The window's remainder is named in service order — the entry
+    /// the next pass opens at comes first — so the report's
+    /// `deferred[0]` re-anchors a restarted cursor at the true
+    /// position even when the crashed pass's window did not wrap
+    /// (#721): a plain `works()`-order remainder would head with
+    /// `works[0]` and silently reset the rotation to the leading
+    /// Works.
+    #[test]
+    fn an_unwrapped_window_reports_the_next_window_first() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = ATTENTION_WORKS_PER_TICK + 8;
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-nowrap-{n}")).0);
+        }
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        // A mid-list cursor whose window does not wrap: [4, 36).
+        let mut schedule = TickSchedule {
+            attention_cursor: 4,
+            ..TickSchedule::default()
+        };
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut || NOW,
+            &|| false,
+        );
+        let attention = &report.phases[8];
+        assert_eq!(schedule.attention_cursor, 4 + ATTENTION_WORKS_PER_TICK);
+        let expected: Vec<String> = works[4 + ATTENTION_WORKS_PER_TICK..]
+            .iter()
+            .chain(&works[..4])
+            .map(|w| w.0.clone())
+            .collect();
+        assert_eq!(
+            attention.deferred, expected,
+            "the remainder is named in service order: {attention:?}"
+        );
+        // And that record is itself the resume anchor.
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(resumed.attention_cursor, 0, "no anchor report yet");
+        store
+            .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+            .unwrap();
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            resumed.attention_cursor,
+            4 + ATTENTION_WORKS_PER_TICK,
+            "the restarted run resumes where the crashed pass left off"
+        );
+    }
+
+    /// The rotation position is a consequence of a committed scan —
+    /// never of a scan that ran: a store fault inside the attention
+    /// transaction fails the phase and leaves the cursor where the
+    /// last committed pass put it, so the next pass retries the same
+    /// window instead of silently skipping it (#721).
+    #[test]
+    fn a_failed_attention_pass_leaves_the_rotation_where_it_was() {
+        let dir = tmp_root("attention-fault");
+        let db = dir.join("workloop.db");
+        let store = SqliteStore::open(&db, 2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = ATTENTION_WORKS_PER_TICK + 4;
+        for n in 0..total {
+            submit(&store, &format!("k-fault-{n}"));
+        }
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let mut schedule = TickSchedule::default();
+        let state_root = pass_state_root();
+        let mut pass = |schedule: &mut TickSchedule| {
+            run_pass(
+                &mut Pass {
+                    store: &store,
+                    config: &config(),
+                    settings: &settings,
+                    supervisor: None,
+                    host: &mut host,
+                    state_root: state_root.as_path(),
+                    schedule,
+                },
+                None,
+                &mut || NOW,
+                &|| false,
+            )
+        };
+        let report = pass(&mut schedule);
+        assert_eq!(report.phases[8].status, "completed");
+        assert_eq!(schedule.attention_cursor, ATTENTION_WORKS_PER_TICK);
+        // A store fault inside the scan: every work's derivation
+        // reads the acknowledgement set, so the dropped table fails
+        // the transaction after the window was already chosen.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("DROP TABLE attention_acks", [])
+            .unwrap();
+        let report = pass(&mut schedule);
+        assert_eq!(
+            report.phases[8].status, "failed",
+            "the faulted scan reports failed: {:?}",
+            report.phases
+        );
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "the rolled-back pass did not consume a rotation window"
+        );
+        let report = pass(&mut schedule);
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "still un-advanced while the fault persists"
+        );
+        let _ = report;
     }
 
     /// #721's evidence criterion at loaded-store scale: ~130 works and
@@ -2196,20 +2427,44 @@ mod tests {
                 }
             }
             let attention = &report.phases[8];
-            assert!(
-                attention
-                    .reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with("works_scanned="),
+            assert_eq!(
+                attention.reason.as_deref(),
+                Some(
+                    format!(
+                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{works_total} deferred={}",
+                        works_total - ATTENTION_WORKS_PER_TICK
+                    )
+                    .as_str()
+                ),
                 "attention reports its bounded window: {attention:?}"
             );
-            covered.extend(
-                works
-                    .iter()
-                    .map(|w| w.0.clone())
-                    .filter(|id| !attention.deferred.contains(id)),
+            // The report names only the next window's worth of the
+            // remainder — the durable record stays bounded by the
+            // per-tick limit, not by the store's whole Work set —
+            // headed by the pass's own resume anchor.
+            assert_eq!(
+                attention.deferred.len(),
+                ATTENTION_REPORT_DEFERRED_BOUND,
+                "the report's remainder names are bounded: {attention:?}"
             );
+            assert_eq!(
+                attention.deferred.first(),
+                Some(&works[schedule.attention_cursor].0),
+                "the deferred head anchors the next window: {attention:?}"
+            );
+            // The scanned window is the `bound` positions ending at
+            // the committed cursor — the report's truncated remainder
+            // cannot enumerate it, so coverage is counted from the
+            // rotation position itself.
+            for offset in 0..ATTENTION_WORKS_PER_TICK {
+                covered.insert(
+                    works[(schedule.attention_cursor + works_total - ATTENTION_WORKS_PER_TICK
+                        + offset)
+                        % works_total]
+                        .0
+                        .clone(),
+                );
+            }
         }
         for index in [0, 1, 2, 3, 4, 6, 7] {
             assert!(
@@ -2235,9 +2490,13 @@ mod tests {
 
     /// One durable tick report as the driver itself persists it —
     /// the resume derivation reads exactly this record back.
+    /// `skipped_reason` names every `skipped` entry the way the pass
+    /// would: `pass_aborted`/`shutdown`/`work_scope` are the pre-gate
+    /// reasons; anything else is post-gate.
     fn append_report(
         store: &SqliteStore,
         statuses: &[&str; 9],
+        skipped_reason: &str,
         attention_deferred: &[String],
         scope: Option<&str>,
     ) {
@@ -2248,6 +2507,9 @@ mod tests {
                 let mut p = PhaseReport::new(name, statuses[i]);
                 if statuses[i] == "deferred" {
                     p.reason = Some("tick.deadline".into());
+                }
+                if statuses[i] == "skipped" {
+                    p.reason = Some(skipped_reason.into());
                 }
                 if i == 8 {
                     p.deferred = attention_deferred.to_vec();
@@ -2288,6 +2550,7 @@ mod tests {
             append_report(
                 &store,
                 &statuses,
+                "pass_aborted",
                 &attention.deferred,
                 report.scope.as_deref(),
             );
@@ -2306,7 +2569,7 @@ mod tests {
         // the bound's third — the pass after escalates.
         let store2 = SqliteStore::in_memory(2).unwrap();
         for _ in 0..STARVATION_BOUND - 1 {
-            append_report(&store2, &DEFERRED_PASS, &[], None);
+            append_report(&store2, &DEFERRED_PASS, "pass_aborted", &[], None);
         }
         let mut resumed = TickSchedule::resumed(&store2).unwrap();
         let calls = std::cell::Cell::new(0u32);
@@ -2326,14 +2589,120 @@ mod tests {
         // A phase that ran ends its streak even inside a blown run.
         let store3 = SqliteStore::in_memory(2).unwrap();
         for _ in 0..STARVATION_BOUND {
-            append_report(&store3, &DEFERRED_PASS, &[], None);
+            append_report(&store3, &DEFERRED_PASS, "pass_aborted", &[], None);
         }
         let mut clear = DEFERRED_PASS;
         clear[4] = "completed";
-        append_report(&store3, &clear, &[], None);
+        append_report(&store3, &clear, "pass_aborted", &[], None);
         let resumed = TickSchedule::resumed(&store3).unwrap();
         assert_eq!(resumed.deferrals[4], 0, "the outbox ran last pass");
         assert_eq!(resumed.deferrals[6], STARVATION_BOUND);
+    }
+
+    /// A tail of passes the gate never consulted — aborted, shutdown,
+    /// scoped — neither counts nor clears the streak: the restart
+    /// reads past them to the deferred reports underneath instead of
+    /// hiding the real trailing streak behind the `skipped` tail
+    /// (#721). A post-gate skip (a `skipped` reason the pass only
+    /// reaches through the gate) is different — the gate ran, so the
+    /// streak ended with that pass.
+    #[test]
+    fn a_restart_sees_past_a_skipped_tail_to_the_deferral_streak() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        for _ in 0..STARVATION_BOUND {
+            append_report(&store, &DEFERRED_PASS, "pass_aborted", &[], None);
+        }
+        let mut skipped = DEFERRED_PASS;
+        for status in &mut skipped {
+            if *status == "deferred" {
+                *status = "skipped";
+            }
+        }
+        // Two aborted passes sit between the deferred streak and the
+        // restart — within the scan window they hide nothing.
+        for _ in 0..2 {
+            append_report(&store, &skipped, "pass_aborted", &[], None);
+        }
+        let mut resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            resumed.deferrals[0], STARVATION_BOUND,
+            "the skipped tail did not hide the deferred streak"
+        );
+        let report = run_blown_pass(&store, &settings, &mut resumed, &mut host, &calls);
+        assert!(
+            report.phases.iter().all(|p| p.status != "deferred"),
+            "the streak under the skipped tail escalates on restart: {:?}",
+            report.phases
+        );
+        // A post-gate skip is evidence the gate ran — the streak
+        // ended with that pass even though nothing completed.
+        let store2 = SqliteStore::in_memory(2).unwrap();
+        for _ in 0..STARVATION_BOUND {
+            append_report(&store2, &DEFERRED_PASS, "pass_aborted", &[], None);
+        }
+        append_report(&store2, &skipped, "config_error", &[], None);
+        let resumed = TickSchedule::resumed(&store2).unwrap();
+        assert_eq!(
+            resumed.deferrals[0], 0,
+            "a post-gate skip ended the streak: {:?}",
+            resumed.deferrals
+        );
+        // A tail longer than the scan window still cannot starve a
+        // phase: a streak the horizon left open restores as at-bound.
+        let store3 = SqliteStore::in_memory(2).unwrap();
+        for _ in 0..RESUME_REPORT_SCAN_BOUND {
+            append_report(&store3, &skipped, "pass_aborted", &[], None);
+        }
+        let resumed = TickSchedule::resumed(&store3).unwrap();
+        for index in [0, 1, 2, 3, 4, 6, 7] {
+            assert_eq!(
+                resumed.deferrals[index], STARVATION_BOUND,
+                "{}'s unresolved streak restores as at-bound",
+                PHASES[index]
+            );
+        }
+    }
+
+    /// Every `skipped` reason this file produces is classified at the
+    /// gate boundary it is emitted on (#721): `pass_aborted`,
+    /// `shutdown` and `work_scope` are pushed before the phase's gate
+    /// is consulted; `config_error`, `retention_disabled`, `cadence`
+    /// and the lease-failure reasons are only reachable after the
+    /// gate ran and cleared the streak. A reason introduced ahead of
+    /// the gate must default to preserving the streak — the safe
+    /// direction — so this list is the regression boundary for that
+    /// obligation.
+    #[test]
+    fn the_skip_reasons_classify_at_the_gate_they_are_emitted_on() {
+        for reason in ["pass_aborted", "shutdown", "work_scope"] {
+            assert!(
+                skipped_before_the_gate(&PhaseReport::skipped("phase", reason)),
+                "{reason} is emitted before the gate consults the streak"
+            );
+        }
+        // Absent and unlisted reasons default to pre-gate: preserving
+        // a streak can only escalate early, never starve past the
+        // bound.
+        let mut unknown = PhaseReport::skipped("phase", "some_future_reason");
+        assert!(skipped_before_the_gate(&unknown));
+        unknown.reason = None;
+        assert!(skipped_before_the_gate(&unknown));
+        for reason in [
+            "config_error",
+            "retention_disabled",
+            "cadence",
+            "already_running: lease held by run 7",
+            "lock.unavailable: could not open lease file",
+            "store_error: disk full",
+        ] {
+            assert!(
+                !skipped_before_the_gate(&PhaseReport::skipped("phase", reason)),
+                "{reason} is only reachable after the gate ran"
+            );
+        }
     }
 
     /// `tick_deadline_seconds = 0` is not a reachable loop
@@ -2382,6 +2751,7 @@ mod tests {
         append_report(
             &store,
             &statuses,
+            "pass_aborted",
             &works[ATTENTION_WORKS_PER_TICK..]
                 .iter()
                 .map(|w| w.0.clone())
@@ -2393,9 +2763,21 @@ mod tests {
             schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
             "the cursor resumes at the first unserviced Work"
         );
+        // A tail of aborted passes — attention `skipped` in each —
+        // sits over the anchor report; the resume reads past it.
+        let mut aborted = statuses;
+        aborted[8] = "skipped";
+        for _ in 0..STARVATION_BOUND {
+            append_report(&store, &aborted, "pass_aborted", &[], None);
+        }
+        let schedule = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "the skipped tail did not hide the anchor report"
+        );
         // A scoped report is a diagnostic detour: it is not the
         // rotation's position record.
-        append_report(&store, &statuses, &[], Some("w-1"));
+        append_report(&store, &statuses, "work_scope", &[], Some("w-1"));
         let schedule = TickSchedule::resumed(&store).unwrap();
         assert_eq!(
             schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,

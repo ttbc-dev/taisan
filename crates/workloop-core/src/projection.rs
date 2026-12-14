@@ -900,7 +900,7 @@ pub fn attention(
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<QueryResult<Vec<AttentionView>>, StoreError> {
-    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, &mut 0)? {
+    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, 0)? {
         QueryResult::Found {
             value,
             as_of,
@@ -927,8 +927,15 @@ pub struct AttentionScan {
     /// the bound cut the window.
     pub works_scanned: usize,
     pub works_total: usize,
-    /// Works deferred to a later pass by the per-pass bound.
+    /// Works deferred to a later pass by the per-pass bound, in
+    /// service order — the first entry is the Work the next window
+    /// starts at, so a caller persisting a bounded prefix keeps the
+    /// resume anchor.
     pub deferred: Vec<WorkId>,
+    /// Where the next unscoped window starts — the caller owns
+    /// committing it, so a scan whose reads fail never consumes a
+    /// rotation window: the caller leaves its cursor where it was.
+    pub next_cursor: usize,
 }
 
 /// The bounded Attention derivation the run loop's pass uses (#721):
@@ -939,15 +946,18 @@ pub struct AttentionScan {
 /// every Work is reached within `ceil(total / max_works)` passes. The
 /// rotation reads `works()`'s `created_seq` order as append-only — a
 /// future Work-deletion path would shift indices under a held cursor.
-/// A scoped scan — and a store that fits the bound — is unaffected;
-/// the unbound dropped-arm scan is global bookkeeping and still runs
-/// on every call.
+/// The cursor is an input only: the position after this window comes
+/// back as `AttentionScan::next_cursor`, which the caller commits
+/// only once the scan's reads — and the transaction they run in —
+/// have succeeded. A scoped scan — and a store that fits the bound —
+/// is unaffected; the unbound dropped-arm scan is global bookkeeping
+/// and still runs on every call.
 pub fn attention_bounded(
     tx: &dyn ReadView,
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
     max_works: usize,
-    cursor: &mut usize,
+    cursor: usize,
 ) -> Result<QueryResult<AttentionScan>, StoreError> {
     let mut out = Vec::new();
     let works: Vec<WorkId> = match work_id {
@@ -955,15 +965,14 @@ pub fn attention_bounded(
         None => tx.works()?.into_iter().map(|w| w.id).collect(),
     };
     let works_total = works.len();
-    let (scanned, deferred) = if work_id.is_some() {
+    let (scanned, deferred, next_cursor) = if work_id.is_some() {
         // A scoped scan is a diagnostic detour: the rotation cursor
         // tracks unscoped windows only, so it is left untouched.
-        (works, Vec::new())
+        (works, Vec::new(), cursor)
     } else if works_total <= max_works {
-        *cursor = 0;
-        (works, Vec::new())
+        (works, Vec::new(), 0)
     } else {
-        let start = *cursor % works_total;
+        let start = cursor % works_total;
         let scanned: Vec<WorkId> = works
             .iter()
             .cycle()
@@ -971,13 +980,18 @@ pub fn attention_bounded(
             .take(max_works)
             .cloned()
             .collect();
-        *cursor = (start + scanned.len()) % works_total;
-        let serviced: std::collections::HashSet<&WorkId> = scanned.iter().collect();
+        let next_cursor = (start + scanned.len()) % works_total;
+        // The remainder in service order — wrapping from the window
+        // the next pass opens at — so the first entry is itself the
+        // resume anchor a restarted run re-reads from the report.
         let deferred = works
-            .into_iter()
-            .filter(|w| !serviced.contains(w))
+            .iter()
+            .cycle()
+            .skip(next_cursor)
+            .take(works_total - scanned.len())
+            .cloned()
             .collect();
-        (scanned, deferred)
+        (scanned, deferred, next_cursor)
     };
     let works_scanned = scanned.len();
     for w in &scanned {
@@ -1029,6 +1043,7 @@ pub fn attention_bounded(
             works_scanned,
             works_total,
             deferred,
+            next_cursor,
         },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
