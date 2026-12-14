@@ -166,9 +166,11 @@ impl DeadlineSource {
 /// The transfer legs one attempt's staging window prices — whole
 /// chunk legs per staged item plus the declare/finalize legs and
 /// resend slack. The same count caps the Prepare operations an
-/// attempt may mint: the spend is the bound's own unit, so legs
-/// issued inside a pass can never hold `bound` past the window the
-/// staged bytes bought (#738).
+/// attempt may mint: the spend is the bound's own unit, so the
+/// attempt can never stage more than the window priced (#738). The
+/// companion per-pass cap `staging_window_legs` stops a resumed pass
+/// starting just before the bound from spending the window a second
+/// time on the wall clock.
 fn staging_leg_budget(item_bytes: &[u64]) -> u64 {
     let chunk_legs: u64 = item_bytes
         .iter()
@@ -191,6 +193,31 @@ fn staging_budget_seconds(item_bytes: &[u64], limits: &ExecutorLimits) -> i64 {
     staging_leg_budget(item_bytes)
         .saturating_mul(per_leg_seconds)
         .min(i64::MAX as u64) as i64
+}
+
+/// The legs a pass may still mint inside the staging bound — the
+/// remaining window read in the bound's own unit: each minted leg is
+/// one bounded round-trip (≤ the sealed per-operation timeout), so a
+/// leg minted when fewer than `per_leg` seconds remain could hold
+/// `bound` past the priced window by its own worst-case spend (#738
+/// review). Counting attempts — not wall time — keeps the cap honest
+/// under the pass's frozen `now`. A pre-split row's sealed run
+/// deadline stands in for the bound, the same as the phase guard.
+fn staging_window_legs(
+    detail: &RunDetail,
+    run: &VerificationRunRecord,
+    now_unix_seconds: i64,
+) -> u64 {
+    let bound = detail
+        .prepare_deadline_unix_seconds
+        .unwrap_or(run.deadline_unix_seconds);
+    let per_leg_seconds = detail
+        .sealed_limits()
+        .operation_timeout_ms
+        .div_ceil(1000)
+        .max(1)
+        .min(i64::MAX as u64) as i64;
+    ((bound - now_unix_seconds) / per_leg_seconds).max(0) as u64
 }
 
 /// The wired remote-verification drive carried on the handoff layout:
@@ -1367,7 +1394,10 @@ fn drive_run(
             // A run whose staging bound elapsed before the remote run
             // ever started refuses outright — a persistently faulting
             // endpoint can hold `bound` no longer than the transfer
-            // window the staged bytes priced (#738). A run minted
+            // window the staged bytes priced (#738). This check runs
+            // once per pass; the per-leg `staging_window_legs` cap in
+            // the transfer path keeps a pass starting just inside the
+            // window from minting spend that outlives it. A run minted
             // before the split carries no staging bound: the sealed
             // row deadline stands in for it, so the anti-wedge rule
             // holds either way.
@@ -1558,6 +1588,13 @@ fn drive_run(
                         PrepareLeg::Pending => return Ok(()),
                     }
                     continue;
+                }
+                // One inline Prepare is one bounded leg of the same
+                // staging spend — a leg that cannot finish inside the
+                // priced window does not mint; the pass defers and the
+                // bound guard issues the refusal (#738 review).
+                if staging_window_legs(&detail, run, now_unix_seconds) < 1 {
+                    return Ok(());
                 }
                 let Some(receipt) = mint_and_issue(
                     store,
@@ -2065,11 +2102,24 @@ fn drive_prepare_transfer(
             reason: "verification staging spent its priced transfer legs".into(),
         });
     }
+    // The leg budget bounds the attempt's total spend; this second
+    // count bounds what a single pass may still spend on the wall
+    // clock — `drive_run` checks the bound once per pass, and a
+    // resumed pass entering just before it could otherwise mint its
+    // whole remaining budget past the deadline (#738 review). The
+    // pass defers rather than refuses here: the phase guard issues
+    // the typed refusal once the bound itself elapses.
+    let window_legs = staging_window_legs(detail, run, now_unix_seconds);
+    let mut pass_mints = 0u64;
+    if pass_mints >= window_legs {
+        return Ok(PrepareLeg::Pending);
+    }
 
     // declare — the journaled position the endpoint already holds
     // replays as `pending`; a `prepared` verdict is the bound-request
     // shortcut answering for a committed request.
     let mut legs = 0usize;
+    pass_mints += 1;
     match issue_prepare_leg(
         store,
         run,
@@ -2110,6 +2160,9 @@ fn drive_prepare_transfer(
                     reason: "verification staging spent its priced transfer legs".into(),
                 });
             }
+            if pass_mints >= window_legs {
+                return Ok(PrepareLeg::Pending);
+            }
             let end = (staged + manifest.chunk_size).min(item.body.len() as u64);
             let body = &item.body[staged as usize..end as usize];
             let chunk = ExecutorChunkV1::new(
@@ -2125,6 +2178,7 @@ fn drive_prepare_transfer(
                     .map_err(|e| HandoffError::Transport(format!("chunk header: {e}")))?,
                 "data_b64": base64_encode(body),
             });
+            pass_mints += 1;
             match issue_prepare_leg(
                 store,
                 run,
@@ -2164,6 +2218,9 @@ fn drive_prepare_transfer(
         return Ok(PrepareLeg::Refused {
             reason: "verification staging spent its priced transfer legs".into(),
         });
+    }
+    if pass_mints >= window_legs {
+        return Ok(PrepareLeg::Pending);
     }
     match issue_prepare_leg(
         store,

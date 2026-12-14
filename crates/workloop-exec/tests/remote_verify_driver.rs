@@ -2576,6 +2576,84 @@ fn a_rewinding_endpoint_cannot_hold_staging_past_the_priced_legs() {
     }
 }
 
+/// #738 (review): the leg budget caps an attempt's total leg count,
+/// but `drive_run` reads the staging bound once per pass — a resumed
+/// `bound` pass starting just before the bound could mint its whole
+/// remaining budget and hold the phase for another full window past
+/// the deadline. `staging_window_legs` caps the pass to the legs that
+/// can still finish inside the remaining window (the fixture's
+/// per-operation bound is 120 s), and the phase guard owns the refusal.
+#[test]
+fn a_resumed_pass_mints_only_the_legs_that_fit_the_staging_window() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture_filled("window-cap", argv_set.clone(), vec![], BIG_FILL);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let transfer_id = input_transfer_id(&verification_id);
+    // declare answers pending; chunk legs keep rewinding so an
+    // uncapped pass would keep minting until the script ran out.
+    let mut script = vec![transfer_pending(&transfer_id, 0)];
+    script.extend(std::iter::repeat_n(transfer_pending(&transfer_id, 0), 4));
+    let (driver, factory) = ScriptedFactory::capable(
+        script,
+        vec![
+            "artifact_verification",
+            "chunked_prepare",
+            "chunked_collect",
+        ],
+    );
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "bound", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let prepare_deadline = detail["prepare_deadline_unix_seconds"]
+        .as_i64()
+        .expect("the staging bound seals on the run detail");
+    let prepares = || {
+        factory
+            .sent()
+            .iter()
+            .filter(|c| c.operation_kind == OperationKind::Prepare)
+            .count()
+    };
+    let minted_first_pass = prepares();
+
+    // Resume 300 s before the bound: floor(300/120) = 2 legs fit the
+    // remaining window — the pass mints those two, then defers even
+    // though the wire still answers.
+    factory.feed(std::iter::repeat_n(transfer_pending(&transfer_id, 0), 8).collect());
+    drive_at(&fixture, &remote, prepare_deadline - 300);
+    assert_eq!(
+        prepares() - minted_first_pass,
+        2,
+        "the pass mints only the legs that still fit the priced window"
+    );
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "bound");
+
+    // Inside the last op-window: no leg may mint at all — the phase
+    // stays bound for the guard's own refusal.
+    let before = prepares();
+    drive_at(&fixture, &remote, prepare_deadline - 1);
+    assert_eq!(
+        prepares(),
+        before,
+        "a pass that cannot finish one leg inside the window mints nothing"
+    );
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "bound");
+
+    // At the bound itself the phase guard issues the typed refusal.
+    drive_at(&fixture, &remote, prepare_deadline);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail = run.detail.clone().unwrap();
+    assert!(
+        detail.contains("verification staging deadline elapsed before the remote run started"),
+        "the bound refusal lands once the window is gone: {detail}"
+    );
+}
+
 #[test]
 fn a_limit_exceeded_collect_pulls_the_evidence_chunked() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];

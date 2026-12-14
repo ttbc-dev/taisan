@@ -7753,7 +7753,12 @@ fn requirement_row_lifecycle(
 /// classification is the same D-1 lifecycle bound items use: a
 /// nonterminal run or a terminal run with attempts owed stays
 /// pending; deterministic refusals, repair-owed deferral classes, and
-/// exhausted attempts do not hold. Locally placed artifacts record no
+/// exhausted attempts do not hold. A remote-pinned slot with no run
+/// or marker row at all is also Pending — the `!exhausted` arm reads
+/// it as the sweep owing the first engagement (a drive pass lands a
+/// run or a typed deferral, `drive_unwired` included, within the
+/// pass); holding the terminal there is what keeps it from racing
+/// ahead of that first pass. Locally placed artifacts record no
 /// run rows — their drive's own pass owns the evidence.
 fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool, StoreError> {
     let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)? else {
