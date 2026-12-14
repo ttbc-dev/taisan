@@ -689,6 +689,7 @@ fn released_wait_blocked_needs_ack_and_no_accepted_release() {
             origin: Origin("cli".into()),
             idempotency_key: "c3-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: eid.clone(),
@@ -725,6 +726,7 @@ fn rejected_resume_does_not_count_as_a_release() {
             origin: Origin("cli".into()),
             idempotency_key: "c3b-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 99,
                 execution_id: eid.clone(),
@@ -769,6 +771,7 @@ fn repause_is_a_new_wait_generation() {
             origin: Origin("cli".into()),
             idempotency_key: "c3c-resume".into(),
             body: CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: eid.clone(),

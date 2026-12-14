@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, RejectionCode, WorkVersion, canonical_payload, payload_digest,
+    FindingChoice, MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload,
+    payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -959,11 +960,13 @@ fn decide(
             work_id,
             expected_work_version,
             execution_id,
+            note,
         } => decide_resume(
             tx,
             work_id,
             *expected_work_version,
             execution_id,
+            note.as_deref(),
             now_unix_seconds,
         ),
         CommandBody::Cancel {
@@ -1733,6 +1736,7 @@ pub(crate) fn new_execution(
         paused_since_unix_seconds: None,
         paused_seconds_total: 0,
         next_role: None,
+        resume_note: None,
     })
 }
 
@@ -2157,8 +2161,29 @@ fn decide_resume(
     work_id: &WorkId,
     expected_version: WorkVersion,
     execution_id: &ExecutionId,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Verdict {
+    // The note bound is input shape, refused before any state check:
+    // the evidence names a length and a content digest, never the
+    // operator's text (#704).
+    if let Some(note) = note
+        && note.len() > MAX_RESUME_NOTE_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "resume note exceeds {MAX_RESUME_NOTE_BYTES} bytes: {} bytes, sha256:{}",
+                    note.len(),
+                    sha256_hex("resume-note-v1", note.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
         Err(mut d) => {
@@ -2223,7 +2248,7 @@ fn decide_resume(
         ));
     }
     if let Some((effects, seq, next_version)) =
-        paused_exhaustion_effects(tx, &work, &execution, now_unix_seconds)?
+        paused_exhaustion_effects(tx, &work, &execution, note, now_unix_seconds)?
     {
         let command_id = CommandId(tx.alloc_id("cmd")?);
         return Ok((
@@ -2238,7 +2263,7 @@ fn decide_resume(
         ));
     }
     let (effects, seq, next_version) =
-        paused_requeue_effects(tx, &work, &execution, now_unix_seconds)?;
+        paused_requeue_effects(tx, &work, &execution, note, now_unix_seconds)?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
     Ok((
         CommandDecision::Accepted {
@@ -2281,12 +2306,13 @@ fn paused_exhaustion_effects(
     tx: &mut dyn TxView,
     work: &Work,
     execution: &Execution,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<Option<(Vec<Effect>, EventSequence, u64)>, StoreError> {
     let Some(limit) = paused_exhausted_limit(execution, now_unix_seconds) else {
         return Ok(None);
     };
-    paused_limit_effects(tx, work, execution, limit, now_unix_seconds).map(Some)
+    paused_limit_effects(tx, work, execution, limit, note, now_unix_seconds).map(Some)
 }
 
 /// The terminal commit for a `paused` Execution that exhausted `limit`:
@@ -2297,11 +2323,15 @@ fn paused_limit_effects(
     work: &Work,
     execution: &Execution,
     limit: BudgetLimit,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
+    // The accepted resume's note stays recorded for audit even though
+    // no mint will ever consume it (#704).
+    next.resume_note = note.map(str::to_string);
     next.terminal_code = Some(limit.terminal_code().to_string());
     next.outcome = Some(Outcome {
         state: ExecutionState::Failed,
@@ -2373,6 +2403,7 @@ fn paused_requeue_effects(
     tx: &mut dyn TxView,
     work: &Work,
     execution: &Execution,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
@@ -2382,6 +2413,12 @@ fn paused_requeue_effects(
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
     next.close_pause_span(now_unix_seconds);
+    // The operator's instruction rides the Execution until the next
+    // Coding/Fix request mint consumes it (#704). A resume without
+    // `--note` writes `None` so no stale note can reach a later
+    // request; the non-Command callers pass the recorded note back so
+    // a pending one is never silently dropped.
+    next.resume_note = note.map(str::to_string);
     // A `fix` disposition on the current round's judgment wires the
     // bounded fix account — the same continuation `release_judgment`
     // records — so a bare `resume` cannot starve it back into an
@@ -3690,6 +3727,15 @@ pub fn admit_queued_role(
         // Invocation lifecycle plus receipts, never a produced diff.
         map.insert("required_artifacts".into(), serde_json::json!([]));
     }
+    // The resume note is one-shot (#704): a writer mint moves it off
+    // the Execution onto this request's durable row in the same commit
+    // — crash-safe, and bound to exactly this `request_id`. A read-only
+    // mint leaves it pending for the next writer request.
+    let resume_note = if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
+        execution.resume_note.clone()
+    } else {
+        None
+    };
     let request = InvocationRequest {
         // One durable request per recorded attempt; the attempt counter
         // makes re-admission ids unique.
@@ -3712,6 +3758,7 @@ pub fn admit_queued_role(
         // records with the request and is immutable. A configuration
         // reload binds only requests admitted after it.
         placement: Some(placement.binding_for(&role)),
+        resume_note,
     };
     let mut next = execution.clone();
     next.state = ExecutionState::Ready;
@@ -3732,6 +3779,9 @@ pub fn admit_queued_role(
         next.review_rounds_used += 1;
     }
     next.next_role = None;
+    if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
+        next.resume_note = None;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next.clone(),
         expected_state: execution.state.clone(),
@@ -4647,13 +4697,18 @@ fn assess(
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                if let Some(role) = tx
+                if let Some(inv) = tx
                     .invocations_for_execution(&execution.id)?
                     .into_iter()
                     .find(|inv| inv.id == *invocation_id && inv.request_id == live_request)
-                    .map(|inv| inv.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    // The mint charged the role and moved the one-shot
+                    // note onto the request row in the same commit; the
+                    // refused attempt hands both back (#704).
+                    let consumed_note = tx
+                        .request(&inv.request_id)?
+                        .and_then(|request| request.resume_note);
+                    refund_refused_attempt(tx, &mut next, inv.role, consumed_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
@@ -4797,12 +4852,11 @@ fn assess(
                     execution.invocations_used.saturating_sub(1)
                 );
                 if *request_id == live_request
-                    && let Some(role) = tx
+                    && let Some(request) = tx
                         .request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
-                        .map(|request| request.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    refund_refused_attempt(tx, &mut next, request.role, request.resume_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -6388,6 +6442,12 @@ fn mark_invocation(
 /// spawned hands both back: `next_role` re-arms so a `resume` re-issues
 /// the recorded role instead of degrading to `Coding`, and the bounded
 /// ledgers refund so the re-issued dispatch is charged exactly once.
+/// The writer mint also moved the one-shot `resume_note` onto the
+/// request row and cleared the Execution in the same commit (#704):
+/// `consumed_note` restores it, since an instruction that never reached
+/// a worker stays pending — only a fresh note-less `resume` may clear
+/// it. A refused read-only mint consumed nothing (`resume_note` is
+/// `None` on its row), so the restore is a no-op there.
 /// `invocations_used` deliberately stays charged: every request-creation
 /// attempt counts against `max_invocations`, and the counter mints
 /// request ids that must never repeat.
@@ -6395,8 +6455,12 @@ fn refund_refused_attempt(
     tx: &mut dyn TxView,
     next: &mut Execution,
     role: InvocationRole,
+    consumed_note: Option<String>,
 ) -> Result<(), StoreError> {
     next.next_role = Some(role.clone());
+    if let Some(note) = consumed_note {
+        next.resume_note = Some(note);
+    }
     match role {
         InvocationRole::Fix => {
             let mut usage = tx
@@ -11310,8 +11374,16 @@ fn sweep_one(
                 )? {
                     return Ok(SweepOutcome::Unchanged);
                 }
-                let (effects, _seq, _version) =
-                    paused_limit_effects(tx, &work, &execution, limit, now_unix_seconds)?;
+                // No Command carried a note; a pending one survives
+                // recorded on the terminal row for audit (#704).
+                let (effects, _seq, _version) = paused_limit_effects(
+                    tx,
+                    &work,
+                    &execution,
+                    limit,
+                    execution.resume_note.as_deref(),
+                    now_unix_seconds,
+                )?;
                 for effect in &effects {
                     tx.apply(effect)?;
                 }
@@ -11908,7 +11980,11 @@ fn fire_requeue_intent(
     {
         return Ok(FireOutcome::Held("outbox_reconciliation".into()));
     }
-    if let Some((effects, _seq, _version)) = paused_exhaustion_effects(tx, &work, execution, now)? {
+    // An automatic firing carries no new note but must not drop a
+    // pending one — it rides the Execution until a writer mint (#704).
+    if let Some((effects, _seq, _version)) =
+        paused_exhaustion_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?
+    {
         consume_intent(tx, &intent.intent_id)?;
         for effect in &effects {
             tx.apply(effect)?;
@@ -11957,7 +12033,8 @@ fn fire_requeue_intent(
         })?;
         return Ok(FireOutcome::Retired);
     }
-    let (effects, _seq, _version) = paused_requeue_effects(tx, &work, execution, now)?;
+    let (effects, _seq, _version) =
+        paused_requeue_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?;
     consume_intent(tx, &intent.intent_id)?;
     for effect in &effects {
         tx.apply(effect)?;

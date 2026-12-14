@@ -1027,6 +1027,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement,
                     request_id: request_id.clone(),
                     work_id: seeded.work_id.clone(),

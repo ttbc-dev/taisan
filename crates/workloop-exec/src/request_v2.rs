@@ -970,6 +970,16 @@ pub fn build_request_body(
         }
     }
 
+    // The operator resume note (#704) rides this request as a trailing,
+    // visibly marked constraints entry — the same list the goal body
+    // renders, so the note reaches the worker identically in both
+    // places and the retained goal digest binds it too. Absent a note
+    // the list is the spec's constraints verbatim.
+    let mut constraints = durable.spec.payload.constraints.clone();
+    if let Some(note) = &request.resume_note {
+        constraints.push(format!("operator-resume-note: {note}"));
+    }
+
     // The goal body: the approved intent and constraints rendered as
     // Markdown, retained at its type-tagged digest path. The role is
     // part of the render so a Coding and a Fix goal over one spec are
@@ -977,7 +987,7 @@ pub fn build_request_body(
     let goal_bytes = goal_body_bytes(
         request.role.clone(),
         &durable.spec.payload.intent,
-        &durable.spec.payload.constraints,
+        &constraints,
     );
     let goal_digest = goal_body_digest(&goal_bytes);
     let goal = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
@@ -1084,7 +1094,7 @@ pub fn build_request_body(
         InvocationRole::Coding => TaskBody::Coding {
             goal: goal.expect("coding always builds a goal"),
             issues,
-            constraints: durable.spec.payload.constraints.clone(),
+            constraints,
             verification_argv: durable.spec.payload.verification_argv.clone(),
         },
         InvocationRole::Fix => {
@@ -1225,7 +1235,7 @@ pub fn build_request_body(
                 issues,
                 predecessor: predecessor_ref,
                 origin: Box::new(origin),
-                constraints: durable.spec.payload.constraints.clone(),
+                constraints,
                 verification_argv: durable.spec.payload.verification_argv.clone(),
             }
         }

@@ -155,6 +155,10 @@ live one settles through the uncertain-stop path until writer safety is
 established — cancellation is never stop proof. `acknowledge` applies
 only to the currently derivable Attention version and releases nothing.
 `cancel` optionally takes `--execution <EXECUTION_ID>`.
+`resume` optionally takes `--note "<text>"`: a bounded operator
+instruction (at most 2048 UTF-8 bytes) recorded on the Execution and
+carried, one-shot, as a marked trailing constraints entry into the next
+Coding/Fix request.
 Ineligible or stale preconditions are `rejected` at exit 1 (`reason.code`
 such as `ineligible` / `stale_work_version`), never silently retargeted.
 

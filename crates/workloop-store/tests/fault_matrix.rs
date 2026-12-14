@@ -672,6 +672,7 @@ fn lp_25_persisted_schedule_fires_exactly_once() {
         &req(
             "lp25-manual-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w2.clone(),
                 expected_work_version: 1,
                 execution_id: e2.clone(),

@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `30` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `29`
+//! `PRAGMA user_version` is the format gate: `31` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `30`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -111,8 +111,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `30` adds `executions.paused_seconds_total`, the durable
 /// per-Execution pause accumulation the active-time runtime bound
 /// subtracts (#710).
+/// `31` adds `executions.resume_note` and
+/// `invocation_requests.resume_note`, the operator resume-note
+/// channel (#704).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 30;
+pub(crate) const FORMAT_VERSION: i64 = 31;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -275,6 +278,9 @@ const V29_ADDED_TABLES: &[&str] = &[];
 /// The v29 → v30 migration adds no tables — it adds
 /// `executions.paused_seconds_total` by guarded ALTER (#710).
 const V30_ADDED_TABLES: &[&str] = &[];
+/// The v30 → v31 migration adds columns only — `executions.resume_note`
+/// and `invocation_requests.resume_note` (#704) — no new table.
+const V31_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -548,7 +554,8 @@ impl SqliteStore {
             // ledger, v22's verification record, v23's
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
-            // and v23 each add a column, not a table). A
+            // and v23 each add a column, not a table; v27 and v28
+            // add no table either). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -880,28 +887,35 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
+                            && !V31_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
                 // A v27 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
                 // place and alters `adopted_artifacts`, no new table;
-                // v29 adds indexes, v30 adds a column, no new table.
+                // v29 adds indexes, v30 and v31 add columns, no new
+                // table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
                         !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
+                            && !V31_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28 or v29 file is complete — v29 adds the
-                // observation-read indexes, v30 adds a column, no new
-                // table.
+                // A v28–v30 file is complete — v29 adds the
+                // observation-read indexes, v30 and v31 add columns,
+                // no new table.
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V29_ADDED_TABLES.contains(t) && !V30_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V29_ADDED_TABLES.contains(t)
+                            && !V30_ADDED_TABLES.contains(t)
+                            && !V31_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -920,7 +934,9 @@ impl SqliteStore {
             // work_usage.merge_check_services,
             // invocation_requests.placement_binding,
             // artifact_handoffs.verification_placement,
-            // works.change_binding, works.provenance, and the
+            // works.change_binding, works.provenance,
+            // executions.resume_note, invocation_requests.resume_note,
+            // and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1175,6 +1191,34 @@ impl SqliteStore {
                     "ALTER TABLE adopted_artifacts ADD COLUMN verification_placement TEXT",
                 )
                 .map_err(internal)?;
+            }
+            // v30 → v31: the operator resume-note channel (#704): the
+            // note rides the Execution until the next Coding/Fix mint
+            // moves it onto the request row — both nullable, both
+            // absent on rows written before the columns existed.
+            let has_execution_resume_note: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='resume_note')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_execution_resume_note {
+                tx.execute_batch("ALTER TABLE executions ADD COLUMN resume_note TEXT")
+                    .map_err(internal)?;
+            }
+            let has_request_resume_note: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invocation_requests') \
+                     WHERE name='resume_note')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_request_resume_note {
+                tx.execute_batch("ALTER TABLE invocation_requests ADD COLUMN resume_note TEXT")
+                    .map_err(internal)?;
             }
             // v29 (#733): the reconcile cursor's `settled` flag — a
             // terminal-adopted request's operation ledger is never
@@ -2078,6 +2122,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         paused_since_unix_seconds: row.get(21)?,
         paused_seconds_total: row.get::<_, i64>(22)? as u64,
         next_role: opt_untag(row.get::<_, Option<String>>(23)?)?,
+        resume_note: row.get(24)?,
     })
 }
 
@@ -2087,7 +2132,7 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
     uncertain_since_unix_seconds, paused_since_unix_seconds, \
-    paused_seconds_total, next_role";
+    paused_seconds_total, next_role, resume_note";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -2305,6 +2350,7 @@ fn request_from_row(row: &rusqlite::Row<'_>) -> Result<InvocationRequest, rusqli
         payload: de_row(&row.get::<_, String>(5)?)?,
         adapter_binding: opt_de_row(row.get::<_, Option<String>>(6)?)?,
         placement: opt_de_row(row.get::<_, Option<String>>(7)?)?,
+        resume_note: row.get(8)?,
     })
 }
 
@@ -2750,8 +2796,9 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          invocations_used, review_rounds_used, started_seq, \
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
-         paused_since_unix_seconds, paused_seconds_total, next_role) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+         paused_since_unix_seconds, paused_seconds_total, next_role, \
+         resume_note) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
         params![
             e.id.0,
             e.work_id.0,
@@ -2777,6 +2824,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.paused_since_unix_seconds,
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
+            e.resume_note,
         ],
     )?;
     Ok(())
@@ -2794,8 +2842,9 @@ fn update_execution(
          invocations_used=?15, review_rounds_used=?16, started_seq=?17, \
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
-         paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?25",
+         paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24, \
+         resume_note=?25 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?26",
         params![
             e.id.0,
             e.work_id.0,
@@ -2821,6 +2870,7 @@ fn update_execution(
             e.paused_since_unix_seconds,
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
+            e.resume_note,
             tag(expected),
         ],
     )?;
@@ -3200,7 +3250,8 @@ impl ReadView for Tx<'_> {
     fn pending_requests(&self) -> Result<Vec<InvocationRequest>, StoreError> {
         self.query_all(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests \
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests \
              WHERE consumed=0 ORDER BY rowid",
             [],
             request_from_row,
@@ -3213,7 +3264,8 @@ impl ReadView for Tx<'_> {
     ) -> Result<Vec<InvocationRequest>, StoreError> {
         self.query_all(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests \
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests \
              WHERE execution_id=?1 ORDER BY rowid",
             params![execution_id.0],
             request_from_row,
@@ -3223,7 +3275,8 @@ impl ReadView for Tx<'_> {
     fn request(&self, request_id: &str) -> Result<Option<InvocationRequest>, StoreError> {
         self.query_opt(
             "SELECT request_id, work_id, execution_id, role, spec_revision, \
-             payload, adapter_binding, placement_binding FROM invocation_requests WHERE request_id=?1",
+             payload, adapter_binding, placement_binding, resume_note \
+             FROM invocation_requests WHERE request_id=?1",
             params![request_id],
             request_from_row,
         )
@@ -4778,8 +4831,8 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "INSERT INTO invocation_requests (request_id, work_id, \
                      execution_id, role, spec_revision, payload, adapter_binding, \
-                     placement_binding) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                     placement_binding, resume_note) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     params![
                         request.request_id,
                         request.work_id.0,
@@ -4789,6 +4842,7 @@ impl TxView for Tx<'_> {
                         json(&request.payload)?,
                         request.adapter_binding.as_ref().map(json).transpose()?,
                         request.placement.as_ref().map(json).transpose()?,
+                        request.resume_note,
                     ],
                 )?;
             }
@@ -6848,6 +6902,20 @@ impl TxView for Tx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_header_declares_the_current_format() {
+        // The banner comment is the human-readable stamp: it must name
+        // the same version FORMAT_VERSION enforces (#704 shadow review).
+        assert!(
+            SCHEMA.contains(&format!("workloop v{FORMAT_VERSION} store")),
+            "schema.sql banner drifted from FORMAT_VERSION"
+        );
+        assert!(
+            SCHEMA.contains(&format!("user_version = {FORMAT_VERSION}")),
+            "schema.sql pragma comment drifted from FORMAT_VERSION"
+        );
+    }
 
     #[test]
     fn expected_tables_cover_the_declared_schema() {

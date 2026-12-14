@@ -543,6 +543,7 @@ fn stale_work_version_is_rejected() {
         &req(
             "v2",
             CommandBody::Resume {
+                note: None,
                 work_id,
                 expected_work_version: 99,
                 execution_id: e1,
@@ -566,6 +567,7 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p2",
             CommandBody::Resume {
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -584,6 +586,7 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p3",
             CommandBody::Resume {
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -780,6 +783,7 @@ fn dispatch_conflict_defers_that_item_and_later_items_still_admit() {
     // InsertRequest trips the uniqueness constraint — the shape of a
     // lost request-ID race with another process.
     let seeded = InvocationRequest {
+        resume_note: None,
         placement: None,
         request_id: format!("{}:inv:0", e1.0),
         work_id: w1,
@@ -1076,6 +1080,7 @@ fn resume_readmission_keeps_reservations_sequence_and_budget_anchor() {
         &req(
             "m2",
             CommandBody::Resume {
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -1206,6 +1211,7 @@ fn resume_replays_and_readmits_once() {
     let resume = req(
         "rp2",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1584,6 +1590,7 @@ fn resume_fails_when_invocation_budget_exhausted() {
     let resume = req(
         "rb2",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1671,6 +1678,7 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume = req(
         "rbo2",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1731,6 +1739,7 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume_after = req(
         "rbo3",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1815,6 +1824,7 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
     let resume = req(
         "rbd2",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -2462,6 +2472,7 @@ fn admission_rolls_back_on_request_persistence_failure() {
         &store,
         &[Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: format!("{}:inv:0", e1.0),
                 work_id: work_id.clone(),
@@ -2540,6 +2551,7 @@ fn cancel_resumed_queued_execution_releases_retained_reservations() {
             &req(
                 "cr2",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -4295,6 +4307,7 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs3",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
                     execution_id: e1.clone(),
@@ -4333,6 +4346,7 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs5",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
                     execution_id: e2.clone(),
@@ -4573,6 +4587,7 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume3",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
                     execution_id: e1.clone(),
@@ -4604,6 +4619,7 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume5",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
                     execution_id: e2.clone(),
@@ -4870,6 +4886,7 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(req(
             "mx-resume",
             CommandBody::Resume {
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1,
@@ -5670,6 +5687,7 @@ fn cancel_queued_releases_the_resumed_executions_reservations() {
             &req(
                 "n5",
                 CommandBody::Resume {
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -5821,6 +5839,7 @@ fn resumed_execution_reuses_its_own_reservations() {
             &req(
                 "rr2",
                 CommandBody::Resume {
+                    note: None,
                     work_id,
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -5867,6 +5886,7 @@ fn invocation_budget_exhaustion_is_a_committed_failure() {
             &req(
                 "b2",
                 CommandBody::Resume {
+                    note: None,
                     work_id,
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -6265,6 +6285,7 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
         &req(
             "lr-role-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6358,6 +6379,7 @@ fn dispatch_refused_refunds_the_judged_role() {
         &req(
             "dr-fix-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6454,6 +6476,7 @@ fn dispatch_refused_refunds_the_review_round_ledger() {
         &req(
             "dr-rv-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w,
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6558,6 +6581,7 @@ fn launch_refused_refunds_the_review_round_ledger() {
         &req(
             "lr-rv-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: e.work_id.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6624,6 +6648,7 @@ fn a_stale_launch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "lr-stale-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6698,6 +6723,7 @@ fn a_stale_dispatch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "dr-stale-resume",
             CommandBody::Resume {
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -7544,6 +7570,7 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     let resume = req(
         "pr2-resume",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7569,6 +7596,7 @@ fn resume_requeues_a_paused_execution_past_the_old_wall_deadline() {
     let resume = req(
         "pr4-resume",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7644,6 +7672,7 @@ fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     let resume = req(
         "pr6-resume",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7666,6 +7695,313 @@ fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     let e = read_execution(&store, &e1);
     assert_eq!(e.state, ExecutionState::Failed);
     assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
+/// #704: `resume --note` records the bounded operator instruction on
+/// the Execution; the next Coding mint moves it onto the durable
+/// request row and clears the Execution in the same commit — one-shot.
+#[test]
+fn a_resume_note_is_recorded_and_consumed_by_the_next_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn1", Some(NOW));
+    let resume = req(
+        "rn1-resume",
+        CommandBody::Resume {
+            note: Some("fix only the TS2554 errors".into()),
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("fix only the TS2554 errors"),
+        "the accepted resume records the note on the Execution"
+    );
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 2, "the first mint plus the resumed mint");
+    assert_eq!(
+        requests[1].resume_note.as_deref(),
+        Some("fix only the TS2554 errors"),
+        "the resumed mint's request row carries the note"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note,
+        None,
+        "the mint consumes the Execution's note in the same commit"
+    );
+}
+
+/// #704: a resume without `--note` records `None` — a pending note can
+/// never survive a later note-less resume, and nothing re-emits.
+#[test]
+fn a_note_less_resume_clears_a_pending_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn2", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn2-resume-note",
+                CommandBody::Resume {
+                    note: Some("first instruction".into()),
+                    work_id: work_id.clone(),
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note.as_deref(),
+        Some("first instruction")
+    );
+
+    // Pause again and resume without a note: the second resume writes
+    // `None` — no stale note can reach the mint.
+    force_state(&store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn2-resume-bare",
+                CommandBody::Resume {
+                    note: None,
+                    work_id,
+                    expected_work_version: 2,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note,
+        None,
+        "the note-less resume clears the pending note"
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 2, "the first mint plus the resumed mint");
+    assert_eq!(
+        requests[1].resume_note, None,
+        "the next mint carries no stale note"
+    );
+}
+
+/// #704: a launch proven never to have spawned hands the consumed note
+/// back — the refund rolls back the mint's consume in the same commit
+/// that re-arms the role, so the pending instruction survives on the
+/// paused Execution instead of dying on a request no worker ever saw.
+#[test]
+fn launch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn5", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn5-resume-note",
+                CommandBody::Resume {
+                    note: Some("rebase onto main first".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+    assert_eq!(read_execution(&store, &e1).resume_note, None);
+
+    let mut inv = recorded_invocation(&e1, "inv-rn5");
+    inv.request_id = refused_rid.clone();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: inv.clone(),
+        }],
+    );
+    abandon_invocation(&store, &inv);
+    launch_refused(&store, &e1, &inv.id);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "a launch that never spawned restores the pending instruction"
+    );
+    let request = store
+        .transact(|tx| tx.request(&refused_rid))
+        .unwrap()
+        .expect("the refused request row remains for audit");
+    assert_eq!(
+        request.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "the refused request keeps its copy for audit"
+    );
+}
+
+/// #704: the same restore for a dispatch refused before any launch —
+/// the minted request never materialized a body, so its consumed note
+/// comes back onto the Execution.
+#[test]
+fn dispatch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn6", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn6-resume-note",
+                CommandBody::Resume {
+                    note: Some("keep the public API unchanged".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("keep the public API unchanged"),
+        "a refused dispatch restores the pending instruction"
+    );
+}
+
+/// #704: an over-bound note is a typed `invalid_request` refusal whose
+/// evidence names a length and a digest, never the operator's text;
+/// nothing moves.
+#[test]
+fn an_over_bound_resume_note_is_a_typed_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn3", Some(NOW));
+    let note = "x".repeat(MAX_RESUME_NOTE_BYTES + 1);
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "rn3-resume",
+            CommandBody::Resume {
+                note: Some(note.clone()),
+                work_id,
+                expected_work_version: 1,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::InvalidRequest);
+            let joined = evidence.join(" ");
+            assert!(
+                joined.contains(&(MAX_RESUME_NOTE_BYTES + 1).to_string()),
+                "the refusal names the offending length: {joined}"
+            );
+            assert!(joined.contains("sha256:"), "the refusal names a digest");
+            assert!(
+                !joined.contains(&note[..64]),
+                "the refusal never echoes the note text"
+            );
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "nothing moved");
+    assert_eq!(e.resume_note, None);
+}
+
+/// #704: exactly `MAX_RESUME_NOTE_BYTES` is inside the bound — the
+/// byte boundary is inclusive on the UTF-8 length.
+#[test]
+fn a_resume_note_at_the_byte_bound_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn4", Some(NOW));
+    let note = "x".repeat(MAX_RESUME_NOTE_BYTES);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn4-resume",
+                CommandBody::Resume {
+                    note: Some(note.clone()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).resume_note, Some(note));
 }
 
 /// #710: an Execution parked `paused` past the old absolute deadline —
@@ -7725,6 +8061,7 @@ fn restart_mid_pause_preserves_the_paused_subtraction() {
     let resume = req(
         "pr8-resume",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7776,6 +8113,7 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-1",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7801,6 +8139,7 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-2",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 2,
             execution_id: e1.clone(),
@@ -7855,6 +8194,7 @@ fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
     let resume = req(
         "ppa-resume",
         CommandBody::Resume {
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7929,6 +8269,7 @@ fn resume_fails_a_paused_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr11-resume",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7956,6 +8297,7 @@ fn admission_fails_an_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr12-resume",
         CommandBody::Resume {
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -8425,6 +8767,7 @@ fn bind_check_request_body_on(
             // wrote it at mint and consumed it at spawn.
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request.request_id.clone(),
                     work_id: w.clone(),
@@ -10675,7 +11018,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -10740,7 +11083,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10792,7 +11135,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10885,7 +11228,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -10983,7 +11326,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -11019,6 +11362,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
             .transact(|tx| {
                 tx.apply(&Effect::InsertRequest {
                     request: InvocationRequest {
+                        resume_note: None,
                         request_id: format!("{}:inv:0", execution_id.0),
                         work_id: work_id.clone(),
                         execution_id: execution_id.clone(),
@@ -11091,7 +11435,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -11151,8 +11495,101 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 30, "the upgrade lands on the current format");
+    assert_eq!(version, 31, "the upgrade lands on the current format");
     drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
+/// and `invocation_requests.resume_note` columns; opening it adds both
+/// inside the idempotent upgrade transaction, stamped rows survive and
+/// read back as pre-note rows (`resume_note: None`), and a second open
+/// is a no-op because the migration is idempotent.
+#[test]
+fn a_v28_store_gains_the_resume_note_columns() {
+    let root = temp_root("upgrade-v28-resume-note");
+    let db = root.join("store.db");
+    let (execution_id, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, execution_id) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("k-upgrade-v28"), NOW).unwrap(),
+        );
+        let request_id = format!("{}:inv:0", execution_id.0);
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertRequest {
+                    request: InvocationRequest {
+                        resume_note: None,
+                        request_id: request_id.clone(),
+                        work_id,
+                        execution_id: execution_id.clone(),
+                        role: InvocationRole::Coding,
+                        spec_revision: 1,
+                        payload: serde_json::json!({}),
+                        adapter_binding: None,
+                        placement: None,
+                    },
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        (execution_id, request_id)
+    };
+    // Reshape into a faithful v28 file: both v31 columns absent, stamp 28.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE executions DROP COLUMN resume_note; \
+             ALTER TABLE invocation_requests DROP COLUMN resume_note; \
+             PRAGMA user_version=28;",
+        )
+        .unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has, "the reshaped file is a real v28 table");
+        }
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v28 store upgrades in place");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has, "the v28->v31 migration adds {table}.resume_note");
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 31, "the upgrade lands on the current format");
+    }
+    // The pre-note rows read back unbound — the added columns are NULL on
+    // rows written before they existed.
+    assert!(read_execution(&store, &execution_id).resume_note.is_none());
+    let request = store
+        .transact(|tx| tx.request(&request_id))
+        .unwrap()
+        .expect("the v28 request row survives the upgrade");
+    assert!(request.resume_note.is_none());
+    drop(store);
+    // Re-opening after the upgrade is a no-op, not a second migration.
+    let _ = SqliteStore::open(&db, 1).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -13262,6 +13699,7 @@ fn a_v2_finish_before_the_handoff_row_records_no_push_intent() {
         &[
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: invocation.request_id.clone(),
                     work_id: w.clone(),
@@ -15354,7 +15792,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30, "the upgrade lands on the current format");
+        assert_eq!(version, 31, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -15515,6 +15953,7 @@ fn an_invalid_nothing_produced_collection_requeues_the_producing_role() {
         &[
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: fix.request_id.clone(),
                     work_id: _w.clone(),

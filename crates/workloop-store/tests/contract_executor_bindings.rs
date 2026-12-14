@@ -124,6 +124,7 @@ fn seeded_request(store: &SqliteStore, key: &str) -> String {
         store,
         &[Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: request_id.clone(),
                 work_id,
@@ -880,7 +881,7 @@ fn a_v13_store_gains_the_executor_tables() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 30, "the upgrade lands on the current format");
+    assert_eq!(version, 31, "the upgrade lands on the current format");
     assert!(
         store
             .transact(|tx| tx.request(&request_id))
