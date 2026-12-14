@@ -3030,7 +3030,7 @@ mod tests {
         );
         // The supervision record exposes the deadline that fired.
         let record = store
-            .transact(|tx| projection::supervision(tx, &e))
+            .transact(|tx| projection::supervision(tx, &e, NOW))
             .unwrap()
             .unwrap();
         assert!(

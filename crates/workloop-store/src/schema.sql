@@ -1,6 +1,6 @@
--- workloop v29 store: current-state tables enforcing structural
+-- workloop v30 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 29` marks the format; a stamped older file with
+-- `PRAGMA user_version = 30` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -52,7 +52,9 @@
 -- observations_change, and observations_work expression/column indexes
 -- so per-pass scoped reads stop full-scanning the append-only log, and
 -- the executor_reconcile.settled flag marking a terminal-adopted
--- request whose operation ledger a later pass never re-reads (#733).
+-- request whose operation ledger a later pass never re-reads (#733);
+-- v30 adds executions.paused_seconds_total, the durable per-Execution
+-- pause accumulation the active-time runtime bound subtracts (#710).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -157,6 +159,9 @@ CREATE TABLE IF NOT EXISTS executions (
     recovery_deadline_unix_seconds INTEGER,
     uncertain_since_unix_seconds INTEGER,
     paused_since_unix_seconds INTEGER,
+    -- Completed pause spans folded in at each paused->queued exit; the
+    -- active-time runtime bound subtracts this plus the open span (#710).
+    paused_seconds_total INTEGER NOT NULL DEFAULT 0,
     next_role TEXT,
     UNIQUE (work_id, ordinal)
 );

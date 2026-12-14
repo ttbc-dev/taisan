@@ -3242,6 +3242,64 @@ fn a_deadline_elapsed_during_launch_preparation_abandons_before_spawn() {
     );
 }
 
+/// #710: the request deadline derives from the Execution's
+/// active-runtime bound — `started + runtime_limit` shifted by the
+/// durably recorded `paused_seconds_total` — not the raw wall instant.
+/// A pause that spanned the old deadline is excluded, so a resumed
+/// Execution whose active budget remains still dispatches, and the
+/// wire budget reports the pause-shifted instant and remainder; the
+/// executor binding re-derives its deadline from this same wire value.
+#[test]
+fn a_resumed_request_deadline_excludes_recorded_pause_time() {
+    let root = tmp_root("pause-deadline");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _produced) = git_source(&root);
+    let (_w, e, rid0) = admit(&store, "v2-pause", vec![]);
+    // Started 2h ago under a 1h limit but paused 90 min durably: the
+    // old `started + limit` wall instant is spent, the active bound
+    // still holds 30 min.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.budget.runtime_limit_seconds = 3600;
+            exec.started_unix_seconds = Some(NOW - 7200);
+            exec.paused_seconds_total = 5400;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid0)
+        .expect("request pending");
+
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-pause-1",
+        NOW,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.budget.deadline_unix_seconds,
+        NOW + 1800,
+        "the wire deadline shifts by the recorded pause span"
+    );
+    assert_eq!(
+        wire.budget.max_runtime_seconds, 1800,
+        "the remaining budget is what the active-time deadline implies"
+    );
+}
+
 /// The review leg launches inside the shared writer checkout — a
 /// refused or abandoned review launch must never release `ws-<work>`,
 /// the artifact and recovery source `run_recovery_scoped` and

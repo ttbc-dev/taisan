@@ -1731,6 +1731,7 @@ pub(crate) fn new_execution(
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
     })
 }
@@ -2252,15 +2253,21 @@ fn decide_resume(
 }
 
 /// The bound a `paused` Execution has exhausted, if any: the coding
-/// budget, or the absolute runtime deadline. Paused wall time counts
-/// against the deadline, so `resume`, recovery-intent firing and the
-/// timed sweep all settle on it instead of requeueing.
+/// budget, or the active-runtime deadline. Paused wall time is excluded
+/// from the deadline, so it binds a `paused` Execution only when the
+/// active clock had nothing left to grant when the pause opened —
+/// `resume` and recovery-intent firing then settle on it instead of
+/// requeueing (#710). The spent check reads `deadline <= now`, the same
+/// boundary the request builder refuses: at exact equality the sliding
+/// open span pins the deadline to `now` itself, so a strict `>` could
+/// never fire and the row would cycle resume → admit → refuse → pause
+/// forever.
 fn paused_exhausted_limit(execution: &Execution, now_unix_seconds: i64) -> Option<BudgetLimit> {
     execution
         .budget_exhaustion(&InvocationRole::Coding)
         .or_else(|| {
             execution
-                .over_runtime(now_unix_seconds)
+                .runtime_spent(now_unix_seconds)
                 .then_some(BudgetLimit::Runtime)
         })
 }
@@ -2303,6 +2310,9 @@ fn paused_limit_effects(
         evidence_refs: vec![],
         recorded_seq: seq,
     });
+    // The pause is over: the terminal row records the complete span
+    // rather than leaving an open `paused_since` on a dead Execution.
+    next.close_pause_span(now_unix_seconds);
     let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
     let mut next_work = work.clone();
     next_work.version += 1;
@@ -2371,7 +2381,7 @@ fn paused_requeue_effects(
     next.enqueued_seq = seq;
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
-    next.paused_since_unix_seconds = None;
+    next.close_pause_span(now_unix_seconds);
     // A `fix` disposition on the current round's judgment wires the
     // bounded fix account — the same continuation `release_judgment`
     // records — so a bare `resume` cannot starve it back into an
@@ -3202,7 +3212,7 @@ fn decide_release_judgment(
     next.enqueued_seq = seq;
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
-    next.paused_since_unix_seconds = None;
+    next.close_pause_span(now_unix_seconds);
     next.waiting_reason = None;
     // `fix` dispositions route the next admission to the bounded fix
     // account; terminal dispositions leave the recorded or default
@@ -3433,11 +3443,14 @@ pub fn admit_queued_role(
         return Ok(None);
     }
 
-    // The absolute runtime deadline gates a requeued Execution here: one
-    // resumed inside its budget can cross the deadline while `queued`, and
-    // admission runs phases before the sweep, which leaves `queued` alone.
+    // The active-time runtime deadline gates a requeued Execution here:
+    // one resumed inside its budget can cross the deadline while `queued`,
+    // and admission runs phases before the sweep, which leaves `queued` alone.
     // A first dispatch has no anchor yet, so queue time before it stays free.
-    if execution.state == ExecutionState::Queued && execution.over_runtime(now_unix_seconds) {
+    // The spent boundary matches the request builder's refusal: at
+    // `now == deadline` nothing remains to grant, so admitting would
+    // only mint a request the builder must refuse (#710).
+    if execution.state == ExecutionState::Queued && execution.runtime_spent(now_unix_seconds) {
         let limit = BudgetLimit::Runtime;
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
@@ -3704,10 +3717,15 @@ pub fn admit_queued_role(
     next.state = ExecutionState::Ready;
     next.waiting_reason = None;
     // The runtime budget anchors at first dispatch; a resumed Execution
-    // keeps its original anchor and counters.
+    // keeps its original anchor and counters. Pause spans closed before
+    // this anchor were queue-side waits the bound never measured —
+    // keeping them in `paused_seconds_total` would grant the first
+    // dispatch `runtime_limit` plus all pre-dispatch pause time, so the
+    // exclusion ledger starts empty here (#710).
     if next.started_seq.is_none() {
         next.started_seq = Some(seq);
         next.started_unix_seconds = Some(now_unix_seconds);
+        next.paused_seconds_total = 0;
     }
     next.invocations_used += 1;
     if role == InvocationRole::Review {
@@ -11272,9 +11290,11 @@ fn sweep_one(
             // none configured. Queue time never consumes runtime.
         }
         ExecutionState::Paused => {
-            // The runtime deadline is absolute: paused wall time counts
-            // against it, and past it `resume`, recovery-intent firing
-            // and admission all refuse to continue, so the Execution
+            // The runtime deadline is an active-time bound: paused wall
+            // time never consumes it (#710), so it binds a `paused`
+            // Execution only when the active clock was already spent
+            // before the pause — `resume`, recovery-intent firing and
+            // admission all refuse to continue, so the Execution
             // settles instead of parking. The pause already
             // proves no writer can act; only an outstanding host write
             // defers the terminal commit.

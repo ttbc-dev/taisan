@@ -146,6 +146,7 @@ fn populate(db: &Path) {
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
     };
     let effects = vec![
