@@ -7649,6 +7649,79 @@ fn a_deterministically_refused_remote_verification_pauses_for_repair() {
     assert_no_check_minted(&rig.store, &rig.execution_id);
 }
 
+/// #738: a complete-but-unproven checker assessment holds while the
+/// artifact's machine evidence is still retryable — a refused remote
+/// run that spent its staging window owes its bounded attempts, and
+/// the `verification_argv` rows it could still land are the staged
+/// `verification_evidence` the unproven read depends on. Pending
+/// machine evidence outranks the settle exactly as it outranks every
+/// other nonconclusive class (#602 D-1); once the attempts exhaust,
+/// the unproven settle proceeds. Production shape: run
+/// `verify/inv-454/artifact.json` refused on consumed transport time
+/// (`deterministic_refusal: false`) and the Execution terminalled
+/// `invariant_unproven` while the retry was still owed.
+#[test]
+fn pending_bound_evidence_holds_the_unproven_assessment_settle() {
+    let rig = assess_rig(
+        "ic-unproven-hold",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    // The retryable refusal is seeded before the checker binds its
+    // assessment — the lane's own passes see pending machine evidence
+    // from the first sweep.
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    // The checker judged the current head and honestly reported
+    // unproven — complete evidence carrying an inconclusive item.
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].0, "the bound assessment is complete: {facts:?}");
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the unproven settle: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
 /// A requirement naming a slot the spec never declared has no
 /// supported verification path — the explicit `unsupported` repair
 /// pause, never a semantic fallback and never a checker mint.
