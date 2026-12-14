@@ -1,13 +1,13 @@
 # Per-change security review — issue #320 (review invocation failure taxonomy)
 
-- **Reviewed head**: `7328404d8818` — the PR head; the shadow-review
-  fixes recorded below are reviewed as applied in the working tree and
-  ship in the same change series. This record file is the only
-  unpinned content (established convention).
+- **Reviewed head**: `6fab14c1f840` — the commit containing all
+  reviewed code including the shadow-review fixes recorded below;
+  this record file is the only unpinned content (it is the artifact
+  under revision, matching the established convention).
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus the independent
-  shadow-review round on the PR (verdict `bfec2c291f50` on
-  `7328404d8818` — dispositions recorded below).
+  `docs/security/audit-checklist.md`, plus independent shadow-review
+  rounds on the PR (verdicts `bfec2c291f50` on `7328404d8818`,
+  `d7d7f8e7165f` on `6fab14c1f840` — dispositions recorded below).
 - **Scope**: the review-invocation failure path —
   `crates/workloop-core/src/observation.rs` (`reason_code`/`detail` on
   the `WorkerReport` fact, `observation.rs:163-180`),
@@ -32,8 +32,8 @@
   touches `supervisor.rs`, a named trust-boundary surface, and adds a
   new file read path over Worker-visible space (`runtime.log` under
   `out/`).
-- **Verdict**: converged — every posted finding is resolved
-  in-change; accepted residues recorded below.
+- **Verdict**: converged — every posted finding across both review
+  rounds is resolved in-change; accepted residues recorded below.
 
 ## Invariants checked at the settling code
 
@@ -135,6 +135,12 @@
   the diff touches `supervisor.rs` and adds a read path over
   Worker-visible `out/`, and no `docs/security/reviews/` record
   existed. **Resolved** — this document.
+- **Reviewed-head pin lagged the shipped head** (verdict
+  `d7d7f8e7165f`, this record): the pin named `7328404d8818` —
+  the pre-fix PR head — while the reviewed fixes it describes had
+  already shipped in `6fab14c1f840`, so the record did not
+  substantiate review of the shipped diff. **Resolved** — the pin
+  now names the commit containing all reviewed code.
 
 ## Accepted residues
 
