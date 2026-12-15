@@ -636,7 +636,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             if let Some(error) = self.bind_intent_credential(store, &intent)? {
                 report.credential_blocked.push(CredentialBlock {
                     action_id,
-                    code: error.code(),
+                    code: error.blocked_code(intent.role),
                 });
                 continue;
             }
@@ -3538,7 +3538,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // failure blocks the intent pending repair rather than
         // writing under the ambient login.
         if let Some(error) = self.bind_intent_credential(store, &intent)? {
-            return Ok(AttemptOutcome::CredentialBlocked(error.code()));
+            return Ok(AttemptOutcome::CredentialBlocked(
+                error.blocked_code(intent.role),
+            ));
         }
         // The write receipt is authenticated by the transport's proven
         // identity — `gh api user` — never the intent's configured
@@ -3616,7 +3618,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // unauthenticated exactly as before.
         let gate = match (&viewer, &authenticated_actor) {
             (Err(_), _) => Some("actor_unverifiable"),
-            (Ok(_), Some(actor)) if *actor != intent.actor => Some("actor_mismatch"),
+            (Ok(_), Some(actor)) if *actor != intent.actor => {
+                // A review-lane intent publishing under any identity
+                // but the bound reviewer actor records the #321
+                // `reviewer_actor_mismatch` class — the same class the
+                // durable ingest stamps on a foreign-identity receipt.
+                Some(
+                    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+                        "reviewer_actor_mismatch"
+                    } else {
+                        "actor_mismatch"
+                    },
+                )
+            }
             _ => None,
         };
         if let Some(reason) = gate {
@@ -4425,7 +4439,7 @@ fn attribute_change(
 /// The permission bit a capability's `authorization` reads: the
 /// write-class capabilities need `push`, the read-class need `pull` —
 /// the repository permission model's coarse split.
-fn capability_needs_write(capability: &HostCapability) -> bool {
+pub(crate) fn capability_needs_write(capability: &HostCapability) -> bool {
     matches!(
         capability,
         HostCapability::PushRef

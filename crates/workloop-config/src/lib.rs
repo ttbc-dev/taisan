@@ -179,6 +179,14 @@ pub struct Installation {
     /// authorized for its bound actors.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The per-role capability floor — the runtime counterpart of the
+    /// profile's `[capabilities.required]` table (#321): launch-side
+    /// gates compose each role's list with the lane's structural
+    /// minimum, so a deployment can extend what a bound identity must
+    /// prove and never weaken what the lane's effects mechanically
+    /// need. Absent entries mean no configured floor.
+    #[serde(default)]
+    pub capabilities_required: std::collections::BTreeMap<String, Vec<String>>,
     /// Host actors bound per role; `publication` is required for any
     /// publishable Work.
     #[serde(default)]
@@ -999,6 +1007,7 @@ fn load_or_create_with(
             .into_iter()
             .collect(),
         host_credentials: std::collections::BTreeMap::new(),
+        capabilities_required: std::collections::BTreeMap::new(),
         required_checks: vec![],
         capacity: default_capacity(),
         worker_argv: vec![],
@@ -1124,6 +1133,31 @@ impl Installation {
             },
             external_id: self.actor_id.clone(),
         }
+    }
+
+    /// The configured capability floor for `role` — every name
+    /// validated against the closed host vocabulary at read, like
+    /// `capabilities`: a misspelled requirement fails closed here,
+    /// never silently drops out of the launch gate's question set.
+    pub fn capability_floor(
+        &self,
+        role: ActorRole,
+    ) -> Result<std::collections::BTreeSet<HostCapability>, String> {
+        let mut floor = std::collections::BTreeSet::new();
+        for name in self
+            .capabilities_required
+            .get(role.name())
+            .into_iter()
+            .flatten()
+        {
+            floor.insert(HostCapability::from_name(name).ok_or_else(|| {
+                format!(
+                    "installation capabilities_required.{}: unknown '{name}'",
+                    role.name()
+                )
+            })?);
+        }
+        Ok(floor)
     }
 
     /// The approved isolation profile the installation names, or the

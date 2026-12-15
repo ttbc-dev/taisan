@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use workloop_core::identity::{ChangeRequestId, HostActorRef, IssueRef, RepositoryRef};
+use workloop_core::identity::{
+    ChangeRequestId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+};
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
     ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
@@ -494,6 +496,10 @@ impl InMemoryGitHub {
 }
 
 impl GitHubApi for InMemoryGitHub {
+    fn configured_host_instance(&self) -> HostInstanceId {
+        HostInstanceId::trusted("github.com")
+    }
+
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         if let Some(err) = self.take_refusal("viewer") {
             return Err(err);

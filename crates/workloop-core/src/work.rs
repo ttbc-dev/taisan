@@ -6049,6 +6049,9 @@ fn reconcile_intent(
     // authorized is invalid evidence — whatever status it claims, it
     // settles nothing. The intent stays outstanding as
     // `unknown{actor_mismatch}`, never `applied` and never `failed`.
+    // The #321 review lane names the same violation
+    // `reviewer_actor_mismatch`: review effects publish only under the
+    // dedicated reviewer identity the binding records.
     if authenticated_actor
         .as_ref()
         .is_some_and(|a| a != &intent.actor)
@@ -6056,7 +6059,7 @@ fn reconcile_intent(
         return tx.apply(&Effect::UpdateHostActionIntent {
             action_id: action_id.to_string(),
             status: HostActionStatus::Unknown {
-                reason: "actor_mismatch".into(),
+                reason: reviewer_actor_mismatch_reason(&intent).into(),
             },
             authenticated_actor,
             effects,
@@ -6293,6 +6296,21 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
 /// transport retry account or re-issue the intent.
 fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
+}
+
+/// The unknown-reason an actor-mismatched receipt records (#321):
+/// review-lane intents (the dedicated `review`/`discussion` identity
+/// bindings) publish only under that actor, so a foreign-identity
+/// receipt names `reviewer_actor_mismatch`; every other lane keeps
+/// the generic `actor_mismatch` class. Callers that recognize an
+/// already-recorded mismatch must compare against this — a bare
+/// `actor_mismatch` literal misses every review-lane intent.
+pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str {
+    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+        "reviewer_actor_mismatch"
+    } else {
+        "actor_mismatch"
+    }
 }
 
 /// Whether the intent's effect is an advisory review side-effect —

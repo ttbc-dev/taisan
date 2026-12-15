@@ -1581,6 +1581,7 @@ fn stage_probe(
             actor: actor.into(),
             host_instance: endpoint.clone(),
             repository: repository.clone(),
+            credential_ref: role.credential_ref.clone(),
         });
         let observed = match observed {
             Ok(observed) => observed,
@@ -1647,6 +1648,7 @@ fn stage_probe(
                 .get(role_name)
                 .map(|evidence| evidence.repository.clone())
                 .unwrap_or_default(),
+            credential_ref: role.credential_ref.clone(),
             capabilities: capability_names.clone(),
         }) {
             Ok(observation) => observation,

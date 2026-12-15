@@ -29,6 +29,7 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
 };
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
@@ -1709,7 +1710,7 @@ impl FixtureGithub {
                     Err(error) => {
                         report.credential_blocked.push(CredentialBlock {
                             action_id,
-                            code: error.code(),
+                            code: error.blocked_code(intent.role),
                         });
                         continue;
                     }
@@ -1745,18 +1746,21 @@ impl FixtureGithub {
                 ObservedEffect::Present { actor, fact } => {
                     // The remote's attribution authenticates the
                     // receipt: an effect the remote credits to another
-                    // actor is recorded `unknown{actor_mismatch}` by
-                    // the durable ingest path, never `applied`. That
-                    // verdict is non-terminal, so the intent stays
-                    // outstanding — re-observing the identical
-                    // attribution and fact already on the record adds
-                    // nothing, and a persistently foreign-attributed
-                    // effect must not append a duplicate receipt on
-                    // every pass (reconcile receipts carry no delivery
-                    // identity, so the dedupe index never sees them).
+                    // actor is recorded `unknown{<lane mismatch>}` by
+                    // the durable ingest path — `actor_mismatch`, or
+                    // `reviewer_actor_mismatch` on the review lanes —
+                    // never `applied`. That verdict is non-terminal,
+                    // so the intent stays outstanding — re-observing
+                    // the identical attribution and fact already on
+                    // the record adds nothing, and a persistently
+                    // foreign-attributed effect must not append a
+                    // duplicate receipt on every pass (reconcile
+                    // receipts carry no delivery identity, so the
+                    // dedupe index never sees them).
                     let already_recorded = matches!(
                         &intent.status,
-                        HostActionStatus::Unknown { reason } if reason == "actor_mismatch"
+                        HostActionStatus::Unknown { reason }
+                            if reason == reviewer_actor_mismatch_reason(&intent)
                     ) && intent.authenticated_actor.as_ref() == Some(&actor)
                         && intent.effects.len() == 1
                         && intent.effects[0] == *fact;
@@ -3086,7 +3090,9 @@ impl FixtureGithub {
             }) {
                 Ok(actor) => verified_actor = Some(actor),
                 Err(error) => {
-                    return Ok(AttemptOutcome::CredentialBlocked(error.code()));
+                    return Ok(AttemptOutcome::CredentialBlocked(
+                        error.blocked_code(intent.role),
+                    ));
                 }
             }
         }

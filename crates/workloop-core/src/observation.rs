@@ -116,9 +116,11 @@ pub enum ObservationFact {
     },
     /// The supervisor refused dispatch before any Invocation existed:
     /// a required input body was missing, stale, corrupt, oversized,
-    /// or otherwise undeliverable. `code` is one of the closed
-    /// `request.*` dispatch-refusal codes; no process ever ran for
-    /// the request.
+    /// or otherwise undeliverable. `code` is a `request.*`
+    /// dispatch-refusal code for request-integrity refusals, or the
+    /// named lane class for identity/permission refusals — e.g.
+    /// `reviewer_permission_unavailable` (#321); no process ever ran
+    /// for the request.
     DispatchRefused {
         request_id: String,
         code: String,

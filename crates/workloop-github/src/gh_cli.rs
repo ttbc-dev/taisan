@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 
 use workloop_core::identity::{
     ChangeRequestId, HostActorId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+    canonical_host_instance,
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 
@@ -1190,6 +1191,12 @@ fn marker_envelope(marker: &str) -> String {
 }
 
 impl GitHubApi for GhCliApi {
+    fn configured_host_instance(&self) -> HostInstanceId {
+        HostInstanceId::trusted(canonical_host_instance(
+            self.hostname.as_deref().unwrap_or("github.com"),
+        ))
+    }
+
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         let user = self.api("GET", "user", None)?;
         match user.get("login").and_then(|v| v.as_str()) {
@@ -1223,7 +1230,7 @@ impl GitHubApi for GhCliApi {
         let actor = HostActorId::new(login)
             .map_err(|_| CredentialError::unresolvable("gh api user: unparseable login"))?;
         Ok(HostActorRef {
-            host: HostInstanceId::trusted(self.hostname.as_deref().unwrap_or("github.com")),
+            host: self.configured_host_instance(),
             actor,
         })
     }
