@@ -900,6 +900,350 @@ fn a_foreign_change_without_base_evidence_is_a_capability_skip() {
     assert_eq!(arm.closed_reason.as_deref(), Some("capability"));
 }
 
+// --- #599: adopt re-binds change_bindings to the live Work ----------------
+
+/// A 40-hex object spelling — `adopt` pins exact commit objects, so
+/// bound test heads/bases are hex-shaped.
+fn hex40(tag: char) -> String {
+    tag.to_string().repeat(40)
+}
+
+/// An operator `adopt` over `cr-1` (#382): acceptance mints the Work,
+/// its queued Execution, and — since #599 — the durable
+/// `change_bindings` row naming it.
+fn adopt_decision(store: &SqliteStore, key: &str, head: &str) -> CommandDecision {
+    handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the existing change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: change(),
+                    source_branch: "contrib/feature".into(),
+                    target_branch: "main".into(),
+                    head: rev(head),
+                    base: rev(&"0".repeat(40)),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+fn adopt(store: &SqliteStore, key: &str, head: &str) -> (WorkId, ExecutionId, EventSequence) {
+    let decision = adopt_decision(store, key, head);
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        committed_at,
+        ..
+    } = decision
+    else {
+        panic!("adopt must succeed: {decision:?}")
+    };
+    (work, execution_id, committed_at)
+}
+
+fn bound_row(store: &SqliteStore) -> workloop_core::arm::ChangeBinding {
+    store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the adoption writes the durable binding row")
+}
+
+/// The observed shape (#599): sequential adopts — w-1 cancelled, w-2
+/// confirmed-failed, w-3 live — leave the `change_bindings` row naming
+/// the live Work, re-bound inside each acceptance commit. The arm gate
+/// then resolves the live Work and mints under it; the dead producers
+/// receive nothing.
+#[test]
+fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, seq1) = adopt(&store, "adopt-1", &head);
+    // The acceptance commit itself leaves the row naming the admitted
+    // Work, carrying the adopted binding's target/base revisions.
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w1);
+    assert_eq!(binding.provenance, BindingProvenance::Adopted);
+    assert_eq!(binding.target_branch.as_deref(), Some("main"));
+    assert_eq!(
+        binding.base.as_ref().map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str())
+    );
+    assert_eq!(
+        binding.recorded_seq, seq1,
+        "the row's recorded position is the acceptance commit"
+    );
+
+    // While the bound Work is live a second adopt stays `ineligible`,
+    // naming the owning Work.
+    let d = adopt_decision(&store, "adopt-live", &head);
+    assert!(
+        matches!(
+            &d,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == w1
+        ),
+        "a live bound Work refuses the adoption: {d:?}"
+    );
+
+    // w-1 cancelled → the next adopt re-binds inside its commit.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, e2, _) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    // w-2 confirmed-failed → w-3's acceptance re-binds the same way.
+    set_execution_state(&store, &e2, ExecutionState::Queued, ExecutionState::Failed);
+    let (w3, e3, seq3) = adopt(&store, "adopt-3", &head);
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w3);
+    assert_eq!(
+        binding.recorded_seq, seq3,
+        "the row's recorded position is w-3's acceptance commit"
+    );
+
+    // A re-review arm on the moved head resolves the row to the live
+    // Work and mints its review under it — nothing mints under the
+    // terminal works.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arm_latest(&store, "cr-1").expect("the arm recorded");
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    assert_eq!(
+        arm.bound_work_id.as_ref(),
+        Some(&w3),
+        "the arm resolves the live bound Work"
+    );
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w3 && r.execution_id == e3),
+        "the re-review mints under the live Work: {requests:?}"
+    );
+    for dead in [&w1, &w2, &w3] {
+        assert_eq!(
+            store
+                .transact(|tx| tx.executions_for_work(dead))
+                .unwrap()
+                .len(),
+            1,
+            "no successor Execution mints under {dead:?}"
+        );
+    }
+
+    // The settle gate's work-scoped round lookup resolves the live
+    // Work's own seal on the current target — the PR-cluster wedge
+    // where rounds could only ever seal under the dead producer is
+    // gone.
+    store
+        .transact(|tx| {
+            let target = workloop_core::work::current_target(tx, &w3)?
+                .expect("the adopted Work derives a diff target");
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-w3".into(),
+                    work_id: w3.clone(),
+                    target: target.clone(),
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "set-w3".into(),
+                    generation: 0,
+                    seq,
+                },
+                occurrences: vec![],
+            })?;
+            let sealed = workloop_core::work::latest_round_for_target(tx, &w3, &target)?;
+            assert_eq!(
+                sealed.map(|r| r.id),
+                Some("round-w3".to_string()),
+                "the live Work's own sealed round satisfies the gate"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The row check carries the same `ineligible` shape when the bound
+/// Work is a live lane Work the `change_binding` column never carried
+/// (#599): adoption stays refused, naming the owner.
+#[test]
+fn an_adopt_against_a_live_bound_lane_work_is_ineligible() {
+    let store = store();
+    let (work, _execution) = submit(&store, "lane");
+    bind_change(&store, &work);
+    let d = adopt_decision(&store, "adopt-vs-lane", &hex40('a'));
+    assert!(
+        matches!(
+            &d,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == work
+        ),
+        "a live bound lane Work refuses the adoption: {d:?}"
+    );
+}
+
+/// A CLI-`adopt`ed Work is write-capable (#382): the `adopted`
+/// provenance its binding row carries (#599) must not exempt it from
+/// the producer-liveness clauses — an outstanding head-moving intent
+/// defers the arm `producer_live` exactly as it would on a lane
+/// binding, and the arm releases once the intent applies
+/// (review-arming.md §2.7 invariant 1).
+#[test]
+fn an_adopted_works_pending_head_moving_intent_defers_the_arm() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-push", &hex40('a'));
+    // The adopted Work converged and now waits on its own evidence
+    // while a republish of its produced head is still outstanding.
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Waiting);
+    insert_intent(
+        &store,
+        &w1,
+        "push-1",
+        HostAction::PushRef {
+            branch: "contrib/feature".into(),
+            produced: rev(&hex40('b')),
+            expected_prior: Some(rev(&hex40('a'))),
+        },
+        HostActionStatus::Pending,
+    );
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+    assert_eq!(arm.bound_work_id.as_ref(), Some(&w1));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review mints while a head-moving intent is outstanding"
+    );
+
+    // The push lands — the next pass releases the arm and admits the
+    // review under the waiting Execution (D3).
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: "push-1".into(),
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    let report = service(&store, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(report.armed, 1);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w1 && r.execution_id == e1),
+        "the released arm mints its review under the adopted Work: {requests:?}"
+    );
+}
+
+/// A queued Execution on a write-capable adopted Work whose recorded
+/// next role is not Review is a queued producer, not the arm's review
+/// vehicle — the arm defers `producer_live` on it, then mints a
+/// review successor once the producer settles. The adopted-vehicle
+/// exemption covers `next_role = Review` only.
+#[test]
+fn an_adopted_works_queued_producer_defers_the_arm() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-coding", &hex40('a'));
+    // A convergence re-queue: the bound Execution is queued to
+    // produce, not to review.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            execution.next_role = Some(InvocationRole::Coding);
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review mints into a queued producer vehicle"
+    );
+
+    // The producer settles terminal — the arm mints its review
+    // successor under the live adopted Work.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let report = service(&store, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(report.armed, 1);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w1 && r.execution_id != e1),
+        "the successor mints under the adopted Work: {requests:?}"
+    );
+}
+
 // --- Idempotent delivery --------------------------------------------------
 
 #[test]

@@ -1357,6 +1357,29 @@ fn decide_adopt(
             ));
         }
     }
+    // The durable `change_bindings` row carries the same one-owner
+    // contract on the arm side (#599): it can name a lane or
+    // review-arm Work the `change_binding` column never carries, so a
+    // live bound Work refuses adoption the same way. A row naming a
+    // terminal Work does not refuse — the acceptance commit re-binds
+    // the row to the admitted Work below.
+    let bound_row = tx.change_binding(&change.repository, change.change_request.as_str())?;
+    if let Some(existing) = &bound_row
+        && live.contains(&existing.work_id)
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(existing.work_id.clone()),
+                vec![format!(
+                    "change request {} already bound to {}",
+                    change.change_request, existing.work_id.0
+                )],
+            ),
+            vec![],
+        ));
+    }
     // Recorded observation may disagree with the bound head: a
     // `ChangeHead` fact already on file for this change names the head
     // the coordinator last saw. Admission binds the operator's exact
@@ -1560,7 +1583,7 @@ fn decide_adopt(
 
     // The adopted Work's first Invocation is Review — the change's
     // head already exists and only needs converging, never producing.
-    admit_work(
+    let (decision, mut effects) = admit_work(
         tx,
         config,
         req,
@@ -1573,7 +1596,37 @@ fn decide_adopt(
         Some(Box::new(change_binding)),
         Some(InvocationRole::Review),
         spec_invariant_set,
-    )
+    )?;
+    // The `change_bindings` row names the change's live bound work
+    // (#599): acceptance re-binds a row left naming a terminal Work to
+    // the admitted Work, and writes the row outright when adoption
+    // precedes any arm resolution, so `binding.work_id`-keyed arm
+    // dispatch and sealed-coverage checks resolve against the live
+    // work — never a dead producer. CAS on `recorded_seq` turns a row
+    // concurrently advanced past what admission read into a typed
+    // conflict; the adopted binding's target/base revisions ride the
+    // row exactly as the arm-side adoption records them.
+    if let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        committed_at: seq,
+        ..
+    } = &decision
+    {
+        effects.push(Effect::UpsertChangeBinding {
+            binding: crate::arm::ChangeBinding {
+                repository: change.repository.clone(),
+                change_request: change.change_request.as_str().to_string(),
+                work_id: work_id.clone(),
+                target_branch: Some(target_branch.to_string()),
+                base: Some(base.clone()),
+                target_revision: None,
+                provenance: crate::arm::BindingProvenance::Adopted,
+                recorded_seq: *seq,
+            },
+            expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
+        });
+    }
+    Ok((decision, effects))
 }
 
 /// The shared admission tail for `submit` and `adopt`: the durable spec
