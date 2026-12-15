@@ -3,14 +3,17 @@
 - **Reviewed head**: PR #753 head `8c8395210237a6540a32429f36edf5d30fd1e776`
   — the `origin/main...8c839521` diff (coordinator `remote_verify.rs`
   bound + endpoint `runner.rs` retention sweep), 2026-12-15. The
-  first converge round (verdict `4ab72d0e` on `8c839521`) touches
-  only docs — this record and `docs/retention-policy.md:28` — so the
-  pin still covers every claim below except this record's own
-  content.
+  first converge round (verdict `4ab72d0e` on `8c839521`) and the
+  second (verdict `6f9e6458` on `d0b9337b`) touch only docs — this
+  record, `docs/retention-policy.md:28`, `docs/remote-executor.md`,
+  `crates/workloop-executor/src/state.rs`'s module contract, and
+  `AGENTS.md`'s identity-before-effect bullet — so the pin still
+  covers every claim below except this record's own content.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md` and the #667 recovery contract,
-  plus the machine shadow-review round on `8c839521` (verdict
-  `4ab72d0e`, 2 findings) — dispositions recorded below. External
+  plus the machine shadow-review rounds on `8c839521` (verdict
+  `4ab72d0e`, 2 findings) and `d0b9337b` (verdict `6f9e6458`,
+  3 findings) — dispositions recorded below. External
   manifest review (pi) returned no findings.
 - **Scope**: the acknowledge leg of a `collected` remote verification
   run — `crates/workloop-exec/src/remote_verify.rs:101`
@@ -92,6 +95,9 @@
 | Missing per-change security-review record for a required-tier diff | Resolved by this document | `docs/security/reviews/` |
 | Shadow review round on `8c839521` (verdict `4ab72d0e`): this record did not pin a reviewed commit SHA and cited no `file:line` locations | Resolved in the converge round — head pinned above; every claim now cites `file:line` actually read | `docs/security/review-policy.md:126-130` |
 | Shadow review round on `8c839521` (verdict `4ab72d0e`): `docs/retention-policy.md:28` still gated remote body reclaim on a durable ACK only, contradicting the bounded-retention sweep | Resolved in the converge round — the bullet now names both retention exits: durable acknowledge tombstone or `collected_at` + endpoint retention bound on the endpoint's clock, with the late-acknowledge path preserved | `docs/retention-policy.md:28`; `docs/executor-transport-contract.md:596-604` |
+|| Shadow review round on `d0b9337b` (verdict `6f9e6458`): the retention sweep reclaims staged bodies without an acknowledgement tombstone while `AGENTS.md`'s identity-before-effect invariant still states "acknowledgement tombstone before body reclaim" unconditionally | Resolved in the converge round — the invariant now names the single tombstone-less exit (the `collected`-record retention expiry) and the decided #667 semantics that follow it; the acknowledge-path ordering is unchanged | `AGENTS.md`; `crates/workloop-executor/src/runner.rs:2421-2450` |
+|| Shadow review round on `d0b9337b` (verdict `6f9e6458`): the `docs/remote-executor.md` retention bullet stated the tombstone ordering unconditionally, then carved out the sweep — internally contradictory | Resolved in the converge round — the bullet now enumerates the two bounded exits up front (acknowledgement tombstone before removal; or `collected_at` + retention bound, tombstone-less) | `docs/remote-executor.md`; `docs/executor-transport-contract.md:596-604` |
+|| Shadow review round on `d0b9337b` (verdict `6f9e6458`): the durable-state module contract still said WIP bodies are retained only "until a matching durable acknowledgement permits cleanup" | Resolved in the converge round — the module doc now names the retention-expiry exit for `collected` records | `crates/workloop-executor/src/state.rs:1-10` |
 
 ## Residual risk
 
