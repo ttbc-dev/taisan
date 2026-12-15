@@ -532,6 +532,151 @@ fn retry_requires_confirmed_failure() {
     assert_eq!(e2.ordinal, 1);
 }
 
+/// Seed the Work's usage row so `first_dispatch` sits `used` automatic
+/// seconds before `NOW` — the durable record `automatic_seconds_used`
+/// reads.
+fn spend_automatic_seconds(store: &SqliteStore, work_id: &WorkId, used: u64) {
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - used as i64);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .expect("usage row seeds");
+}
+
+fn retry_cmd(
+    key: &str,
+    work_id: &WorkId,
+    version: WorkVersion,
+    eid: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: version,
+            expected_execution_id: eid.clone(),
+        },
+    )
+}
+
+#[test]
+fn retry_refuses_once_the_automatic_time_ceiling_is_consumed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("at1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    let used = limit + 100;
+    spend_automatic_seconds(&store, &work_id, used);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("at2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the refusal names the consumed figure and the limit: {evidence}"
+    );
+    assert!(
+        evidence.contains("extend-budget") && evidence.contains("new Work"),
+        "the refusal names the repair path: {evidence}"
+    );
+    // No dead-letter Execution is minted and no version is burned.
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .unwrap()
+            .version,
+        work.version
+    );
+}
+
+#[test]
+fn retry_refuses_at_the_exact_automatic_time_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    // `used == limit`: zero automatic seconds remain, so the refusal is
+    // "meets or exceeds", stricter than the dispatch seam's `>`.
+    spend_automatic_seconds(&store, &work_id, limit);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ab2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the boundary mints no successor"
+    );
+}
+
+#[test]
+fn retry_accepted_after_the_automatic_time_limit_is_extended() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ax1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    spend_automatic_seconds(&store, &work_id, limit + 100);
+
+    // The recorded extension widens the stored policy bound — what an
+    // extend-budget decision writes. The gate reads the current policy
+    // row, not a cached one.
+    store
+        .transact(|tx| {
+            let mut work_row = tx.work(&work_id)?.expect("work exists");
+            let expected = work_row.version;
+            work_row.policy.automatic_time_limit_seconds += 1_000;
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ax2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let e2 = read_execution(&store, &e2);
+    assert_eq!(e2.state, ExecutionState::Queued);
+    assert_eq!(e2.ordinal, 1);
+}
+
 #[test]
 fn stale_work_version_is_rejected() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -16610,34 +16755,45 @@ fn an_extended_automatic_time_limit_lets_the_retried_execution_dispatch() {
     assert_eq!(read_execution(&store, &e2).state, ExecutionState::Ready);
 }
 
-/// #709: without a recorded extension the ceiling stays answerable —
-/// the retried successor re-fails the same work-wide bound.
+/// #709/#741: without a recorded extension the ceiling stays answerable —
+/// `retry` on the exhausted Work is refused `ineligible` at decision
+/// time rather than minting a successor that instantly re-fails.
 #[test]
-fn an_unextended_automatic_time_limit_refails_the_retried_execution() {
+fn an_unextended_automatic_time_limit_refuses_the_retry() {
     let store = SqliteStore::in_memory(2).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("xu1"), NOW).unwrap());
     exhaust_automatic_time(&store, &work_id, 100);
     sweep(&store, &config(), NOW).unwrap();
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
-
-    // Retry mints a successor, but the unchanged ceiling settles it at
-    // the first gate evaluation — exhaustion is never silently absorbed.
-    let (_, e2) = accepted_with_execution(
-        &handle_command(
-            &store,
-            &config(),
-            &retry_execution("xu2", &work_id, work_version(&store, &work_id), &e1),
-            NOW,
-        )
-        .unwrap(),
-    );
-    sweep(&store, &config(), NOW).unwrap();
-    let settled = read_execution(&store, &e2);
+    let settled = read_execution(&store, &e1);
     assert_eq!(settled.state, ExecutionState::Failed);
     assert_eq!(
         settled.terminal_code.as_deref(),
         Some("automatic_time_exhausted")
+    );
+
+    // The unchanged ceiling refuses the retry at decision time — no
+    // dead-letter successor is minted and no version is burned.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("xu2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains("automatic-time ceiling consumed"),
+        "the refusal names the consumed ceiling: {evidence}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the refusal mints no successor Execution"
     );
 }
 
