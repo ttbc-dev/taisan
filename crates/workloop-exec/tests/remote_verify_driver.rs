@@ -789,11 +789,18 @@ fn verify_result(
             writable_paths: vec![],
             dependency_mounts: vec![],
         },
+        HandoffRepository {
+            host: "local".into(),
+            repository: artifact_id.into(),
+        },
     )
 }
 
 /// The same evidence body under a caller-chosen environment report —
-/// the re-binding tests' forged/drifted descriptor.
+/// the re-binding tests' forged/drifted descriptor — naming the
+/// repository `request_anchor` resolves for the subject: the local
+/// artifact store's own for a body-less dispatch, the Work's bound
+/// repository for an adopted head (#664).
 fn verify_result_with_env(
     verification_id: &str,
     artifact_id: &str,
@@ -801,6 +808,7 @@ fn verify_result_with_env(
     argv_set: &[Vec<String>],
     outcome: &str,
     environment: VerifyEnvironmentReport,
+    repository: HandoffRepository,
 ) -> Vec<u8> {
     let command_set_digest = verify_command_set_digest(argv_set).unwrap();
     let environment_digest = verify_environment_digest(
@@ -833,10 +841,7 @@ fn verify_result_with_env(
         format_version: VERIFY_RESULT_V1_FORMAT.into(),
         verification_id: verification_id.into(),
         artifact_id: artifact_id.into(),
-        repository: HandoffRepository {
-            host: "local".into(),
-            repository: artifact_id.into(),
-        },
+        repository,
         produced_commit: produced.into(),
         command_set_digest,
         environment,
@@ -1499,6 +1504,10 @@ fn evidence_reporting_foreign_egress_invalidates_the_record() {
             writable_paths: vec![],
             dependency_mounts: vec![],
         },
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
+        },
     );
     let (driver, _factory) = ScriptedFactory::up(vec![
         prepared(),
@@ -1549,6 +1558,10 @@ fn evidence_reporting_a_drifted_writable_set_invalidates_the_record() {
                 cache_digests: vec![],
                 writable_paths: reported,
                 dependency_mounts: vec![],
+            },
+            HandoffRepository {
+                host: "local".into(),
+                repository: aid.clone(),
             },
         );
         let (driver, _factory) = ScriptedFactory::capable(
@@ -1605,6 +1618,10 @@ fn writable_paths_negotiate_before_the_launch() {
             cache_digests: vec![],
             writable_paths: vec!["dist".into()],
             dependency_mounts: vec![],
+        },
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
         },
     );
     let (driver, factory) = ScriptedFactory::capable(
@@ -1714,6 +1731,10 @@ fn a_capability_miss_refusal_stands_down_then_redrives() {
             cache_digests: vec![],
             writable_paths: vec!["dist".into()],
             dependency_mounts: vec![],
+        },
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
         },
     );
     let (driver, _factory) = ScriptedFactory::capable(
@@ -2493,6 +2514,159 @@ fn staging_past_the_verify_window_still_starts_the_remote_run() {
     );
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+/// #760 regression — the production defect: an adopted head has no
+/// producing invocation, so `artifact_handoff` yields no row and the
+/// bound lookup fell through to the 300 s v1 class —
+/// `verify/adopted/w-143/…` runs minted `timeout_ms: 300000` and a
+/// real `npm test` could never finish, leaving the requirement
+/// `inconclusive` forever. The adopted provenance row is the
+/// subject's own coordinator-recorded trusted declaration, so the
+/// minted task carries the approved v2 class (30 min / 8 MiB). An
+/// adopted subject has no wire request deadline, so nothing clamps
+/// the bound — the run still seals staging plus the verify window.
+#[test]
+fn an_adopted_head_mints_the_v2_remote_verify_bound() {
+    let argv_set = vec![vec!["npm".to_string(), "test".to_string()]];
+    let fixture = fixture("adopted-bound", argv_set.clone(), vec![]);
+
+    // The coordinator-recorded provenance row over the produced
+    // commit — remote-pinned, with no handoff row and no request
+    // body behind it (#382/#664).
+    let aid = format!("adopted/{}/{}", fixture.seed.work_id.0, fixture.produced);
+    let ws_dir = fixture
+        .layout
+        .workspace_root
+        .join(format!("ws-{}", fixture.seed.work_id.0));
+    git(
+        &ws_dir,
+        &[
+            "push",
+            fixture.layout.repository.to_str().unwrap(),
+            &format!("{}:{}", fixture.produced, artifact_ref(&aid)),
+        ],
+    );
+    let artifact = AdoptedArtifact {
+        artifact_id: aid.clone(),
+        work_id: fixture.seed.work_id.clone(),
+        produced: fixture.produced.clone(),
+        base: fixture.base.clone(),
+        verification_placement: Some(VerificationPlacement {
+            target: PlacementTarget::Remote,
+            executor: EXECUTOR.into(),
+        }),
+        manifest_digest: "cd".repeat(32),
+        recorded_seq: 0,
+    };
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = artifact.clone();
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact { artifact: row })
+        })
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .transact(|tx| tx.artifact_handoff(&aid))
+            .unwrap()
+            .is_none(),
+        "the adopted subject carries no handoff row — the #760 fall-through"
+    );
+
+    // The adopted subject's wire repository is the Work's recorded
+    // binding, and the collected evidence binds against it.
+    let repository = HandoffRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result_with_env(
+        &verification_id,
+        &aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        },
+        repository.clone(),
+    );
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Adopted(artifact),
+        &VerifySpec {
+            verification_argv: argv_set.clone(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        &HashMap::new(),
+        NOW,
+    )
+    .unwrap();
+
+    // The staged task carries the approved v2 class — the production
+    // run's `timeout_ms: 300000` is now the 30 min / 8 MiB profile.
+    let sent = factory.sent();
+    let items = sent[0].payload["items"].as_array().unwrap();
+    let task_item = items.iter().find(|i| i["item_id"] == "request").unwrap();
+    let task = VerifyTaskV1::parse(&decode_b64(task_item["data_b64"].as_str().unwrap())).unwrap();
+    assert_eq!(task.bounds.per_command_timeout_ms, 30 * 60 * 1000);
+    assert_eq!(task.bounds.output_cap_bytes, 8 * 1024 * 1024);
+    assert_eq!(
+        task.repository, repository,
+        "the adopted task declares the Work's bound repository"
+    );
+
+    // The sealed run deadline stays finite: the staging bound plus
+    // the v2 verify window — with no wire request deadline there is
+    // nothing to clamp it from above.
+    let mut adopted_runs = fixture
+        .store
+        .transact(|tx| tx.verification_runs_for_artifact(&aid))
+        .unwrap();
+    adopted_runs.sort_by_key(|r| r.updated_seq);
+    let run = adopted_runs.pop().expect("the adopted run row exists");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["timeout_ms"].as_u64(), Some(30 * 60 * 1000));
+    let (timeout, _cap) = handoff::verification_bounds(&fixture.store, &aid, NOW).unwrap();
+    let verify_seconds = timeout.as_secs() as i64 * argv_set.len() as i64 + 120;
+    assert_eq!(
+        run.deadline_unix_seconds,
+        detail["prepare_deadline_unix_seconds"]
+            .as_i64()
+            .expect("the staging bound seals on the run detail")
+            + verify_seconds,
+        "the run deadline seals staging plus the v2 verify window"
+    );
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+
+    // The produced-head fixture with no stored request body keeps
+    // the recorded v1 class — the widened bound never leaks sideways.
+    let (v1_timeout, v1_cap) =
+        handoff::verification_bounds(&fixture.store, &fixture.handoff.artifact_id, NOW).unwrap();
+    assert_eq!(v1_timeout.as_secs(), 300);
+    assert_eq!(v1_cap, 64 * 1024);
+
+    let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
 /// #738: the staging bound is a real bound — a `bound` run whose
