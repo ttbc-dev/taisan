@@ -9,6 +9,7 @@ mod intake;
 mod run_loop;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use run_loop::{
@@ -630,6 +631,76 @@ pub(crate) fn main() {
     }
 }
 
+/// How long a mutating operator command waits on the store writer lock
+/// before `SQLITE_BUSY` surfaces as the typed `store` refusal. The run
+/// loop's per-phase commits hold the writer through most of a ~150 s
+/// pass, so the store's 5 s default made every mutating command racing
+/// a pass fail with `store error: database is locked` (#742). The bound
+/// spans a normal pass; the connection's busy handler retries each
+/// lock acquisition — the open-time housekeeping writes and the
+/// mutation's `BEGIN IMMEDIATE` — on a bounded backoff, so a command
+/// commits once the writer releases. Past the bound the refusal is
+/// unchanged: fail-closed, same `store` reason, no silent success.
+const OPERATOR_BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Whether the command writes to the store. Only mutating operator
+/// commands open with [`OPERATOR_BUSY_TIMEOUT`]. Read-only commands
+/// still contend for the writer lock briefly — `init`'s housekeeping
+/// writes run on every open — but keep the 5s default so they fail
+/// fast with the typed `store` refusal instead of waiting out a pass;
+/// `run` is the loop that holds the lock, so a longer wait there
+/// would just delay store-error latency. The match is exhaustive so
+/// a new command must decide its class.
+fn command_writes(command: &Commands) -> bool {
+    match command {
+        Commands::Submit { .. }
+        | Commands::Adopt { .. }
+        | Commands::Retry { .. }
+        | Commands::Resume { .. }
+        | Commands::ExtendBudget { .. }
+        | Commands::Cancel { .. }
+        | Commands::Acknowledge { .. }
+        | Commands::JudgeFindings { .. }
+        | Commands::ReleaseJudgment { .. }
+        | Commands::ClaimResources { .. }
+        | Commands::ReleaseResources { .. }
+        | Commands::Propose { .. }
+        | Commands::Intake => true,
+        // Nested commands classify explicitly too: a new mutating
+        // Retention variant must decide, not silently fall to the
+        // read-only wait.
+        Commands::Retention { command } => match command {
+            RetentionCommands::Cleanup { execute, .. } => *execute,
+            RetentionCommands::Report => false,
+        },
+        Commands::Run { .. }
+        | Commands::WorkList
+        | Commands::IntakeRuns { .. }
+        | Commands::IntakeDetail { .. }
+        | Commands::WorkDetail { .. }
+        | Commands::Attention { .. }
+        | Commands::Capacity
+        | Commands::Anomalies { .. }
+        | Commands::CommandResult { .. }
+        | Commands::Evidence { .. }
+        | Commands::Init { .. }
+        | Commands::Check { .. }
+        | Commands::SandboxRelay { .. } => false,
+    }
+}
+
+fn open_store(
+    command: &Commands,
+    db: &Path,
+    capacity: u32,
+) -> Result<SqliteStore, workloop_core::store::StoreError> {
+    if command_writes(command) {
+        SqliteStore::open_with_busy_timeout(db, capacity, OPERATOR_BUSY_TIMEOUT)
+    } else {
+        SqliteStore::open(db, capacity)
+    }
+}
+
 fn run(cli: Cli) -> i32 {
     // The in-sandbox CONNECT relay is spawned by the containment
     // wrapper as the sandbox init: it must run before any
@@ -729,7 +800,7 @@ fn run(cli: Cli) -> i32 {
             Some(StoreProbe::Existing) => {}
         }
     }
-    let store = match SqliteStore::open(&db_abs, installation.capacity) {
+    let store = match open_store(&cli.command, &db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),
     };

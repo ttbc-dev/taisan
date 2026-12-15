@@ -429,13 +429,33 @@ pub enum StoreProbe {
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity)
+        Self::init(conn, capacity, BUSY_TIMEOUT)
+    }
+
+    /// Open with an explicit writer-lock wait budget. Mutating operator
+    /// commands open through this with a bound that spans a normal
+    /// run-loop pass: the connection's busy handler then retries every
+    /// lock acquisition — the housekeeping writes below and each
+    /// `transact`'s `BEGIN IMMEDIATE` — on a bounded backoff instead of
+    /// surfacing `SQLITE_BUSY` to the operator mid-pass. Past the bound
+    /// the same `StoreError::Internal` refusal surfaces; the wait
+    /// changes only whether a transient lock is an immediate failure.
+    /// The budget is per lock acquisition, not a deadline across the
+    /// command: a sequence of contended acquisitions is each bounded,
+    /// never unbounded.
+    pub fn open_with_busy_timeout(
+        path: &std::path::Path,
+        capacity: u32,
+        busy_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path).map_err(internal)?;
+        Self::init(conn, capacity, busy_timeout)
     }
 
     /// In-memory store for contract tests.
     pub fn in_memory(capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(internal)?;
-        Self::init(conn, capacity)
+        Self::init(conn, capacity, BUSY_TIMEOUT)
     }
 
     /// Read-only probe for the missing-store gate: classify `path` by
@@ -471,12 +491,12 @@ impl SqliteStore {
         }
     }
 
-    fn init(conn: Connection, capacity: u32) -> Result<Self, StoreError> {
+    fn init(conn: Connection, capacity: u32, busy_timeout: Duration) -> Result<Self, StoreError> {
         // Install the busy handler first so even the WAL/schema batch below
         // waits on a concurrent initializer instead of failing with
         // SQLITE_BUSY; a residual timeout still maps to `StoreError::Internal`,
         // which callers propagate without persisting a rejection.
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(internal)?;
+        conn.busy_timeout(busy_timeout).map_err(internal)?;
         // foreign_keys is per-connection state; journal_mode persists in
         // the file header, so it is deferred until after the format gate
         // — a refused file must not be mutated.
@@ -536,7 +556,7 @@ impl SqliteStore {
                 // The stamp only ever moves 0 -> FORMAT_VERSION (one
                 // atomic bootstrap commit), so the re-run reads a nonzero
                 // stamp, skips this branch, and cannot recurse again.
-                return Self::init(conn, capacity);
+                return Self::init(conn, capacity, busy_timeout);
             }
             bootstrapping = true;
         } else if version < FORMAT_VERSION {
@@ -1558,7 +1578,7 @@ impl SqliteStore {
                 .map_err(internal)?;
             if stamped != 0 {
                 tx.rollback().map_err(internal)?;
-                return Self::init(conn, capacity);
+                return Self::init(conn, capacity, busy_timeout);
             }
             tx.execute_batch(SCHEMA).map_err(internal)?;
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
