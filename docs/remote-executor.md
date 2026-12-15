@@ -188,7 +188,13 @@ settles and the slot frees. A possibly-live orphan the drive can
 never reach fences `unanswerable` instead of being skipped, since
 the slot probe reads it as a same-endpoint candidate either way —
 and a `conflicting_replay` residue keeps its own fence class, since
-ledger disagreement is not a never-started proof.
+ledger disagreement is not a never-started proof. The close runs the
+driven path's semantics on the durable record alone: a bound stop
+proof is adopted, a sealed never-started verdict reports
+`LaunchRefused` to an unresolved Invocation, a durable fence is
+re-reported rather than settled over, and one orphan's ledger
+corruption fences `record_corrupt` or defers instead of aborting the
+sweep.
 
 A *sealed* start receipt is therefore final for that request by
 construction: the durable operation ledger admits exactly one `start`

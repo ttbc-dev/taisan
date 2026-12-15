@@ -9,7 +9,8 @@
   shadow-review rounds (verdicts `d4140e919508`, `60ce053581b7`,
   `6165a8a1f9a9`, `92b15b14d001`, `492167407fd2`, `be285ebf044f`,
   `57c6a4a35889`, `d6051878838a`, `56d95fef193e`,
-  `46c8cbe153ea`) — every finding's disposition is recorded below.
+  `46c8cbe153ea`, `e30285ce2f53`) — every finding's disposition is
+  recorded below.
 - **Scope**: `crates/workloop-exec/src/remote_reconcile.rs`,
   `remote_driver.rs`, `remote_dispatch.rs`, `remote_verify.rs`,
   `supervisor.rs`, `crates/workloop-core/src/store.rs`,
@@ -180,6 +181,21 @@
   lands, which the driven path and the orphan close both still emit.
   `ensure_started` reports it `Unknown` for the same reason — it
   cannot prove the start never ran.
+- **Verdict `e30285ce2f53` — the orphan close propagated
+  operation-ledger read errors out of the sweep, so one corrupted
+  orphan aborted reconciliation for every other binding; and it
+  settled every non-possibly-live `WriterState` directly — a
+  `Terminal` proof was never adopted, a `NeverStarted` verdict never
+  reported `LaunchRefused`, and an already-fenced cursor was settled
+  over** (`remote_driver.rs:1202-1229`). **Resolved** — the orphan
+  close mirrors the driven path: corrupt ledgers fence
+  `RecordCorrupt` (integrity errors) or absorb contention through the
+  same `absorb_reconcile_outcome` `reconcile_one` runs (extracted as a
+  shared helper); a bound terminal proof is adopted before settling;
+  a never-started verdict reports `LaunchRefused` to an unresolved
+  Invocation; and a durable fence is re-reported, never settled —
+  `settled=true` would drop the fence fact's at-least-once repair
+  duty. The settled/backoff cursor gates apply like the driven path's.
 
 ## Accepted residues
 
