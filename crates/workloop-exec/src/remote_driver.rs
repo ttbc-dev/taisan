@@ -62,10 +62,11 @@ use crate::remote_dispatch::{
 };
 use crate::remote_reconcile::{
     Answer, CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, CredentialDeliveryOutcome,
-    ReconcileReport, RemoteTransport, TransportError, WriterState, count_fault, count_kind,
-    deadline_payload, emit_fence, issue_or_replay, mint_command, possibly_live, receipt_reason,
-    reconcile_request, record_and_issue, remote_identity, report_fact,
-    required_transfer_capability, settle_request, terminal_receipt, unreceipted_op, writer_state,
+    ReconcileReport, RemoteTransport, TransportError, WriterState, absorb_reconcile_outcome,
+    adopt_terminal, count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay,
+    mint_command, possibly_live, receipt_reason, reconcile_request, record_and_issue, refence_fact,
+    remote_identity, report_fact, required_transfer_capability, reset_cursor, settle_request,
+    stored_fence, terminal_receipt, unreceipted_op, writer_state,
 };
 use crate::supervisor::ExecError;
 
@@ -1174,10 +1175,14 @@ pub fn drive_remote(
 /// binding as a same-endpoint candidate
 /// (`executor_bindings_for_endpoint` fails closed on an unresolvable
 /// placement), so skipping it silently wedges the endpoint slot on
-/// the recorded residue (#756 review). An empty reservation — no
-/// recorded start, so no writer can ever exist under it — settles;
-/// a possibly-live residue fences `unanswerable`, the named
-/// Attention that owns the question a transport can never answer.
+/// the recorded residue (#756 review). The close mirrors the driven
+/// path's semantics on the durable record alone — terminal proofs are
+/// adopted, ledger disagreements keep the `conflicting_replay`
+/// class, never-started verdicts resolve the writer, and a possibly
+/// live residue fences `unanswerable`, the named Attention that owns
+/// the question a transport can never answer. One orphan's
+/// contention or corruption never aborts the sweep — the same
+/// absorption `reconcile_one` runs for driven bindings.
 fn reconcile_orphaned_binding(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -1185,13 +1190,32 @@ fn reconcile_orphaned_binding(
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    absorb_reconcile_outcome(
+        reconcile_orphaned_binding_inner(store, config, binding, now_unix_seconds, report),
+        store,
+        config,
+        &request_id,
+        now_unix_seconds,
+        report,
+    )
+}
+
+fn reconcile_orphaned_binding_inner(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
     let fields = match binding.fields() {
         Ok(f) => f,
         Err(e) => {
             return emit_fence(
                 store,
                 config,
-                &binding.request_id,
+                &request_id,
                 RemoteFenceClass::RecordCorrupt,
                 &format!("executor binding failed verification: {e}"),
                 now_unix_seconds,
@@ -1199,7 +1223,86 @@ fn reconcile_orphaned_binding(
             );
         }
     };
-    let ops = store.transact(|tx| tx.executor_operations_for_request(&binding.request_id))?;
+    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // A settled orphan owes the pass nothing; inside the fault window
+    // it is owed nothing either — the persisted backoff gate the
+    // driven path applies to the same cursor.
+    if prior.as_ref().is_some_and(|c| c.settled) {
+        return Ok(());
+    }
+    if prior.as_ref().is_some_and(|c| {
+        c.fenced_class.is_none() && now_unix_seconds * 1000 < c.next_attempt_unix_ms
+    }) {
+        report.held.push(request_id);
+        return Ok(());
+    }
+    // A corrupt operation ledger fences this binding instead of
+    // aborting the sweep — the same integrity arm the driven pass
+    // runs on the same read (#756 review).
+    let ops = match store.transact(|tx| tx.executor_operations_for_request(&request_id)) {
+        Ok(ops) => ops,
+        Err(e) => {
+            let detail = e.to_string();
+            if detail.contains("integrity") {
+                return emit_fence(
+                    store,
+                    config,
+                    &request_id,
+                    RemoteFenceClass::RecordCorrupt,
+                    &format!("operation ledger failed verification: {detail}"),
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            return Err(ExecError::Store(e));
+        }
+    };
+    let request = store.transact(|tx| tx.request(&request_id))?;
+    let invocation = store.transact(|tx| tx.invocation_for_request(&request_id))?;
+
+    // A bound stop proof is adopted before any settle — the driven
+    // path's terminal arm, run on the orphan's durable record.
+    if let Some(receipt) = terminal_receipt(&ops, &fields.bound_incarnation_id) {
+        adopt_terminal(
+            store,
+            config,
+            &request,
+            &invocation,
+            &fields,
+            &receipt,
+            now_unix_seconds,
+            report,
+        )?;
+        // Fenced requests never settle: the `RemoteFence` fact repair
+        // duty outlives the adoption.
+        return if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
+            Ok(())
+        } else {
+            settle_request(store, &request_id, &prior)
+        };
+    }
+
+    // A durable fence is re-reported, never settled: marking the
+    // cursor settled would drop the `RemoteFence` fact's
+    // at-least-once repair duty. Without a request row there is no
+    // work to scan, so the re-report is skipped like the driven arm.
+    if let Some((stored_class, class)) = stored_fence(prior.as_ref()) {
+        if let Some(request) = &request {
+            refence_fact(
+                store,
+                config,
+                request,
+                invocation.as_ref().map(|i| i.id.clone()),
+                &stored_class,
+                class,
+                &request_id,
+                now_unix_seconds,
+                report,
+            )?;
+        }
+        return Ok(());
+    }
+
     match writer_state(&ops, &fields.bound_incarnation_id) {
         // `conflicting_replay` is ledger disagreement, not a
         // never-started proof — the orphan keeps the driven path's
@@ -1207,7 +1310,7 @@ fn reconcile_orphaned_binding(
         WriterState::LedgerConflict => emit_fence(
             store,
             config,
-            &binding.request_id,
+            &request_id,
             RemoteFenceClass::ConflictingReplay,
             "the orphaned binding's recorded start refuses as conflicting_replay",
             now_unix_seconds,
@@ -1216,17 +1319,38 @@ fn reconcile_orphaned_binding(
         state if possibly_live(&state) => emit_fence(
             store,
             config,
-            &binding.request_id,
+            &request_id,
             RemoteFenceClass::Unanswerable,
             "the binding's request or placement is missing; the possibly-live \
              residue can never be driven to a verdict",
             now_unix_seconds,
             report,
         ),
-        _ => {
-            let prior = store.transact(|tx| tx.executor_reconcile(&binding.request_id))?;
-            settle_request(store, &binding.request_id, &prior)
+        // A sealed never-started verdict resolves an unresolved
+        // writer as the launch refusal the driven arm reports; with
+        // the writer question already closed — or no Invocation to
+        // tell — the cursor settles like the driven arm (#756 review).
+        WriterState::NeverStarted { reason } => {
+            if let (Some(request), Some(invocation)) = (&request, &invocation)
+                && invocation.state.is_unresolved_writer()
+            {
+                report_fact(
+                    store,
+                    config,
+                    request,
+                    ObservationFact::LaunchRefused {
+                        invocation_id: invocation.id.clone(),
+                        reason: format!("remote_{reason}"),
+                    },
+                    format!("rec:{request_id}:refused:{reason}"),
+                    now_unix_seconds,
+                )?;
+                report.refused.push(request_id.clone());
+                return reset_cursor(store, &request_id, &prior);
+            }
+            settle_request(store, &request_id, &prior)
         }
+        _ => settle_request(store, &request_id, &prior),
     }
 }
 

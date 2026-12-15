@@ -932,26 +932,23 @@ pub(crate) fn is_reconcile_ledger_conflict(detail: &str) -> bool {
     .any(|prefix| detail.starts_with(prefix))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn reconcile_one(
+/// Fold one request's reconcile outcome into the pass's per-request
+/// bookkeeping: a reconcile-ledger `ConstraintConflict` is the
+/// documented `ledger_conflict` fence (contract §14), a refusal on
+/// any other surface or a typed fault defers this request alone, and
+/// store/IO failures still propagate — they are infrastructure, not
+/// one request's contention. The driven pass and the orphaned-binding
+/// close share this absorption so one request's corruption can never
+/// abort the sweep (#756 review).
+pub(crate) fn absorb_reconcile_outcome(
+    result: Result<(), ExecError>,
     store: &impl Store,
     config: &WorkloopConfig,
-    transport: &mut dyn RemoteTransport,
-    session_incarnation: &str,
-    binding: &ExecutorBinding,
+    request_id: &str,
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
-    let request_id = binding.request_id.clone();
-    match reconcile_one_inner(
-        store,
-        config,
-        transport,
-        session_incarnation,
-        binding,
-        now_unix_seconds,
-        report,
-    ) {
+    match result {
         // A reconcile-ledger write refused by the store — a cursor CAS
         // loss or a local replay conflict — is the documented
         // `ledger_conflict` fence (contract §14): the contested
@@ -962,7 +959,7 @@ pub(crate) fn reconcile_one(
             emit_fence(
                 store,
                 config,
-                &request_id,
+                request_id,
                 RemoteFenceClass::LedgerConflict,
                 &format!("reconcile write refused: {detail}"),
                 now_unix_seconds,
@@ -975,7 +972,7 @@ pub(crate) fn reconcile_one(
         // permanent fence for a write the ledger did not refuse.
         Err(ExecError::Store(StoreError::ConstraintConflict { detail })) => {
             report.faults.push((
-                request_id,
+                request_id.to_string(),
                 format!("reconcile write contested outside the ledger: {detail}"),
             ));
             Ok(())
@@ -986,11 +983,40 @@ pub(crate) fn reconcile_one(
         // failures still propagate: they are infrastructure, not one
         // request's contention.
         Err(ExecError::Fault(detail)) => {
-            report.faults.push((request_id, detail));
+            report.faults.push((request_id.to_string(), detail));
             Ok(())
         }
         other => other,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_one(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    transport: &mut dyn RemoteTransport,
+    session_incarnation: &str,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    absorb_reconcile_outcome(
+        reconcile_one_inner(
+            store,
+            config,
+            transport,
+            session_incarnation,
+            binding,
+            now_unix_seconds,
+            report,
+        ),
+        store,
+        config,
+        &request_id,
+        now_unix_seconds,
+        report,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2140,7 +2166,7 @@ pub(crate) fn stored_fence(
 /// fence-fact-at-least-once). A landed fact makes this a no-op; a
 /// re-report failure counts against this request, never the pass.
 #[allow(clippy::too_many_arguments)]
-fn refence_fact(
+pub(crate) fn refence_fact(
     store: &impl Store,
     config: &WorkloopConfig,
     request: &InvocationRequest,

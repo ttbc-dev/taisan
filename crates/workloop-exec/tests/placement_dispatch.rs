@@ -1615,6 +1615,21 @@ fn an_orphaned_binding_is_closed_never_skipped() {
     // Empty orphan: request and binding, no operations recorded.
     let empty_orphan = format!("{}:inv:empty", e.0);
     seed_orphan_binding(&store, &w, &e, &empty_orphan);
+    // Terminal orphan: a bound stop proof the close adopts before
+    // it settles — adoption is never skipped.
+    seed_peer_terminal(&store, &w, &e, "terminal");
+    let terminal_orphan = format!("{}:inv:terminal", e.0);
+    // Already-fenced orphan: settling over the cursor would drop the
+    // RemoteFence fact's at-least-once repair duty — the fence stands.
+    seed_peer_start(
+        &store,
+        &w,
+        &e,
+        "fenced",
+        Some(serde_json::json!({"status": "refused", "reason": "capability_missing"})),
+    );
+    let fenced_orphan = format!("{}:inv:fenced", e.0);
+    fence_peer(&store, &e, "fenced", "unanswerable");
 
     let port = std::sync::Arc::new(ScriptedRemoteDispatch {
         calls: AtomicUsize::new(0),
@@ -1653,6 +1668,22 @@ fn an_orphaned_binding_is_closed_never_skipped() {
             .unwrap()
             .is_some_and(|c| c.settled),
         "the empty orphan settles and releases the slot"
+    );
+    assert!(
+        report.reconcile.proven.contains(&terminal_orphan)
+            && store
+                .transact(|tx| tx.executor_reconcile(&terminal_orphan))
+                .unwrap()
+                .is_some_and(|c| c.settled),
+        "the terminal orphan's bound proof is adopted, then settled"
+    );
+    let fenced_cursor = store
+        .transact(|tx| tx.executor_reconcile(&fenced_orphan))
+        .unwrap()
+        .expect("the seeded fence cursor");
+    assert!(
+        fenced_cursor.fenced_class.as_deref() == Some("unanswerable") && !fenced_cursor.settled,
+        "an already-fenced orphan is re-reported, never settled over"
     );
 }
 
@@ -1806,6 +1837,31 @@ fn settle_peer(store: &SqliteStore, execution_id: &ExecutionId, peer: &str, sett
                     next_attempt_unix_ms: 0,
                     updated_seq: expected + 1,
                     settled,
+                },
+                expected_seq: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// Write a peer's reconcile cursor as fenced — the durable
+/// `RemoteFence` residue the close must never settle over.
+fn fence_peer(store: &SqliteStore, execution_id: &ExecutionId, peer: &str, class: &str) {
+    let peer_request = format!("{}:inv:{peer}", execution_id.0);
+    let expected = store
+        .transact(|tx| tx.executor_reconcile(&peer_request))
+        .unwrap()
+        .map_or(0, |c| c.updated_seq);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: peer_request.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: Some(class.to_string()),
+                    next_attempt_unix_ms: 0,
+                    updated_seq: expected + 1,
+                    settled: false,
                 },
                 expected_seq: expected,
             })
