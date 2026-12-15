@@ -1273,13 +1273,13 @@ fn reconcile_orphaned_binding_inner(
             now_unix_seconds,
             report,
         )?;
-        // Fenced requests never settle: the `RemoteFence` fact repair
-        // duty outlives the adoption.
-        return if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
-            Ok(())
-        } else {
-            settle_request(store, &request_id, &prior)
-        };
+        // Fenced requests never settle: they fall through to the
+        // durable-fence arm — the `RemoteFence` fact repair duty
+        // outlives the adoption, and the receipt is durable, so a bare
+        // return would drop the re-report on every pass.
+        if prior.as_ref().is_none_or(|c| c.fenced_class.is_none()) {
+            return settle_request(store, &request_id, &prior);
+        }
     }
 
     // A durable fence is re-reported, never settled: marking the
@@ -1300,6 +1300,7 @@ fn reconcile_orphaned_binding_inner(
                 report,
             )?;
         }
+        report.fenced.push((request_id, class));
         return Ok(());
     }
 

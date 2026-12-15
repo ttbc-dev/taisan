@@ -1922,6 +1922,13 @@ fn a_fenced_request_never_settles() {
         !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
         "a fenced request keeps its repair duty — never settled"
     );
+    assert!(
+        fence_decisions(&store, &seeded.work_id)
+            .iter()
+            .any(|d| d.contains("transport_exhausted")),
+        "the durable terminal receipt must not strand the refence arm — \
+         the fence fact is still re-reported after the adoption"
+    );
 }
 
 /// Inside the persisted backoff window the pass returns before the

@@ -1630,6 +1630,13 @@ fn an_orphaned_binding_is_closed_never_skipped() {
     );
     let fenced_orphan = format!("{}:inv:fenced", e.0);
     fence_peer(&store, &e, "fenced", "unanswerable");
+    // Fenced orphan carrying a bound terminal proof: the adoption
+    // arm must not strand the fence — the `RemoteFence` fact's
+    // re-report still runs, and the cursor is never settled over
+    // (#763 shadow review).
+    seed_peer_terminal(&store, &w, &e, "fenced-terminal");
+    let fenced_terminal_orphan = format!("{}:inv:fenced-terminal", e.0);
+    fence_peer(&store, &e, "fenced-terminal", "unanswerable");
 
     let port = std::sync::Arc::new(ScriptedRemoteDispatch {
         calls: AtomicUsize::new(0),
@@ -1653,6 +1660,14 @@ fn an_orphaned_binding_is_closed_never_skipped() {
             (
                 conflict_orphan,
                 workloop_core::observation::RemoteFenceClass::ConflictingReplay
+            ),
+            (
+                fenced_orphan.clone(),
+                workloop_core::observation::RemoteFenceClass::Unanswerable
+            ),
+            (
+                fenced_terminal_orphan.clone(),
+                workloop_core::observation::RemoteFenceClass::Unanswerable
             ),
             (
                 possibly_live_orphan,
@@ -1684,6 +1699,31 @@ fn an_orphaned_binding_is_closed_never_skipped() {
     assert!(
         fenced_cursor.fenced_class.as_deref() == Some("unanswerable") && !fenced_cursor.settled,
         "an already-fenced orphan is re-reported, never settled over"
+    );
+    assert!(
+        report.reconcile.proven.contains(&fenced_terminal_orphan),
+        "the fenced terminal orphan's bound proof is still adopted"
+    );
+    let fenced_terminal_cursor = store
+        .transact(|tx| tx.executor_reconcile(&fenced_terminal_orphan))
+        .unwrap()
+        .expect("the seeded fence cursor");
+    assert!(
+        fenced_terminal_cursor.fenced_class.as_deref() == Some("unanswerable")
+            && !fenced_terminal_cursor.settled,
+        "adoption never settles the fence away"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_work(&w))
+            .unwrap()
+            .iter()
+            .any(|o| matches!(
+                &o.fact,
+                ObservationFact::RemoteFence { request_id, .. }
+                    if request_id == &fenced_terminal_orphan
+            )),
+        "the fence fact's at-least-once repair survived the terminal adoption"
     );
 }
 

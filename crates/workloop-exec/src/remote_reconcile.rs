@@ -1134,13 +1134,13 @@ fn reconcile_one_inner(
         }
         // The terminal adoption was durable before this pass and
         // reported nothing — the request owes reconcile no further
-        // reads. Fenced requests never settle: the `RemoteFence` fact
-        // repair duty outlives the adoption.
-        return if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
-            Ok(())
-        } else {
-            settle_request(store, &request_id, &prior)
-        };
+        // reads. Fenced requests never settle: they fall through to
+        // the durable-fence arm — the `RemoteFence` fact repair duty
+        // outlives the adoption, and the receipt is durable, so a bare
+        // return would drop the re-report on every pass.
+        if prior.as_ref().is_none_or(|c| c.fenced_class.is_none()) {
+            return settle_request(store, &request_id, &prior);
+        }
     }
 
     // --- durable fence: frozen, fact at-least-once ------------------------
