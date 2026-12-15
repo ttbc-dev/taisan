@@ -9355,6 +9355,47 @@ fn a_remote_pinned_adopted_head_defers_like_a_handoff() {
     );
 }
 
+/// #760 regression: an adopted head has no producing invocation, so
+/// `artifact_handoff` yields no row — the bound lookup fell through
+/// to the 300 s v1 class and a real test suite could never finish
+/// (`verify/adopted/w-143/…` runs minted `timeout_ms: 300000` under
+/// `npm test`, staying `inconclusive` forever). The sweep-minted
+/// adopted row is the subject's own trusted declaration, so the
+/// bound is the approved v2 class; a bare `adopted/` id with no
+/// recorded row — like any non-subject — keeps the recorded v1 class.
+#[test]
+fn an_adopted_head_verification_gets_the_v2_bound() {
+    let root = tmp_root("adopt-v2-bound");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-v2bound", 13, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    assert!(
+        store
+            .transact(|tx| tx.artifact_handoff(&artifact_id))
+            .unwrap()
+            .is_none(),
+        "an adopted subject has no handoff row — the #760 fall-through"
+    );
+    let (timeout, output_cap) =
+        workloop_exec::handoff::verification_bounds(&store, &artifact_id, NOW).unwrap();
+    assert_eq!(timeout, Duration::from_secs(30 * 60));
+    assert_eq!(output_cap, 8 * 1024 * 1024);
+
+    // A bare `adopted/` id with no provenance row — like any artifact
+    // id that is no verification subject — keeps the v1 class.
+    let (timeout, output_cap) =
+        workloop_exec::handoff::verification_bounds(&store, "adopted/w-none/deadbeef", NOW)
+            .unwrap();
+    assert_eq!(timeout, Duration::from_secs(300));
+    assert_eq!(output_cap, 64 * 1024);
+}
+
 /// A moved head mints a new artifact id and reverifies it (#664):
 /// the recorded `ChangeHead` observation moves the assessed subject,
 /// the new head's row mints, custody lands, and the declared argv's

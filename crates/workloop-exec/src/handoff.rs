@@ -1297,8 +1297,9 @@ impl VerifySubject {
     }
 
     /// The producing request's durable id. `None` on an adopted
-    /// subject: `verification_bounds`/`request_anchor` then take the
-    /// recorded defaults and the Work's bound repository.
+    /// subject: `request_anchor` then takes the recorded defaults and
+    /// the Work's bound repository, and `verification_bounds` selects
+    /// the v2 class off the adopted row itself (#760).
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Handoff(h) => Some(&h.request_id),
@@ -2306,15 +2307,21 @@ pub fn verify(
     )
 }
 
-/// The per-command bounds the durable dispatch record selects: a
+/// The per-command bounds the durable subject record selects: a
 /// verified `taisan.worker.request/2` body means the approved §14.5
 /// 30 min / 8 MiB profile; a v1 dispatch or an absent body keeps the
-/// recorded 300 s / 64 KiB values. Selection reads durable state
-/// only — the handoff row's own request id decides, so a later
-/// configuration change cannot silently re-bound an in-flight
-/// artifact. §14.5 bounds the profile timeout by the Execution
-/// deadline: the immutable wire `deadline_unix_seconds` clamps it,
-/// so one command can never overrun the budget the request granted.
+/// recorded 300 s / 64 KiB values. An adopted-head subject has no
+/// handoff row to read, so its own coordinator-recorded provenance
+/// row (#382, #664) is the trusted declaration — a real verification
+/// suite must fit the same v2 class a produced head gets (#760).
+/// Selection reads durable state only — the subject's own rows
+/// decide, so a later configuration change cannot silently re-bound
+/// an in-flight artifact. §14.5 bounds the profile timeout by the
+/// Execution deadline: the immutable wire `deadline_unix_seconds`
+/// clamps it, so one command can never overrun the budget the request
+/// granted. An adopted subject carries no wire request and no
+/// deadline — nothing clamps its bound, the same answer
+/// `request_anchor` gives for the run's wire deadline.
 #[doc(hidden)]
 pub fn verification_bounds(
     store: &impl Store,
@@ -2345,7 +2352,13 @@ pub fn verification_bounds(
                 }
                 None => (false, None),
             },
-            None => (false, None),
+            // No handoff row: an adopted-head provenance row is the
+            // subject's own durable declaration — coordinator-minted
+            // trusted provenance, the same trust class as a verified
+            // request body, so the approved v2 bound applies. A bare
+            // `adopted/` id with no recorded row stays v1 like any
+            // other non-subject.
+            None => (tx.adopted_artifact(artifact_id)?.is_some(), None),
         })
     })?;
     let (timeout, output_cap) = if v2 {
