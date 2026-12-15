@@ -643,8 +643,9 @@ fn unreceipted_start_without_invocation_awaits_dispatch() {
 /// reconcile pass reads it as an unanswered start and hands the
 /// request to `awaiting_dispatch` — no `refused` fact, no observe —
 /// and the start primitive's resend re-runs admission under the same
-/// command bytes. The real answer that lands replaces the recorded
-/// busy status — the single supersede the ledger admits.
+/// command bytes. The resend strips the stored busy status before the
+/// send (unanswer-before-resend), and the real answer that lands
+/// seals fresh.
 #[test]
 fn stored_transient_start_answer_resends_and_is_superseded() {
     let store = rig("transient");
@@ -1512,15 +1513,15 @@ fn corrupt_binding_fences_record_corrupt() {
     );
 }
 
-/// A durable `refused` start needs no wire contact at all: the
-/// recorded answer resolves the writer as a launch refusal and the
-/// invocation abandons.
+/// A durable `refused` start whose reason proves the start never ran
+/// needs no wire contact at all: the recorded answer resolves the
+/// writer as a launch refusal and the invocation abandons.
 #[test]
 fn refused_start_reports_launch_refused() {
     let store = rig("refused");
     let seeded = seed(&store, "refused", INCARNATION);
     set_exec_state(&store, &seeded, ExecutionState::Ready);
-    seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
+    seeded_start(&store, &seeded, Some(refused("capability_missing")));
 
     let mut transport = FakeTransport::new(INCARNATION, vec![]);
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
@@ -1963,4 +1964,549 @@ fn a_backoff_held_request_reports_held_without_reading_the_ledger() {
     assert_eq!(report.held, vec![seeded.request_id.clone()]);
     assert!(report.fenced.is_empty());
     assert!(report.faults.is_empty());
+}
+
+// =====================================================================
+// Stale-binding settlement (#756)
+// =====================================================================
+
+/// The production residue of #756: a pending request's start op
+/// carries a sealed `refused:limit_exceeded` — the legacy shape rows
+/// sealed before the transient-admission rule — on an incarnation the
+/// endpoint no longer runs. The pass does not trust the stored busy
+/// status: it resends the recorded start under the live session, and
+/// the endpoint's own verdict settles the question — `refused` for a
+/// record that never passed `prepared` is sealed over the stale row,
+/// the writer question closes `known_not_started`-equivalent, and the
+/// cursor settles. A repeated pass is a no-op.
+#[test]
+fn a_dead_incarnation_pending_refused_binding_settles() {
+    let store = rig("dead-refused");
+    let seeded = seed_pending(&store, "dead-refused", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    // The endpoint's durable record is still `prepared`: the answer is
+    // the incarnation_mismatch a live responder gives a command bound
+    // to the dead one — honest proof the admission never spawned.
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(refused("incarnation_mismatch"))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        transport.sent[0].command_digest, start.command_digest,
+        "the recorded start is resent verbatim for the endpoint's own verdict"
+    );
+    assert!(report.fenced.is_empty());
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the dead-incarnation binding settles on the fresh sealed verdict"
+    );
+    // The fresh refusal superseded the stored busy status — the stored
+    // receipt itself was stripped before the resend, never replayed as
+    // truth.
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    let receipt = ExecutorReceiptV1::parse(&recorded.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        receipt.result.get("reason").and_then(|r| r.as_str()),
+        Some("incarnation_mismatch")
+    );
+
+    // Repeated reconciliation is idempotent: the settled cursor
+    // returns before the ledger read and reports nothing.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert!(report.awaiting_dispatch.is_empty());
+    assert!(report.faults.is_empty());
+    assert_eq!(transport.sent.len(), 1, "a settled binding sends nothing");
+}
+
+/// The feared shape behind the stored busy status: the recorded start
+/// was replayed under the bound incarnation, spawned a writer, and
+/// the `started` answer was lost — the stale `refused:limit_exceeded`
+/// receipt remained while a writer may be live. On the dead-incarnation
+/// resend the endpoint replays the recorded spawn, the `started`
+/// verdict seals over the stale row, and the changed-incarnation rule
+/// fences the possibly-live writer — the binding is retained, never
+/// settled on the strength of a resendable receipt (#756 review).
+#[test]
+fn a_dead_incarnation_pending_start_that_spawned_fences() {
+    let store = rig("dead-spawned");
+    let seeded = seed_pending(&store, "dead-spawned", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            // The resend: the endpoint's durable record holds the
+            // spawned writer the lost answer hid.
+            Step::Answer(json!({
+                "status": "started",
+                "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+            })),
+            // The one incarnation-change probe: no bound stop proof.
+            Step::Answer(running()),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 2);
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "a possibly-live writer under a changed incarnation fences"
+    );
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a possibly-live writer is never settled away"
+    );
+    // The stale busy status is gone — the durable start record now
+    // carries the live verdict the endpoint actually gave.
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    let receipt = ExecutorReceiptV1::parse(&recorded.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        receipt.result.get("status").and_then(|s| s.as_str()),
+        Some("started")
+    );
+}
+
+/// The same resend under an endpoint whose record cannot prove the
+/// start outcome: `unknown` seals over the stale busy status, the
+/// writer stays possibly-live, and the changed incarnation fences it.
+#[test]
+fn a_dead_incarnation_pending_start_unproven_fences() {
+    let store = rig("dead-unknown");
+    let seeded = seed_pending(&store, "dead-unknown", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The incarnation-change probe cannot produce a bound
+            // stop proof either.
+            Step::Answer(unknown("process_identity_unavailable")),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )]
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// Only `refused:incarnation_mismatch` (or `known_not_started`)
+/// proves a dead-incarnation start never ran — the endpoint checks
+/// the process record and the `prepared` state before the incarnation
+/// gate, so that refusal is reachable only by a record that never
+/// passed `prepared`. A `refused:request_identity_mismatch` answer is
+/// ambiguous instead: durable stop intent produces it *before* the
+/// process record is consulted, so it cannot settle the binding — the
+/// possibly-live writer fences (#756 review).
+#[test]
+fn a_dead_incarnation_pending_start_identity_refusal_fences() {
+    let store = rig("dead-stopintent");
+    let seeded = seed_pending(&store, "dead-stopintent", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(refused("request_identity_mismatch"))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "an ambiguous refusal fences rather than settling"
+    );
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a verdict that cannot prove never-started never settles"
+    );
+}
+
+/// The same ambiguous verdict reached through the generic replay
+/// stage: an *unreceipted* pending start under a dead incarnation is
+/// resent by the ordinary replay loop — not the dead-incarnation
+/// resend block — and the endpoint's
+/// `refused:request_identity_mismatch` (durable stop intent, answered
+/// before the process record is consulted) seals over the row. The
+/// sealed verdict classifies `UnknownStart` — ambiguous under *every*
+/// incarnation — so the possibly-live binding takes the ordinary
+/// probe-and-fence path: one bound observe, then the
+/// changed-incarnation fence — never a settle (#756 review).
+#[test]
+fn a_dead_incarnation_replayed_identity_refusal_fences() {
+    let store = rig("dead-ambig-replay");
+    let seeded = seed_pending(&store, "dead-ambig-replay", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    // Never answered: the generic replay stage owns the resend.
+    seeded_start(&store, &seeded, None);
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(refused("request_identity_mismatch"))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        transport.sent.len(),
+        2,
+        "the replayed start, then the one bound probe before fencing"
+    );
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "a replayed ambiguous refusal fences rather than settling"
+    );
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the sealed ambiguous verdict never settles the binding"
+    );
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    let receipt = ExecutorReceiptV1::parse(&recorded.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        receipt.result.get("reason").and_then(|r| r.as_str()),
+        Some("request_identity_mismatch"),
+        "the ambiguous answer sealed as the start's verdict"
+    );
+}
+
+/// The same ambiguous verdict already sealed — a stored
+/// `refused:request_identity_mismatch` on a dead-incarnation pending
+/// start — is possibly-live, never `NeverStarted`: the pass drives
+/// the one bound probe the dead-incarnation rule allows, then fences
+/// — a stored refusal that is not a never-started proof cannot close
+/// the writer question (#756 review).
+#[test]
+fn a_dead_incarnation_stored_identity_refusal_fences() {
+    let store = rig("dead-ambig-stored");
+    let seeded = seed_pending(&store, "dead-ambig-stored", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
+
+    let mut transport = FakeTransport::new("boot-2", vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        transport.sent.len(),
+        1,
+        "one bound observe probe — the fault answers the fence"
+    );
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )]
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// The narrowing holds for a recorded Invocation too: an unresolved
+/// remote writer under a dead incarnation must not be *resolved* by
+/// an ambiguous sealed refusal — `request_identity_mismatch` cannot
+/// prove the start never ran — so the writer fences as a changed
+/// incarnation instead of being reported `LaunchRefused` (#756
+/// review).
+#[test]
+fn a_dead_incarnation_ambiguous_refusal_never_resolves_the_writer() {
+    let store = rig("dead-ambig-writer");
+    let seeded = seed(&store, "dead-ambig-writer", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
+
+    let mut transport = FakeTransport::new("boot-2", vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "an ambiguous verdict fences the unresolved writer"
+    );
+    assert!(
+        report.refused.is_empty(),
+        "no LaunchRefused lands on a verdict that proves nothing"
+    );
+    assert_eq!(
+        inv_state(&store, &seeded),
+        InvocationState::Unknown,
+        "the fenced writer stays unresolved — never abandoned on an ambiguous verdict"
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// Unanswer-before-resend: a resend of a stored
+/// `refused:limit_exceeded` start strips the stored receipt before the
+/// wire send. A send that then faults leaves the row unanswered —
+/// possibly-live to the slot probe and the settlement paths — never
+/// the stale refusal that could mask a spawn committed before its
+/// answer was lost (#756).
+#[test]
+fn a_transient_answered_start_is_unanswered_before_its_resend() {
+    let store = rig("unanswer");
+    let seeded = seed_pending(&store, "unanswer", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    // A transport that never answers: the send faults — but the stored
+    // receipt was already stripped, so the row cannot read as refused.
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(matches!(outcome, StartOutcome::Unknown { .. }));
+    assert_eq!(transport.sent.len(), 1);
+    let recorded = ops(&store, &seeded.request_id)
+        .into_iter()
+        .find(|o| o.operation_kind == OperationKind::Start)
+        .unwrap();
+    assert!(
+        recorded.receipt_body.is_none(),
+        "the resendable busy status was stripped before the send"
+    );
+}
+
+/// The same stored busy answer on the *bound* incarnation is still
+/// dispatch's live queue: the endpoint may legitimately answer the
+/// replayed start, so the binding must not settle — settlement is
+/// only honest once the binding's incarnation is proven dead.
+#[test]
+fn a_stored_transient_answer_on_the_bound_incarnation_still_awaits_dispatch() {
+    let store = rig("live-refused");
+    let seeded = seed_pending(&store, "live-refused", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a still-reachable binding keeps its dispatch-owned start"
+    );
+}
+
+/// A bound request that never minted a start on an incarnation the
+/// endpoint no longer runs can never produce a writer: every command
+/// it could replay names the dead incarnation. The pass settles the
+/// provably-empty reservation.
+#[test]
+fn a_dead_incarnation_unstarted_binding_settles() {
+    let store = rig("dead-bound");
+    let seeded = seed_pending(&store, "dead-bound", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+
+    let mut transport = FakeTransport::new("boot-2", vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert!(transport.sent.is_empty());
+    assert!(report.awaiting_dispatch.is_empty());
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a BoundOnly binding on a dead incarnation settles"
+    );
+}
+
+/// A sealed `refused` start verdict whose reason *proves* the start
+/// never ran is terminal for the one start slot a request admits:
+/// the refusal fact resolves the writer on the productive pass, and
+/// the following pass settles the cursor — the durable record already
+/// proves no writer can ever exist.
+#[test]
+fn a_durable_refusal_settles_once_the_writer_question_closes() {
+    let store = rig("refused-settle");
+    let seeded = seed(&store, "refused-settle", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    seeded_start(&store, &seeded, Some(refused("capability_missing")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(report.refused, vec![seeded.request_id.clone()]);
+    assert_eq!(inv_state(&store, &seeded), InvocationState::Abandoned);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the pass that reports the refusal does not settle"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the pass after the resolved writer settles"
+    );
+    assert!(report.refused.is_empty());
+    assert!(report.faults.is_empty());
+    assert!(transport.sent.is_empty());
+}
+
+/// A sealed `refused` verdict that *proves* the start never ran on a
+/// pending request — no Invocation ever existed to tell — settles on
+/// the first pass.
+#[test]
+fn a_pending_durable_refusal_settles() {
+    let store = rig("pending-refused");
+    let seeded = seed_pending(&store, "pending-refused", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("capability_missing")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert!(transport.sent.is_empty());
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a pending never-started verdict settles immediately"
+    );
+}
+
+/// The ambiguity is incarnation-independent: durable stop intent
+/// answers `refused:request_identity_mismatch` *before* the process
+/// record is consulted, so the same verdict under the *bound*
+/// incarnation is `UnknownStart` — possibly-live — never
+/// `NeverStarted`. The stored refusal must neither settle the
+/// binding nor resolve the writer as `LaunchRefused`; the live
+/// session's observe drive owns the question (#756 review).
+#[test]
+fn a_stored_ambiguous_refusal_is_possibly_live_on_the_bound_incarnation() {
+    let store = rig("ambig-live");
+    let seeded = seed(&store, "ambig-live", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running())]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        transport.sent[0].operation_kind,
+        OperationKind::Observe,
+        "the live session answers the writer question by probing"
+    );
+    assert!(
+        report.refused.is_empty(),
+        "an ambiguous verdict never reports LaunchRefused"
+    );
+    assert!(report.fenced.is_empty());
+    assert_eq!(
+        inv_state(&store, &seeded),
+        InvocationState::Running,
+        "the observed writer stays live — never abandoned"
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// A responder incarnation that differs from the bound one — the
+/// dead-incarnation gates' whole premise — reads a stored ambiguous
+/// verdict as possibly-live: the pass mints the one bound probe, the
+/// scripted transport cannot answer it, and the writer fences rather
+/// than settling or being refused (#756 review).
+#[test]
+fn an_unanswerable_session_fences_the_ambiguous_verdict() {
+    let store = rig("ambig-null");
+    let seeded = seed(&store, "ambig-null", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
+
+    let mut transport = FakeTransport::new("", vec![]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1, "the one bound probe");
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "an unanswerable session never proves the writer gone"
+    );
+    assert!(report.refused.is_empty());
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// A `refused:limit_exceeded` residue whose request was already
+/// consumed — no dispatcher will ever re-drive it — closes through
+/// the stop drive under the live incarnation: the minted
+/// `request_stop` lands durable intent, the endpoint's
+/// `prepared`-record proof binds the incarnation, and the binding
+/// settles — the endpoint slot the probe held is freed (#756 review).
+#[test]
+fn a_consumed_requests_unreceipted_start_closes_through_the_stop_drive() {
+    let store = rig("consumed-residue");
+    let seeded = seed_pending(&store, "consumed-residue", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: seeded.request_id.clone(),
+            })
+        })
+        .unwrap();
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(stopped(INCARNATION))]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        transport.sent[0].operation_kind,
+        OperationKind::RequestStop,
+        "a consumed request's residue is driven to its stop proof, never replayed for spawn"
+    );
+    assert_eq!(report.proven, vec![seeded.request_id.clone()]);
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+
+    // The terminal proof adopted this pass; the next settles — the
+    // slot the endpoint probe held is freed.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert!(report.faults.is_empty());
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the proved-empty residue settles once the proof is durable"
+    );
 }

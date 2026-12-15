@@ -653,14 +653,16 @@ pub fn drive(
         Ok(t) => t,
         Err(RemoteDispatchError::Unavailable { detail })
         | Err(RemoteDispatchError::Fault(detail))
-        | Err(RemoteDispatchError::Busy { detail }) => {
+        | Err(RemoteDispatchError::Busy { detail })
+        | Err(RemoteDispatchError::IncarnationDrift { detail }) => {
             // A session that cannot be established is a typed
             // transient deferral: the marker row names the reason,
             // the gate keeps the requirement pending on the next
             // pass's concrete retry — never an opaque pass-fault
-            // (#602 Stage C, M05). `Busy` cannot arise from session
-            // establishment, but it too is a transient busy status —
-            // the deferral marker is its only safe outcome.
+            // (#602 Stage C, M05). `Busy` and `IncarnationDrift` cannot
+            // arise from session establishment, but they too are
+            // transient statuses — the deferral marker is their only
+            // safe outcome.
             return record_deferral(
                 store,
                 subject,

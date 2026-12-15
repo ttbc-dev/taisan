@@ -527,8 +527,10 @@ fn durable_stop_intent_refuses_a_late_start() {
     let receipt = prepare(&fx.service, "op-prepare", deadline);
     assert_eq!(receipt.result["status"], "prepared");
 
-    // A stop on a never-started request leaves durable intent; the
-    // process inspection itself is honestly unknown.
+    // A stop on a never-started request is terminal proof, not an
+    // unknown: `prepared` plus the durable intent the stop itself
+    // committed can never produce a writer, so the answer is the
+    // bound `stopped` proof that closes the residue (#756).
     let receipt = issue(
         &fx.service,
         "op-stop",
@@ -536,10 +538,47 @@ fn durable_stop_intent_refuses_a_late_start() {
         json!({}),
     )
     .expect("stop");
-    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"],
+        fx.service.incarnation()
+    );
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
 
     let receipt = start(&fx.service, "op-start", deadline);
     assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// The never-started proof is durable evidence: a later `observe`
+/// replays it verbatim under the bound incarnation — the
+/// coordinator's terminal-adoption path reads it like any `stopped`
+/// receipt (#756).
+#[test]
+fn an_observe_replays_the_never_started_proof() {
+    let fx = fixture("stop-intent-observe");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"],
+        fx.service.incarnation()
+    );
     assert_eq!(fx.port.spawn_calls(), 0);
 }
 
