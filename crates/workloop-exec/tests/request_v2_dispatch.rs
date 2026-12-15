@@ -3918,6 +3918,216 @@ fn a_review_snapshot_exposes_only_the_bound_objects() {
     );
 }
 
+/// The producing workspace is worker-writable and never a fetch
+/// source (the fetch-direction contract): a `.git` the worker
+/// planted there — even a symlink a stat would follow — cannot
+/// steer a supervisor fetch through it. The bound head resolves
+/// from the installation-owned handoff repository.
+#[test]
+fn a_review_never_reads_the_producing_workspace() {
+    let root = tmp_root("review-no-ws-source");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-review-nows", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    // The worker owns its workspace: swap `.git` for a symlink. Any
+    // read of the workspace as a git source — probe, clone, or
+    // fetch — would trip on it; the snapshot must never look.
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    let decoy = root.join("decoy-repo");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::os::unix::fs::symlink(&decoy, ws.join(".git")).unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), produced);
+}
+
+/// A bound head only the producing workspace carries refuses: the
+/// untrusted `ws-<work>` is never a fetch source, so a commit that
+/// exists nowhere else — not exported to the handoff repository,
+/// not in the operator mirror — cannot launch a review.
+#[test]
+fn a_review_whose_head_lives_only_in_the_untrusted_workspace_is_refused() {
+    let root = tmp_root("review-ws-only-head");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _unused) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-review-wsonly", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    // The bound head is reachable only inside the worker-writable
+    // checkout: the writer's commit lives in `ws-<work>/.git` and no
+    // sweep has exported it — the handoff repository and the
+    // configured mirror never saw it.
+    let ws = sup.workspace_of(&w);
+    git(
+        &root,
+        &["clone", src.to_str().unwrap(), ws.to_str().unwrap()],
+    );
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("unpublished.txt"), "ws only").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-m", "workspace-only commit"]);
+    let head = git(&ws, &["rev-parse", "HEAD"]);
+    done_writer_with_handoff(&store, &w, &e, &rid0, &base, &head);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    open_change_target(
+        &store,
+        &w,
+        &change,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+        "main",
+    );
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation recorded");
+    let refusals = launch_refusals(&store, &w);
+    assert!(
+        refusals.iter().any(|r| r.contains("bound head")),
+        "a head only the untrusted workspace carries refuses: {refusals:?} invocation: {:?}",
+        invocation.state
+    );
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    assert!(invocation.process_identity.is_none(), "no process started");
+}
+
+/// A bound fork point the mirror lost still launches: a lane Work's
+/// `base` the sweep already imported into the handoff repository is a
+/// trusted custody object — the snapshot backfills it from that
+/// store, not only the operator mirror.
+#[test]
+fn a_review_snapshot_backfills_a_fork_point_from_the_handoff_repo() {
+    let root = tmp_root("review-handoff-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The mirror carries only an orphan produced commit — the bound
+    // fork point is not part of its closure and not in the mirror.
+    let src = root.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "feat"]);
+    git(&src, &["config", "user.email", "t@t"]);
+    git(&src, &["config", "user.name", "t"]);
+    git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(src.join("seed.txt"), "produced").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    let fork = root.join("fork-store");
+    std::fs::create_dir_all(&fork).unwrap();
+    git(&fork, &["init", "-b", "main"]);
+    git(&fork, &["config", "user.email", "t@t"]);
+    git(&fork, &["config", "user.name", "t"]);
+    git(&fork, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(fork.join("seed.txt"), "base").unwrap();
+    git(&fork, &["add", "."]);
+    git(&fork, &["commit", "-m", "fork point"]);
+    let base = git(&fork, &["rev-parse", "HEAD"]);
+    let (w, e, rid0) = admit(&store, "v2-review-hbase", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    // Custody: the handoff repository carries the produced commit and
+    // the imported fork point — mirror-side base coverage is gone.
+    let bare = layout(&root).repository;
+    git(
+        &bare,
+        &[
+            "fetch",
+            src.to_str().unwrap(),
+            "+refs/heads/*:refs/taisan/imported/*",
+        ],
+    );
+    git(
+        &bare,
+        &["fetch", fork.to_str().unwrap(), &format!("+{base}")],
+    );
+    assert_eq!(git(&bare, &["cat-file", "-t", &base]), "commit");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), produced);
+    assert_eq!(
+        git(&snapshot, &["cat-file", "-t", &base]),
+        "commit",
+        "the fork point the mirror no longer carries backfilled from custody"
+    );
+}
+
 /// A request deadline that elapses while the launch is still being
 /// prepared — declaration, materialization, workspace — is caught at
 /// the spawn boundary: the recorded Invocation abandons and no

@@ -1923,49 +1923,43 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// diff could resolve neither bound object and the review lane
     /// parked on `unavailable` — and for a lane Work the reviewed
     /// artifact is the committed produced state, not whatever
-    /// uncommitted residue the writer left. The clone source is the
-    /// first trusted object store carrying `head`: the producing
-    /// workspace's real `.git` (the same symlink-refusal gate the
-    /// check's snapshot applies — a worker-writable `.git` is never
-    /// followed), then the durable handoff repository, then the Work's
-    /// configured source mirror, where an adopted head lives before
-    /// the handoff sweep exports it. The mirror also supplies a `base`
+    /// uncommitted residue the writer left. The object source is the
+    /// first trusted store carrying `head`: the installation-owned
+    /// durable handoff repository `ensure_adopted_custody` populates,
+    /// then the Work's configured source mirror, where an adopted
+    /// head lives before the handoff sweep exports it. The producing
+    /// workspace is never a fetch source — `ws-<work>` is
+    /// worker-writable, and the fetch-direction contract bounds
+    /// trusted snapshot sources to installation-owned stores and the
+    /// operator-configured mirror; a serving side would read the
+    /// source's repo-local config, which a worker controls inside its
+    /// own `.git`. The same trusted pair also supplies a `base`
     /// unreachable from the head's history — a rebased change's fork
-    /// point — via the same raw-sha fetch allowance `build_staging`
-    /// already relies on. The snapshot fetches only the bound
-    /// objects, never clones: a local clone copies every advertised
-    /// ref — and for the installation-wide handoff repository every
-    /// Work's export — into the worker-visible `.git`, while a
-    /// fetch-by-sha imports just the bound head's closure; a fresh
-    /// `.git` keeps the worker-writable source's hooks, filters, and
-    /// `core.worktree` redirect off the supervisor side alike. Bound
-    /// object ids are proven `cat-file -t == commit` — the same type
-    /// proof the remote workspace builder requires — so a tree or
-    /// blob bound in the target refuses rather than launches. A
-    /// launch whose bound objects resolve nowhere refuses — it never
-    /// mounts an empty tree.
+    /// point the handoff repository already holds for an adopted Work
+    /// via `ensure_adopted_custody`, or the mirror under the raw-sha
+    /// fetch allowance `build_staging` already relies on. The snapshot fetches only the bound objects, never clones:
+    /// a local clone copies every advertised ref — and for the
+    /// installation-wide handoff repository every Work's export —
+    /// into the worker-visible `.git`, while a fetch-by-sha imports
+    /// just the bound head's closure; a fresh `.git` keeps the
+    /// worker-writable source's hooks, filters, and `core.worktree`
+    /// redirect off the supervisor side alike. Bound object ids are
+    /// proven `cat-file -t == commit` — the same type proof the
+    /// remote workspace builder requires — so a tree or blob bound in
+    /// the target refuses rather than launches. A launch whose bound
+    /// objects resolve nowhere refuses — it never mounts an empty
+    /// tree.
     fn snapshot_review_workspace(
         &self,
         invocation: &Invocation,
-        work_id: &WorkId,
         base: &str,
         head: &str,
         mirror: Option<&Path>,
     ) -> Result<PathBuf, ExecError> {
-        let source = self.workspace_of(work_id);
         let dest = self.check_workspace(&invocation.id.0);
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
         }
-        let real_git_dir = match std::fs::symlink_metadata(source.join(".git")) {
-            Ok(meta) if meta.file_type().is_dir() => true,
-            Ok(_) => {
-                return Err(ExecError::Fault(
-                    "workspace .git is not a real directory".into(),
-                ));
-            }
-            Err(_) => false,
-        };
         // A bound object id is proven a commit, never merely present:
         // `checkout --detach` would catch a non-commit `head`, but
         // `base` is only ever read by the worker's diff — a tree or
@@ -1977,20 +1971,24 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 .map(|kind| kind == "commit")
                 .unwrap_or(false)
         };
-        let object_source = if real_git_dir && is_commit(&source, head) {
-            Some(source.clone())
-        } else {
+        // Trusted stores only: the durable handoff repository first —
+        // it already owns produced/head custody — then the
+        // operator-configured mirror. The worker-writable `ws-<work>`
+        // is never consulted: a fetched-from repository's serving
+        // side reads its repo-local config, and the worker controls
+        // every bit inside its own `.git`.
+        let trusted_source_for = |sha: &str| {
             self.handoff
                 .as_ref()
-                .filter(|layout| is_commit(&layout.repository, head))
+                .filter(|layout| is_commit(&layout.repository, sha))
                 .map(|layout| layout.repository.clone())
                 .or_else(|| {
                     mirror
-                        .filter(|mirror| is_commit(mirror, head))
+                        .filter(|mirror| is_commit(mirror, sha))
                         .map(Path::to_path_buf)
                 })
         };
-        let Some(object_source) = object_source else {
+        let Some(object_source) = trusted_source_for(head) else {
             return Err(ExecError::Fault(
                 "review snapshot: no repository carries the bound head".into(),
             ));
@@ -2020,11 +2018,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
         snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", head])?;
         if !is_commit(&dest, base) {
             // The bound fork point may be unreachable from the head's
-            // history; import the raw object from the configured
-            // mirror — the trusted store `build_staging` already
-            // fetches raw objects from under the same upload-pack
-            // allowance — never from the worker-writable workspace.
-            let Some(mirror) = mirror else {
+            // history; import the raw object from the first trusted
+            // store carrying it — the handoff repository holds the
+            // fork point `ensure_adopted_custody` imported for an
+            // adopted Work, the mirror is the store `build_staging`
+            // already fetches raw objects from under the same
+            // upload-pack allowance — never the worker-writable
+            // workspace.
+            let Some(base_source) = trusted_source_for(base) else {
                 return Err(ExecError::Fault(
                     "review snapshot: no repository carries the bound base".into(),
                 ));
@@ -2036,7 +2037,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     "--no-tags",
                     "--no-write-fetch-head",
                     "--",
-                    mirror.to_string_lossy().as_ref(),
+                    base_source.to_string_lossy().as_ref(),
                     &format!("+{base}"),
                 ],
             )?;
@@ -4309,13 +4310,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 let mirror = dispatch
                     .source_for(&work.binding.repository)
                     .map(|source| source.path.clone());
-                match self.snapshot_review_workspace(
-                    &invocation,
-                    &work_id,
-                    base,
-                    head,
-                    mirror.as_deref(),
-                ) {
+                match self.snapshot_review_workspace(&invocation, base, head, mirror.as_deref()) {
                     Ok(path) => path,
                     Err(why) => {
                         self.refuse_launch(
