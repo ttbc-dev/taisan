@@ -62,9 +62,10 @@ use crate::remote_dispatch::{
 };
 use crate::remote_reconcile::{
     Answer, CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, CredentialDeliveryOutcome,
-    ReconcileReport, RemoteTransport, TransportError, count_fault, count_kind, deadline_payload,
-    emit_fence, issue_or_replay, mint_command, receipt_reason, reconcile_request, record_and_issue,
-    remote_identity, report_fact, required_transfer_capability, terminal_receipt, unreceipted_op,
+    ReconcileReport, RemoteTransport, TransportError, WriterState, count_fault, count_kind,
+    deadline_payload, emit_fence, issue_or_replay, mint_command, possibly_live, receipt_reason,
+    reconcile_request, record_and_issue, remote_identity, report_fact,
+    required_transfer_capability, settle_request, terminal_receipt, unreceipted_op, writer_state,
 };
 use crate::supervisor::ExecError;
 
@@ -660,13 +661,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
             (fields, None)
         } else {
@@ -726,13 +731,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
 
             // --- input export: deterministic for one request ---------
@@ -1046,7 +1055,18 @@ impl RemoteDispatch for ProtocolDriver {
 /// A transport that answers every issue with the same fault — the
 /// sweep's stand-in when an endpoint session cannot be opened, so a
 /// down endpoint's recorded operations still count against the
-/// bounded fault budget instead of waiting silently.
+/// bounded fault budget instead of waiting silently. It reports the
+/// bound incarnation: a failed session proves nothing about the
+/// responder — neither that the recorded incarnation still lives nor
+/// that it died — so the honest read is the recorded one, and the
+/// down endpoint takes the bounded-fault path rather than an instant
+/// `incarnation_changed` fence it has not earned. That read is safe
+/// because verdict classification is incarnation-independent: a
+/// stored ambiguous refusal is `UnknownStart` under every reported
+/// session (`remote_reconcile.rs`'s `writer_state`), so an
+/// unreachable endpoint can never settle a binding or resolve a
+/// writer on ambiguous evidence — it only counts bounded faults
+/// (#756 review).
 struct NullTransport {
     incarnation: String,
     detail: String,
@@ -1148,6 +1168,68 @@ pub fn drive_remote(
     )
 }
 
+/// Close a durable binding the drive can never reach — its request
+/// row is gone, or the placement it was bound under is absent, so no
+/// session can ever be opened for it. The slot probe still reads the
+/// binding as a same-endpoint candidate
+/// (`executor_bindings_for_endpoint` fails closed on an unresolvable
+/// placement), so skipping it silently wedges the endpoint slot on
+/// the recorded residue (#756 review). An empty reservation — no
+/// recorded start, so no writer can ever exist under it — settles;
+/// a possibly-live residue fences `unanswerable`, the named
+/// Attention that owns the question a transport can never answer.
+fn reconcile_orphaned_binding(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let fields = match binding.fields() {
+        Ok(f) => f,
+        Err(e) => {
+            return emit_fence(
+                store,
+                config,
+                &binding.request_id,
+                RemoteFenceClass::RecordCorrupt,
+                &format!("executor binding failed verification: {e}"),
+                now_unix_seconds,
+                report,
+            );
+        }
+    };
+    let ops = store.transact(|tx| tx.executor_operations_for_request(&binding.request_id))?;
+    match writer_state(&ops, &fields.bound_incarnation_id) {
+        // `conflicting_replay` is ledger disagreement, not a
+        // never-started proof — the orphan keeps the driven path's
+        // class (#756 review).
+        WriterState::LedgerConflict => emit_fence(
+            store,
+            config,
+            &binding.request_id,
+            RemoteFenceClass::ConflictingReplay,
+            "the orphaned binding's recorded start refuses as conflicting_replay",
+            now_unix_seconds,
+            report,
+        ),
+        state if possibly_live(&state) => emit_fence(
+            store,
+            config,
+            &binding.request_id,
+            RemoteFenceClass::Unanswerable,
+            "the binding's request or placement is missing; the possibly-live \
+             residue can never be driven to a verdict",
+            now_unix_seconds,
+            report,
+        ),
+        _ => {
+            let prior = store.transact(|tx| tx.executor_reconcile(&binding.request_id))?;
+            settle_request(store, &binding.request_id, &prior)
+        }
+    }
+}
+
 /// `drive_remote` with the pass's measured clock and absolute tick
 /// deadline (#733): the per-binding loop yields between bindings —
 /// unreached requests keep their durable state and resume next pass.
@@ -1172,6 +1254,16 @@ pub fn drive_remote_bounded(
     let mut by_endpoint: BTreeMap<String, (BoundEndpoint, Vec<ExecutorBinding>)> = BTreeMap::new();
     for binding in &bindings {
         let Some(request) = store.transact(|tx| tx.request(&binding.request_id))? else {
+            // A binding whose request row is gone can never be driven
+            // — but the slot probe reads it as a same-endpoint
+            // candidate, so it must be closed here, not skipped.
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         if let Some(work_id) = scope
@@ -1185,6 +1277,16 @@ pub fn drive_remote_bounded(
             .and_then(|p| p.endpoint.as_ref())
             .cloned()
         else {
+            // The placement is immutable — a bound request without
+            // one can never reach a remote session, so the same
+            // orphaned-residue close applies (#756 review).
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         by_endpoint

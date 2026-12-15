@@ -350,6 +350,21 @@ pub enum Effect {
         operation_id: String,
         receipt_body: Vec<u8>,
     },
+    /// Strip the stored receipt from a recorded operation, returning
+    /// it to recorded-but-unanswered. The only strippable answer is
+    /// the resendable `refused`/`limit_exceeded` `start` receipt a
+    /// pre-upgrade build could seal (contract §4): it was never the
+    /// operation's verdict, and a resend strips it before the wire
+    /// send so the row reads unanswered through the re-admission
+    /// window (#756). An unrecorded operation refuses with
+    /// `ConstraintConflict`; an already-unanswered row replays
+    /// idempotently; a stored receipt that is any other answer is a
+    /// `ConstraintConflict` — a recorded verdict can never be
+    /// un-answered.
+    ClearExecutorReceipt {
+        request_id: String,
+        operation_id: String,
+    },
     /// Full-row upsert of the durable remote-collection record
     /// (`docs/executor-transport-contract.md` §6, #376). One request
     /// admits one collection identity: a row naming a different

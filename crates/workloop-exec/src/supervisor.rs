@@ -3517,6 +3517,43 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(());
         }
 
+        // A fenced binding is parked on reconcile's named Attention:
+        // the pending dispatch mints nothing under it and must not
+        // fault on it either — the recorded-start incarnation gate
+        // would abort the whole consume pass for every later request.
+        // Lifting the fence re-arms the request (#756).
+        if store
+            .transact(|tx| tx.executor_reconcile(&request.request_id))?
+            .is_some_and(|cursor| cursor.fenced_class.is_some())
+        {
+            return Ok(());
+        }
+
+        // A recorded start the endpoint already answered with a
+        // never-started verdict can never run under the recorded
+        // binding again — and where the bound incarnation is dead the
+        // recorded-start gate refuses the mismatched session with a
+        // fault that would stall the consume pass. The sealed verdict
+        // makes the refusal durable: consume the request as the
+        // placement refusal it is (#756).
+        let recorded_ops =
+            store.transact(|tx| tx.executor_operations_for_request(&request.request_id))?;
+        if crate::remote_reconcile::start_verdict_proves_never_started(&recorded_ops) {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable {
+                    detail: "the recorded start's sealed verdict proves the \
+                             writer never ran; the binding's recorded incarnation \
+                             can never dispatch it again"
+                        .into(),
+                },
+                now_unix_seconds,
+            );
+        }
+
         let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
         let unavailable = |detail: String| DispatchRefusal::PlacementUnavailable { detail };
         let endpoint = request.placement.as_ref().and_then(|p| p.endpoint.as_ref());
@@ -3553,12 +3590,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // pass — the request simply stays `ready` — while racing the
         // start would spend the one start record a request admits
         // (`executor_operations` uniqueness) on a busy answer the
-        // reconcile pass must then re-drive.
-        if crate::remote_reconcile::remote_slot_busy(
-            store,
-            &_endpoint.endpoint_id,
-            &request.request_id,
-        )? {
+        // reconcile pass must then re-drive. A request that already
+        // carries its recorded start spends nothing by resending —
+        // the same operation id replays and re-runs admission — so it
+        // must not defer: two pending peers that each read the other's
+        // stored transient answer as possibly-live would otherwise
+        // wait on one another forever, and the wire's fresh verdict is
+        // the only thing that clears the probe (#756 review).
+        let has_recorded_start = recorded_ops
+            .iter()
+            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        if !has_recorded_start
+            && crate::remote_reconcile::remote_slot_busy(
+                store,
+                &_endpoint.endpoint_id,
+                &request.request_id,
+            )?
+        {
             // The stall must be explicable on the capacity surface:
             // the same `Deferral` row local admission records for
             // `capacity_exhausted` — cleared the pass the dispatch
@@ -3729,6 +3777,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             }
+            // The recorded binding's incarnation is dead and the
+            // driver sent nothing — whether the recorded start ran is
+            // reconcile's question (#756). Park the request pending
+            // exactly like a fenced one: the consume pass continues to
+            // the requests queued behind, and the reconcile drive that
+            // runs later in the same pass resends under the live
+            // session and settles or fences the binding.
+            Err(crate::remote_dispatch::RemoteDispatchError::IncarnationDrift { .. }) => Ok(()),
             Err(crate::remote_dispatch::RemoteDispatchError::Fault(detail)) => {
                 Err(ExecError::Fault(detail))
             }

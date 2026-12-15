@@ -181,6 +181,12 @@ pub(crate) enum WriterState {
     /// The start answer is recorded `unknown`: the endpoint's own
     /// record could not prove the outcome — a possibly-live writer.
     UnknownStart,
+    /// A `refused:conflicting_replay` start answer — the endpoint's
+    /// replay fence: the two ledgers disagree about a recorded
+    /// operation identity and nothing proceeds under disagreement.
+    /// The writer question is unanswerable while the records
+    /// disagree — a possibly-live writer.
+    LedgerConflict,
     /// A `started` receipt is recorded: the writer is live until a
     /// bound proof says otherwise.
     Live,
@@ -197,7 +203,10 @@ pub(crate) enum WriterState {
 pub(crate) fn possibly_live(state: &WriterState) -> bool {
     matches!(
         state,
-        WriterState::UnreceiptedStart | WriterState::UnknownStart | WriterState::Live
+        WriterState::UnreceiptedStart
+            | WriterState::UnknownStart
+            | WriterState::LedgerConflict
+            | WriterState::Live
     )
 }
 
@@ -223,9 +232,11 @@ pub(crate) fn remote_slot_busy(
     // same-endpoint candidate so the probe fails closed rather than
     // admit a start over a writer it cannot attribute.
     let bindings = store.transact(|tx| tx.executor_bindings_for_endpoint(endpoint_id))?;
-    // A settled cursor means the bound terminal proof is on record —
-    // the request can never hold a live writer, so its operation
-    // bodies (the big rows, ~380 KB each) are not read at all (#733).
+    // A settled cursor means the durable record proves the binding
+    // can never hold a live writer — an adopted bound terminal proof,
+    // a sealed never-started verdict, or a dead bound incarnation —
+    // so its operation bodies (the big rows, ~380 KB each) are not
+    // read at all (#733, #756).
     let request_ids: Vec<String> = bindings
         .iter()
         .map(|b| b.request_id.clone())
@@ -262,7 +273,7 @@ pub(crate) fn remote_slot_busy(
                 binding.request_id
             ),
         })?;
-        if possibly_live(&writer_state(ops, &fields.bound_incarnation_id)) {
+        if slot_holds_writer(ops, &fields.bound_incarnation_id) {
             return Ok(true);
         }
     }
@@ -275,6 +286,23 @@ pub(crate) fn remote_slot_busy(
         }
     }
     Ok(false)
+}
+
+/// Whether one peer binding's recorded operations hold the endpoint's
+/// single execution slot — the probe's reading of the same durable
+/// start record `writer_state` interprets for the owning request's
+/// dispatch. The probe is simply `possibly_live` (#756): a stored
+/// `refused:limit_exceeded` start receipt leaves the start unanswered
+/// for its owner — the pending dispatch replays the command — and for
+/// a peer it cannot prove the spawn question either, because builds
+/// predating unanswer-before-resend replayed such receipts without
+/// stripping them: a resend that spawned and lost its `started`
+/// answer leaves the stale refusal masking a live writer. Until a
+/// fresh sealed verdict replaces it — the dispatch resend under the
+/// bound incarnation, or the reconcile resend under a dead one — the
+/// row holds the slot.
+fn slot_holds_writer(ops: &[ExecutorOperation], bound_incarnation_id: &str) -> bool {
+    possibly_live(&writer_state(ops, bound_incarnation_id))
 }
 
 /// What one reconcile pass did for each bound request.
@@ -543,20 +571,23 @@ pub fn ensure_started(
             reason: receipt_reason(receipt.as_ref()),
         },
         "refused" => {
+            let reason = receipt_reason(receipt.as_ref());
             // A `limit_exceeded` answer is the slot's transient
             // backpressure — the start question stays open, so the
             // outcome reads as unproven, never a durable refusal.
+            // `conflicting_replay` and the ambiguous refusals read
+            // the same way: none can prove the start never ran
+            // (`writer_state` classifies them possibly-live too), so
+            // reporting them `Refused` would let a caller close the
+            // writer question on a masked spawn (#756 review).
             if receipt
                 .as_ref()
                 .is_some_and(|r| transient_admission_refusal(OperationKind::Start, r))
+                || !refusal_proves_never_started(&reason)
             {
-                StartOutcome::Unknown {
-                    reason: receipt_reason(receipt.as_ref()),
-                }
+                StartOutcome::Unknown { reason }
             } else {
-                StartOutcome::Refused {
-                    reason: receipt_reason(receipt.as_ref()),
-                }
+                StartOutcome::Refused { reason }
             }
         }
         _ => StartOutcome::Unknown {
@@ -599,6 +630,22 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
         if !transient_admission_refusal(op.operation_kind, &receipt) {
             return Ok(Answer::Receipt(Box::new(receipt)));
         }
+        // Unanswer-before-resend (#756): the stored busy status is
+        // stripped durably before the wire send, so the row reads
+        // unanswered — possibly-live — through the whole re-admission
+        // window. A receipt left in place would outlive the resend:
+        // a spawn whose `started` answer is lost would leave the
+        // stale refusal masking a live writer. (Rows replayed by
+        // builds predating this rule can already carry that stale
+        // shape — which is why the slot probe cannot exempt a stored
+        // refusal at all, and only a fresh sealed verdict closes the
+        // question.)
+        store.transact(&mut |tx| {
+            tx.apply(&Effect::ClearExecutorReceipt {
+                request_id: op.request_id.clone(),
+                operation_id: op.operation_id.clone(),
+            })
+        })?;
     }
     let command = ExecutorCommandV1::parse(&op.command_body).map_err(|e| {
         ExecError::Fault(format!(
@@ -629,6 +676,48 @@ pub(crate) fn transient_admission_refusal(
     kind == OperationKind::Start
         && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
         && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+}
+
+/// The `refused` reasons that prove the start never ran — under any
+/// incarnation. `incarnation_mismatch` answers only after the process
+/// record and the past-`prepared` states have had their say; the
+/// `bound_request` refusals (`input_invalid`, `capability_missing`,
+/// `configuration_mismatch`) reject the command's identity or inputs
+/// before any spawn path, so identical bytes could never have passed
+/// admission. Every other refusal stays unproven: durable stop intent
+/// and the prepared-set identity check both answer
+/// `request_identity_mismatch` *before* the process record is
+/// consulted, `process_identity_unavailable` and `unavailable`
+/// decline to answer the spawn question at all, and an unrecognized
+/// reason fails closed as unproven rather than settling a possibly
+/// live writer (#756 review).
+fn refusal_proves_never_started(reason: &str) -> bool {
+    matches!(
+        reason,
+        "incarnation_mismatch" | "input_invalid" | "capability_missing" | "configuration_mismatch"
+    )
+}
+
+/// Whether one `start` receipt is durable proof the writer never ran:
+/// `known_not_started`, or `refused` naming one of the definitive
+/// reasons [`refusal_proves_never_started`] admits. `conflicting_replay`
+/// is deliberately absent — it is ledger disagreement with its own
+/// fence class, never a never-started proof.
+fn receipt_proves_never_started(receipt: &ExecutorReceiptV1) -> bool {
+    let status = receipt.result.get("status").and_then(|s| s.as_str());
+    let reason = receipt.result.get("reason").and_then(|r| r.as_str());
+    status == Some("known_not_started")
+        || (status == Some("refused") && reason.is_some_and(refusal_proves_never_started))
+}
+
+/// Whether the recorded `start` carries a sealed never-started
+/// verdict — the same test [`receipt_proves_never_started`] applies
+/// to the stored receipt. The pending-request dispatch consumes the
+/// request on it: the binding pins the request to an incarnation the
+/// endpoint no longer serves, and the recorded-start gate can never
+/// dispatch it again (#756).
+pub(crate) fn start_verdict_proves_never_started(ops: &[ExecutorOperation]) -> bool {
+    find_receipt(ops, OperationKind::Start).is_some_and(|r| receipt_proves_never_started(&r))
 }
 
 pub(crate) fn attach_receipt<S: crate::remote_dispatch::RemoteStore + ?Sized>(
@@ -741,14 +830,28 @@ pub(crate) fn writer_state(ops: &[ExecutorOperation], bound_incarnation_id: &str
     }
     match receipt.result.get("status").and_then(|s| s.as_str()) {
         Some("started") => WriterState::Live,
-        Some("known_not_started") | Some("refused") => WriterState::NeverStarted {
-            reason: receipt
-                .result
-                .get("reason")
-                .and_then(|r| r.as_str())
-                .unwrap_or("unknown")
-                .to_string(),
+        Some("known_not_started") => WriterState::NeverStarted {
+            reason: receipt_reason(Some(&receipt)),
         },
+        Some("refused") => {
+            let reason = receipt_reason(Some(&receipt));
+            // `conflicting_replay` is the endpoint's replay fence —
+            // ledger disagreement, never a never-started proof: the
+            // writer question is unanswerable while the records
+            // disagree, so the binding stays possibly-live and holds
+            // its endpoint slot until the conflict fence lands (#756
+            // review). The definitive refusals prove the start never
+            // ran; every other — `request_identity_mismatch` above
+            // all — is ambiguous under *any* incarnation and reads
+            // possibly-live the same way.
+            if reason == "conflicting_replay" {
+                WriterState::LedgerConflict
+            } else if refusal_proves_never_started(&reason) {
+                WriterState::NeverStarted { reason }
+            } else {
+                WriterState::UnknownStart
+            }
+        }
         _ => WriterState::UnknownStart,
     }
 }
@@ -922,8 +1025,8 @@ fn reconcile_one_inner(
     // cheap gates it carries decide whether the ~380KB/row bodies are
     // owed at all this pass (#733).
     let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
-    // A settled request — bound terminal proof adopted while the
-    // Invocation stood resolved — owes the pass nothing; its
+    // A settled request — the durable record proves its binding can
+    // never hold a live writer — owes the pass nothing; its
     // `executor_operations` rows are never read again.
     if prior.as_ref().is_some_and(|c| c.settled) {
         return Ok(());
@@ -1078,6 +1181,120 @@ fn reconcile_one_inner(
     } else {
         ops
     };
+
+    // --- dead-incarnation pending start: close by resend ----------------
+    // A pending start (`UnreceiptedStart`, no Invocation) bound to a
+    // dead incarnation is residue the pending-request dispatch can
+    // never close on its own — and the stored record cannot close it
+    // either: a `refused:limit_exceeded` answer sealed by a
+    // pre-upgrade row was resendable without stripping, so a replay
+    // may have spawned under the bound incarnation before its answer
+    // was lost, leaving the stale refusal masking a possibly-live
+    // writer (#756 review). Resend the recorded command under the live
+    // session instead and let the endpoint's own verdict close the
+    // question: the process record and the past-`prepared` states
+    // answer `started`/`unknown` — possibly-live — before the
+    // incarnation gate is ever reached, so `refused` naming
+    // `incarnation_mismatch` (or an explicit `known_not_started`) is
+    // durable proof the start never ran. Every other refusal is
+    // ambiguous — durable stop intent answers
+    // `request_identity_mismatch` before the process record is
+    // consulted — so it fences rather than settles.
+    if session_incarnation != fields.bound_incarnation_id
+        && invocation.is_none()
+        && writer_state(&ops, &fields.bound_incarnation_id) == WriterState::UnreceiptedStart
+    {
+        let start = ops
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .expect("UnreceiptedStart implies a recorded start");
+        match issue_or_replay(store, transport, start)? {
+            Answer::Fault => {
+                return count_fault(
+                    store,
+                    config,
+                    &request_id,
+                    &prior,
+                    &policy,
+                    max_faults,
+                    RemoteFenceClass::TransportExhausted,
+                    "transport fault replaying the pending start under the dead incarnation",
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            Answer::Receipt(receipt) => {
+                // The sealed never-started verdict — reachable on a
+                // dead incarnation only by a record still `prepared` —
+                // closes the writer question for good.
+                if receipt_proves_never_started(&receipt) {
+                    return settle_request(store, &request_id, &prior);
+                }
+                let status = receipt.result.get("status").and_then(|s| s.as_str());
+                let reason = receipt.result.get("reason").and_then(|r| r.as_str());
+                match (status, reason) {
+                    // The possibly-live answers take the ordinary
+                    // incarnation-fence path: one probe under the
+                    // recorded binding may still adopt a stop proof
+                    // committed just before the restart.
+                    (Some("started"), _) | (Some("unknown"), _) => {
+                        let ops =
+                            store.transact(|tx| tx.executor_operations_for_request(&request_id))?;
+                        return reconcile_driven(
+                            store,
+                            config,
+                            transport,
+                            session_incarnation,
+                            &fields,
+                            &ops,
+                            request,
+                            invocation,
+                            execution,
+                            prior,
+                            &policy,
+                            max_faults,
+                            now_unix_seconds,
+                            report,
+                        );
+                    }
+                    // A replay-fence refusal keeps its own class.
+                    (Some("refused"), Some("conflicting_replay")) => {
+                        return emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::ConflictingReplay,
+                            "the endpoint refused the resent pending start as conflicting_replay",
+                            now_unix_seconds,
+                            report,
+                        );
+                    }
+                    // A transient busy answer — unreachable under a
+                    // dead incarnation, which never runs admission —
+                    // is never a verdict: the row stays unanswered for
+                    // the next pass's resend.
+                    (Some("refused"), Some("limit_exceeded")) => {
+                        report.awaiting_dispatch.push(request_id.clone());
+                        return reset_cursor(store, &request_id, &prior);
+                    }
+                    // Every other refusal — `request_identity_mismatch`
+                    // above all — cannot prove the start never ran.
+                    _ => {
+                        return emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::IncarnationChanged,
+                            "the resent pending start's verdict cannot prove the start never ran",
+                            now_unix_seconds,
+                            report,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     reconcile_driven(
         store,
         config,
@@ -1146,23 +1363,35 @@ fn reconcile_driven(
         return reset_cursor(store, &request_id, &prior);
     }
 
+    // --- endpoint replay fence: the ledgers disagree -----------------------
+    // A `refused` answer naming `conflicting_replay` is not a launch
+    // refusal — it is the endpoint's replay fence telling us the two
+    // ledgers disagree about a recorded operation identity. Nothing
+    // proceeds under disagreement, and the writer question is
+    // unanswerable: the residue stays possibly-live — the probe keeps
+    // holding its slot — until an operator resolves the ledgers (#756
+    // review).
+    if state == WriterState::LedgerConflict {
+        return emit_fence(
+            store,
+            config,
+            &request_id,
+            RemoteFenceClass::ConflictingReplay,
+            "the endpoint refused a recorded operation as conflicting_replay",
+            now_unix_seconds,
+            report,
+        );
+    }
+
     // --- writer proven never started -------------------------------------
     if let WriterState::NeverStarted { reason } = &state {
-        // A `refused` answer naming `conflicting_replay` is not a
-        // launch refusal — it is the endpoint's replay fence telling
-        // us the two ledgers disagree about a recorded operation
-        // identity. Nothing proceeds under disagreement.
-        if reason == "conflicting_replay" {
-            return emit_fence(
-                store,
-                config,
-                &request_id,
-                RemoteFenceClass::ConflictingReplay,
-                "the endpoint refused a recorded operation as conflicting_replay",
-                now_unix_seconds,
-                report,
-            );
-        }
+        // Every verdict that reaches this arm already proves the
+        // start never ran, under any incarnation: `writer_state`
+        // classifies the ambiguous refusals (`request_identity_mismatch`
+        // above all — durable stop intent answers it before the
+        // process record is consulted) as `UnknownStart`, where the
+        // probe-and-fence arms below keep the writer question open
+        // instead (#756 review).
         if let (Some(request), Some(invocation)) = (&request, &invocation)
             && invocation.state.is_unresolved_writer()
         {
@@ -1177,13 +1406,34 @@ fn reconcile_driven(
                 format!("rec:{request_id}:refused:{reason}"),
                 now_unix_seconds,
             )?;
+            report.refused.push(request_id.clone());
+            return reset_cursor(store, &request_id, &prior);
         }
-        report.refused.push(request_id.clone());
-        return reset_cursor(store, &request_id, &prior);
+        // The sealed never-started verdict is a terminal answer for
+        // the one start slot a request admits: `executor_one_start`
+        // allows no second mint and a recorded `refused` /
+        // `known_not_started` never becomes `started`, so this binding
+        // can never hold a writer. With the writer question already
+        // closed — the refusal fact landed on an earlier pass, or no
+        // Invocation ever existed to tell — the cursor settles like a
+        // terminal adoption whose proof was already durable, and the
+        // sweep stops re-reading the operation bodies (#756).
+        return settle_request(store, &request_id, &prior);
     }
 
     // --- no possibly-live writer: nothing to reconcile --------------------
     if !possibly_live(&state) {
+        // A binding whose recorded incarnation is dead can never
+        // produce a writer either: every command it mints or replays
+        // names the dead incarnation, so any reachable responder
+        // refuses it — a `BoundOnly` or `PreparedNotStarted` row under
+        // a foreign session incarnation is a provably empty
+        // reservation, never dispatch's live queue. Settle it rather
+        // than re-reading a dead binding's operation bodies on every
+        // pass (#756).
+        if session_incarnation != fields.bound_incarnation_id {
+            return settle_request(store, &request_id, &prior);
+        }
         report.awaiting_dispatch.push(request_id.clone());
         return reset_cursor(store, &request_id, &prior);
     }
@@ -1194,11 +1444,48 @@ fn reconcile_driven(
     // the recorded command never ran or its only answer was a
     // transient `limit_exceeded` — never sealed on either ledger. The
     // pending-request dispatch owns the replay: driving an observe
-    // here would mint probes against a request that cannot have
-    // spawned and burn the bounded fault budget on a queued start.
+    // here would mint probes against a queued start and burn the
+    // bounded fault budget on it. A dead bound incarnation never
+    // reaches here — the resend in the pass before this drive already
+    // closed the start question on the endpoint's own verdict — so
+    // the session and the bound incarnation agree.
+    //
+    // `awaiting_dispatch` is honest only while a pending dispatch
+    // actually owns the replay. Once the request is consumed — a
+    // placement refusal, an execution gone before it was claimed —
+    // no dispatcher will ever re-drive the residue: the probe keeps
+    // reading it possibly-live and the endpoint slot stays wedged
+    // (#756 review). Under the live incarnation the stop drive closes
+    // it instead: the durable intent fences the start slot and the
+    // endpoint's `prepared`-record proof settles the binding. Under a
+    // dead incarnation the residue falls through to the
+    // probe-and-fence arm — a resend cannot run under the bound
+    // incarnation and nothing else can prove it.
     if state == WriterState::UnreceiptedStart && invocation.is_none() {
-        report.awaiting_dispatch.push(request_id.clone());
-        return reset_cursor(store, &request_id, &prior);
+        let request_pending = store.transact(|tx| {
+            tx.pending_requests()
+                .map(|rs| rs.iter().any(|r| r.request_id == request_id))
+        })?;
+        if request_pending {
+            report.awaiting_dispatch.push(request_id.clone());
+            return reset_cursor(store, &request_id, &prior);
+        }
+        if session_incarnation == fields.bound_incarnation_id {
+            return drive_stop(
+                store,
+                config,
+                transport,
+                fields,
+                ops,
+                &request,
+                &invocation,
+                &prior,
+                policy,
+                max_faults,
+                now_unix_seconds,
+                report,
+            );
+        }
     }
 
     // --- incarnation fence -------------------------------------------------
@@ -1705,13 +1992,16 @@ pub(crate) fn adopt_terminal(
     Ok(())
 }
 
-/// Mark the request settled: the bound terminal proof was already
-/// durable when the pass read it and the adoption pass reported
-/// nothing — the operation ledger is never read for it again (#733).
-/// The mark is bookkeeping on the same CAS cursor: a loss to a
+/// Mark the request settled: the durable record proves its binding
+/// can never hold a live writer — a bound terminal proof adopted
+/// while the Invocation stood resolved, a sealed never-started
+/// verdict with the writer question closed, or a dead bound
+/// incarnation under a start that provably spawned nothing (#756) —
+/// so the operation ledger is never read for it again (#733). The
+/// mark is bookkeeping on the same CAS cursor: a loss to a
 /// concurrent cursor write defers settling to the next pass, never a
 /// `ledger_conflict` fence.
-fn settle_request(
+pub(crate) fn settle_request(
     store: &impl Store,
     request_id: &str,
     prior: &Option<ExecutorReconcile>,

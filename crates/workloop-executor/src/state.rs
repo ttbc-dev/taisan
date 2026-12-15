@@ -305,8 +305,10 @@ pub struct StopIntent {
 
 /// The durable stop proof (contract §4, §5): every recorded identity
 /// inspected gone, bound to the incarnation that ran them. `manner`
-/// is `signaled` (request_stop path) or `exit` (natural exit proved
-/// by inspection).
+/// is `signaled` (request_stop path), `exit` (natural exit proved by
+/// inspection), or `never_started` (a `prepared` record closed by
+/// durable stop intent — the identity set is empty by construction,
+/// not by inspection).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopProof {

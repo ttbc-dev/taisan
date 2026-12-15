@@ -5375,6 +5375,66 @@ impl TxView for Tx<'_> {
                     ],
                 )?;
             }
+            Effect::ClearExecutorReceipt {
+                request_id,
+                operation_id,
+            } => {
+                // Un-answer is the resend half of the transient rule:
+                // only a `start` receipt stored `refused:limit_exceeded`
+                // — the resendable busy status a pre-upgrade build
+                // could seal — may leave the row. Stripping it before
+                // the wire send keeps a surviving stored receipt
+                // meaning "the endpoint's last answer", so the stale-
+                // receipt shape can never mask a spawn the re-admission
+                // committed (#756). Any other stored answer is a
+                // recorded verdict and refuses — the ledger never
+                // un-answers one.
+                type OpRow = (Vec<u8>, Option<Vec<u8>>);
+                let existing: Option<OpRow> = self.query_opt(
+                    "SELECT command_body, receipt_body FROM executor_operations \
+                         WHERE request_id=?1 AND operation_id=?2",
+                    params![request_id, operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let Some((command_body, receipt_stored)) = existing else {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "executor receipt clear for {request_id}/{operation_id} names \
+                             an unrecorded command"
+                        ),
+                    });
+                };
+                let Some(stored) = receipt_stored else {
+                    // Already unanswered — the resend already stripped it.
+                    return Ok(());
+                };
+                let clearable = workloop_core::executor::ExecutorCommandV1::parse(&command_body)
+                    .ok()
+                    .is_some_and(|command| {
+                        command.operation_kind == workloop_core::executor::OperationKind::Start
+                    })
+                    && workloop_core::executor::ExecutorReceiptV1::parse(&stored)
+                        .map(|receipt| {
+                            receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
+                                && receipt.result.get("reason").and_then(|r| r.as_str())
+                                    == Some("limit_exceeded")
+                        })
+                        .unwrap_or(false);
+                if !clearable {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "conflicting_replay: executor receipt for \
+                             {request_id}/{operation_id} is a recorded verdict, \
+                             not the resendable transient start answer"
+                        ),
+                    });
+                }
+                self.exec(
+                    "UPDATE executor_operations SET receipt_body=NULL, receipt_digest=NULL \
+                         WHERE request_id=?1 AND operation_id=?2",
+                    params![request_id, operation_id],
+                )?;
+            }
             Effect::UpsertExecutorCollection {
                 collection,
                 expected_seq,

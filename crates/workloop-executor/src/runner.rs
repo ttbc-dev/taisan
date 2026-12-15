@@ -2307,6 +2307,20 @@ impl Runner {
         let process = match self.state.process(&record.request_id) {
             Ok(Some(p)) => p,
             Ok(None) => {
+                // `prepared` plus durable stop intent is terminal
+                // never-started proof — the same close `stop` gives.
+                if record.state == "prepared"
+                    && self
+                        .state
+                        .stop_intent(&record.request_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return ObserveOutcome::Stopped {
+                        proof: self.prove_never_started(record, ""),
+                    };
+                }
                 return ObserveOutcome::Unknown {
                     code: "unknown",
                     detail: "no process record exists".into(),
@@ -2533,6 +2547,25 @@ impl Runner {
         let process = match self.state.process(&record.request_id) {
             Ok(Some(p)) => p,
             Ok(None) => {
+                // A record still `prepared` never committed a start
+                // intent — identity before effect, so no writer can
+                // exist — and the durable stop intent the caller just
+                // recorded fences every later start. The pair is the
+                // terminal fact a `stopped` proof names for a
+                // never-spawned Invocation (#756): the residue closes
+                // instead of answering `unknown` forever.
+                if record.state == "prepared"
+                    && self
+                        .state
+                        .stop_intent(&record.request_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return StopOutcome::Stopped {
+                        proof: self.prove_never_started(record, ""),
+                    };
+                }
                 return StopOutcome::Unknown {
                     code: "unknown",
                     detail: "no process record to stop".into(),
@@ -2722,6 +2755,47 @@ impl Runner {
             advanced.state = "stopped".into();
             let _ = self.state.put_request(&advanced);
         }
+        proof
+    }
+
+    /// The terminal proof for a request that never committed a start
+    /// intent: a `prepared` record plus durable stop intent can never
+    /// produce a writer — the start intent is what spawns (identity
+    /// before effect) and the intent fences it for good. The proof
+    /// carries no recorded identities because none exist; it binds
+    /// the bound incarnation like every `stopped` answer so the
+    /// coordinator adopts it through the normal terminal path and
+    /// releases the slot the `prepared` residue held (#756).
+    fn prove_never_started(&self, record: &RequestRecord, operation_id: &str) -> StopProof {
+        let mut proof = StopProof {
+            manner: "never_started".into(),
+            leader_identity_digest: String::new(),
+            snapshot_digest: String::new(),
+            incarnation_id: record.bound_incarnation_id.clone(),
+            proven_at_unix_seconds: Self::now_seconds(),
+            proving_operation_id: operation_id.into(),
+            proof_digest: String::new(),
+        };
+        proof.proof_digest = sha256_hex(
+            "taisan.executor.stop-proof.v1",
+            &workloop_core::domain::canonical_json(&serde_json::json!({
+                "manner": proof.manner,
+                "leader_identity_digest": proof.leader_identity_digest,
+                "snapshot_digest": proof.snapshot_digest,
+                "incarnation_id": proof.incarnation_id,
+            })),
+        );
+        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        self.release_credential(record);
+        // The verifier's declared-host grant ends with the proof —
+        // the same release `prove_stopped` runs.
+        self.release_egress_proxy(record);
+        // A `prepared` record is not `is_live()`, so the advance is
+        // unconditional here — the terminal state is what frees the
+        // reservation the residue held.
+        let mut advanced = record.clone();
+        advanced.state = "stopped".into();
+        let _ = self.state.put_request(&advanced);
         proof
     }
 
