@@ -2265,6 +2265,114 @@ fn acknowledge_reclaims_the_worker_scratch_tree() {
 }
 
 // ---------------------------------------------------------------------
+// #667 — `collected`-record retention: past `collected_at` plus the
+// retention bound the deadline sweep reclaims the staged bodies
+// without fabricating an acknowledgement tombstone, and a late
+// `acknowledge` still lands; inside the bound the staged set is
+// untouched.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_collected_record_past_retention_reclaims_bodies_and_late_acknowledge_lands() {
+    let fx = fixture("collected-retention");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (receipt, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+    let collection_id = receipt.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = receipt.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(request_dir.join("out").is_dir());
+
+    // Age the durable collection past the retention bound — the
+    // sweep's clock is the endpoint's own.
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+
+    // Any command runs the sweep first: retention reclaims the
+    // staged bodies, commits no tombstone, and the record stays
+    // `collected`.
+    let _ = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(
+        !request_dir.join("out").exists(),
+        "staged bodies reclaimed by the retention sweep"
+    );
+    assert!(request_dir.join("collection.json").exists());
+    assert!(request_dir.join("binding.json").exists());
+    assert!(
+        !request_dir.join("ack.json").exists(),
+        "the sweep never fabricates an acknowledgement tombstone"
+    );
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "collected"
+    );
+
+    // A second sweep is idempotent — the partially-reclaimed dir
+    // re-runs cleanly.
+    let _ = issue(
+        &fx.service,
+        "op-observe-3",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+
+    // A late acknowledge still digests against the durable
+    // collection identity, commits its tombstone, and answers
+    // `acknowledged`.
+    let receipt = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("ack");
+    assert_eq!(receipt.result["status"], "acknowledged");
+    assert!(request_dir.join("ack.json").exists());
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "acknowledged"
+    );
+}
+
+#[test]
+fn a_collected_record_inside_retention_keeps_bodies() {
+    let fx = fixture("collected-retention-fresh");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (receipt, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+    assert!(request_dir.join("out").is_dir());
+
+    // Inside the bound the sweep leaves the staged set intact and
+    // the record `collected`.
+    let _ = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(request_dir.join("out").is_dir());
+    assert!(!request_dir.join("ack.json").exists());
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "collected"
+    );
+}
+
+// ---------------------------------------------------------------------
 // Session authentication
 // ---------------------------------------------------------------------
 

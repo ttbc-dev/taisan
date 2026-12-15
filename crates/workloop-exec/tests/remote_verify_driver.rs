@@ -1849,6 +1849,127 @@ fn a_retried_acknowledge_does_not_duplicate_evidence() {
 }
 
 // ---------------------------------------------------------------------
+// #667 — an acknowledge that can never land is bounded: inside the
+// margin the replay is unchanged; past `deadline +
+// VERIFY_ACKNOWLEDGE_BOUND_SECONDS` the run settles `lost`, mints no
+// further operation, and never rewrites settled evidence.
+// ---------------------------------------------------------------------
+
+#[test]
+fn an_undeliverable_acknowledge_settles_lost_at_the_bound() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("ack-bound", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+
+    // Collection lands; the script ends there so the first
+    // acknowledge mint faults — the wedged state the bound exists for.
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "collected");
+    let deadline = run.deadline_unix_seconds;
+    let bound = deadline + remote_verify::VERIFY_ACKNOWLEDGE_BOUND_SECONDS;
+    let sent_acks = || {
+        factory
+            .sent()
+            .iter()
+            .filter(|c| c.operation_kind == OperationKind::Acknowledge)
+            .count()
+    };
+    // The first pass's mint reached the wire before faulting —
+    // persist-before-send, unanswered.
+    assert_eq!(sent_acks(), 1);
+    // The recorded Pass is settled evidence — resolving the wedge
+    // must never touch it.
+    let settled = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(settled.result, VerificationOutcome::Pass));
+
+    // Inside the bound the replay is unchanged: a conflict answer
+    // keeps the run collected and mints another acknowledge.
+    factory.feed(vec![json!({
+        "status": "conflict",
+        "reason": "acknowledgement_conflict",
+    })]);
+    drive_at(&fixture, &remote, bound - 1);
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "collected");
+    assert_eq!(sent_acks(), 2);
+
+    // At the bound the run settles `lost` — the note names the
+    // undelivered acknowledge and no further mint reaches the wire.
+    drive_at(&fixture, &remote, bound);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost");
+    let detail = run.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("acknowledgement could not be delivered within the bound"),
+        "the lost note names the undelivered acknowledge: {detail}"
+    );
+    assert_eq!(sent_acks(), 2, "no acknowledge mints past the bound");
+    // `lost` is terminal — the live enumeration drops it — and the
+    // settled Pass row is byte-identical.
+    assert!(
+        fixture
+            .store
+            .transact(|tx| tx.live_verification_runs())
+            .unwrap()
+            .is_empty()
+    );
+    let after = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(after.id, settled.id);
+    assert_eq!(after.result, settled.result);
+    assert_eq!(after.environment_digest, settled.environment_digest);
+    assert_eq!(after.output, settled.output);
+
+    // A later pass sends nothing — every requirement is settled so
+    // no fresh attempt mints either.
+    drive_at(&fixture, &remote, bound + 600);
+    assert_eq!(factory.sent().len(), 6);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn a_lost_collection_marks_unsettled_requirements_inconclusive() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("ack-lost-marker", argv_set.clone(), vec![]);
+    // A body that can never parse: the run wedges `collected` on the
+    // durable evidence fault, and the bound still settles it `lost`
+    // with the bounded terminated-unproven marker — the wedge is
+    // operator-visible, never silently absorbed.
+    let evidence = b"not a verify result".to_vec();
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "collected");
+    let bound = run.deadline_unix_seconds + remote_verify::VERIFY_ACKNOWLEDGE_BOUND_SECONDS;
+
+    drive_at(&fixture, &remote, bound);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost");
+    let row = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(row.result, VerificationOutcome::Inconclusive));
+    assert_eq!(
+        row.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    assert!(row.output.contains("terminated unproven"));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// ---------------------------------------------------------------------
 // Placement pin on the mint path (INV-010, shadow verdict F1): the
 // drive answers to the executor the row pinned — a config reload
 // naming another endpoint leaves every run pending, never mints under

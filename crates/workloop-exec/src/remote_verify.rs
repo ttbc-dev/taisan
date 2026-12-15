@@ -90,6 +90,15 @@ const VERIFY_STOP_GRACE_MS: u64 = 5_000;
 /// workspace construction and collection time; staging time is
 /// priced separately from the staged byte count (#738).
 const VERIFY_RUN_MARGIN_SECONDS: i64 = 120;
+/// The acknowledge leg's wall-clock bound, anchored on the run's
+/// sealed `deadline_unix_seconds` (#667): inside the window a
+/// `collected` run replays the acknowledge each pass; past it the run
+/// settles `lost` — a permanently undeliverable acknowledgement can
+/// neither leak mint ordinals nor pin the endpoint's staged
+/// collection (the endpoint's own retention bound releases it
+/// independently). Well inside the endpoint's retention so the
+/// ordinary wedge resolves coordinator-side first.
+pub const VERIFY_ACKNOWLEDGE_BOUND_SECONDS: i64 = 3_600;
 /// The staged `verification.json` collection item id.
 const VERIFICATION_JSON_ITEM: &str = "verification.json";
 /// A sanity bound on transfer legs one pass issues — far past any
@@ -2055,6 +2064,36 @@ fn drive_run(
                     &spec.verification_argv,
                     recorded,
                 )?;
+                // The acknowledge leg is bounded by the run's sealed
+                // deadline plus the acknowledge margin (#667): an
+                // answer that can never land — `acknowledgement_conflict`,
+                // a permanently unreachable endpoint, a lost incarnation —
+                // must not re-mint one operation per sweep forever. Past
+                // the bound the run settles `lost`: recorded evidence
+                // rows stand, every still-unsettled requirement gets the
+                // bounded terminated-unproven marker, and the endpoint's
+                // own retention sweep releases the staged set on its own
+                // clock without a tombstone — a late acknowledge still
+                // lands.
+                if now_unix_seconds
+                    >= run
+                        .deadline_unix_seconds
+                        .saturating_add(VERIFY_ACKNOWLEDGE_BOUND_SECONDS)
+                {
+                    run.phase = "lost".into();
+                    detail.note =
+                        Some("acknowledgement could not be delivered within the bound".into());
+                    persist_run(store, run, &detail)?;
+                    return record_terminal_inconclusive(
+                        store,
+                        remote,
+                        subject,
+                        &spec.verification_argv,
+                        &produced,
+                        recorded,
+                        "remote run lost: the collection acknowledge could not be delivered within the bound",
+                    );
+                }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["collection_id"] = json!(detail.collection_id);
                 payload["collection_digest"] = json!(run.collection_digest);

@@ -4,7 +4,10 @@
 //! the way out so a torn or tampered record reads as corrupt, never as
 //! absent. Receipts and acknowledgement tombstones are retained for
 //! the installation's life; WIP bodies are retained until a matching
-//! durable acknowledgement permits cleanup.
+//! durable acknowledgement permits cleanup — or, for a `collected`
+//! record once `collected_at` plus the bounded retention has passed on
+//! the endpoint's own clock, until the deadline sweep reclaims the
+//! staged bodies without a tombstone (#667).
 
 use std::path::{Path, PathBuf};
 

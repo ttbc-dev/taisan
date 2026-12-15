@@ -272,7 +272,7 @@ every conforming transport must provide the same semantics.
 | `observe` | poll remote state | Returns remote process evidence, bounded progress, and receipt identities for the recorded Invocation. Silence is `unknown`, not `dead`; reconciliation after reboot reports both the bound and responding incarnation |
 | `request_stop` | stop one Invocation | Persisted remote stop intent, bounded SIGTERM/grace/SIGKILL escalation, inspected remote stop proof covering the descendant snapshot and the executor incarnation. A closed session or expired heartbeat is never stop evidence |
 | `collect` | retrieve outputs | Bounded, digest-verified retrieval of the report, retained log, and — for producing roles — the produced object closure through quarantine, with base-ancestry and exact-commit checks before coordinator import |
-| `acknowledge` | confirm durable receipt | The executor retains remote WIP/output until the acknowledgement command is durable. If that command never arrives, it retains the bodies. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
+| `acknowledge` | confirm durable receipt | Remote WIP/output leaves through two bounded exits: acknowledgement-driven cleanup, for which the executor retains it until the acknowledgement command is durable and commits its tombstone before removal; or bounded retention (#667) — past the collection record's own timestamp plus the endpoint's retention bound, the deadline sweep reclaims the staged bodies without a tombstone, and a late acknowledgement still commits its durable tombstone and answers `acknowledged`. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
 
 ### 4.1 Input and artifact transfer
 
@@ -321,11 +321,18 @@ every conforming transport must provide the same semantics.
   idempotent and produces no duplicate artifacts; acknowledgement of
   an Invocation whose collection never completed is refused rather
   than recorded.
-- The executor durably records an acknowledgement before it removes any
-  remote body. If the acknowledgement command never arrives, the executor
-  retains the body. If the acknowledgement commits but its response is lost,
-  the executor may clean up under retention policy and replays the stored
-  acknowledgement tombstone without requiring recollection.
+- Remote bodies leave only through two bounded exits, both durable on the
+  endpoint's own records: acknowledgement-driven cleanup, for which the
+  executor durably records the acknowledgement tombstone before it removes
+  any remote body; or bounded retention when the acknowledgement command
+  never arrives (#667) — past the collection record's `collected_at` plus
+  the retention bound on the endpoint's own clock, the deadline sweep
+  reclaims the staged bodies without fabricating a tombstone, the request
+  record stays `collected`, and a late acknowledgement still commits its
+  durable tombstone and answers `acknowledged`. If the acknowledgement
+  commits but its response is lost, the executor may clean up under
+  retention policy and replays the stored acknowledgement tombstone
+  without requiring recollection.
 - Coordinator-side availability states are unchanged: a remote body
   that cannot be collected within the artifact-recovery bound resolves
   to `unavailable`/`absent` evidence with its reason — never to a

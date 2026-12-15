@@ -81,6 +81,16 @@ const INLINE_COLLECT_BUDGET: u64 = (MAX_RECEIPT_BYTES - INLINE_RECEIPT_RESERVE) 
 /// coordinator's input direction declares.
 const COLLECT_CHUNK_BYTES: u64 = 384 * 1024;
 
+/// The endpoint-side retention bound for a `collected` request's
+/// staged bodies (#667), anchored on the collection record's own
+/// `collected_at` timestamp — the endpoint's clock, so no coordinator
+/// liveness or skew conversion enters it. Well past the coordinator's
+/// acknowledge bound (its run deadline plus its margin), so in the
+/// ordinary wedge the run's `lost` verdict lands while the staged set
+/// is still held and this sweep is the backstop for a coordinator
+/// that never returns.
+const COLLECTION_RETENTION_SECONDS: i64 = 86_400;
+
 /// Poll cadence while a stop escalation waits out the grace period
 /// and the post-KILL settle window.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -2406,6 +2416,36 @@ impl Runner {
             // point instead of keeping the file forever.
             if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
                 self.release_credential(&record);
+                continue;
+            }
+            // A `collected` record's staged bodies are retained for
+            // the acknowledgement, but only for a bounded window
+            // anchored on the collection record's own timestamp
+            // (#667): an acknowledgement that can never arrive — a
+            // lost incarnation, a permanently gone coordinator —
+            // must not pin the staged set forever. The sweep never
+            // writes an acknowledgement tombstone and the record
+            // stays `collected`: a late `op_acknowledge` still
+            // digests against the durable collection identity,
+            // commits its tombstone, and answers `acknowledged`.
+            // Like the `prepared` release this runs before the
+            // incarnation check — a record orphaned by a restart
+            // reaches the same removal point.
+            if record.state == "collected" {
+                match self.state.collection(&record.request_id) {
+                    Ok(Some(collection))
+                        if Self::now_seconds()
+                            >= collection
+                                .collected_at_unix_seconds
+                                .saturating_add(COLLECTION_RETENTION_SECONDS) =>
+                    {
+                        let _ = self.state.reclaim_bodies(&record.request_id);
+                    }
+                    // An unreadable or absent collection record
+                    // proves no timestamp — retention fails closed
+                    // and the bodies stay.
+                    _ => {}
+                }
                 continue;
             }
             if record.bound_incarnation_id != current_incarnation {
