@@ -679,10 +679,19 @@ impl IntakeDriver {
         // thread that never finishes, the exact wedge the stall
         // classification exists for (#326), consumes the bound and
         // detaches below instead of gating the exit path on an
-        // unbounded join.
+        // unbounded join. The thread is a stall only once `now`
+        // passes the bound second — the strict `>` `invocation_alive`
+        // and `run_is_stalled` apply — so the budget covers the bound
+        // second itself: detaching at `now == bound` would cut a
+        // still-legitimate invocation one second early.
         let mut remaining_ms = self
             .invocation_bound_unix_seconds
-            .map(|bound| bound.saturating_sub(now_unix_seconds).saturating_mul(1_000))
+            .map(|bound| {
+                bound
+                    .saturating_add(1)
+                    .saturating_sub(now_unix_seconds)
+                    .saturating_mul(1_000)
+            })
             .unwrap_or(0);
         while remaining_ms > 0 && self.invocation.as_ref().is_some_and(|h| !h.is_finished()) {
             let slice = remaining_ms.min(50);
@@ -1780,6 +1789,56 @@ pending_queue_limit = {limit}
         assert!(
             driver.invocation.is_none() && driver.stalled_invocations.is_empty(),
             "a healthy thread is joined and reported, never detached as a stall"
+        );
+    }
+
+    /// Boundary case: `now == invocation_bound_unix_seconds` is still
+    /// inside the declared bound — the stall rule is strict `now >
+    /// bound`, the same one `invocation_alive` and `run_is_stalled`
+    /// apply — so `finish()` waits out the bound second and joins a
+    /// thread that completes inside it instead of detaching it as a
+    /// stall (#326).
+    #[test]
+    fn finish_joins_an_invocation_finishing_inside_the_bound_second() {
+        let dir = root("finish-at-bound-second");
+        let profile = write_profile(&dir, 3);
+        let mut driver = driver_for(&profile, &dir);
+        driver.invocation = Some(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            InvocationOutcome {
+                run_id: None,
+                state: None,
+                detail_code: None,
+                launched: false,
+                accepted: 0,
+                replayed: 0,
+                rejected: 0,
+                capacity_deferred: 0,
+                unknown: 0,
+                interrupted: 0,
+                error: None,
+            }
+        }));
+        driver.invocation_owner = Some(workloop_intake::new_lease_owner().unwrap());
+        // `finish()` at the exact bound second: the wait budget must
+        // still cover the bound second itself.
+        driver.invocation_bound_unix_seconds = Some(TICK_NOW);
+
+        let store = SqliteStore::in_memory(4).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            driver.finish(&store, TICK_NOW);
+            let _ = done_tx.send(());
+            driver
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "finish() blocked on a thread finishing inside its bound second"
+        );
+        let driver = handle.join().unwrap();
+        assert!(
+            driver.invocation.is_none() && driver.stalled_invocations.is_empty(),
+            "a thread finishing inside the bound second is joined, never detached as a stall"
         );
     }
 
