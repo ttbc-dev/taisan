@@ -1932,11 +1932,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// the handoff sweep exports it. The mirror also supplies a `base`
     /// unreachable from the head's history — a rebased change's fork
     /// point — via the same raw-sha fetch allowance `build_staging`
-    /// already relies on. The snapshot is cloned, never copied: a
-    /// fresh `.git` keeps the worker-writable source's hooks, filters,
-    /// and `core.worktree` redirect off the supervisor side. A launch
-    /// whose bound objects resolve nowhere refuses — it never mounts
-    /// an empty tree.
+    /// already relies on. The snapshot fetches only the bound
+    /// objects, never clones: a local clone copies every advertised
+    /// ref — and for the installation-wide handoff repository every
+    /// Work's export — into the worker-visible `.git`, while a
+    /// fetch-by-sha imports just the bound head's closure; a fresh
+    /// `.git` keeps the worker-writable source's hooks, filters, and
+    /// `core.worktree` redirect off the supervisor side alike. Bound
+    /// object ids are proven `cat-file -t == commit` — the same type
+    /// proof the remote workspace builder requires — so a tree or
+    /// blob bound in the target refuses rather than launches. A
+    /// launch whose bound objects resolve nowhere refuses — it never
+    /// mounts an empty tree.
     fn snapshot_review_workspace(
         &self,
         invocation: &Invocation,
@@ -1959,47 +1966,59 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             Err(_) => false,
         };
-        let has_object = |repo: &Path, object: &str| {
-            crate::workspace::git(repo, &["cat-file", "-e", object]).is_ok()
+        // A bound object id is proven a commit, never merely present:
+        // `checkout --detach` would catch a non-commit `head`, but
+        // `base` is only ever read by the worker's diff — a tree or
+        // blob bound there would launch against the wrong target
+        // unless the snapshot demands `cat-file -t == commit` exactly
+        // as the remote workspace builder does.
+        let is_commit = |repo: &Path, object: &str| {
+            crate::workspace::git(repo, &["cat-file", "-t", object])
+                .map(|kind| kind == "commit")
+                .unwrap_or(false)
         };
-        let clone_source = if real_git_dir && has_object(&source, head) {
+        let object_source = if real_git_dir && is_commit(&source, head) {
             Some(source.clone())
         } else {
             self.handoff
                 .as_ref()
-                .filter(|layout| has_object(&layout.repository, head))
+                .filter(|layout| is_commit(&layout.repository, head))
                 .map(|layout| layout.repository.clone())
                 .or_else(|| {
                     mirror
-                        .filter(|mirror| has_object(mirror, head))
+                        .filter(|mirror| is_commit(mirror, head))
                         .map(Path::to_path_buf)
                 })
         };
-        let Some(clone_source) = clone_source else {
+        let Some(object_source) = object_source else {
             return Err(ExecError::Fault(
                 "review snapshot: no repository carries the bound head".into(),
             ));
         };
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(&dest)?;
         let snapshot_git = |dir: &Path, args: &[&str]| {
             crate::workspace::git(dir, args).map_err(|e| {
                 ExecError::Fault(format!("review snapshot git {}: {e}", args.join(" ")))
             })
         };
+        // The worker-visible `.git` carries only the bound objects'
+        // closure — a fetch-by-sha, never a clone, so no source ref
+        // (workspace branches, the handoff repository's other-Work
+        // exports, mirror branches) lands in the checkout.
+        snapshot_git(&dest, &["init", "--quiet"])?;
         snapshot_git(
-            &clone_source,
+            &dest,
             &[
-                "clone",
-                "--quiet",
-                "--no-checkout",
-                clone_source.to_string_lossy().as_ref(),
-                &dest.to_string_lossy(),
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                object_source.to_string_lossy().as_ref(),
+                &format!("+{head}"),
             ],
         )?;
         snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", head])?;
-        if !has_object(&dest, base) {
+        if !is_commit(&dest, base) {
             // The bound fork point may be unreachable from the head's
             // history; import the raw object from the configured
             // mirror — the trusted store `build_staging` already
@@ -2021,7 +2040,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &format!("+{base}"),
                 ],
             )?;
-            if !has_object(&dest, base) {
+            if !is_commit(&dest, base) {
                 return Err(ExecError::Fault(
                     "review snapshot: no repository carries the bound base".into(),
                 ));
