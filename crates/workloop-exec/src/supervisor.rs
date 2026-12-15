@@ -4442,8 +4442,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // writer workspace must go together with its `.prepare`
             // receipt — the tree is pinned to this consumed request's
             // head, and a re-bindable receipt that outlives the launch
-            // would let a retry adopt a stale tree sight-unseen — while
-            // a read role's workspace is never released.
+            // would let a retry adopt a stale tree sight-unseen — and
+            // a read role's per-Invocation snapshot is this launch's
+            // own scratch, released without touching the shared
+            // `ws-<work>` checkout.
             let reason = if deadline_ok {
                 "execution left Ready during launch preparation"
             } else {
@@ -4506,8 +4508,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
                 // prepared must not wedge a retry on 'receipt belongs
-                // to another request', and a read role's workspace is
-                // never released.
+                // to another request', and a read role's per-Invocation
+                // snapshot is released as this launch's own scratch.
                 self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
             }
