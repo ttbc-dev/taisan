@@ -540,7 +540,31 @@ fn done_writer_with_handoff(
     base: &str,
     produced: &str,
 ) -> String {
-    let invocation_id = "inv-prev".to_string();
+    done_writer_named_with_handoff(
+        store,
+        work_id,
+        execution_id,
+        "inv-prev",
+        request_id,
+        base,
+        produced,
+    )
+}
+
+/// `done_writer_with_handoff` under an explicit Invocation id — a
+/// lane whose writer re-produces keeps one artifact per producing
+/// Invocation, so a second writer needs its own id.
+#[allow(clippy::too_many_arguments)]
+fn done_writer_named_with_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    invocation_id: &str,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+) -> String {
+    let invocation_id = invocation_id.to_string();
     let artifact_id = format!("{invocation_id}/artifact.json");
     store
         .transact(|tx| {
@@ -6282,6 +6306,9 @@ struct AssessRig {
     artifact_id: String,
     change: ChangeRequestRef,
     head: CommitRevision,
+    /// The fixture's bodies root — retained request bodies (failed
+    /// evidence, goals) resolve through `BodyStore` over it.
+    state_root: PathBuf,
 }
 
 fn assess_rig(tag: &str, argv: Vec<String>, with_target: bool) -> AssessRig {
@@ -6396,6 +6423,7 @@ fn assess_rig_driven(
         artifact_id,
         change,
         head,
+        state_root,
     }
 }
 
@@ -17315,5 +17343,231 @@ fn a_standing_mechanical_negative_keeps_the_discharged_lane_paused() {
         execution(&rig.store, &rig.execution_id).state,
         ExecutionState::Paused,
         "the lane stays paused on the evidence the next gate pass would hold"
+    );
+}
+
+/// #772 review: a check report whose judged subject the lane has
+/// already left — produced moved on and the accepted head moved with
+/// it, so the subject is stale — is evidence the next gate pass
+/// rechecks, never evidence a pause holds. `standing_violations` must
+/// apply the same `check_subject` rule the gate does: counting the
+/// stale report would let an override discharge a violation that is
+/// no longer the release price, or bind `invariant`-kind repair
+/// evidence for a revision nothing is settling.
+#[test]
+fn a_negative_report_on_a_stale_subject_never_stands_for_the_discharge() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-stale-standing", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // Both live revisions move past the judged one: the accepted head
+    // advances and the producing writer's acknowledged produced moves
+    // with it — the check's bound subject is now `Stale`.
+    let produced2 = "f".repeat(40);
+    let head2 = CommitRevision::new(repo(), produced2).unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: head2,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+
+    let scopes = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        scopes.is_empty(),
+        "a judgment on a subject the lane left is not standing evidence: {scopes:?}"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-stale-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected { evidence, .. } = d else {
+        panic!("a stale judgment leaves nothing to discharge: {d:?}");
+    };
+    assert!(
+        evidence
+            .join("\n")
+            .contains("no standing invariant violation"),
+        "the refusal names the empty standing set: {evidence:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the refusal keeps the hold rather than releasing on stale evidence"
+    );
+}
+
+/// #772 review: an `invariant`-kind failed-evidence body stamps the
+/// durable artifact that produced the judged revision — never the
+/// predecessor's artifact id laid over a different `produced`. Here the
+/// standing scope is a bound assessment on the accepted head (owned by
+/// the first writer's artifact) while the repair Fix's predecessor is
+/// the newer writer's artifact: the body must name the artifact that
+/// owns its own `produced`, or the evidence contradicts itself.
+#[test]
+fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-evidence-owner", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // A second writer takes over the pending produced — the repair
+    // Fix's predecessor — while the accepted head (the judgment's
+    // subject) stays owned by the first artifact.
+    let second_artifact = done_writer_named_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "inv-next",
+        "req-next",
+        &rig.base,
+        &rig.base,
+    );
+    let root = rig
+        .state_root
+        .parent()
+        .expect("state root has a parent")
+        .to_path_buf();
+    publish_predecessor(
+        &layout(&root),
+        &root.join("source"),
+        &second_artifact,
+        &rig.base,
+    );
+    let check_id = rig
+        .store
+        .transact(|tx| {
+            Ok::<_, StoreError>(
+                tx.invocations_for_execution(&rig.execution_id)?
+                    .into_iter()
+                    .find(|i| i.role == InvocationRole::InvariantCheck)
+                    .expect("the violation check ran")
+                    .id,
+            )
+        })
+        .unwrap();
+    let target = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("the accepted head is the current target");
+    assert_eq!(target.head.object, rig.produced);
+    let set_digest = InvariantSetBody::new("invariants-1", 1, items).wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target.clone(),
+                        set_digest,
+                        complete: false,
+                        items: vec![workloop_core::observation::AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                        invocation_id: Some(check_id),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-owner-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    let fix_request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Fix)
+        .expect("the repair answer mints a Fix request");
+    rig.sup.run_once(&rig.store, NOW + 2).unwrap();
+
+    let wire =
+        WorkerRequestV2::parse(&request_body(&rig.store, &fix_request.request_id).canonical_body)
+            .unwrap();
+    let TaskBody::Fix {
+        predecessor,
+        origin,
+        ..
+    } = &wire.task
+    else {
+        panic!("the repair request is a fix: {:?}", wire.task);
+    };
+    assert_eq!(
+        predecessor.artifact_id, second_artifact,
+        "the newer writer is the predecessor the produced scope is not"
+    );
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("the repair origin is bound evidence: {origin:?}");
+    };
+    let entry = failed_evidence
+        .iter()
+        .find(|e| e.kind == "invariant")
+        .expect("the judged head violation binds as invariant evidence");
+    assert_eq!(
+        entry.evidence_id,
+        format!("invariant:{}:no-todo", rig.produced),
+        "the evidence names the head revision it judged"
+    );
+    let resolved = BodyStore::new(rig.state_root.clone())
+        .resolve_at(
+            rig.store.body_catalog(),
+            CAS_CATEGORY,
+            &format!("bodies/failed-evidence/{}", entry.digest),
+        )
+        .unwrap()
+        .expect("the failed-evidence body is retained");
+    let body: serde_json::Value = serde_json::from_slice(&resolved.bytes).unwrap();
+    assert_eq!(
+        body["artifact_id"].as_str(),
+        Some(rig.artifact_id.as_str()),
+        "the body stamps the artifact that produced its judged revision, \
+         not the predecessor's: {body}"
+    );
+    assert_eq!(
+        body["produced"].as_str(),
+        Some(rig.produced.as_str()),
+        "the body's produced agrees with its artifact id: {body}"
     );
 }

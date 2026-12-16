@@ -712,12 +712,14 @@ struct Durable {
     /// Failed mechanical verification results on the predecessor
     /// artifact — the pre-publication fix evidence.
     failed_verification: Vec<VerificationResult>,
-    /// The still-standing violated invariant ids paired with the
-    /// produced revision each was judged on (#772): a report-judged
-    /// violation records no `VerificationResult`, so the repair Fix
-    /// binds these as `invariant`-kind failed evidence instead of
-    /// refusing `evidence_missing`.
-    violated_invariants: Vec<(String, String)>,
+    /// The still-standing violated invariant ids as
+    /// `(artifact_id, produced, invariant_id)` triples (#772): a
+    /// report-judged violation records no `VerificationResult`, so the
+    /// repair Fix binds these as `invariant`-kind failed evidence
+    /// instead of refusing `evidence_missing`. The artifact is the
+    /// durable row that produced the judged revision — a scope no
+    /// artifact owns cannot honestly bind and is left out.
+    violated_invariants: Vec<(String, String, String)>,
     /// Every recorded verification result on the assessed artifact —
     /// pass, fail, and inconclusive alike — the machine evidence an
     /// InvariantCheck judges from.
@@ -864,9 +866,21 @@ fn gather(
             // too (#772): it records no `VerificationResult`, so the
             // still-standing negative items — the same scopes the
             // override disposition discharges — bind as
-            // `invariant`-kind failed evidence below.
-            let violated =
-                workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)?;
+            // `invariant`-kind failed evidence below. Each scope names
+            // the artifact that produced its judged revision: an
+            // accepted head and a pending produced are different
+            // artifacts, and the evidence body's `produced` must agree
+            // with the artifact it stamps.
+            let mut violated = Vec::new();
+            for (produced, id) in
+                workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)?
+            {
+                if let Some(artifact_id) =
+                    workloop_core::work::lane_artifact_id_for_produced(tx, &work, &produced)?
+                {
+                    violated.push((artifact_id, produced, id));
+                }
+            }
             let target = workloop_core::work::current_target(tx, &work.id)?;
             let latest_round = tx.latest_round(&work.id)?;
             // The review origin exists only when the current target's
@@ -1252,11 +1266,11 @@ pub fn build_request_body(
                                     digest,
                                 });
                             }
-                            for (produced, invariant_id) in violated {
+                            for (artifact_id, produced, invariant_id) in violated {
                                 let body = FailedEvidenceBody {
                                     format: FAILED_EVIDENCE_FORMAT.into(),
                                     work_id: durable.work.id.0.clone(),
-                                    artifact_id: predecessor.artifact_id().to_string(),
+                                    artifact_id: artifact_id.clone(),
                                     evidence_id: format!("invariant:{produced}:{invariant_id}"),
                                     kind: "invariant".into(),
                                     requirement: invariant_id.clone(),

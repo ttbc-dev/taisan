@@ -2573,12 +2573,20 @@ fn standing_violations(
     execution: &Execution,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
     let mut standing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let check = tx
-        .invocations_for_execution(&execution.id)?
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    let check = invocations
         .iter()
         .rev()
         .find(|i| i.role == InvocationRole::InvariantCheck)
         .cloned();
+    // Only a live subject's negative report stands: a check whose
+    // bound produced is stale or superseded is evidence the next gate
+    // pass rechecks, never evidence the pause holds — discharging its
+    // obsolete ids must not be the release price.
+    let producing_pos = invocations.iter().rposition(|i| {
+        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+            && i.state == InvocationState::Done
+    });
     if let Some(check) = &check
         && check.state == InvocationState::Done
         && tx.worker_request_body(&check.request_id)?.is_some()
@@ -2587,6 +2595,16 @@ fn standing_violations(
             Some(ReportClassification::Negative)
         )
         && let Some(produced) = check_bound_produced(tx, check)?
+        && matches!(
+            check_subject(
+                tx,
+                work,
+                &execution.id,
+                producing_pos.map(|p| &invocations[p]),
+                check
+            )?,
+            CheckSubject::PendingProduced | CheckSubject::CurrentHead
+        )
     {
         standing
             .entry(produced)
@@ -2664,6 +2682,40 @@ pub fn standing_violated_invariant_scopes(
         );
     }
     Ok(pairs)
+}
+
+/// The durable artifact that produced `produced` on this lane — the
+/// acknowledged handoff row naming it, or the adopted-head provenance
+/// row for adopted Work (#382). `None` when no durable artifact owns
+/// the revision: `invariant`-kind fix evidence stamps the artifact its
+/// `produced` field actually came from, never the predecessor's id
+/// laid over a different revision (#772 review).
+pub fn lane_artifact_id_for_produced(
+    tx: &dyn ReadView,
+    work: &Work,
+    produced: &str,
+) -> Result<Option<String>, StoreError> {
+    for execution in tx.executions_for_work(&work.id)?.iter().rev() {
+        for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
+            if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix) {
+                continue;
+            }
+            for required in &writer.required_artifacts {
+                let artifact_id = format!("{}/{}", writer.id.0, required.kind);
+                if let Some(row) = tx.artifact_handoff(&artifact_id)?
+                    && row.state == HandoffState::Acknowledged
+                    && row.produced.as_deref() == Some(produced)
+                {
+                    return Ok(Some(artifact_id));
+                }
+            }
+        }
+    }
+    let adopted_id = format!("{ADOPTED_ARTIFACT_PREFIX}{}/{}", work.id.0, produced);
+    if tx.adopted_artifact(&adopted_id)?.is_some() {
+        return Ok(Some(adopted_id));
+    }
+    Ok(None)
 }
 
 /// The operator-override disposition of `resume` (#772): discharges
