@@ -1048,7 +1048,8 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The recovery policy recorded at acceptance; fixed against
     /// successors and config drift except the recorded `extend-budget`
-    /// widening of `automatic_time_limit_seconds` (#709).
+    /// widening of `automatic_time_limit_seconds` (#709) and the
+    /// `extend-fix-budget` widening of `max_fix_invocations` (#769).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -1885,7 +1886,8 @@ pub struct RecoveryDecision {
     pub execution_id: Option<ExecutionId>,
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
-    /// `automatic_time_limit`, `budget_extension`.
+    /// `automatic_time_limit`, `budget_extension`,
+    /// `fix_budget_extension`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,
