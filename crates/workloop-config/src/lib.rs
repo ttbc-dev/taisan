@@ -2673,4 +2673,68 @@ mod tests {
         assert!(cfg.invariant_set_error.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The JSON record is the launch gate's floor carrier under the
+    /// two-file split (#321): `run` never loads the TOML profile, so
+    /// `capabilities_required` on the record is the runtime
+    /// counterpart of the profile's `[capabilities.required]` and
+    /// keeping them consistent is operator duty
+    /// (`docs/installation-config.md`, `docs/security/reviews/
+    /// issue-321-reviewer-identity-preflight-2026-12-16.md`). Pin the
+    /// composition the gate reads: a `capabilities_required.review`
+    /// list written in the file deserializes into the
+    /// `capability_floor(Review)` set `run` wires into the
+    /// supervisor — the floor engages when the record carries it,
+    /// and a floorless record composes nothing.
+    #[test]
+    fn a_record_carried_review_floor_reaches_capability_floor() {
+        let dir = temp_root("cap-floor");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "actor_id": "actor-floor",
+                "actor_kind": "automation",
+                "capabilities_required": {"review": ["mark_ready", "push_ref"]}
+            }"#,
+        )
+        .unwrap();
+        let installation = load_or_create(&path).unwrap();
+        let floor = installation.capability_floor(ActorRole::Review).unwrap();
+        assert_eq!(
+            floor,
+            [HostCapability::MarkReady, HostCapability::PushRef]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the record's review floor composes at the gate's read"
+        );
+        // A role the record does not name has no configured floor —
+        // absent means nothing extra is demanded, never a leaked
+        // cross-role requirement.
+        assert!(
+            installation
+                .capability_floor(ActorRole::Publication)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor name outside the closed host-capability vocabulary is
+    /// refused at the record's read — a misspelled requirement fails
+    /// closed here rather than silently dropping out of the launch
+    /// gate's question set.
+    #[test]
+    fn a_record_floor_with_an_unknown_capability_refuses_at_read() {
+        let (dir, mut installation) = installation("cap-floor-unknown");
+        installation.capabilities_required = [("review".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation
+            .capability_floor(ActorRole::Review)
+            .unwrap_err();
+        assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
