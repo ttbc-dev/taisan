@@ -2469,14 +2469,25 @@ fn decide_resume(
 
 /// The invariant ids an `invariant_override` decision discharged for
 /// one produced revision (#772). The scope signature is parsed, never
-/// trusted blindly: a malformed signature discharges nothing.
+/// trusted blindly: a malformed signature discharges nothing — and a
+/// waiver binds the invariant-set generation it was granted under, so
+/// a spec re-approval carrying a different set digest re-arms every
+/// discharged item rather than letting a stale waiver silently
+/// discharge a newly proof-bound or newly added member.
 fn invariant_overrides_for(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     produced: &str,
 ) -> Result<BTreeSet<String>, StoreError> {
+    let Some(set_digest) = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .and_then(|s| s.payload.invariant_set)
+        .map(|set| set.digest)
+    else {
+        return Ok(BTreeSet::new());
+    };
     let mut discharged = BTreeSet::new();
-    for decision in tx.recovery_decisions(work_id)? {
+    for decision in tx.recovery_decisions(&work.id)? {
         if decision.classification != "invariant_override" {
             continue;
         }
@@ -2486,6 +2497,9 @@ fn invariant_overrides_for(
         let Ok(scope) = serde_json::from_str::<serde_json::Value>(signature) else {
             continue;
         };
+        if scope.get("set_digest").and_then(|d| d.as_str()) != Some(set_digest.as_str()) {
+            continue;
+        }
         if scope.get("produced").and_then(|p| p.as_str()) != Some(produced) {
             continue;
         }
@@ -2632,6 +2646,22 @@ fn standing_violations(
             );
     }
     if let Some(target) = current_target(tx, &work.id)? {
+        // The accepted head's bound judgment is standing evidence only
+        // while the head is still what the lane settles: a newer
+        // pending produced supersedes it for publication — once the
+        // pending scope's own violations are discharged the pending
+        // gate releases the publish, so a superseded head item must
+        // not stay in the discharge price the pause holds for (#772
+        // review).
+        let pending = lane_pending_produced(
+            tx,
+            work,
+            &execution.id,
+            producing_pos.map(|p| &invocations[p]),
+        )?;
+        let head_is_live = pending
+            .as_deref()
+            .is_none_or(|p| p == target.head.object.as_str());
         // The same binding rule the gate applies (:9674): only a
         // request-body-bearing check binds assessments — a v1 check
         // leaves the unbound facts the pause read.
@@ -2639,11 +2669,13 @@ fn standing_violations(
             Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
             _ => None,
         };
-        if let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
-            &tx.observations_for_work(&work.id)?,
-            &target,
-            bound_to.as_ref(),
-        ) {
+        if head_is_live
+            && let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
+                &tx.observations_for_work(&work.id)?,
+                &target,
+                bound_to.as_ref(),
+            )
+        {
             standing
                 .entry(target.head.object.clone())
                 .or_default()
@@ -2674,7 +2706,7 @@ pub fn standing_violated_invariant_scopes(
 ) -> Result<Vec<(String, String)>, StoreError> {
     let mut pairs = Vec::new();
     for (produced, ids) in standing_violations(tx, work, execution)? {
-        let discharged = invariant_overrides_for(tx, &work.id, &produced)?;
+        let discharged = invariant_overrides_for(tx, work, &produced)?;
         pairs.extend(
             ids.iter()
                 .filter(|id| !discharged.contains(*id))
@@ -2863,7 +2895,7 @@ fn decide_resume_override(
     }
     let mut uncovered_scopes = Vec::new();
     for p in &scopes {
-        if !invariant_overrides_for(tx, &work.id, p)?.contains(invariant_id) {
+        if !invariant_overrides_for(tx, work, p)?.contains(invariant_id) {
             uncovered_scopes.push(p.clone());
         }
     }
@@ -2892,7 +2924,7 @@ fn decide_resume_override(
     // revisions is one uncovered item.
     let mut uncovered = Vec::new();
     for (p, ids) in &standing {
-        let discharged = invariant_overrides_for(tx, &work.id, p)?;
+        let discharged = invariant_overrides_for(tx, work, p)?;
         uncovered.extend(
             ids.iter()
                 .filter(|i| i.as_str() != invariant_id && !discharged.contains(*i))
@@ -2928,6 +2960,12 @@ fn decide_resume_override(
                     serde_json::json!({
                         "invariant_id": invariant_id,
                         "produced": produced,
+                        // The waiver binds the invariant-set
+                        // generation it was granted under: a spec
+                        // re-approval carrying a different set digest
+                        // re-arms the discharged item rather than
+                        // inheriting the old waiver (#772 review).
+                        "set_digest": set.digest,
                     })
                     .to_string(),
                 ),
@@ -3149,7 +3187,21 @@ fn paused_requeue_effects(
                     && d.detail == pause_reason
             });
         if violation_pause {
-            next.next_role = Some(InvocationRole::Fix);
+            // Enumerable standing evidence routes the bounded fix
+            // lane. A pause predating item-level records — or one
+            // whose judged subjects all went stale — cannot honestly
+            // bind a Fix (its mint would refuse `evidence_missing`
+            // and the override path refuses an empty standing set,
+            // wedging the lane): the honest continuation is the
+            // lane's own recovery for missing evidence — re-mint the
+            // check so a fresh report re-judges the live subject and
+            // re-pauses with enumerable ids, or clears the hold.
+            let enumerable = !standing_violated_invariant_scopes(tx, work, execution)?.is_empty();
+            next.next_role = Some(if enumerable {
+                InvocationRole::Fix
+            } else {
+                InvocationRole::InvariantCheck
+            });
         }
     }
     let mut next_work = work.clone();
@@ -9745,7 +9797,7 @@ fn invariant_lane_gate(
                             let produced = check_bound_produced(tx, check)?;
                             let violated = check_report_violated_ids(tx, &execution.id, check)?;
                             let discharged = match &produced {
-                                Some(p) => invariant_overrides_for(tx, &work.id, p)?,
+                                Some(p) => invariant_overrides_for(tx, work, p)?,
                                 None => BTreeSet::new(),
                             };
                             let uncovered: Vec<String> = violated
@@ -9841,7 +9893,7 @@ fn invariant_lane_gate(
     // lane owes that evidence a re-judged assessment first.
     // Routing the violation into a bounded Fix is a separate
     // follow-up.
-    if !unjudged && assessment_records_violation(tx, &work.id, bound_to)? {
+    if !unjudged && assessment_records_violation(tx, work, bound_to)? {
         pause_for_repair(
             tx,
             execution,
@@ -9878,7 +9930,7 @@ fn invariant_lane_gate(
     // time alone (#738).
     if !unjudged
         && !hold
-        && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)?
+        && let Some(unproven) = assessment_unproven_items(tx, work, bound_to)?
     {
         // Machine evidence the judgment lacked can still land — the
         // terminal waits for it, and so does the v1 publish the
@@ -9920,7 +9972,7 @@ fn invariant_lane_gate(
         // revision counts satisfied — the same rule the completion
         // gate applies — so the released lane passes instead of
         // parking `waiting` forever.
-        let discharged = invariant_overrides_for(tx, &work.id, &target.head.object)?;
+        let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
         let positive = lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to)
             .is_some_and(|fact| match fact {
                 ObservationFact::Assessment {
@@ -11385,18 +11437,18 @@ fn assessment_items_satisfied(
 /// recheck bound under the `incomplete` shape.
 fn assessment_records_violation(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = current_target(tx, &work.id)? else {
         return Ok(false);
     };
     // A `Negative` item discharged by a recorded operator override —
     // scoped to this produced revision — no longer pauses the lane
     // (#772). The judgment itself stays durable evidence forever.
-    let discharged = invariant_overrides_for(tx, work_id, &target.head.object)?;
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
             |fact| match fact {
                 ObservationFact::Assessment { items, .. } => items.iter().any(|i| {
                     i.verdict == crate::observation::AssessmentVerdict::Negative
@@ -11427,15 +11479,15 @@ fn assessment_records_violation(
 /// lane's outcome.
 fn assessment_unproven_items(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<Option<Vec<String>>, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = current_target(tx, &work.id)? else {
         return Ok(None);
     };
-    let discharged = invariant_overrides_for(tx, work_id, &target.head.object)?;
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).and_then(|fact| {
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).and_then(|fact| {
             match fact {
                 ObservationFact::Assessment {
                     complete, items, ..
@@ -11952,7 +12004,7 @@ fn assess_completion(
         // revision. A Negative-judged assessment sealed `complete:false`
         // — coverage was verified exact at classify time — so the
         // discharged shape evaluates `complete` as satisfied too.
-        let discharged = invariant_overrides_for(tx, &work.id, &target.head.object)?;
+        let discharged = invariant_overrides_for(tx, &work, &target.head.object)?;
         let items_satisfied = |complete: &bool,
                                items: &Vec<crate::observation::AssessmentItem>|
          -> Option<Vec<String>> {

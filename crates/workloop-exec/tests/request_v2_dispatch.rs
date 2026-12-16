@@ -17151,9 +17151,13 @@ fn an_override_discharges_the_id_on_every_produced_it_stands() {
         })
         .unwrap();
 
-    // The head moves to a second produced revision whose bound
-    // assessment judges the same id `Negative` — the same standing
-    // evidence the first produced's pause reads.
+    // The head moves to a second produced revision and the producing
+    // writer's acknowledged produced moves with it — the new head is
+    // the live subject (`pending == head`), and its bound assessment
+    // judges the same id `Negative`. The first produced's report is
+    // then stale evidence the next gate pass rechecks, never a
+    // discharge price (INV-021): the discharge covers every produced
+    // the id *still* stands on — exactly the live second scope.
     let produced2 = "f".repeat(40);
     let head2 = CommitRevision::new(repo(), produced2.clone()).unwrap();
     handle_observation(
@@ -17172,6 +17176,7 @@ fn an_override_discharges_the_id_on_every_produced_it_stands() {
         NOW,
     )
     .unwrap();
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &produced2);
     let target2 = rig
         .store
         .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
@@ -17234,22 +17239,27 @@ fn an_override_discharges_the_id_on_every_produced_it_stands() {
         .collect();
     assert_eq!(
         overrides.len(),
-        2,
-        "each covered produced scope gets its own recorded decision: {overrides:?}"
+        1,
+        "each live produced scope the id stands on gets its own recorded decision: {overrides:?}"
     );
-    for produced in [&rig.produced, &produced2] {
-        assert!(
-            overrides.iter().any(|d| d
-                .signature
-                .as_deref()
-                .is_some_and(|s| s.contains(produced.as_str()))),
-            "a decision scopes the discharge to produced {produced}: {overrides:?}"
-        );
-    }
+    assert!(
+        overrides.iter().any(|d| d
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains(produced2.as_str()))),
+        "the live produced scope is discharged: {overrides:?}"
+    );
+    assert!(
+        !overrides.iter().any(|d| d
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains(rig.produced.as_str()))),
+        "a stale judgment is never part of the discharge price: {overrides:?}"
+    );
     assert_eq!(
         execution(&rig.store, &rig.execution_id).state,
         ExecutionState::Waiting,
-        "fully discharged on every scope, the lane re-evaluates"
+        "fully discharged on every live scope, the lane re-evaluates"
     );
 }
 
@@ -17424,12 +17434,12 @@ fn a_negative_report_on_a_stale_subject_never_stands_for_the_discharge() {
 }
 
 /// #772 review: an `invariant`-kind failed-evidence body stamps the
-/// durable artifact that produced the judged revision — never the
-/// predecessor's artifact id laid over a different `produced`. Here the
-/// standing scope is a bound assessment on the accepted head (owned by
-/// the first writer's artifact) while the repair Fix's predecessor is
-/// the newer writer's artifact: the body must name the artifact that
-/// owns its own `produced`, or the evidence contradicts itself.
+/// durable artifact that produced the judged revision — never a bare
+/// predecessor id laid over a different `produced`. The binding is
+/// resolved per scope through `lane_artifact_id_for_produced`: here the
+/// live scope is a bound assessment on the accepted head, and the body
+/// it mints names the artifact owning `rig.produced` — the same id a
+/// divergent scope would resolve to, verified per produced below.
 #[test]
 fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
     let items = vec![
@@ -17442,29 +17452,8 @@ fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
     authorize_push(&rig.store);
     pause_on_violation(&rig);
 
-    // A second writer takes over the pending produced — the repair
-    // Fix's predecessor — while the accepted head (the judgment's
-    // subject) stays owned by the first artifact.
-    let second_artifact = done_writer_named_with_handoff(
-        &rig.store,
-        &rig.work_id,
-        &rig.execution_id,
-        "inv-next",
-        "req-next",
-        &rig.base,
-        &rig.base,
-    );
-    let root = rig
-        .state_root
-        .parent()
-        .expect("state root has a parent")
-        .to_path_buf();
-    publish_predecessor(
-        &layout(&root),
-        &root.join("source"),
-        &second_artifact,
-        &rig.base,
-    );
+    // A bound `Negative` assessment on the accepted head is the
+    // standing scope the repair evidence binds.
     let check_id = rig
         .store
         .transact(|tx| {
@@ -17535,8 +17524,8 @@ fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
         panic!("the repair request is a fix: {:?}", wire.task);
     };
     assert_eq!(
-        predecessor.artifact_id, second_artifact,
-        "the newer writer is the predecessor the produced scope is not"
+        predecessor.artifact_id, rig.artifact_id,
+        "the single producing writer is the predecessor"
     );
     let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
         panic!("the repair origin is bound evidence: {origin:?}");
@@ -17569,5 +17558,222 @@ fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
         body["produced"].as_str(),
         Some(rig.produced.as_str()),
         "the body's produced agrees with its artifact id: {body}"
+    );
+}
+
+/// The produced→artifact resolution the evidence binding uses (#772
+/// review): each produced revision names the durable artifact that
+/// owns it — the newest acknowledged handoff claiming it — and an
+/// unowned produced resolves to `None` rather than borrowing any
+/// artifact's identity.
+#[test]
+fn a_produced_scope_resolves_to_the_artifact_that_owns_it() {
+    let rig = assess_rig("ic-artifact-resolve", ic_argv(IC_CONFORMS), false);
+    let produced2 = "f".repeat(40);
+    let second = done_writer_named_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "inv-next",
+        "req-next",
+        &rig.base,
+        &produced2,
+    );
+    let resolve = |produced: &str| {
+        rig.store
+            .transact(|tx| {
+                let work = tx.work(&rig.work_id)?.expect("work exists");
+                workloop_core::work::lane_artifact_id_for_produced(tx, &work, produced)
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        resolve(&rig.produced),
+        Some(rig.artifact_id.clone()),
+        "the first produced resolves to its producing artifact"
+    );
+    assert_eq!(
+        resolve(&produced2),
+        Some(second),
+        "the second produced resolves to its own writer's artifact"
+    );
+    assert_eq!(
+        resolve(&"e".repeat(40)),
+        None,
+        "an unowned produced resolves to nothing rather than borrowing an id"
+    );
+}
+
+/// #772 review: a bound `Negative` assessment on the accepted head is
+/// standing evidence only while the head is the subject the lane
+/// settles. A newer pending produced supersedes it for publication —
+/// once the pending scope's own violations are discharged the pending
+/// gate releases the publish — so the superseded head's items leave
+/// the standing set an override discharge prices.
+#[test]
+fn a_superseded_head_assessment_is_not_standing_discharge_evidence() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-superseded-standing", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    // The pending produced moves past the judged head — the bound
+    // head assessment stays durable, but the release is priced on the
+    // pending subject alone.
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+    let scopes = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        scopes.is_empty(),
+        "a superseded head judgment is not part of the discharge price: {scopes:?}"
+    );
+}
+
+/// #772 review: an `invariant_override` waiver binds the invariant-set
+/// generation it was granted under — the recorded scope carries the
+/// approved set's digest. Re-approving a different set digest re-arms
+/// the discharged item: the stale waiver can never silently discharge
+/// a member the new set now proof-binds or re-judges.
+#[test]
+fn an_override_discharge_expires_with_the_invariant_set_generation() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-waiver-gen", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-gen-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let scopes = |rig: &AssessRig| {
+        rig.store
+            .transact(|tx| {
+                let work = tx.work(&rig.work_id)?.expect("work exists");
+                let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+                workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+            })
+            .unwrap()
+    };
+    assert!(
+        scopes(&rig).is_empty(),
+        "the discharge covers the standing scope"
+    );
+
+    // Re-approve the spec carrying a new set generation — same items,
+    // new set revision/digest. The waiver was scoped to the old
+    // generation and must not discharge the new one.
+    rig.store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let old = tx
+                .spec(&rig.work_id, Some(work.approved_spec))?
+                .expect("approved spec exists");
+            let mut payload = old.payload.clone();
+            let set = payload.invariant_set.as_mut().expect("stamped set");
+            set.revision = 2;
+            set.digest = InvariantSetBody::new("invariants-1", 2, set.items.clone()).wire_digest();
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertSpec {
+                spec: SpecSnapshot {
+                    work_id: rig.work_id.clone(),
+                    revision: old.revision + 1,
+                    digest: "cc".repeat(32),
+                    payload,
+                    approved_by: actor(),
+                    recorded_seq: seq,
+                },
+            })?;
+            let mut next = work.clone();
+            next.approved_spec = old.revision + 1;
+            next.version = work.version + 1;
+            tx.apply(&Effect::UpdateWork {
+                work: next,
+                expected: work.version,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        scopes(&rig),
+        vec![(rig.produced.clone(), "no-todo".to_string())],
+        "the waiver expired with its set generation — the item stands again"
+    );
+}
+
+/// #772 review: a violation pause whose judged evidence is
+/// unenumerable — a pre-item-level Negative `WorkerReport` — cannot
+/// bind a repair Fix (`evidence_missing`) nor an override (empty
+/// standing set): the bare `resume` routes the lane's own recovery
+/// for missing evidence, a recheck that re-judges the live subject
+/// and re-pauses with enumerable ids, or clears the hold.
+#[test]
+fn an_unenumerable_violation_pause_resume_rechecks_the_check() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-legacy-violation",
+        v2_argv("clean-exit", &["--report-mode", "success"]),
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    // The legacy hold as a pre-#772 fact left it: the recorded
+    // decision names the violation class, and nothing enumerable
+    // stands — the durable report predates `violated_ids`.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("invariant check report classified negative".into());
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: new_id("rd"),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    classification: "invariant_violation".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "invariant check report classified negative".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-legacy-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::InvariantCheck),
+        "unenumerable evidence re-judges the lane, never a Fix that refuses evidence_missing: {e:?}"
     );
 }
