@@ -2478,6 +2478,50 @@ fn check_report_violated_ids(
     Ok(vec![])
 }
 
+/// The `Inconclusive` item ids one check Invocation's judgment still
+/// carries (#772): the accepted report's enumerable
+/// `inconclusive_ids` plus the bound assessment's `Inconclusive`
+/// verdict items. A mixed `Negative` + `Inconclusive` judgment keeps
+/// the report's `negative` class, so a discharge that empties the
+/// violated set must consult the items — never the classification
+/// alone — before it releases the publish.
+fn check_inconclusive_ids(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    check: &Invocation,
+) -> Result<Vec<String>, StoreError> {
+    let mut ids = BTreeSet::new();
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            inconclusive_ids,
+            ..
+        } = &observation.fact
+            && invocation_id == &check.id
+        {
+            ids.extend(inconclusive_ids.iter().cloned());
+        }
+    }
+    for observation in tx.observations_for_work(work_id)? {
+        if let ObservationFact::Assessment {
+            invocation_id,
+            items,
+            ..
+        } = &observation.fact
+            && invocation_id.as_ref() == Some(&check.id)
+        {
+            ids.extend(
+                items
+                    .iter()
+                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Inconclusive)
+                    .map(|i| i.id.clone()),
+            );
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
 /// The lane's standing judged violations as the gates would re-derive
 /// them on the next pass: produced revision → violated invariant ids
 /// (#772). A negative report on a pending produced (pre-publish) and a
@@ -2530,6 +2574,32 @@ fn standing_violations(
         }
     }
     Ok(standing)
+}
+
+/// The lane's still-standing violated invariant ids paired with the
+/// produced revision each was judged on (#772): the same evidence
+/// `decide_resume_override` scopes discharges against — a negative
+/// report on a pending produced plus a bound negative assessment on
+/// the accepted head — minus the ids a recorded `invariant_override`
+/// already discharged. The v2 Fix request builder binds the pairs as
+/// `invariant`-kind failed evidence: a report-judged violation is
+/// what a repair `resume` re-drives, and it records no mechanical
+/// `VerificationResult` for the prepublication origin to read.
+pub fn standing_violated_invariant_scopes(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut pairs = Vec::new();
+    for (produced, ids) in standing_violations(tx, work, execution)? {
+        let discharged = invariant_overrides_for(tx, &work.id, &produced)?;
+        pairs.extend(
+            ids.iter()
+                .filter(|id| !discharged.contains(*id))
+                .map(|id| (produced.clone(), id.clone())),
+        );
+    }
+    Ok(pairs)
 }
 
 /// The operator-override disposition of `resume` (#772): discharges
@@ -4165,6 +4235,42 @@ pub fn admit_queued(
             }
         }
     };
+    // A resolved `Review` whose current diff target already carries a
+    // sealed `complete` round is a re-review with nothing to learn:
+    // the mint binds `current_target`, which is exactly what the round
+    // covered (#773). Coverage is re-derived here — at the mint, not at
+    // arm time — because the two recorded-role producers can outlive
+    // the round they were armed against: an arm's `paused`-dispatch
+    // `next_role = Review`, or a `review_arm` successor's unarmed
+    // default, resolves only when a resume/requeue readmits, and a
+    // sealed round may have landed in the gap (production w-145:
+    // findings seal → resume → requeue re-reviewed the identical head,
+    // burning `review_rounds_used` on the same findings). The
+    // suppression parks the Execution on the settle lane rather than
+    // minting: undispositioned findings re-enter the level-triggered
+    // `pause_for_undispositioned_findings` human gate — the only legal
+    // continuation while dispositions are owed — and a clean or judged
+    // round converges through `release_judgment`/discharge. Explicit
+    // mints (`admit_queued_role`: the arm's coverage-gated dispatch,
+    // the transient retry, conflict and empty-produce re-drives) mint
+    // under their own authority, and a moved diff target has no
+    // matching round, so legitimate re-reviews are untouched.
+    if execution.state == ExecutionState::Queued
+        && role == InvocationRole::Review
+        && let Some(target) = current_target(tx, &execution.work_id)?
+        && latest_round_for_target(tx, &execution.work_id, &target)?
+            .is_some_and(|round| round.completeness == "complete")
+    {
+        let mut next = execution.clone();
+        next.state = ExecutionState::Waiting;
+        next.waiting_reason = Some(WaitingReason::Reconciliation);
+        next.next_role = None;
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+        return Ok(None);
+    }
     // The judged round still binds the current target, is complete,
     // and every decision in it resolved accept/dismiss: the judgment's
     // own continuation is completion over the reviewed head — the
@@ -9495,6 +9601,32 @@ fn invariant_lane_gate(
                                 .cloned()
                                 .collect();
                             if !violated.is_empty() && uncovered.is_empty() {
+                                // Every violated item is discharged —
+                                // but a sibling `Inconclusive` claim on
+                                // the same bound assessment is settled
+                                // "could not prove" evidence on this
+                                // revision (#772): the lane settles the
+                                // `invariant_unproven` terminal a
+                                // completed-unproven report takes
+                                // rather than publishing a revision the
+                                // set never proved.
+                                let inconclusive =
+                                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
+                                if !inconclusive.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    fail_terminal(
+                                        tx,
+                                        execution,
+                                        "invariant_unproven",
+                                        &format!(
+                                            "invariant check completed but unproven on the pending revision; inconclusive items: {}",
+                                            inconclusive.join(", ")
+                                        ),
+                                    )?;
+                                    return Ok(false);
+                                }
                                 return Ok(true);
                             }
                             let detail = if uncovered.len() < violated.len() {
@@ -11126,7 +11258,13 @@ fn assessment_records_violation(
 /// Evidence the lane's newest assessment finished its pass but could
 /// not prove every invariant (#575): the newest `Assessment` fact on
 /// the current target is `complete` — the check judged the full set —
-/// yet still carries `Inconclusive` items. Returns their ids, in the
+/// yet still carries `Inconclusive` items. A `Negative` item seals
+/// `complete:false` even on exact coverage, so under a recorded
+/// operator override the discharge — not the raw flag — decides
+/// whether the check finished judging: an assessment whose violations
+/// are all discharged reads as a completed pass, and any
+/// `Inconclusive` item it still carries is the same settled unproven
+/// evidence (#772). Returns the inconclusive ids, in the
 /// assessment's own order. `None` when the newest assessment is
 /// all-positive, incomplete (`complete:false`/no items — the #515
 /// recheck path owns that shape and is never conflated with it), or a
@@ -11142,14 +11280,26 @@ fn assessment_unproven_items(
     let Some(target) = current_target(tx, work_id)? else {
         return Ok(None);
     };
+    let discharged = invariant_overrides_for(tx, work_id, &target.head.object)?;
     Ok(
         lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).and_then(|fact| {
             match fact {
                 ObservationFact::Assessment {
-                    complete: true,
-                    items,
-                    ..
+                    complete, items, ..
                 } => {
+                    let judged = *complete
+                        || (items
+                            .iter()
+                            .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                            && items
+                                .iter()
+                                .filter(|i| {
+                                    i.verdict == crate::observation::AssessmentVerdict::Negative
+                                })
+                                .all(|i| discharged.contains(&i.id)));
+                    if !judged {
+                        return None;
+                    }
                     let unproven: Vec<String> = items
                         .iter()
                         .filter(|i| {

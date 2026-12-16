@@ -7515,8 +7515,14 @@ fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
             .iter()
             .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
             .collect::<Vec<_>>(),
-        [("vr-a", "verification")],
-        "the fix binds exactly the stored `Fail` row"
+        [
+            ("vr-a", "verification"),
+            (
+                format!("invariant:{}:tests-pass", rig.produced).as_str(),
+                "invariant"
+            ),
+        ],
+        "the fix binds the stored `Fail` row and the judged violation item"
     );
     let invocation = invocation_for(&rig.store, &fix_rid).expect("fix invocation");
     let input = invocation_io_root(&rig.sup.workspace_root)
@@ -7678,8 +7684,14 @@ fn an_auto_requeue_drops_the_stale_conflict_repair_payload() {
             .iter()
             .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
             .collect::<Vec<_>>(),
-        [("vr-a", "verification")],
-        "the fix binds exactly the stored `Fail` row"
+        [
+            ("vr-a", "verification"),
+            (
+                format!("invariant:{}:tests-pass", rig.produced).as_str(),
+                "invariant"
+            ),
+        ],
+        "the fix binds the stored `Fail` row and the judged violation item"
     );
 }
 
@@ -13887,6 +13899,7 @@ fn record_worker_report(
             subject_execution_id: Some(execution_id.clone()),
             fact: ObservationFact::WorkerReport {
                 violated_ids: vec![],
+                inconclusive_ids: vec![],
                 invocation_id: invocation_id.clone(),
                 request_id: request_id.to_string(),
                 classification,
@@ -14327,6 +14340,7 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
                         subject_execution_id: Some(e.clone()),
                         fact: ObservationFact::WorkerReport {
                             violated_ids: vec![],
+                            inconclusive_ids: vec![],
                             invocation_id: InvocationId("inv-current".into()),
                             request_id: rid.clone(),
                             classification: classification.clone(),
@@ -15971,6 +15985,8 @@ const IC_ONE_VIOLATION: &str =
     r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#;
 const IC_TWO_VIOLATIONS: &str =
     r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates"}]"#;
+const IC_VIOLATION_AND_INCONCLUSIVE: &str =
+    r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#;
 
 /// The `success` report carrying `items` — member verification makes
 /// a `violates` member the confirmed `negative` class (#660).
@@ -16749,5 +16765,173 @@ fn a_violation_without_item_evidence_stays_paused() {
         execution(&rig.store, &rig.execution_id).state,
         ExecutionState::Paused,
         "the unenumerable violation keeps the hold"
+    );
+}
+
+/// Repair end-to-end (#772 review): a report-judged violation records
+/// no failed `VerificationResult` row and no review judgment, so
+/// unless the settled negative items themselves bind as origin
+/// evidence the re-driven Fix request refuses
+/// `request.evidence_missing` and the repair lane stalls on the
+/// dispatch floor instead of running.
+#[test]
+fn a_repair_fix_binds_the_judged_violations_as_origin_evidence() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-repair-evidence", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(&rig, "ic-repair-evidence-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    let fix_request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Fix)
+        .expect("the repair answer mints a Fix request");
+
+    rig.sup.run_once(&rig.store, NOW + 2).unwrap();
+
+    let refusals = dispatch_refusals(&rig.store, &rig.work_id);
+    assert!(
+        !refusals
+            .iter()
+            .any(|(code, _)| code == "request.evidence_missing"),
+        "the repair fix binds the judged violation, never refuses evidence_missing: {refusals:?}"
+    );
+    let wire =
+        WorkerRequestV2::parse(&request_body(&rig.store, &fix_request.request_id).canonical_body)
+            .unwrap();
+    let TaskBody::Fix { origin, .. } = &wire.task else {
+        panic!("the repair request is a fix: {:?}", wire.task);
+    };
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("the repair origin is bound evidence: {origin:?}");
+    };
+    assert!(
+        failed_evidence
+            .iter()
+            .any(|e| e.kind == "invariant" && e.evidence_id.contains("no-todo")),
+        "the judged violation binds as invariant evidence: {failed_evidence:?}"
+    );
+}
+
+/// A `violates` + `inconclusive` mixed report (#772 review):
+/// discharging the violated item must not authorize the pending
+/// publish — the sibling `inconclusive` is settled "could not prove"
+/// evidence on the same revision, so the lane settles under the same
+/// `invariant_unproven` terminal every unproven pending revision takes
+/// rather than publishing or parking at `waiting` forever.
+#[test]
+fn an_override_with_a_sibling_inconclusive_settles_the_pending_revision_unproven() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig(
+        "ic-override-mixed",
+        IC_VIOLATION_AND_INCONCLUSIVE,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-mixed-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state.is_terminal() {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "the settled inconclusive item settles the lane unproven: {e:?}"
+    );
+}
+
+/// The same mixed verdicts on the bound head: the discharged
+/// `Negative` stops pausing the lane, and the remaining
+/// `Inconclusive` item — invisible to `complete` because a settled
+/// violation sealed it false — must still reach the unproven
+/// terminal instead of wedging between the incomplete and satisfied
+/// shapes (#772 review).
+#[test]
+fn an_override_with_a_sibling_inconclusive_settles_the_bound_head_unproven() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig(
+        "ic-override-mixed-head",
+        IC_VIOLATION_AND_INCONCLUSIVE,
+        true,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-mixed-head-answer",
+        Some("no-todo".into()),
+        Some("accepted on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state.is_terminal() {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "{e:?}"
     );
 }

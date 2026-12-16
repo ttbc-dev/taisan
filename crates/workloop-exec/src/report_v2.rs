@@ -279,7 +279,7 @@ pub fn collect(
         Err(e) => return Err(e),
     };
 
-    let (classification, report_evidence, reason_code, violated_ids) =
+    let (classification, report_evidence, reason_code, violated_ids, inconclusive_ids) =
         if let Some(reason) = out_reason {
             (
                 ReportClassification::Invalid {
@@ -288,16 +288,18 @@ pub fn collect(
                 None,
                 None,
                 vec![],
+                vec![],
             )
         } else {
             match read_bounded(&out_dir.join("report.json"), wire.budget.max_report_bytes) {
-                BoundedRead::Absent => (ReportClassification::Absent, None, None, vec![]),
+                BoundedRead::Absent => (ReportClassification::Absent, None, None, vec![], vec![]),
                 BoundedRead::Unsafe => (
                     ReportClassification::Invalid {
                         reasons: vec!["report.unsafe_path".into()],
                     },
                     None,
                     None,
+                    vec![],
                     vec![],
                 ),
                 BoundedRead::Unreadable => (
@@ -306,6 +308,7 @@ pub fn collect(
                     },
                     None,
                     None,
+                    vec![],
                     vec![],
                 ),
                 BoundedRead::Present {
@@ -339,11 +342,17 @@ pub fn collect(
                         .as_ref()
                         .map(violated_ids_of)
                         .unwrap_or_default();
+                    let inconclusive_ids = classified
+                        .report
+                        .as_ref()
+                        .map(inconclusive_ids_of)
+                        .unwrap_or_default();
                     (
                         classified.classification,
                         Some(evidence),
                         reason_code,
                         violated_ids,
+                        inconclusive_ids,
                     )
                 }
             }
@@ -429,6 +438,7 @@ pub fn collect(
         report: report_evidence,
         log: log_evidence,
         violated_ids,
+        inconclusive_ids,
     }))
 }
 
@@ -442,6 +452,22 @@ pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
             items
                 .iter()
                 .filter(|i| i.verdict == ReportItemVerdict::Violates)
+                .map(|i| i.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The approved-set ids a parsed report claimed `inconclusive` (#772) —
+/// the sibling "could not prove" items a discharged violation leaves
+/// standing; the pending-publish gate settles them `unproven` rather
+/// than publishing on the discharge alone.
+pub(crate) fn inconclusive_ids_of(report: &WorkerReportV2) -> Vec<String> {
+    parse_invariant_members(&report.invariant_items)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.verdict == ReportItemVerdict::Inconclusive)
                 .map(|i| i.id.clone())
                 .collect()
         })

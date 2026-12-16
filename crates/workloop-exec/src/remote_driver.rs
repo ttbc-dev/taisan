@@ -1980,6 +1980,7 @@ fn drive_collection(
                 None,
                 None,
                 vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2037,6 +2038,7 @@ fn drive_collection(
                 None,
                 None,
                 None,
+                vec![],
                 vec![],
                 now_unix_seconds,
             )?;
@@ -2240,6 +2242,7 @@ fn seal_collect_limit_exceeded(
         None,
         None,
         vec![],
+        vec![],
         now_unix_seconds,
     )?;
     Ok(())
@@ -2307,6 +2310,7 @@ fn collect_transfer_refusal(
                 None,
                 None,
                 vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2349,6 +2353,7 @@ fn collect_transfer_refusal(
                 None,
                 None,
                 None,
+                vec![],
                 vec![],
                 now_unix_seconds,
             )?;
@@ -2957,6 +2962,7 @@ fn drive_collect_transfer(
                 None,
                 None,
                 vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             return Ok(true);
@@ -3090,6 +3096,7 @@ fn collect_items(
                 crate::report_v2::bounded_detail_text(reason),
                 None,
                 None,
+                vec![],
                 vec![],
                 now_unix_seconds,
             )?;
@@ -3300,6 +3307,11 @@ fn collect_items(
                 .as_ref()
                 .map(crate::report_v2::violated_ids_of)
                 .unwrap_or_default(),
+            classified
+                .report
+                .as_ref()
+                .map(crate::report_v2::inconclusive_ids_of)
+                .unwrap_or_default(),
             now_unix_seconds,
         )?;
     }
@@ -3509,6 +3521,7 @@ fn emit_remote_report(
     report_evidence: Option<WorkerReportEvidence>,
     log_evidence: Option<WorkerReportEvidence>,
     violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
     let prior = store.transact(|tx| {
@@ -3567,6 +3580,7 @@ fn emit_remote_report(
             report: report_evidence,
             log: log_evidence,
             violated_ids,
+            inconclusive_ids,
         },
         format!("rec:{}:report:{}", request.request_id, marker),
         now_unix_seconds,
@@ -3618,6 +3632,7 @@ fn fence_corrupt_collection(
         crate::report_v2::bounded_detail_text(detail),
         None,
         None,
+        vec![],
         vec![],
         now_unix_seconds,
     )
@@ -3836,6 +3851,10 @@ fn emit_terminal_collection_report(
         parsed_report
             .as_ref()
             .map(crate::report_v2::violated_ids_of)
+            .unwrap_or_default(),
+        parsed_report
+            .as_ref()
+            .map(crate::report_v2::inconclusive_ids_of)
             .unwrap_or_default(),
         now_unix_seconds,
     )

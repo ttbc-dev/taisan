@@ -3364,6 +3364,7 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &e2,
         ObservationFact::WorkerReport {
             violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -3425,6 +3426,7 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &e2,
         ObservationFact::WorkerReport {
             violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-2".into()),
             request_id: request_id2.clone(),
             classification: ReportClassification::Failure {
@@ -3508,6 +3510,7 @@ fn a_review_failure_without_a_bound_body_never_parks() {
         &e2,
         ObservationFact::WorkerReport {
             violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -3628,6 +3631,7 @@ fn a_bound_review_verdict_parks_after_an_abandoned_retry() {
         &e2,
         ObservationFact::WorkerReport {
             violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -3914,6 +3918,285 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
         "the judged round discharges the successor: {settled:?} {report:?}"
     );
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// #773: the production incident — a pause → resume cycle on a
+/// `review_arm` successor must never re-review the head a sealed
+/// `complete` round already covers. The requeue's resolved `Review`
+/// parks on the settle lane, charges no round, and the level-triggered
+/// findings gate re-asserts the human-disposition hold — the only
+/// legal continuation while findings stay undispositioned.
+#[test]
+fn a_resume_after_findings_seal_never_re_reviews_the_same_head() {
+    let store = store();
+    let (work, e1) = submit(&store, "i773-incident");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    assert!(
+        store
+            .transact(|tx| tx.execution(&e2))
+            .unwrap()
+            .unwrap()
+            .next_role
+            .is_none(),
+        "the minted armed request discharges the recorded continuation"
+    );
+
+    // The review's findings seal a complete round on the claimed head
+    // and the undispositioned-finding gate pauses the successor —
+    // exactly where w-145's operator ran `resume`.
+    emit_fact(
+        &store,
+        &work,
+        review_fact_with(
+            "sha-1",
+            vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: None,
+                position: None,
+                thread_id: None,
+                summary: None,
+            }],
+        ),
+        NOW + 20,
+    );
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(parked.state, ExecutionState::Paused);
+    assert_eq!(
+        parked.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        parked.review_rounds_used, 1,
+        "the armed review charged one round"
+    );
+
+    // The resume requeues; the requeue's resolved `Review` must not
+    // mint a second covering pass over the identical head.
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: e2.clone(),
+                note: None,
+            },
+        ),
+        NOW + 30,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e2, NOW + 30))
+            .unwrap()
+            .is_none(),
+        "the suppressed re-review mints no request"
+    );
+    let suppressed = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(suppressed.state, ExecutionState::Waiting);
+    assert_eq!(
+        suppressed.waiting_reason,
+        Some(WaitingReason::Reconciliation)
+    );
+    assert_eq!(
+        suppressed.next_role, None,
+        "the discharged review continuation clears durably"
+    );
+    assert_eq!(
+        suppressed.review_rounds_used, 1,
+        "the suppressed mint charges nothing"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no second review request exists"
+    );
+
+    // The disposition path is the legal continuation: the sweep's
+    // level-triggered findings gate re-asserts the human hold instead
+    // of a second review pass.
+    workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let reheld = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        reheld.pause_reason.as_deref(),
+        Some("review findings require human disposition"),
+        "the disposition hold re-asserts, not another review: {reheld:?}"
+    );
+    assert_eq!(reheld.state, ExecutionState::Paused);
+}
+
+/// #773: the recorded-role producer — an arm's `paused`-dispatch
+/// `next_role = Review` armed while the head was uncovered — resolves
+/// only when the resume readmits. A complete round sealing inside the
+/// pause discharges the recorded continuation without a mint; a moved
+/// head afterwards legitimately re-arms and mints.
+#[test]
+fn a_recorded_review_on_a_now_covered_head_discharges_without_a_mint() {
+    let store = store();
+    let (work, e1) = submit(&store, "i773-recorded");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    set_execution_state(&store, &e1, ExecutionState::Waiting, ExecutionState::Paused);
+
+    // The arm evaluates while the head is uncovered and the vehicle is
+    // paused: the paused dispatch records `next_role = Review` for the
+    // resume to carry, under an `armed` arm that owes the request.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert!(arm.armed_request_id.is_none());
+    let recorded = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(recorded.state, ExecutionState::Paused);
+    assert_eq!(recorded.next_role, Some(InvocationRole::Review));
+
+    // Inside the pause the head gets covered: a complete sealed round
+    // lands on the identical target the armed review would re-examine.
+    emit_fact(
+        &store,
+        &work,
+        review_fact_with(
+            "sha-1",
+            vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: None,
+                position: None,
+                thread_id: None,
+                summary: None,
+            }],
+        ),
+        NOW + 20,
+    );
+
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+                note: None,
+            },
+        ),
+        NOW + 30,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30))
+            .unwrap()
+            .is_none(),
+        "the covered head must not mint the recorded re-review"
+    );
+    let suppressed = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(suppressed.state, ExecutionState::Waiting);
+    assert_eq!(suppressed.next_role, None);
+    assert_eq!(
+        suppressed.review_rounds_used, 0,
+        "the suppressed mint charged nothing"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Legitimate re-review is untouched: the head moves, the arm
+    // re-evaluates, and its dispatch mints the review the uncovered
+    // target owes — the same `admit_queued` family, charged exactly
+    // once.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 50,
+    );
+    arm_review(&store, &config(), &request(None, "sha-2"), NOW + 60).unwrap();
+    service(&store, NOW + 60 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.execution_id == e1),
+        "the moved head's review mints: {pending:?}"
+    );
+    let minted = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(
+        minted.review_rounds_used, 1,
+        "only the genuinely new head's review charges a round"
+    );
 }
 
 /// The bound ship's terminal class carries forward: a successor minted

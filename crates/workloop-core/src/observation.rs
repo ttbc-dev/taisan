@@ -203,6 +203,14 @@ pub enum ObservationFact {
         /// violation is fail-closed: it can never be discharged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         violated_ids: Vec<String>,
+        /// The approved-set invariant ids this report's
+        /// `invariant_items` claimed `inconclusive` (#772): the
+        /// durable, enumerable identity of a "could not prove"
+        /// sibling. A discharged violation must consult them before
+        /// releasing the pending publish — an inconclusive item is
+        /// settled unproven evidence, never a pass.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inconclusive_ids: Vec<String>,
     },
     /// A different report-byte identity observed for an Invocation
     /// that already carries accepted `WorkerReport` evidence. The

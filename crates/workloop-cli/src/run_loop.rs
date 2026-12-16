@@ -7473,15 +7473,23 @@ mod tests {
             "source branch observed: {branches:?}"
         );
 
-        // The seeded Review admitted under the ordinary counters.
+        // The refresh's review-state poll answered with an empty
+        // stream and an empty findings surface, sealing a `complete`
+        // round on the adopted head before dispatch — durable coverage
+        // the seeded `next_role = Review` must not re-mint (#773): the
+        // resolved Review suppresses against the sealed round, and the
+        // convergence's next mint is the pre-publication invariant
+        // check, charged under the ordinary counters.
         let exec = execution(&store, &execution_id);
         assert_eq!(exec.state, ExecutionState::Ready);
-        assert_eq!(exec.review_rounds_used, 1);
+        assert_eq!(
+            exec.review_rounds_used, 0,
+            "a covered head mints no redundant review"
+        );
         assert_eq!(exec.invocations_used, 1);
         let requests = store.transact(|tx| tx.pending_requests()).unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].role, InvocationRole::Review);
-        // The change already exists: publication never re-opens it.
+        assert_eq!(requests[0].role, InvocationRole::InvariantCheck);
         let intents = store.transact(|tx| tx.action_intents()).unwrap();
         assert!(
             !intents

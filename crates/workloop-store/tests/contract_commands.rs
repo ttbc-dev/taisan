@@ -9635,6 +9635,7 @@ fn record_check_report(
                 subject_execution_id: Some(eid.clone()),
                 fact: ObservationFact::WorkerReport {
                     violated_ids: vec![],
+                    inconclusive_ids: vec![],
                     invocation_id: InvocationId(check_invocation_id.into()),
                     request_id: request_id.into(),
                     classification,
@@ -9668,6 +9669,7 @@ fn emit_check_report(
             subject_execution_id: Some(eid.clone()),
             fact: ObservationFact::WorkerReport {
                 violated_ids: vec![],
+                inconclusive_ids: vec![],
                 invocation_id: InvocationId(check_invocation_id.into()),
                 request_id: request_id.into(),
                 classification,
