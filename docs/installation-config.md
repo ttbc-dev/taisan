@@ -228,7 +228,14 @@ or `<db-stem>.config.json` beside `--db` — which carries the host
 binding (`adapter`, `host_instance`, `repository`, `host_actors`,
 `capabilities`, `contract_version` — all required at load), the actor
 binding, `capacity`, `worker_argv`, `worker_isolation_profile`,
-`workspace_root`, `allowed_effects`, the runtime-boundary keys
+`workspace_root`, `allowed_effects`, the optional per-role capability
+floor `capabilities_required` (#321 — the runtime counterpart of the
+profile's `[capabilities.required]` table: launch-side gates compose
+each role's list with the lane's structural minimum, so a deployment
+extends what a bound identity must prove and never weakens what the
+lane's effects mechanically need; absent entries mean no configured
+floor, and names outside the closed host-capability vocabulary refuse
+at read), the runtime-boundary keys
 `worker_credential_ref`, `worker_provider_config`, and
 `worker_model_api_hosts`, the verification-boundary keys
 `verification_toolchain`, `verification_cache_paths`, and
@@ -262,8 +269,9 @@ and never enter the record's consumers beyond the staged
 credential and deny-all Worker egress. The guide's
 [two-file section](v0.2.md#two-files-the-profile-and-the-installation-record)
 documents the reconciliation an operator performs; `check --probe`
-requests the opt-in adapter capability stage but no probe backend is
-wired into this runtime yet, so that stage fails closed
+requests the opt-in adapter capability stage — a `github` host gets a
+`GithubProbe` backend per bound host instance (#321), while an
+installation binding no github host keeps the stage fail-closed
 `capability.unknown` rather than fabricating a result.
 
 The v0.2 intake keys and defaults are:
