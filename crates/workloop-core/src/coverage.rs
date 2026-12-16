@@ -95,16 +95,24 @@ pub struct ReviewCoverage {
     pub recorded_seq: EventSequence,
 }
 
-/// The Work a change request belongs to in this installation — the
-/// §4 `attribute_change` fallback: recorded intents that carry the
-/// change or produced it on a receipt first, then an
-/// already-attributed `change_head` Observation. `None` = unowned:
-/// the PR is foreign to this lane, and coverage classifies off the
-/// arm ledger alone (adopted review-only Works are D2/#311).
+/// The Work a change request belongs to in this installation — §4's
+/// resolution order: the durable `change_binding` row first, then the
+/// `attribute_change` fallback (recorded intents that carry the
+/// change or produced it on a receipt, then an already-attributed
+/// `change_head` Observation). The row answers before the fallback
+/// because an adoption acceptance re-binds it to the admitted Work
+/// while the prior bound Work's intents and subject-bound
+/// observations keep naming it — the row is the live owner (#599).
+/// `None` = unowned: the PR is foreign to this lane, and coverage
+/// classifies off the arm ledger alone (adopted review-only Works
+/// are D2/#311).
 pub fn resolve_change_work(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
 ) -> Result<Option<WorkId>, StoreError> {
+    if let Some(binding) = tx.change_binding(&change.repository, change.change_request.as_str())? {
+        return Ok(Some(binding.work_id));
+    }
     for intent in tx.action_intents()? {
         if intent_changes(&intent).iter().any(|c| c == change) {
             return Ok(Some(intent.work_id.clone()));

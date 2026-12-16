@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `32` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `31`
+//! `PRAGMA user_version` is the format gate: `33` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `32`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -116,8 +116,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// channel (#704).
 /// `32` adds `work_usage.last_dispatch_unix_seconds`, the latest
 /// dispatch commit the no-progress clock re-anchors at (#748).
+/// `33` widens `change_bindings.provenance` for the `cli_adopted` tag
+/// (#599): the CLI `adopt` acceptance commit's re-bind names its own
+/// write path instead of sharing `adopted` with the review-arm gate's
+/// D2 adoption.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 32;
+pub(crate) const FORMAT_VERSION: i64 = 33;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -286,6 +290,11 @@ const V31_ADDED_TABLES: &[&str] = &[];
 /// The v31 → v32 migration adds no tables — it adds
 /// `work_usage.last_dispatch_unix_seconds` by guarded ALTER (#748).
 const V32_ADDED_TABLES: &[&str] = &[];
+/// The v32 → v33 migration adds no tables — it widens
+/// `change_bindings.provenance` for the `cli_adopted` tag (#599) by
+/// renaming the table aside before `SCHEMA` recreates it and copying
+/// the rows back, the same reshape `review_coverage` took at v27.
+const V33_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -914,6 +923,7 @@ impl SqliteStore {
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
@@ -930,12 +940,14 @@ impl SqliteStore {
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28–v31 file is complete — v29 adds the
+                // A v28–v32 file is complete — v29 adds the
                 // observation-read indexes, v30–v32 add columns,
-                // no new table.
+                // and v33 reshapes `change_bindings` — no new
+                // table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -943,6 +955,7 @@ impl SqliteStore {
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             };
@@ -1045,6 +1058,30 @@ impl SqliteStore {
                 tx.execute_batch(
                     "ALTER TABLE verification_runs RENAME TO verification_runs_v27; \
                      DROP INDEX IF EXISTS verification_runs_artifact",
+                )
+                .map_err(internal)?;
+            }
+            // The pre-v33 `change_bindings` CHECK names the two write
+            // paths; v33 adds `cli_adopted` (#599). SQLite cannot widen
+            // a CHECK in place — a table stamped with the narrow
+            // constraint moves aside before SCHEMA recreates the
+            // current shape; the rows copy back below. The work index
+            // name follows the renamed table, so it is dropped here —
+            // the SCHEMA `CREATE INDEX IF NOT EXISTS` recreates it on
+            // the new table instead of no-opping on the old one.
+            let has_narrow_bindings: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='change_bindings' \
+                     AND sql NOT LIKE '%''cli_adopted''%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_narrow_bindings {
+                tx.execute_batch(
+                    "ALTER TABLE change_bindings RENAME TO change_bindings_v32; \
+                     DROP INDEX IF EXISTS change_bindings_work",
                 )
                 .map_err(internal)?;
             }
@@ -1538,6 +1575,31 @@ impl SqliteStore {
                      collection_body, collection_digest, detail, updated_seq \
                      FROM verification_runs_v27; \
                      DROP TABLE verification_runs_v27",
+                )
+                .map_err(internal)?;
+            }
+            // v32 → v33 binding carryover (#599): port the rows the
+            // narrow-CHECK `change_bindings` held into the widened
+            // table (renamed aside before SCHEMA ran). OR IGNORE keeps
+            // a crash mid-copy restartable — a partial port leaves
+            // both tables and the stamp unset, so the rerun re-copies.
+            let has_bindings_v32: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='change_bindings_v32')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_bindings_v32 {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO change_bindings \
+                     (repository, change_request, work_id, target_branch, \
+                     base, target_revision, provenance, recorded_seq) \
+                     SELECT repository, change_request, work_id, target_branch, \
+                     base, target_revision, provenance, recorded_seq \
+                     FROM change_bindings_v32; \
+                     DROP TABLE change_bindings_v32",
                 )
                 .map_err(internal)?;
             }
@@ -2485,6 +2547,7 @@ fn binding_from_row(row: &rusqlite::Row<'_>) -> Result<ChangeBinding, rusqlite::
         target_revision: opt_de_row(row.get::<_, Option<String>>(5)?)?,
         provenance: match row.get::<_, String>(6)?.as_str() {
             "adopted" => BindingProvenance::Adopted,
+            "cli_adopted" => BindingProvenance::CliAdopted,
             _ => BindingProvenance::Lane,
         },
         recorded_seq: row.get(7)?,
@@ -2565,19 +2628,28 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
 /// Upgrade-guarded upsert of the change→Work binding: a write over an
 /// existing row must read its exact `recorded_seq` (`expected_seq`), and
 /// a lane write keeps the previously recorded base/target revisions
-/// when it carries none (`COALESCE`).
+/// when it carries none (`COALESCE`). An adoption write's record is the
+/// fresh authority instead — the revision columns replace outright, so
+/// a re-bind carrying no `target_revision` clears the previous bound
+/// Work's value rather than inheriting it (#599).
 fn upsert_change_binding(
     tx: &Tx<'_>,
     binding: &ChangeBinding,
     expected_seq: i64,
 ) -> Result<(), StoreError> {
     let repo = json(&binding.repository)?;
+    let revision_columns = if binding.provenance.is_adoption() {
+        "base=?6, target_revision=?7"
+    } else {
+        "base=COALESCE(?6, base), target_revision=COALESCE(?7, target_revision)"
+    };
     let n = tx.exec(
-        "UPDATE change_bindings SET work_id=?3, provenance=?4, \
-         target_branch=COALESCE(?5, target_branch), \
-         base=COALESCE(?6, base), \
-         target_revision=COALESCE(?7, target_revision), recorded_seq=?8 \
-         WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9",
+        &format!(
+            "UPDATE change_bindings SET work_id=?3, provenance=?4, \
+             target_branch=COALESCE(?5, target_branch), \
+             {revision_columns}, recorded_seq=?8 \
+             WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9"
+        ),
         params![
             repo,
             binding.change_request,
