@@ -2628,19 +2628,28 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
 /// Upgrade-guarded upsert of the change→Work binding: a write over an
 /// existing row must read its exact `recorded_seq` (`expected_seq`), and
 /// a lane write keeps the previously recorded base/target revisions
-/// when it carries none (`COALESCE`).
+/// when it carries none (`COALESCE`). An adoption write's record is the
+/// fresh authority instead — the revision columns replace outright, so
+/// a re-bind carrying no `target_revision` clears the previous bound
+/// Work's value rather than inheriting it (#599).
 fn upsert_change_binding(
     tx: &Tx<'_>,
     binding: &ChangeBinding,
     expected_seq: i64,
 ) -> Result<(), StoreError> {
     let repo = json(&binding.repository)?;
+    let revision_columns = if binding.provenance.is_adoption() {
+        "base=?6, target_revision=?7"
+    } else {
+        "base=COALESCE(?6, base), target_revision=COALESCE(?7, target_revision)"
+    };
     let n = tx.exec(
-        "UPDATE change_bindings SET work_id=?3, provenance=?4, \
-         target_branch=COALESCE(?5, target_branch), \
-         base=COALESCE(?6, base), \
-         target_revision=COALESCE(?7, target_revision), recorded_seq=?8 \
-         WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9",
+        &format!(
+            "UPDATE change_bindings SET work_id=?3, provenance=?4, \
+             target_branch=COALESCE(?5, target_branch), \
+             {revision_columns}, recorded_seq=?8 \
+             WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9"
+        ),
         params![
             repo,
             binding.change_request,

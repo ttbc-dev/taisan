@@ -1605,13 +1605,25 @@ fn decide_adopt(
     // work — never a dead producer. CAS on `recorded_seq` turns a row
     // concurrently advanced past what admission read into a typed
     // conflict; the adopted binding's target/base revisions ride the
-    // row exactly as the arm-side adoption records them.
+    // row exactly as the arm-side adoption records them — `base` is
+    // the operator-bound fork point and `target_revision` the
+    // freshest arm-recorded host-read of the base branch (the D2
+    // adoption records the triggering arm's; the re-bind records the
+    // newest arm's for the change). The adoption write replaces the
+    // revision columns outright — a value the adoption record does
+    // not carry clears rather than inheriting the previous bound
+    // Work's.
     if let CommandDecision::Accepted {
         work_id: Some(work_id),
         committed_at: seq,
         ..
     } = &decision
     {
+        let target_revision = tx
+            .arms_for_change(&change.repository, change.change_request.as_str())?
+            .iter()
+            .rev()
+            .find_map(|arm| arm.target_revision.clone());
         effects.push(Effect::UpsertChangeBinding {
             binding: crate::arm::ChangeBinding {
                 repository: change.repository.clone(),
@@ -1619,7 +1631,7 @@ fn decide_adopt(
                 work_id: work_id.clone(),
                 target_branch: Some(target_branch.to_string()),
                 base: Some(base.clone()),
-                target_revision: None,
+                target_revision,
                 provenance: crate::arm::BindingProvenance::CliAdopted,
                 recorded_seq: *seq,
             },

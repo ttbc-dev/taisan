@@ -1248,6 +1248,169 @@ fn an_adopted_works_queued_producer_defers_the_arm() {
     );
 }
 
+/// Re-binding the durable row to the admitted Work re-attributes
+/// arm-observed heads to it (#599): `resolve_change_work` reads the
+/// live binding before the fallback's stale intents and subject-bound
+/// observations — the prior bound Work's own recorded intent still
+/// names it — so the head-claim lands on the live Work's subject and
+/// `current_target` derives the arm-claimed head, never the admission
+/// anchor.
+#[test]
+fn a_rebound_adoption_attributes_arm_heads_to_the_live_work() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-attr-1", &hex40('a'));
+    // The prior bound Work's recorded intent still carries the
+    // change — the attribution the fallback would resolve ahead of
+    // the re-bound row.
+    insert_intent(
+        &store,
+        &w1,
+        "upd-1",
+        HostAction::UpdateChangeRequest {
+            change: change(),
+            expected_head: rev(&hex40('a')),
+            title: None,
+            body: None,
+        },
+        HostActionStatus::Applied,
+    );
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, _e2, _) = adopt(&store, "adopt-attr-2", &hex40('a'));
+
+    let resolved = store
+        .transact(|tx| workloop_core::coverage::resolve_change_work(tx, &change()))
+        .unwrap();
+    assert_eq!(
+        resolved,
+        Some(w2.clone()),
+        "the durable binding row is the live owner, not the stale intent's Work"
+    );
+
+    // An arm claim for the moved head subject-binds to the live bound
+    // Work — the row — not the prior owner's intents.
+    let mut req = request(Some("contrib/feature"), &hex40('c'));
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+    let subjects: Vec<Option<WorkId>> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&change())?
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        &o.fact,
+                        ObservationFact::ChangeHead { head, .. } if *head == rev(&hex40('c'))
+                    )
+                })
+                .map(|o| o.subject_work_id.clone())
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        subjects,
+        vec![Some(w2.clone())],
+        "the arm-observed head attributes to the rebound Work: {subjects:?}"
+    );
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &w2))
+        .unwrap()
+        .expect("the adopted Work derives a diff target");
+    assert_eq!(
+        target.head,
+        rev(&hex40('c')),
+        "the bound Work's current target resolves the arm-observed head, \
+         not the admission anchor"
+    );
+}
+
+/// A re-bind never inherits the previous bound Work's recorded
+/// revisions (#599): the adoption write replaces `base` and
+/// `target_revision` outright — no arm evidence means NULL — and
+/// carries the freshest arm-recorded base-branch revision when the
+/// ledger holds one.
+#[test]
+fn a_rebound_adoption_replaces_the_stale_target_revision() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-stale-1", &hex40('a'));
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    // A stale row left by the prior owner: recorded revisions that no
+    // longer name the re-bound Work's evidence.
+    let prior_seq = bound_row(&store).recorded_seq;
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change().change_request.as_str().to_string(),
+                    work_id: w1.clone(),
+                    target_branch: Some("main".into()),
+                    base: Some(rev(&hex40('9'))),
+                    target_revision: Some(rev(&hex40('9'))),
+                    provenance: BindingProvenance::Adopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: prior_seq,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        bound_row(&store).target_revision,
+        Some(rev(&hex40('9'))),
+        "the seeded stale revision is on file"
+    );
+
+    // With no arm-recorded base-branch revision on file the re-bind
+    // clears the column — the stale value cannot survive.
+    let (w2, e2, _) = adopt(&store, "adopt-stale-2", &hex40('a'));
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w2);
+    assert_eq!(binding.provenance, BindingProvenance::CliAdopted);
+    assert_eq!(
+        binding.target_revision, None,
+        "the previous bound Work's recorded revision does not ride the re-bind"
+    );
+    assert_eq!(
+        binding.base.as_ref().map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str()),
+        "the row's base is the adoption record's own fork point"
+    );
+
+    // When the arm ledger holds a host-read base-branch revision for
+    // the change, the re-bind carries the freshest one — exactly as
+    // the arm-side adoption records `arm.target_revision` (D2).
+    set_execution_state(
+        &store,
+        &e2,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let mut req = request(Some("contrib/feature"), &hex40('c'));
+    req.target_revision = Some(rev("main-tip"));
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+    // The arm's head claim is the newest recorded position, so the
+    // adoption binds that head.
+    let (w3, _e3, _) = adopt(&store, "adopt-stale-3", &hex40('c'));
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w3);
+    assert_eq!(
+        binding.target_revision,
+        Some(rev("main-tip")),
+        "the freshest arm-recorded base-branch revision rides the re-bind"
+    );
+}
+
 // --- Idempotent delivery --------------------------------------------------
 
 #[test]
