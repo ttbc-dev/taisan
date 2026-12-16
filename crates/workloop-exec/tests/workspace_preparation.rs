@@ -434,6 +434,52 @@ fn coding_workspace_pins_exact_base_not_the_moved_source_head() {
     assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
 }
 
+/// #764: a `ws-<work>` a launch created but never populated — the
+/// pre-#764 review leg's `create_dir_all` residue, or any
+/// crashed-before-build tree — carries no foreign content, so
+/// prepare reclaims it and builds at the request's pins instead of
+/// refusing `workspace exists without a receipt` and wedging every
+/// later writer of that Work. A populated unreceipted tree still
+/// refuses: the empty check is the boundary between residue and
+/// evidence.
+#[test]
+fn an_empty_workspace_dir_left_by_an_unfinished_launch_is_reclaimed() {
+    let root = tmp_root("empty-ws-residue");
+    // Two live Works: the residue case and the foreign-tree case each
+    // hold an admitted Execution.
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let (w, _e, rid, _request) = coding_fixture(&store, "p-empty", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let ws = ws_path(&root, &w);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .expect("an empty dir is launch residue, not a foreign tree");
+    assert_eq!(prepared.path, ws);
+    assert_clean_pinned(&ws, &format!("work/{}", w.0), &base, &base);
+
+    // A populated tree is still evidence — the same prepare refuses
+    // over an unreceipted directory with content and leaves it.
+    let (w2, _e2, rid2, _r2) = coding_fixture(&store, "p-foreign", &base, coding_task(vec![]));
+    let ws2 = ws_path(&root, &w2);
+    std::fs::create_dir_all(&ws2).unwrap();
+    std::fs::write(ws2.join("stray.txt"), "not ours").unwrap();
+    let err = sup
+        .prepare_workspace(&store, &rid2, &source(&root, &src), NOW)
+        .unwrap_err();
+    let detail = format!("{err:?}");
+    assert!(
+        detail.contains("workspace exists without a receipt"),
+        "a populated unreceipted tree still refuses: {detail}"
+    );
+    assert!(
+        ws2.join("stray.txt").is_file(),
+        "the foreign tree survives as evidence"
+    );
+}
+
 #[test]
 fn prepared_workspace_receipt_carries_a_self_effect_stamp() {
     let root = tmp_root("receipt-stamp");

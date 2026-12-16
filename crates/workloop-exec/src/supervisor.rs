@@ -1616,11 +1616,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             .join(format!("inv-{}", isolation::sanitize_key(invocation_id)))
     }
 
-    /// The disposable workspace snapshot an InvariantCheck Invocation
-    /// runs against — a full copy of the producing workspace taken at
-    /// consume time, so the check leg reads the produced state but can
-    /// never mutate it: its writes land in the copy, reclaimed with
-    /// the Invocation's lifecycle like the launch scratch. The
+    /// The disposable workspace snapshot a read-role Invocation —
+    /// InvariantCheck or Review — runs against. For the check it is a
+    /// clone of the produced commit; for the review, a clone of the
+    /// bound diff head carrying the bound diff base. The snapshot
+    /// reads produced state but can never mutate the producing
+    /// workspace: its writes land in the copy, reclaimed with the
+    /// Invocation's lifecycle like the launch scratch. The
     /// mount-level read-only bind the worker protocol specifies is the
     /// separate namespace slice; until it lands, the snapshot is the
     /// enforcement that keeps the producing workspace — and the
@@ -1908,6 +1910,142 @@ impl<P: ProcessControlPort> Supervisor<P> {
             snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", produced])?;
         } else {
             copy_workspace_tree(&source, &dest)?;
+        }
+        Ok(dest)
+    }
+
+    /// The disposable workspace snapshot a v2 Review Invocation runs
+    /// against — the read-role counterpart of the check's snapshot,
+    /// cloned at the bound diff `head` and carrying the bound diff
+    /// `base` (#764). A review never mounts the shared `ws-<work>`
+    /// checkout: for an adopted Work nothing ever populates that tree
+    /// — mounting it handed the worker an empty directory where the
+    /// diff could resolve neither bound object and the review lane
+    /// parked on `unavailable` — and for a lane Work the reviewed
+    /// artifact is the committed produced state, not whatever
+    /// uncommitted residue the writer left. The object source is the
+    /// first trusted store carrying `head`: the installation-owned
+    /// durable handoff repository `ensure_adopted_custody` populates,
+    /// then the Work's configured source mirror, where an adopted
+    /// head lives before the handoff sweep exports it. The producing
+    /// workspace is never a fetch source — `ws-<work>` is
+    /// worker-writable, and the fetch-direction contract bounds
+    /// trusted snapshot sources to installation-owned stores and the
+    /// operator-configured mirror; a serving side would read the
+    /// source's repo-local config, which a worker controls inside its
+    /// own `.git`. The same trusted pair also supplies a `base`
+    /// unreachable from the head's history — a rebased change's fork
+    /// point the handoff repository already holds for an adopted Work
+    /// via `ensure_adopted_custody`, or the mirror under the raw-sha
+    /// fetch allowance `build_staging` already relies on. The snapshot fetches only the bound objects, never clones:
+    /// a local clone copies every advertised ref — and for the
+    /// installation-wide handoff repository every Work's export —
+    /// into the worker-visible `.git`, while a fetch-by-sha imports
+    /// just the bound head's closure; a fresh `.git` keeps the
+    /// worker-writable source's hooks, filters, and `core.worktree`
+    /// redirect off the supervisor side alike. Bound object ids are
+    /// proven `cat-file -t == commit` — the same type proof the
+    /// remote workspace builder requires — so a tree or blob bound in
+    /// the target refuses rather than launches. A launch whose bound
+    /// objects resolve nowhere refuses — it never mounts an empty
+    /// tree.
+    fn snapshot_review_workspace(
+        &self,
+        invocation: &Invocation,
+        base: &str,
+        head: &str,
+        mirror: Option<&Path>,
+    ) -> Result<PathBuf, ExecError> {
+        let dest = self.check_workspace(&invocation.id.0);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        // A bound object id is proven a commit, never merely present:
+        // `checkout --detach` would catch a non-commit `head`, but
+        // `base` is only ever read by the worker's diff — a tree or
+        // blob bound there would launch against the wrong target
+        // unless the snapshot demands `cat-file -t == commit` exactly
+        // as the remote workspace builder does.
+        let is_commit = |repo: &Path, object: &str| {
+            crate::workspace::git(repo, &["cat-file", "-t", object])
+                .map(|kind| kind == "commit")
+                .unwrap_or(false)
+        };
+        // Trusted stores only: the durable handoff repository first —
+        // it already owns produced/head custody — then the
+        // operator-configured mirror. The worker-writable `ws-<work>`
+        // is never consulted: a fetched-from repository's serving
+        // side reads its repo-local config, and the worker controls
+        // every bit inside its own `.git`.
+        let trusted_source_for = |sha: &str| {
+            self.handoff
+                .as_ref()
+                .filter(|layout| is_commit(&layout.repository, sha))
+                .map(|layout| layout.repository.clone())
+                .or_else(|| {
+                    mirror
+                        .filter(|mirror| is_commit(mirror, sha))
+                        .map(Path::to_path_buf)
+                })
+        };
+        let Some(object_source) = trusted_source_for(head) else {
+            return Err(ExecError::Fault(
+                "review snapshot: no repository carries the bound head".into(),
+            ));
+        };
+        std::fs::create_dir_all(&dest)?;
+        let snapshot_git = |dir: &Path, args: &[&str]| {
+            crate::workspace::git(dir, args).map_err(|e| {
+                ExecError::Fault(format!("review snapshot git {}: {e}", args.join(" ")))
+            })
+        };
+        // The worker-visible `.git` carries only the bound objects'
+        // closure — a fetch-by-sha, never a clone, so no source ref
+        // (workspace branches, the handoff repository's other-Work
+        // exports, mirror branches) lands in the checkout.
+        snapshot_git(&dest, &["init", "--quiet"])?;
+        snapshot_git(
+            &dest,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                object_source.to_string_lossy().as_ref(),
+                &format!("+{head}"),
+            ],
+        )?;
+        snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", head])?;
+        if !is_commit(&dest, base) {
+            // The bound fork point may be unreachable from the head's
+            // history; import the raw object from the first trusted
+            // store carrying it — the handoff repository holds the
+            // fork point `ensure_adopted_custody` imported for an
+            // adopted Work, the mirror is the store `build_staging`
+            // already fetches raw objects from under the same
+            // upload-pack allowance — never the worker-writable
+            // workspace.
+            let Some(base_source) = trusted_source_for(base) else {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            };
+            snapshot_git(
+                &dest,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    base_source.to_string_lossy().as_ref(),
+                    &format!("+{base}"),
+                ],
+            )?;
+            if !is_commit(&dest, base) {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            }
         }
         Ok(dest)
     }
@@ -4089,10 +4227,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // Writer roles launch inside the exact prepared workspace —
         // `workspace::prepare` re-validates the durable body, the
         // pins, the reservations, and the predecessor against live git
-        // state and refuses rather than approximating. Read roles keep
-        // their existing launch trees: the check's per-Invocation
-        // snapshot and the review's managed workspace (mount-level
-        // read-only enforcement is the containment slice).
+        // state and refuses rather than approximating. Read roles
+        // launch inside their own per-Invocation snapshots — the
+        // check's clone of the produced commit and the review's clone
+        // of the bound diff target — never the shared `ws-<work>`
+        // checkout (mount-level read-only enforcement is the
+        // containment slice).
         let workspace = match request.role {
             InvocationRole::Coding | InvocationRole::Fix => {
                 let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
@@ -4151,7 +4291,39 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     }
                 }
             }
-            InvocationRole::Review => self.workspace_of(&work_id),
+            InvocationRole::Review => {
+                // The review diffs the wire target — cloned at
+                // `target.head`, carrying `target.base` — inside its
+                // own per-Invocation snapshot, never the shared
+                // `ws-<work>` checkout an adopted Work never populates
+                // (#764). A role/task mismatch is impossible, the
+                // builder proved the wire before consume.
+                let (base, head) = match &wire.task {
+                    workloop_core::worker_v2::TaskBody::CodeReview { target, .. } => {
+                        (target.base.as_str(), target.head.as_str())
+                    }
+                    _ => unreachable!("code review request carries a different task"),
+                };
+                let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
+                    ExecError::Fault(format!("request {} names no work", request.request_id))
+                })?;
+                let mirror = dispatch
+                    .source_for(&work.binding.repository)
+                    .map(|source| source.path.clone());
+                match self.snapshot_review_workspace(&invocation, base, head, mirror.as_deref()) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        self.refuse_launch(
+                            store,
+                            request,
+                            &invocation,
+                            format!("review workspace snapshot failed: {why}"),
+                            now_unix_seconds,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
         };
         std::fs::create_dir_all(&workspace)?;
 
@@ -4284,8 +4456,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // writer workspace must go together with its `.prepare`
             // receipt — the tree is pinned to this consumed request's
             // head, and a re-bindable receipt that outlives the launch
-            // would let a retry adopt a stale tree sight-unseen — while
-            // a read role's workspace is never released.
+            // would let a retry adopt a stale tree sight-unseen — and
+            // a read role's per-Invocation snapshot is this launch's
+            // own scratch, released without touching the shared
+            // `ws-<work>` checkout.
             let reason = if deadline_ok {
                 "execution left Ready during launch preparation"
             } else {
@@ -4348,8 +4522,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
                 // prepared must not wedge a retry on 'receipt belongs
-                // to another request', and a read role's workspace is
-                // never released.
+                // to another request', and a read role's per-Invocation
+                // snapshot is released as this launch's own scratch.
                 self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
             }
@@ -4432,13 +4606,11 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// control area, not inside `ws-<work>`, so a deleted workspace
     /// alone still refuses the Work's next preparation on 'receipt
     /// belongs to another request' — and with the preserved-tree
-    /// archive entries no incomplete handoff still names. The
-    /// check's per-Invocation snapshot is this launch's own scratch.
-    /// The review leg's workspace is the shared writer checkout
-    /// `ws-<work>` — never released here:
+    /// archive entries no incomplete handoff still names. Each read
+    /// role's per-Invocation snapshot is this launch's own scratch —
+    /// releasing it never touches the shared `ws-<work>` checkout
     /// `run_recovery_scoped`/`drive_handoffs` still read the artifact
-    /// and recovery source from it, so a refused review launch must
-    /// not destroy the producing tree.
+    /// and recovery source from.
     fn release_launch_workspace(
         &self,
         store: &impl Store,
@@ -4446,8 +4618,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
         workspace: &Path,
     ) {
         match request.role {
-            InvocationRole::Review => {}
-            InvocationRole::InvariantCheck => isolation::release(workspace),
+            InvocationRole::Review | InvocationRole::InvariantCheck => {
+                isolation::release(workspace)
+            }
             _ => {
                 isolation::release(workspace);
                 crate::workspace::release_receipt(&self.workspace_root, &request.work_id.0);
@@ -5028,11 +5201,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: "invocation without execution".into(),
                 })
             })?;
+        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         // The directory this launch ran in — the producing workspace
-        // for a writer, the per-Invocation snapshot for the read-only
-        // check — is the attribution evidence, never the match alone.
+        // for a writer, the per-Invocation snapshot for the v2 read
+        // roles (the check's and the review's `check-<inv>` scratch;
+        // a v1 review still mounted the shared checkout) — is the
+        // attribution evidence, never the match alone.
         let launch_dir = match request.role {
             InvocationRole::InvariantCheck => self.check_workspace(&invocation.id.0),
+            InvocationRole::Review if body.is_some() => self.check_workspace(&invocation.id.0),
             _ => self.workspace_of(&request.work_id),
         };
         let canonical_dir =
@@ -5069,7 +5246,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // alone is never a v2 signature either — the spawn exec'd none
         // of it, so a foreign process running just those words must
         // neither adopt the launch nor hold absence open forever.
-        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         let mut signatures = Vec::new();
         if body.is_none() {
             signatures.push(binding.argv.join(" "));
