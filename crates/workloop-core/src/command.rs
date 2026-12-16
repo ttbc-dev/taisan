@@ -15,11 +15,11 @@ pub type WorkVersion = u64;
 /// stored and digest-bound verbatim — no normalization.
 pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 
-/// The byte bound an `extend-budget --rationale` text is measured
-/// against on its UTF-8 encoding (#709) — the same bound class as the
-/// resume note: operator text that lands verbatim on the durable
-/// recovery ledger is never stored unbounded. The text is stored and
-/// digest-bound verbatim — no normalization.
+/// The byte bound an `extend-budget`/`extend-fix-budget` `--rationale`
+/// text is measured against on its UTF-8 encoding (#709/#769) — the
+/// same bound class as the resume note: operator text that lands
+/// verbatim on the durable recovery ledger is never stored unbounded.
+/// The text is stored and digest-bound verbatim — no normalization.
 pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +122,27 @@ pub enum CommandBody {
         additional_seconds: u64,
         rationale: String,
     },
+    /// Extend the Work's recorded `max_fix_invocations` — the recorded
+    /// operator answer to a `fix_budget_exhausted` pause (#769; the
+    /// same authorized policy-change class as `extend-budget`,
+    /// halt-recovery-policy.md §8). `additional_invocations` adds to
+    /// the recorded bound so the decision never needs to restate a
+    /// counter the operator cannot read off the ledger; it must be
+    /// positive and the sum must fit `u32`. The widened bound must
+    /// exceed `fix_invocations_used` at decision time — an extension
+    /// that cannot lift the bound the dispatch gate re-reads is
+    /// `invalid_request`, naming the consumed figure in the refusal
+    /// evidence. `rationale` is the human justification recorded with
+    /// the decision — non-blank and at most
+    /// `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes since it lands
+    /// verbatim on the durable ledger. Consumed `fix_invocations_used`
+    /// is preserved untouched.
+    ExtendFixBudget {
+        work_id: WorkId,
+        expected_work_version: WorkVersion,
+        additional_invocations: u32,
+        rationale: String,
+    },
     Cancel {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -160,6 +181,7 @@ impl CommandBody {
             Self::Retry { work_id, .. }
             | Self::Resume { work_id, .. }
             | Self::ExtendBudget { work_id, .. }
+            | Self::ExtendFixBudget { work_id, .. }
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
@@ -183,6 +205,10 @@ impl CommandBody {
                 ..
             }
             | Self::ExtendBudget {
+                expected_work_version,
+                ..
+            }
+            | Self::ExtendFixBudget {
                 expected_work_version,
                 ..
             }
@@ -294,6 +320,14 @@ pub enum CommandEffect {
     AutomaticTimeLimitExtended {
         previous_seconds: u64,
         new_seconds: u64,
+    },
+    /// The Work's recorded `max_fix_invocations` was extended by an
+    /// operator decision — names the previous and new values so the
+    /// answer is self-describing (#769; halt-recovery-policy.md §8: a
+    /// policy change names old and new values).
+    FixInvocationLimitExtended {
+        previous_invocations: u32,
+        new_invocations: u32,
     },
 }
 
