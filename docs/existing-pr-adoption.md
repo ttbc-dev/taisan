@@ -72,8 +72,9 @@ All of the following commits in the single acceptance transaction:
 - **Source ownership.** One live Work per change request; declared source
   issues obey the same claim exclusion as `submit`. The acceptance commit
   also writes the durable `change_bindings` row (review-arming.md §4)
-  naming the admitted Work — re-binding a row left on a terminal Work,
-  refusing `ineligible` while the row names a live one (#599).
+  naming the admitted Work, stamped provenance `cli_adopted` —
+  re-binding a row left on a terminal Work, refusing `ineligible`
+  while the row names a live one (#599).
 
 ## Provenance of externally produced commits
 

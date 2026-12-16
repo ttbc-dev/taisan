@@ -978,7 +978,11 @@ fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
     // Work, carrying the adopted binding's target/base revisions.
     let binding = bound_row(&store);
     assert_eq!(binding.work_id, w1);
-    assert_eq!(binding.provenance, BindingProvenance::Adopted);
+    assert_eq!(
+        binding.provenance,
+        BindingProvenance::CliAdopted,
+        "the CLI-adopt re-bind names its own write path, not the D2 tag"
+    );
     assert_eq!(binding.target_branch.as_deref(), Some("main"));
     assert_eq!(
         binding.base.as_ref().map(|r| r.object.as_str()),
@@ -1116,7 +1120,7 @@ fn an_adopt_against_a_live_bound_lane_work_is_ineligible() {
     );
 }
 
-/// A CLI-`adopt`ed Work is write-capable (#382): the `adopted`
+/// A CLI-`adopt`ed Work is write-capable (#382): the `cli_adopted`
 /// provenance its binding row carries (#599) must not exempt it from
 /// the producer-liveness clauses — an outstanding head-moving intent
 /// defers the arm `producer_live` exactly as it would on a lane
@@ -1187,7 +1191,7 @@ fn an_adopted_works_pending_head_moving_intent_defers_the_arm() {
 /// A queued Execution on a write-capable adopted Work whose recorded
 /// next role is not Review is a queued producer, not the arm's review
 /// vehicle — the arm defers `producer_live` on it, then mints a
-/// review successor once the producer settles. The adopted-vehicle
+/// review successor once the producer settles. The adoption-vehicle
 /// exemption covers `next_role = Review` only.
 #[test]
 fn an_adopted_works_queued_producer_defers_the_arm() {
@@ -2197,7 +2201,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 32, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 33, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2286,7 +2290,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 32,
+            version, 33,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2311,6 +2315,91 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A v32 store — `change_bindings` carrying the two-tag provenance
+/// CHECK — migrates forward: the table is reshaped for the
+/// `cli_adopted` tag (#599), its rows carry over, and the widened
+/// constraint admits the new tag.
+#[test]
+fn a_v32_store_widens_the_binding_provenance_check() {
+    let dir = std::env::temp_dir().join(format!("workloop-arming-v32-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let (work, _) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, execution) = submit(&store, "m");
+        bind_change(&store, &work);
+        (work, execution)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Rebuild the table in its pre-v33 shape — the two-tag CHECK —
+        // carrying the lane row, then stamp the file v32.
+        conn.execute_batch(
+            "ALTER TABLE change_bindings RENAME TO change_bindings_cur; \
+             DROP INDEX change_bindings_work; \
+             CREATE TABLE change_bindings ( \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 work_id TEXT NOT NULL REFERENCES works(id), \
+                 target_branch TEXT, \
+                 base TEXT, \
+                 target_revision TEXT, \
+                 provenance TEXT NOT NULL \
+                     CHECK (provenance IN ('lane','adopted')), \
+                 recorded_seq INTEGER NOT NULL, \
+                 PRIMARY KEY (repository, change_request)); \
+             CREATE INDEX change_bindings_work ON change_bindings (work_id); \
+             INSERT INTO change_bindings (repository, change_request, work_id, \
+                 target_branch, base, target_revision, provenance, recorded_seq) \
+             SELECT repository, change_request, work_id, target_branch, base, \
+                 target_revision, provenance, recorded_seq \
+             FROM change_bindings_cur; \
+             DROP TABLE change_bindings_cur; \
+             PRAGMA user_version=32;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let version: i64 = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, 33, "the v32 upgrade lands on the current format");
+    let migrated = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the v32 binding row survives the reshape");
+    assert_eq!(migrated.work_id, work);
+    assert_eq!(migrated.provenance, BindingProvenance::Lane);
+    // The widened constraint admits the CLI-adopt tag.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change().change_request.as_str().to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::CliAdopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: migrated.recorded_seq,
+            })
+        })
+        .unwrap();
+    let rebound = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the upserted binding reads back");
+    assert_eq!(rebound.provenance, BindingProvenance::CliAdopted);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- Supersession moves the delivery-dedup identity to the newer event ----

@@ -1,6 +1,6 @@
--- workloop v32 store: current-state tables enforcing structural
+-- workloop v33 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 32` marks the format; a stamped older file with
+-- `PRAGMA user_version = 33` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -58,7 +58,10 @@
 -- v31 adds the executions.resume_note and
 -- invocation_requests.resume_note operator-instruction columns (#704);
 -- v32 adds work_usage.last_dispatch_unix_seconds, the durable stamp
--- anchoring the no-progress clock at the latest dispatch commit (#748).
+-- anchoring the no-progress clock at the latest dispatch commit (#748);
+-- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
+-- the CLI `adopt` acceptance commit's re-bind names its own write path
+-- instead of sharing `adopted` with the review-arm gate's D2 adoption.
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -829,7 +832,7 @@ CREATE TABLE IF NOT EXISTS change_bindings (
     -- revision the review diff/target_revision bind (JSON CommitRevision).
     base TEXT,
     target_revision TEXT,
-    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted','cli_adopted')),
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (repository, change_request)
 );

@@ -110,13 +110,18 @@ pub enum BindingProvenance {
     /// `open_change_request` receipt applies, or when the gate resolves
     /// the `attribute_change` fallback.
     Lane,
-    /// Written by an adoption path: the review-arm gate adopting a
-    /// foreign change into a review-only Work (D2), or the `adopt`
-    /// command's acceptance commit binding the row to its admitted
-    /// convergence Work (#599). Whether the bound Work is review-only
-    /// is a property of the Work record (`Work.provenance`), never of
-    /// this field — a CLI-adopted Work is write-capable.
+    /// The review-arm gate adopted a foreign change into a review-only
+    /// Work (D2). Whether the bound Work is review-only is a property
+    /// of the Work record (`Work.provenance`), never of this field.
+    /// Rows written by the CLI `adopt` path before v33 carry this tag
+    /// too — both adoption tags get the same vehicle exemption, so the
+    /// stale tag reads correctly everywhere it is consumed.
     Adopted,
+    /// The `adopt` command's acceptance commit bound the row to its
+    /// admitted convergence Work (#599). A CLI-adopted Work is
+    /// write-capable — it shares neither the D2 Work's review-only
+    /// provenance nor its read-only capabilities.
+    CliAdopted,
 }
 
 impl BindingProvenance {
@@ -124,7 +129,16 @@ impl BindingProvenance {
         match self {
             Self::Lane => "lane",
             Self::Adopted => "adopted",
+            Self::CliAdopted => "cli_adopted",
         }
+    }
+
+    /// Whether an adoption path wrote the row — the D2 gate or the CLI
+    /// `adopt` acceptance. Both admit their bound Work's first
+    /// Execution with `next_role = Review`, so a queued Review there is
+    /// the arm's own dispatch vehicle, never a producer.
+    pub fn is_adoption(&self) -> bool {
+        matches!(self, Self::Adopted | Self::CliAdopted)
     }
 }
 
@@ -1059,16 +1073,16 @@ fn gate(
     }
 
     // Producer liveness (§2.3). A review-only Work (D2 `adopt_change`,
-    // `provenance == Adopted`) can never hold a producing writer or a
-    // head-moving intent — the bound Execution is the review vehicle
-    // itself and its vehicle states are the whole check. Every other
-    // bound Work answers the full producer-liveness clauses: a
+    // `work.provenance == Adopted`) can never hold a producing writer
+    // or a head-moving intent — the bound Execution is the review
+    // vehicle itself and its vehicle states are the whole check. Every
+    // other bound Work answers the full producer-liveness clauses: a
     // CLI-`adopt`ed convergence Work is write-capable, and the
-    // `adopted` provenance its binding row carries (#599) must not
+    // `cli_adopted` provenance its binding row carries (#599) must not
     // exempt its unresolved writers or outstanding PushRef /
     // UpdateChangeRequest intents. Only the queued review vehicle
     // reads as dispatchable rather than producer-live.
-    let adopted = binding.provenance == BindingProvenance::Adopted;
+    let adopted = binding.provenance.is_adoption();
     if work.provenance == WorkProvenance::Adopted {
         match &execution.state {
             ExecutionState::Queued | ExecutionState::Waiting | ExecutionState::Paused => {}
@@ -1107,12 +1121,13 @@ enum Liveness {
 /// non-terminal non-settled state, an unresolved producing writer
 /// exists, or a head-moving intent is outstanding. `uncertain` marks
 /// the unknowable half of live — the D4 drop target. `adopted`
-/// exempts one case from the bound-Execution clause: on an adopted
-/// binding a `queued` Execution recorded with `next_role = Review` is
-/// the arm's own dispatch vehicle, not a producer. The exemption
-/// reaches no further — the writer and head-moving-intent clauses
-/// still apply to it, because a CLI-`adopt`ed Work (unlike the
-/// review-only D2 Work) can produce.
+/// exempts one case from the bound-Execution clause: on a binding an
+/// adoption path wrote (`adopted` or `cli_adopted`) a `queued`
+/// Execution recorded with `next_role = Review` is the arm's own
+/// dispatch vehicle, not a producer. The exemption reaches no
+/// further — the writer and head-moving-intent clauses still apply to
+/// it, because a CLI-`adopt`ed Work (unlike the review-only D2 Work)
+/// can produce.
 fn producer_liveness(
     tx: &mut dyn TxView,
     work_id: &WorkId,

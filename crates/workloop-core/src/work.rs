@@ -1620,7 +1620,7 @@ fn decide_adopt(
                 target_branch: Some(target_branch.to_string()),
                 base: Some(base.clone()),
                 target_revision: None,
-                provenance: crate::arm::BindingProvenance::Adopted,
+                provenance: crate::arm::BindingProvenance::CliAdopted,
                 recorded_seq: *seq,
             },
             expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
