@@ -1680,7 +1680,7 @@ fn stage_probe(
                 (workloop_core::ports::CapabilitySupport::Unsupported, _) => Some((
                     "capability.unsupported",
                     format!(
-                        "required capability '{wanted}' for role '{role_name}' is unsupported by the host"
+                        "required capability '{wanted}' for role '{role_name}' is unsupported by the bound adapter"
                     ),
                 )),
                 (_, workloop_core::ports::CapabilityGrant::Denied) => Some((

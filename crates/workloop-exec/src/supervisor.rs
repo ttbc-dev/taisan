@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
-use workloop_core::identity::{ActorRole, HostCapability};
+use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
@@ -1474,6 +1474,12 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// review lane's structural minimum — a deployment extends its
     /// requirement, never weakens it.
     pub review_capability_floor: std::collections::BTreeSet<HostCapability>,
+    /// The `capabilities_required.discussion` counterpart (#321): a
+    /// Work whose dedicated reviewer identity is bound under the
+    /// discussion role proves the same structural minimum composed
+    /// with this floor — the bound identity is what the review
+    /// lane's discussion effects publish under.
+    pub discussion_capability_floor: std::collections::BTreeSet<HostCapability>,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1527,6 +1533,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             remote_dispatch: None,
             reviewer_probe: None,
             review_capability_floor: std::collections::BTreeSet::new(),
+            discussion_capability_floor: std::collections::BTreeSet::new(),
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1624,6 +1631,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
         floor: std::collections::BTreeSet<HostCapability>,
     ) -> Self {
         self.review_capability_floor = floor;
+        self
+    }
+
+    /// Install the configured `capabilities_required.discussion`
+    /// floor (#321) — composed with the lane's structural minimum for
+    /// a Work whose bound reviewer identity is the discussion role.
+    pub fn with_discussion_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.discussion_capability_floor = floor;
         self
     }
 
@@ -3141,11 +3159,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
     }
 
     /// The pre-launch reviewer permission probe (#321): a Review
-    /// request launches only after its Work's dedicated reviewer
-    /// binding — the frozen actor and credential slot recorded at
-    /// acceptance — proves every required capability supported and
-    /// granted on the bound repository. Any shortfall refuses the
-    /// request `reviewer_permission_unavailable`, naming the first
+    /// request launches only after every dedicated reviewer identity
+    /// its Work binds — the frozen `review` and `discussion` actors
+    /// and credential slots recorded at acceptance — proves every
+    /// required capability supported and granted on the bound
+    /// repository. Both roles are the review lane's dedicated
+    /// identities: a Work whose reviewer identity is bound under
+    /// `discussion` alone, or that carries both roles on separate
+    /// credential slots, launches nothing until that identity's own
+    /// binding is proven. Any shortfall refuses the request
+    /// `reviewer_permission_unavailable`, naming the first
     /// unconfirmed permission; the Execution pauses for an operator
     /// decision and no Invocation ever exists.
     ///
@@ -3173,61 +3196,84 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // nothing to ask.
             return Ok(None);
         };
-        let Some(reviewer) = work
+        // The review lane binds dedicated identities under both the
+        // `review` and `discussion` roles — the publish path and the
+        // `reviewer_actor_mismatch` class treat them alike. Every
+        // bound one must prove itself; an unproven bound identity is
+        // never a skipped question.
+        let reviewers: Vec<&RoleBinding> = work
             .binding
             .actors
             .iter()
-            .find(|binding| binding.role == ActorRole::Review)
-        else {
+            .filter(|binding| matches!(binding.role, ActorRole::Review | ActorRole::Discussion))
+            .collect();
+        if reviewers.is_empty() {
             return Ok(None);
-        };
+        }
         // The question set is the lane's structural floor composed
         // with the deployment's configured `capabilities_required
-        // .review` floor — a deployment extends its requirement,
-        // never weakens what the lane's effects need.
-        let mut required: Vec<String> = REVIEW_REQUIRED_CAPABILITIES
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        for capability in &self.review_capability_floor {
-            let name = capability.name().to_string();
-            if !required.contains(&name) {
-                required.push(name);
+        // .<role>` floor for the binding under test — a deployment
+        // extends its requirement, never weakens what the lane's
+        // effects need.
+        let question_set = |role: ActorRole| -> Vec<String> {
+            let mut required: Vec<String> = REVIEW_REQUIRED_CAPABILITIES
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            let floor = match role {
+                ActorRole::Review => &self.review_capability_floor,
+                ActorRole::Discussion => &self.discussion_capability_floor,
+                ActorRole::Publication => {
+                    unreachable!("the review-lane filter admits no publication binding")
+                }
+            };
+            for capability in floor {
+                let name = capability.name().to_string();
+                if !required.contains(&name) {
+                    required.push(name);
+                }
             }
-        }
+            required
+        };
         let Some(probe) = &self.reviewer_probe else {
             // No probe is wired — the reviewer identity's permissions
             // cannot be proven, and unproven never launches.
-            return Ok(unavailable(&required[0]));
+            return Ok(unavailable(&question_set(reviewers[0].role)[0]));
         };
-        let observation = probe
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_capabilities(&CapabilityRead {
-                role: ActorRole::Review.name().to_string(),
-                actor: reviewer.actor.actor.as_str().to_string(),
-                host_instance: work.binding.repository.host.as_str().to_string(),
-                repository: work.binding.repository.repository.as_str().to_string(),
-                credential_ref: Some(reviewer.credential_ref.as_str().to_string()),
-                capabilities: required.clone(),
-            });
-        let statuses = match observation {
-            Ok(observation) => observation.statuses,
-            Err(_) => return Ok(unavailable(&required[0])),
-        };
-        for capability in &required {
-            // A capability the probe did not answer, or answered as
-            // unsupported/unknown/denied, is unconfirmed — never an
-            // empty pass.
-            let confirmed = statuses
-                .iter()
-                .find(|status| status.capability == *capability)
-                .is_some_and(|status| {
-                    status.support == CapabilitySupport::Supported
-                        && status.grant == CapabilityGrant::Allowed
+        for reviewer in reviewers {
+            let required = question_set(reviewer.role);
+            // The read pins exactly what the publish path resolves:
+            // the bound role, its recorded actor, its own credential
+            // slot, and the Work's bound repository.
+            let observation = probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_capabilities(&CapabilityRead {
+                    role: reviewer.role.name().to_string(),
+                    actor: reviewer.actor.actor.as_str().to_string(),
+                    host_instance: work.binding.repository.host.as_str().to_string(),
+                    repository: work.binding.repository.repository.as_str().to_string(),
+                    credential_ref: Some(reviewer.credential_ref.as_str().to_string()),
+                    capabilities: required.clone(),
                 });
-            if !confirmed {
-                return Ok(unavailable(capability));
+            let statuses = match observation {
+                Ok(observation) => observation.statuses,
+                Err(_) => return Ok(unavailable(&required[0])),
+            };
+            for capability in &required {
+                // A capability the probe did not answer, or answered as
+                // unsupported/unknown/denied, is unconfirmed — never an
+                // empty pass.
+                let confirmed = statuses
+                    .iter()
+                    .find(|status| status.capability == *capability)
+                    .is_some_and(|status| {
+                        status.support == CapabilitySupport::Supported
+                            && status.grant == CapabilityGrant::Allowed
+                    });
+                if !confirmed {
+                    return Ok(unavailable(capability));
+                }
             }
         }
         Ok(None)

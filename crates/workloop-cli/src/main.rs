@@ -2449,10 +2449,13 @@ fn check_probe_backend(
     config_path: &Path,
 ) -> Option<Box<dyn workloop_core::ports::ProbePort + Send>> {
     let profile = workloop_config::profile::load_profile(config_path).ok()?;
-    // The support axis is the bound host's operation vocabulary — the
-    // capabilities the github host can perform — not the adapter's
-    // `attempt` intent-admission subset.
-    let declared = workloop_github::probe::GITHUB_HOST_CAPABILITIES;
+    // The support axis is the adapter's implemented surface — the
+    // same declared set `GitHubAdapter::supports`/`implements` gate
+    // on — not the host's operation vocabulary: a capability the host
+    // could perform but the adapter does not implement reports
+    // `unsupported`, the same answer the reviewer launch gate reads.
+    let declared =
+        workloop_github::adapter::GitHubAdapter::<workloop_github::gh_cli::GhCliApi>::declared_capabilities();
     let mut probes: std::collections::BTreeMap<
         String,
         Box<dyn workloop_core::ports::ProbePort + Send>,
@@ -2768,18 +2771,38 @@ fn build_supervisor(
     // set.
     let supervisor =
         supervisor.with_review_capability_floor(installation.capability_floor(ActorRole::Review)?);
-    let supervisor = if config.host.adapter.as_str() == "github"
-        && workloop_core::identity::canonical_host_instance(config.host.repository.host.as_str())
-            == "github.com"
-    {
-        supervisor.with_reviewer_probe(Box::new(workloop_github::probe::GithubProbe::new(
-            workloop_github::gh_cli::GhCliApi::new().with_hostname("github.com"),
-            Box::new(workloop_github::credential::OsProviders),
-            // The preflight's support axis is the github host's
-            // operation vocabulary — the six review-lane capabilities
-            // are all host-performable; the credential's permission
-            // bits are what the grant axis must prove.
-            workloop_github::probe::GITHUB_HOST_CAPABILITIES,
+    let supervisor = supervisor
+        .with_discussion_capability_floor(installation.capability_floor(ActorRole::Discussion)?);
+    let supervisor = if config.host.adapter.as_str() == "github" {
+        // Routed exactly like `check --probe`: one `GithubProbe`
+        // serving the bound host's canonical instance — github.com or
+        // a GitHub Enterprise endpoint alike — so a read pinned to a
+        // host the probe does not serve answers all-unknown and the
+        // gate refuses rather than borrowing another host's answer.
+        let canonical =
+            workloop_core::identity::canonical_host_instance(config.host.repository.host.as_str());
+        supervisor.with_reviewer_probe(Box::new(workloop_github::probe::HostRoutingProbe::new(
+            [
+                (
+                    canonical.clone(),
+                    Box::new(
+                        workloop_github::probe::GithubProbe::new(
+                            workloop_github::gh_cli::GhCliApi::new().with_hostname(canonical),
+                            Box::new(workloop_github::credential::OsProviders),
+                            // The preflight's support axis is the same
+                            // implemented surface `check --probe` reports —
+                            // an operation the adapter does not implement
+                            // is `unsupported`; the grant axis is what the
+                            // credential's permission bits must prove.
+                            workloop_github::adapter::GitHubAdapter::<
+                                workloop_github::gh_cli::GhCliApi,
+                            >::declared_capabilities(),
+                        ),
+                    ) as Box<dyn workloop_core::ports::ProbePort + Send>,
+                ),
+            ]
+            .into_iter()
+            .collect(),
         )))
     } else {
         supervisor

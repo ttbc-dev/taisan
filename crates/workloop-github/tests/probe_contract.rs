@@ -3,9 +3,10 @@
 //! a named slot resolves and authenticates as the bound actor or the
 //! read reports `unknown`; a slot that cannot resolve never falls back
 //! to the ambient login's grants; the ambient slot is the honest
-//! `default`-slot answer. Support follows the host's operation
-//! vocabulary; grant follows the permission bits read under the
-//! proven credential only.
+//! `default`-slot answer. Support follows the adapter's implemented
+//! surface — a capability the host could perform but the adapter does
+//! not implement is `unsupported`; grant follows the permission bits
+//! read under the proven credential only.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -80,6 +81,15 @@ fn host() -> HostInstanceId {
 fn reviewer() -> HostActorRef {
     HostActorRef {
         host: host(),
+        actor: HostActorId::trusted("review-agent"),
+    }
+}
+
+/// The same reviewer identity on a GitHub Enterprise instance — the
+/// actor the GHE host reports for the seated credential.
+fn ghe_reviewer() -> HostActorRef {
+    HostActorRef {
+        host: HostInstanceId::trusted("ghe.example.com"),
         actor: HostActorId::trusted("review-agent"),
     }
 }
@@ -366,48 +376,26 @@ fn the_identity_read_reports_the_proven_context() {
     );
 }
 
-/// The production `declared` surface is the github host's operation
-/// vocabulary: every canonical `HostCapability` name is a real GitHub
-/// platform operation, so the launch gate's six review-lane
-/// capabilities are all host-performable and the constant carries the
-/// whole closed vocabulary in canonical spellings — a stale or
-/// misspelled entry is a defect, never a tolerated drift.
+/// The production `declared` surface is the github adapter's
+/// implemented surface — the same set `GitHubAdapter::supports` /
+/// `implements` gate on: both production wirings (`check --probe` and
+/// the launch gate) pass `GitHubAdapter::declared_capabilities()`, so
+/// the support axis answers implementation support, not what the host
+/// could perform. Every entry must resolve into the closed
+/// `HostCapability` vocabulary — a stale or misspelled entry is a
+/// defect, never a tolerated drift (the adapter's spellings include
+/// accepted input aliases such as `comment_create`; the probe matches
+/// on the resolved capability).
 #[test]
-fn the_production_declared_surface_is_the_github_host_vocabulary() {
-    let declared: std::collections::BTreeSet<&str> =
-        workloop_github::probe::GITHUB_HOST_CAPABILITIES
-            .iter()
-            .copied()
-            .collect();
-    assert_eq!(
-        declared.len(),
-        workloop_github::probe::GITHUB_HOST_CAPABILITIES.len(),
-        "no duplicate names"
-    );
-    for name in &declared {
-        let capability = workloop_core::identity::HostCapability::from_name(name)
-            .unwrap_or_else(|| panic!("{name} must be in the closed vocabulary"));
-        assert_eq!(
-            capability.name(),
-            *name,
-            "the surface uses canonical spellings, not input aliases"
-        );
-    }
-    for name in REVIEW_CAPABILITIES {
+fn the_production_declared_surface_is_the_adapter_implementation() {
+    let declared =
+        workloop_github::adapter::GitHubAdapter::<support::InMemoryGitHub>::declared_capabilities();
+    let unique: std::collections::BTreeSet<&str> = declared.iter().copied().collect();
+    assert_eq!(unique.len(), declared.len(), "no duplicate names");
+    for name in declared {
         assert!(
-            declared.contains(name),
-            "the github host performs every review-lane capability: {name}"
-        );
-    }
-    for name in
-        workloop_github::adapter::GitHubAdapter::<support::InMemoryGitHub>::declared_capabilities()
-    {
-        let canonical = workloop_core::identity::HostCapability::from_name(name)
-            .unwrap_or_else(|| panic!("{name} must name a host capability"))
-            .name();
-        assert!(
-            declared.contains(canonical),
-            "the adapter's intent surface is a subset of the host's: {name}"
+            workloop_core::identity::HostCapability::from_name(name).is_some(),
+            "{name} must resolve into the closed vocabulary"
         );
     }
 }
@@ -487,5 +475,54 @@ fn a_read_pinned_to_an_unserved_host_reports_unknown() {
             .statuses
             .iter()
             .all(|s| s.grant == CapabilityGrant::Allowed)
+    );
+}
+
+/// A GitHub Enterprise endpoint is a served host like any other
+/// (#321): routed under its canonical instance, a read pinned to it
+/// answers the same support/grant questions `github.com` does —
+/// the launch gate's routing is host-name keyed, not github.com-only.
+#[test]
+fn a_read_pinned_to_a_served_ghe_host_answers_normally() {
+    let mut remote = InMemoryGitHub::new();
+    remote.set_host_instance("ghe.example.com");
+    remote.seat_credential("review-token", ghe_reviewer());
+    let probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with("TAISAN_REVIEW_CRED", "review-token")),
+        DECLARED,
+    );
+    let mut probes = BTreeMap::new();
+    probes.insert(
+        "ghe.example.com".to_string(),
+        Box::new(probe) as Box<dyn ProbePort + Send>,
+    );
+    let mut routing = HostRoutingProbe::new(probes);
+
+    let mut read = reviewer_read(Some("env:TAISAN_REVIEW_CRED"));
+    read.host_instance = "ghe.example.com".into();
+    let observation = routing.read_capabilities(&read).unwrap();
+    assert!(
+        observation
+            .statuses
+            .iter()
+            .all(|s| s.support == CapabilitySupport::Supported
+                && s.grant == CapabilityGrant::Allowed),
+        "the GHE-routed read answers like github.com's: {:?}",
+        observation.statuses
+    );
+
+    // A read pinned to a host the router does not serve stays
+    // all-unknown — the gate refuses rather than borrowing the GHE
+    // host's answer for github.com's question.
+    let mut read = reviewer_read(Some("env:TAISAN_REVIEW_CRED"));
+    read.host_instance = "github.com".into();
+    let observation = routing.read_capabilities(&read).unwrap();
+    assert!(
+        observation
+            .statuses
+            .iter()
+            .all(|s| s.support == CapabilitySupport::Unknown
+                && s.grant == CapabilityGrant::Unknown)
     );
 }

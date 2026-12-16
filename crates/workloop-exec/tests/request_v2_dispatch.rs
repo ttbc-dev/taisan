@@ -2559,6 +2559,20 @@ fn reviewer_binding() -> RoleBinding {
     }
 }
 
+/// A dedicated reviewer identity bound under the `discussion` role —
+/// the review lane's other publish-side identity (#321): the
+/// preflight must prove it exactly as it proves the `review` one.
+fn discussion_binding() -> RoleBinding {
+    RoleBinding {
+        role: ActorRole::Discussion,
+        actor: HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("discussion-agent"),
+        },
+        credential_ref: CredentialRef::trusted("env:TAISAN_TEST_DISCUSSION_CRED"),
+    }
+}
+
 /// The endpoint descriptor a remote placement binding stamps.
 fn bound_endpoint() -> BoundEndpoint {
     BoundEndpoint {
@@ -2579,8 +2593,19 @@ fn bound_endpoint() -> BoundEndpoint {
 /// must prove, admitted with its Coding request already consumed so
 /// the consume pass reaches the Review request under test.
 fn review_pending(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
+    review_pending_with_actors(store, key, vec![reviewer_binding()])
+}
+
+/// `review_pending` with the caller choosing which dedicated
+/// identities the Work binds — a `discussion`-bound reviewer alone,
+/// or both review-lane roles on separate credential slots.
+fn review_pending_with_actors(
+    store: &SqliteStore,
+    key: &str,
+    actors: Vec<RoleBinding>,
+) -> (WorkId, ExecutionId, String) {
     let mut cfg = config();
-    cfg.host.actors.push(reviewer_binding());
+    cfg.host.actors.extend(actors);
     let (w, e, rid0) = admit_ex_cfg(store, key, vec![], vec![], vec![], &cfg);
     store
         .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
@@ -2784,6 +2809,158 @@ fn a_configured_review_floor_reaches_the_launch_gate() {
     assert!(
         read[0].capabilities.iter().any(|c| c == "mark_ready"),
         "the configured floor's capability reaches the question set: {:?}",
+        read[0].capabilities
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "mark_ready".to_string()
+        )],
+        "an unconfirmed configured-floor grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A reviewer identity bound under `discussion` is the same dedicated
+/// identity the publish path resolves (#321): the preflight questions
+/// its own actor and credential slot — never the `review` binding's —
+/// and an unconfirmed grant refuses the launch closed.
+#[test]
+fn a_review_launch_probes_a_discussion_bound_reviewer_identity() {
+    let root = tmp_root("review-discussion-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("inline_comment", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscd", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert_eq!(read[0].actor, "discussion-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED"),
+        "the read pins the discussion binding's own credential slot"
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )],
+        "a discussion-bound reviewer's denied grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A Work binding both review-lane roles proves each dedicated
+/// identity against its own binding — two reads, each pinned to its
+/// role's actor and credential slot — and only then launches (#321).
+#[test]
+fn a_review_launch_probes_every_bound_reviewer_identity() {
+    let root = tmp_root("review-both-roles");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("inline_comment", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, _rid1) = review_pending_with_actors(
+        &store,
+        "v2-revboth",
+        vec![reviewer_binding(), discussion_binding()],
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(
+        read.len(),
+        2,
+        "each bound reviewer identity is proven independently"
+    );
+    assert_eq!(read[0].role, "review");
+    assert_eq!(read[0].actor, "review-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_REVIEW_CRED")
+    );
+    assert_eq!(read[1].role, "discussion");
+    assert_eq!(read[1].actor, "discussion-agent");
+    assert_eq!(
+        read[1].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED")
+    );
+    drop(read);
+    assert!(
+        dispatch_refusals(&store, &w)
+            .iter()
+            .all(|(code, _)| code != "reviewer_permission_unavailable"),
+        "every bound identity proven — the gate passes"
+    );
+}
+
+/// The configured `capabilities_required.discussion` floor composes
+/// with the structural set for a discussion-bound binding (#321): the
+/// configured capability reaches that binding's question set and an
+/// unconfirmed grant refuses the launch.
+#[test]
+fn a_configured_discussion_floor_reaches_the_launch_gate() {
+    let root = tmp_root("review-disc-floor");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("inline_comment", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+        ("mark_ready", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_discussion_capability_floor([HostCapability::MarkReady].into_iter().collect());
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscfloor", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert!(
+        read[0].capabilities.iter().any(|c| c == "mark_ready"),
+        "the configured discussion floor reaches the question set: {:?}",
         read[0].capabilities
     );
     drop(read);

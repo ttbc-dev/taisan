@@ -1673,6 +1673,24 @@ impl Installation {
                     .ok_or_else(|| format!("installation capabilities: unknown '{c}'"))?,
             );
         }
+        // The per-role capability floor validates the whole map at
+        // this boundary — the launch gate composes a bound role's
+        // list with the lane's structural minimum, so a key outside
+        // the closed role vocabulary or a capability name it does not
+        // know fails the record's read under ANY role, bound or not.
+        // A misspelled floor is a configuration error here, never a
+        // silently dropped requirement a later launch would have
+        // needed.
+        for (role_name, names) in &self.capabilities_required {
+            ActorRole::from_name(role_name).ok_or_else(|| {
+                format!("installation capabilities_required: unknown role '{role_name}'")
+            })?;
+            for name in names {
+                HostCapability::from_name(name).ok_or_else(|| {
+                    format!("installation capabilities_required.{role_name}: unknown '{name}'")
+                })?;
+            }
+        }
         // An installation file that pre-dates capability/actor
         // declarations deserializes to empty sets via serde defaults;
         // refusing at this boundary beats every Submit failing with an
@@ -2734,6 +2752,39 @@ mod tests {
             .capability_floor(ActorRole::Review)
             .unwrap_err();
         assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole `capabilities_required` map validates at the
+    /// record's read (#321): a key outside the closed role vocabulary
+    /// refuses `workloop_config()` — a misspelled role could never
+    /// compose at the launch gate, so it fails the load rather than
+    /// sitting silently in the record.
+    #[test]
+    fn a_record_floor_keyed_by_an_unknown_role_refuses_config_resolution() {
+        let (dir, mut installation) = installation("cap-floor-role");
+        installation.capabilities_required = [("reveiw".into(), vec!["push_ref".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required"), "{err}");
+        assert!(err.contains("reveiw"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-map validation covers roles the installation never
+    /// binds (#321): an unknown capability name under an unused role
+    /// is the same load failure — a floor that would never reach a
+    /// launch gate's question set still fails closed at the boundary.
+    #[test]
+    fn a_record_floor_under_an_unbound_role_still_validates() {
+        let (dir, mut installation) = installation("cap-floor-unused");
+        installation.capabilities_required = [("discussion".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required.discussion"), "{err}");
         assert!(err.contains("reddy"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

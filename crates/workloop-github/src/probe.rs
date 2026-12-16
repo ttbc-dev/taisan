@@ -44,52 +44,20 @@ enum SlotResolution {
     Unresolvable,
 }
 
-/// The operation vocabulary a GitHub host answers for: every
-/// canonical [`HostCapability`] name maps to a real GitHub platform
-/// operation (the vocabulary is GitHub-shaped), so the bound host
-/// supports them all. This is the `declared` surface the production
-/// wirings pass — the host-level support axis the reviewer preflight
-/// and `check --probe` ask about, deliberately not
-/// `GitHubAdapter::declared_capabilities()`: that set is the adapter's
-/// `attempt` intent-admission surface, a narrower implementation
-/// detail — intents outside it settle `unsupported` on their own
-/// recorded path, independent of what the host can do. Keep in sync
-/// with [`HostCapability`].
-pub const GITHUB_HOST_CAPABILITIES: &[&str] = &[
-    "repository_read",
-    "repository_read_metadata",
-    "pull_read",
-    "push_ref",
-    "branch_read",
-    "change_request_create",
-    "change_request_update",
-    "change_request_read",
-    "change_request_list",
-    "review_read",
-    "review_findings_read",
-    "comment_write",
-    "comment_read",
-    "thread_resolve",
-    "thread_reply",
-    "issue_read",
-    "issue_list",
-    "checks_read",
-    "checks_write",
-    "inline_comment",
-    "review_feedback",
-    "approve",
-    "request_changes",
-    "mark_ready",
-];
-
 /// A `ProbePort` over a [`GitHubApi`] transport plus the credential
 /// providers the role bindings' `credential_ref` slots resolve
 /// through. The probe holds no configuration: each read pins role,
 /// actor, host, repository, and credential slot itself, so a probe
 /// answer can never drift off the binding it was asked about. The
-/// `declared` set is the bound host's operation vocabulary — the
-/// capabilities the host can perform — so `supported` answers the
-/// host-level question while the grant axis answers the credential's.
+/// `declared` set is the adapter's implemented surface — the same
+/// declared set `GitHubAdapter::supports`/`implements` gate on — so
+/// `supported` answers the contract's implementation-support axis
+/// (`docs/repository-host-contract.md`: "implementation support
+/// (supported, unsupported, unknown)"), distinct from the host's
+/// operation vocabulary: a capability the host could perform but the
+/// adapter does not implement reports `unsupported`, never a pass
+/// the launch gate would read as publishable. The grant axis answers
+/// the credential's permission read on top.
 pub struct GithubProbe<C: GitHubApi> {
     client: C,
     providers: Box<dyn CredentialProviders + Send>,
@@ -330,11 +298,11 @@ impl<C: GitHubApi> ProbePort for GithubProbe<C> {
                 let capability = HostCapability::from_name(name);
                 CapabilityStatus {
                     capability: name.clone(),
-                    // The support axis is the bound host's operation
-                    // vocabulary: a recognized name the host does not
-                    // serve is `unsupported` (a definitive no, never
-                    // a silent pass), and a name outside the closed
-                    // capability vocabulary stays `unknown`.
+                    // The support axis is the adapter's implemented
+                    // surface: a recognized name the adapter does not
+                    // implement is `unsupported` (a definitive no,
+                    // never a silent pass), and a name outside the
+                    // closed capability vocabulary stays `unknown`.
                     support: match capability {
                         Some(capability)
                             if self
