@@ -983,6 +983,19 @@ fn decide(
             rationale,
             now_unix_seconds,
         ),
+        CommandBody::ExtendFixBudget {
+            work_id,
+            expected_work_version,
+            additional_invocations,
+            rationale,
+        } => decide_extend_fix_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_invocations,
+            rationale,
+        ),
         CommandBody::Cancel {
             work_id,
             expected_work_version,
@@ -3037,6 +3050,154 @@ fn decide_extend_budget(
             effect: CommandEffect::AutomaticTimeLimitExtended {
                 previous_seconds: previous_limit,
                 new_seconds: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
+/// `extend-fix-budget` — the recorded operator answer to a
+/// `fix_budget_exhausted` pause (#769), in the same authorized
+/// policy-change class as `extend-budget` (#709): additive widening of
+/// the Work's recorded `max_fix_invocations` under the Work-version
+/// precondition, actor/old/new/rationale on the recovery ledger,
+/// consumed `fix_invocations_used` untouched.
+fn decide_extend_fix_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_invocations: u32,
+    rationale: &str,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_invocations == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget requires a positive additional_invocations".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.max_fix_invocations;
+    let Some(new_limit) = previous_limit.checked_add(additional_invocations) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget overflows max_fix_invocations".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The rationale lands verbatim on the durable ledger — bound it
+    // like the resume note: the refusal names a length and a content
+    // digest, never the operator's text.
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-fix-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-fix-budget-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The usage snapshot rides the decision row for audit; nothing in
+    // it is touched — consumed fix invocations stay cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same bound the dispatch gate reads: a
+    // widened bound at-or-below the fix invocations already consumed
+    // leaves the next `resume` instantly re-pausing the unchanged
+    // gate — the documented outcome needs the new bound strictly
+    // above it. The refusal names the consumed figure so the operator
+    // can size the next delta.
+    if new_limit <= usage.fix_invocations_used {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-fix-budget insufficient: fix_invocations_used {} \
+                     already meets the widened limit {new_limit}",
+                    usage.fix_invocations_used
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.max_fix_invocations = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "fix_budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "max_fix_invocations {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::FixInvocationLimitExtended {
+                previous_invocations: previous_limit,
+                new_invocations: new_limit,
             },
             committed_at: seq,
         },

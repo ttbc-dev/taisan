@@ -144,6 +144,10 @@ taisan extend-budget --work <WORK_ID> --expected-version <N> --seconds <SECONDS>
 ```
 
 ```
+taisan extend-fix-budget --work <WORK_ID> --expected-version <N> --invocations <INVOCATIONS> --rationale <TEXT> --idempotency-key <KEY>
+```
+
+```
 taisan cancel --work <WORK_ID> --expected-version <N> --idempotency-key <KEY>
 ```
 
@@ -158,7 +162,12 @@ recorded `automatic_time_limit_seconds` with a `--rationale` recorded
 on the ledger (at most 2048 UTF-8 bytes) — the recorded operator answer
 to an `automatic_time_exhausted` halt, after which `retry` mints an
 Execution that can dispatch instead of instantly re-failing the
-unchanged ceiling; `cancel` is an intervention, not writer-safety
+unchanged ceiling; `extend-fix-budget` is the same answer for the
+Work-wide fix-invocation bound — `--invocations` adds to the recorded
+`max_fix_invocations`, the recorded operator answer to a
+`fix_budget_exhausted` pause, after which `resume` lets the paused
+Execution mint its Fix instead of instantly re-pausing on the
+unchanged bound; `cancel` is an intervention, not writer-safety
 proof: a queued or paused Execution is cancelled immediately, while a
 live one settles through the uncertain-stop path until writer safety is
 established — cancellation is never stop proof. `acknowledge` applies

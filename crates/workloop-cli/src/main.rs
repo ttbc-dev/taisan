@@ -244,6 +244,25 @@ enum Commands {
         #[arg(long)]
         rationale: String,
     },
+    /// Extend a Work's recorded `max_fix_invocations` — the recorded
+    /// operator answer to a `fix_budget_exhausted` pause (#769).
+    /// Consumed usage stays cumulative; the widened bound lets a later
+    /// `resume` dispatch instead of instantly re-pausing on the
+    /// unchanged bound, so an extension that does not lift the bound
+    /// above consumed fix invocations is `invalid_request` naming that
+    /// figure.
+    ExtendFixBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Fix invocations added to the recorded bound; must be
+        /// positive.
+        #[arg(long)]
+        invocations: u32,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
+    },
     Cancel {
         #[command(flatten)]
         target: WorkTarget,
@@ -658,6 +677,7 @@ fn command_writes(command: &Commands) -> bool {
         | Commands::Retry { .. }
         | Commands::Resume { .. }
         | Commands::ExtendBudget { .. }
+        | Commands::ExtendFixBudget { .. }
         | Commands::Cancel { .. }
         | Commands::Acknowledge { .. }
         | Commands::JudgeFindings { .. }
@@ -990,6 +1010,16 @@ fn run(cli: Cli) -> i32 {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             additional_seconds: seconds,
+            rationale,
+        })),
+        Commands::ExtendFixBudget {
+            target,
+            invocations,
+            rationale,
+        } => mutation(request(CommandBody::ExtendFixBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_invocations: invocations,
             rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {

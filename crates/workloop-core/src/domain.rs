@@ -350,10 +350,12 @@ impl Default for ExecutionBudget {
 /// The Work-wide recovery policy recorded at acceptance. Successor
 /// Executions and configuration changes cannot reset these bounds;
 /// limits compose — reaching any applicable limit prohibits another
-/// automatic attempt. The single mutation path is the explicitly
-/// authorized operator `extend-budget`, which widens
-/// `automatic_time_limit_seconds` under a recorded `budget_extension`
-/// decision (#709; halt-recovery-policy.md §8).
+/// automatic attempt. The only mutation paths are the explicitly
+/// authorized operator commands `extend-budget` and
+/// `extend-fix-budget`, which widen `automatic_time_limit_seconds`
+/// and `max_fix_invocations` under recorded `budget_extension` /
+/// `fix_budget_extension` decisions (#709/#769;
+/// halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the

@@ -4947,6 +4947,10 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendFixBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
@@ -5138,10 +5142,18 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-fix-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_fix_budget("mx-extend-fix", &work_id, 1, 2, "reason"));
+        cases.push(("extend_fix_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
         cases.push(("adopt", store, original, mutant));
     }
-    assert_eq!(cases.len(), 11, "one case per CommandBody kind");
+    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -17337,4 +17349,527 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
             .deadline_unix_seconds,
         Some(i64::MAX)
     );
+}
+
+// ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
+
+fn extend_fix_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    invocations: u32,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendFixBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_invocations: invocations,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn resume_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Resume {
+            note: None,
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Drive a queued Execution into the `fix_budget_exhausted` pause the
+/// dispatch gate records: the Work-wide fix account reads spent and the
+/// resolved role is `Fix`.
+fn pause_on_fix_budget(store: &SqliteStore, work_id: &WorkId, execution_id: &ExecutionId) {
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.fix_invocations_used = bound;
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    let mut execution = read_execution(store, execution_id);
+    let from = execution.state.clone();
+    execution.next_role = Some(InvocationRole::Fix);
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution,
+            expected_state: from,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), execution_id, NOW)?.is_none(),
+                "the spent fix bound pauses the dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(store, execution_id);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the pause records its decision"
+    );
+}
+
+/// #769: the pause was unanswerable — `resume` re-evaluates the
+/// unchanged bound at the dispatch boundary and re-pauses.
+#[test]
+fn a_fix_budget_exhausted_pause_re_pauses_on_a_bare_resume() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fb1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fb2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The next dispatch pass re-reads the unchanged bound and re-pauses
+    // — the resume alone cannot satisfy the OperatorDecision.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+}
+
+/// #769 AC: pause → raise → resume → fix minted. The recorded
+/// extension is the operator answer that lets the resumed Execution
+/// clear the same gate the spent bound tripped.
+#[test]
+fn an_extended_fix_budget_lets_the_resumed_execution_mint_a_fix() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fr1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fr2",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "reviewed the halt; the converge needs two more fixes",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "fix_invocation_limit_extended",
+                    "previous_invocations": bound,
+                    "new_invocations": bound + 2,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let ledger = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = ledger
+        .iter()
+        .find(|d| d.classification == "fix_budget_extension")
+        .expect("the bound raise is recorded on the recovery ledger");
+    assert!(
+        row.detail.contains(&format!("{bound} -> {}", bound + 2)),
+        "old and new bounds named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "actor named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("reviewed the halt"),
+        "rationale recorded: {}",
+        row.detail
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fr3", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The raised bound clears the same dispatch gate: the resumed
+    // Execution mints its Fix instead of re-pausing.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "the widened bound admits the fix dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.fix_invocations_used,
+        bound + 1,
+        "the minted fix charges the account under the widened bound"
+    );
+}
+
+/// #769: the extension decision names actor, old and new bounds, and
+/// rationale on the recovery ledger — while consumed
+/// `fix_invocations_used` stays byte-identical.
+#[test]
+fn extend_fix_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fd1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .unwrap_or_else(|| WorkUsage::new(&work_id)),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fd2", &work_id, 1, 2, "converge needs more fixes"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.max_fix_invocations, bound + 2);
+
+    // Consumed fix invocations are cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .find(|d| d.classification == "fix_budget_extension")
+            .expect("the operator decision is recorded")
+            .usage_after,
+        usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_fix_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fp1"), NOW).unwrap());
+    let request = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    if let CommandBody::ExtendFixBudget {
+        additional_invocations,
+        ..
+    } = &mut other.body
+    {
+        *additional_invocations = 4;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #769: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, a missing rationale,
+/// and a widening that cannot clear the consumed account are recorded
+/// refusals, never silent writes.
+#[test]
+fn extend_fix_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fe1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_fix_budget("fe-unknown", &WorkId("w-missing".into()), 1, 2, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-stale", &work_id, 99, 2, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_fix_budget("fe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-over", &work_id, 1, u32::MAX - bound + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-empty", &work_id, 1, 2, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-blank", &work_id, 1, 2, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget(
+                "fe-big",
+                &work_id,
+                1,
+                2,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.max_fix_invocations, bound,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #769: an extension that does not lift the recorded bound above the
+/// fix invocations already consumed cannot deliver the command's
+/// outcome — the resumed Execution would instantly re-pause on the
+/// unchanged gate — so it is a recorded `invalid_request` naming the
+/// consumed figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_fix_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    // The pause charges `used` to exactly `bound`, so any positive
+    // delta clears it; the boundary only bites when the consumed
+    // account already exceeds the recorded bound — the shape a
+    // repaired store row (the w-145 surgery class) can leave. Seed it.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.fix_invocations_used = bound + 1;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let used = bound + 1;
+
+    // Exactly at consumed: the widened bound leaves the next dispatch
+    // with no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs2",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "brings the bound exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("fix_invocations_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "fix_budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous bound.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs4",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "enough to clear the bound",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #769: the command is not gated on the pause — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fx1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fx2", &work_id, 1, 1, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.max_fix_invocations, bound + 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
 }
