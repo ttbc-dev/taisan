@@ -193,6 +193,16 @@ pub enum ObservationFact {
         /// or the path was unsafe or unreadable — the worker's own
         /// `log` descriptor stays a claim inside the report body.
         log: Option<WorkerReportEvidence>,
+        /// The approved-set invariant ids this report's
+        /// `invariant_items` claimed `violates` (#772): the durable,
+        /// enumerable identity of a judged violation — the scope an
+        /// `invariant_override` decision discharges, item by item.
+        /// Claims only, parsed under the closed member grammar and
+        /// never resolving authority by themselves. Facts recorded
+        /// before the member existed carry `[]` — an unenumerable
+        /// violation is fail-closed: it can never be discharged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        violated_ids: Vec<String>,
     },
     /// A different report-byte identity observed for an Invocation
     /// that already carries accepted `WorkerReport` evidence. The
@@ -1167,5 +1177,35 @@ mod tests {
         assert_eq!(classification, ReportClassification::Unavailable);
         assert_eq!(reason_code, None);
         assert_eq!(detail, None);
+    }
+
+    #[test]
+    fn a_pre_violated_ids_worker_report_fact_replays_identically() {
+        // #772: facts recorded before `violated_ids` existed must
+        // still decode — the member is serde-defaulted — and an empty
+        // list must never write the member back: it adds nothing to a
+        // replayed row and an unenumerable violation is fail-closed,
+        // never dischargeable.
+        let prior = serde_json::json!({
+            "kind": "worker_report",
+            "invocation_id": "inv-1",
+            "request_id": "req-1",
+            "classification": "unavailable",
+            "report": null,
+            "log": null,
+        });
+        let fact: ObservationFact = serde_json::from_value(prior).expect("prior row decodes");
+        let ObservationFact::WorkerReport { violated_ids, .. } = &fact else {
+            panic!("expected a worker_report fact");
+        };
+        assert!(violated_ids.is_empty());
+        let encoded = serde_json::to_value(&fact).expect("reserializes");
+        assert!(
+            !encoded
+                .as_object()
+                .expect("a fact is an object")
+                .contains_key("violated_ids"),
+            "an empty violated_ids must not enter the durable shape: {encoded}"
+        );
     }
 }

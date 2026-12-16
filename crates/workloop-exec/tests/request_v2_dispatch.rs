@@ -2569,6 +2569,8 @@ fn a_resume_note_lands_as_a_marked_trailing_constraint() {
             origin: Origin("cli".into()),
             idempotency_key: "v2-note-resume".into(),
             body: CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: Some("fix only the TS2554 errors".into()),
                 work_id,
                 expected_work_version: 1,
@@ -13884,6 +13886,7 @@ fn record_worker_report(
             subject_work_id: None,
             subject_execution_id: Some(execution_id.clone()),
             fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
                 invocation_id: invocation_id.clone(),
                 request_id: request_id.to_string(),
                 classification,
@@ -14323,6 +14326,7 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
                         subject_work_id: None,
                         subject_execution_id: Some(e.clone()),
                         fact: ObservationFact::WorkerReport {
+                            violated_ids: vec![],
                             invocation_id: InvocationId("inv-current".into()),
                             request_id: rid.clone(),
                             classification: classification.clone(),
@@ -15949,5 +15953,801 @@ fn a_marker_bound_fail_binds_no_negative_item() {
             .iter()
             .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
         "a marker-bound fail never publishes"
+    );
+}
+
+// ------------------------------------------------------------------
+// #772 — the `invariant_violation` pause's three explicit operator
+// dispositions. A bare `resume` is the repair disposition: it
+// re-drives the bounded fix lane. `--override-invariant` records a
+// durable, attributed discharge scoped to the produced revision the
+// judgment bound, then releases the lane back to the ordinary
+// publish/completion gates once no undischarged item stands —
+// the judged negative evidence is never deleted. `cancel` remains
+// the termination disposition.
+// ------------------------------------------------------------------
+
+const IC_ONE_VIOLATION: &str =
+    r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#;
+const IC_TWO_VIOLATIONS: &str =
+    r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates"}]"#;
+
+/// The `success` report carrying `items` — member verification makes
+/// a `violates` member the confirmed `negative` class (#660).
+fn violating_rig(tag: &str, items: &str, with_target: bool, cfg: &WorkloopConfig) -> AssessRig {
+    assess_rig_cfg(
+        tag,
+        v2_argv(
+            "clean-exit",
+            &["--report-mode", "success", "--invariant-items", items],
+        ),
+        with_target,
+        cfg,
+    )
+}
+
+/// Drive a violating check to the `invariant_violation` pause and
+/// return the pause detail the operator answers.
+fn pause_on_violation(rig: &AssessRig) {
+    run_assessment_role(rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    if e.state != ExecutionState::Paused {
+        let reports = rig
+            .store
+            .transact(|tx| tx.observations_for_execution(&rig.execution_id))
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::WorkerReport {
+                    classification,
+                    violated_ids,
+                    ..
+                } => Some(format!("{classification:?} violated={violated_ids:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{}:{}", d.classification, d.detail))
+            .collect::<Vec<_>>();
+        let pending = rig
+            .store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .into_iter()
+            .map(|r| format!("{}:{:?}", r.request_id, r.role))
+            .collect::<Vec<_>>();
+        panic!(
+            "the violation paused: {e:?} reports: {reports:?} decisions: {decisions:?} pending: {pending:?}"
+        );
+    }
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the pause is a recorded invariant_violation"
+    );
+}
+
+/// Issue `resume` against the paused Execution — the Work's live
+/// version read at command time, exactly as the CLI binds it.
+fn resume_answer(
+    rig: &AssessRig,
+    key: &str,
+    override_invariant: Option<String>,
+    rationale: Option<String>,
+) -> CommandDecision {
+    let version = rig
+        .store
+        .transact(|tx| tx.work(&rig.work_id))
+        .unwrap()
+        .expect("work exists")
+        .version;
+    handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Resume {
+                override_invariant,
+                rationale,
+                note: None,
+                work_id: rig.work_id.clone(),
+                expected_work_version: version,
+                execution_id: rig.execution_id.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+/// Repair disposition: a bare `resume` on an `invariant_violation`
+/// pause answers "fix it" — the Execution requeues with the bounded
+/// fix lane's `next_role`, so the next mint is a Fix request, not a
+/// re-minted Coding pass that would re-produce the same violation.
+#[test]
+fn a_bare_resume_on_a_violation_pause_redrives_the_fix_lane() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-resume-repair", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(&rig, "ic-repair-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "the repair answer requeues: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the violation pause's repair answer routes the bounded fix lane: {e:?}"
+    );
+
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Fix),
+        "the re-driven lane mints a Fix request"
+    );
+}
+
+/// The repair routing is violation-pause-specific: a pause carrying
+/// no `invariant_violation` decision requeues under the default role
+/// — `resume` stays the generic continuation it always was.
+#[test]
+fn a_bare_resume_on_an_unrelated_pause_keeps_the_default_role() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg("ic-resume-plain", ic_argv(IC_CONFORMS), false, &cfg);
+    authorize_push(&rig.store);
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("operator hold".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-plain-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert_eq!(
+        e.next_role, None,
+        "a non-violation pause never routes into the fix lane: {e:?}"
+    );
+}
+
+/// Override disposition, pre-publication: discharging the only
+/// violated item un-pauses into `waiting|reconciliation`, the publish
+/// gate re-derives the discharge from the durable decision — the
+/// settled negative report itself is never touched — and the pending
+/// revision's PushRef mints. Publication then lets completion record
+/// an honest outcome naming the override.
+#[test]
+fn a_violation_override_releases_the_pending_revision_to_publish() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    // The review lane is orthogonal evidence — this probe exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-pub", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // The override discharges the judgment, it never rewrites it:
+    // snapshot the violation evidence the ledger already carries so
+    // the completed lane proves every fact survived verbatim.
+    let evidence_facts: Vec<String> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.fact,
+                ObservationFact::WorkerReport { .. } | ObservationFact::Assessment { .. }
+            )
+        })
+        .map(|o| serde_json::to_string(&o.fact).unwrap())
+        .collect();
+    assert!(
+        !evidence_facts.is_empty(),
+        "the violation pause owns recorded evidence"
+    );
+
+    // Every exit path bills the pause as human-decision waiting —
+    // backdate the recorded open span so the override release's
+    // charge is observable on the usage row.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.paused_since_unix_seconds = Some(NOW - 120);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-override-answer",
+        Some("no-todo".into()),
+        Some("pre-existing TODOs are out of this work's scope".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                invariant_id,
+                uncovered_remaining,
+            },
+        ..
+    } = d
+    else {
+        panic!("the override disposition records its effect: {d:?}");
+    };
+    assert_eq!(invariant_id, "no-todo");
+    assert!(
+        uncovered_remaining.is_empty(),
+        "the only violated item discharged fully"
+    );
+
+    // The discharge is durable and attributed: id + produced scope on
+    // the signature, the operator's rationale verbatim on the detail.
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    let override_decision = decisions
+        .iter()
+        .find(|d| d.classification == "invariant_override")
+        .expect("the override is a recorded recovery decision");
+    let signature = override_decision.signature.clone().unwrap_or_default();
+    assert!(
+        signature.contains("no-todo") && signature.contains(&rig.produced),
+        "the discharge is scoped to the judged produced revision: {signature}"
+    );
+    assert!(
+        override_decision
+            .detail
+            .contains("pre-existing TODOs are out of this work's scope"),
+        "the rationale records verbatim: {}",
+        override_decision.detail
+    );
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::Reconciliation));
+
+    // The judged violation is never re-raised once discharged: the
+    // publish gate re-evaluates under the discharge and mints the
+    // produced revision's PushRef.
+    for _ in 0..10 {
+        if !work_intents(&rig).is_empty() {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "the discharged lane publishes the revision the check judged: {:?}",
+        work_intents(&rig)
+    );
+    apply_push_intent(&rig);
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::OpenChangeRequest { .. }))
+        {
+            break;
+        }
+    }
+    // The chained stage effect resolves: the ref is published, the
+    // change opens, the head lands — completion then re-evaluates
+    // under the discharge.
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &rig.head, "main");
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Succeeded, "{e:?}");
+    let detail = e
+        .outcome
+        .as_ref()
+        .and_then(|o| o.detail.clone())
+        .unwrap_or_default();
+    assert!(
+        detail.contains("under operator override: no-todo"),
+        "the success record names the discharge honestly: {detail}"
+    );
+
+    // Append-only: every evidence fact recorded before the override —
+    // the negative report, the negative assessment — is still recorded
+    // byte-for-byte after the discharged lane succeeded.
+    let after: Vec<String> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| serde_json::to_string(&o.fact).ok())
+        .collect();
+    for fact in &evidence_facts {
+        assert!(
+            after.contains(fact),
+            "the override never rewrites the violation evidence"
+        );
+    }
+
+    // The released pause span billed as human-decision waiting, the
+    // same accounting every paused exit path applies.
+    let usage = rig
+        .store
+        .transact(|tx| tx.work_usage(&rig.work_id))
+        .unwrap()
+        .expect("the release wrote usage");
+    assert!(
+        usage.human_wait_seconds_total >= 120,
+        "the pause span charged to human wait: {usage:?}"
+    );
+}
+
+/// Override disposition, post-acceptance: the bound assessment's
+/// `Negative` item discharges the same way — the completion gate
+/// counts it satisfied only under the recorded override, and the
+/// lane never re-pauses on the judgment it keeps durably.
+#[test]
+fn a_violation_override_completes_the_bound_assessment_lane() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-head", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-override-head-answer",
+        Some("no-todo".into()),
+        Some("accepted by the reviewer on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if !work_intents(&rig).is_empty() {
+            break;
+        }
+    }
+    apply_push_intent(&rig);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state == ExecutionState::Succeeded {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Succeeded, "{e:?}");
+    let detail = e.outcome.and_then(|o| o.detail.clone()).unwrap_or_default();
+    assert!(
+        detail.contains("under operator override: no-todo"),
+        "the outcome records the discharge, never a clean pass: {detail}"
+    );
+}
+
+/// A partially-covered override records the discharge but keeps the
+/// lane honestly paused: the uncovered item would re-pause on the
+/// next gate pass anyway. Discharging it too releases the lane.
+#[test]
+fn an_uncovered_violation_keeps_the_lane_paused_until_fully_discharged() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-partial", IC_TWO_VIOLATIONS, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-partial-answer-1",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the partial discharge records its remainder: {d:?}");
+    };
+    assert_eq!(uncovered_remaining, vec!["tests-pass".to_string()]);
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a standing uncovered violation keeps the hold: {e:?}"
+    );
+
+    // Gate passes never re-drive while uncovered items stand.
+    for _ in 0..5 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the uncovered item holds the pause"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-partial-answer-2",
+        Some("tests-pass".into()),
+        Some("the failing suite is unrelated to this diff".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "fully discharged, the lane re-evaluates"
+    );
+}
+
+/// The override disposition's refusal matrix — every ineligible or
+/// malformed shape is a typed refusal, never a silent no-op: missing
+/// or unpaired flags, unknown and unviolated ids, a pause that is
+/// not the violation hold, a bound safety invariant, and a repeat
+/// discharge of the same item.
+#[test]
+fn an_override_answer_refuses_ineligible_and_malformed_shapes() {
+    // The stamped set is what makes approved-set membership decidable
+    // at command time — under it an unknown id refuses before the
+    // standing-violation check is even reached. Two standing
+    // violations keep the lane paused after one discharge, so the
+    // repeat-override refusal reaches the discharge check rather than
+    // the generic "not paused" one.
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+        InvariantItem::Id("lint-clean".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-refuse",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates"},{"id":"lint-clean","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+            InvariantItem::Id("lint-clean".into()),
+        ],
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let rejected = |d: CommandDecision, needle: &str| {
+        let CommandDecision::Rejected {
+            reason, evidence, ..
+        } = d
+        else {
+            panic!("expected a typed refusal: {d:?}");
+        };
+        let evidence = evidence.join("\n");
+        assert!(
+            evidence.contains(needle),
+            "the refusal names {needle:?}: {evidence}"
+        );
+        reason
+    };
+
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-1", Some("no-todo".into()), None),
+            "requires a rationale"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-2", None, Some("orphan rationale".into())),
+            "without an invariant"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-3", Some("bogus".into()), Some("r".into())),
+            "not in the approved invariant set"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    assert_eq!(
+        rejected(
+            resume_answer(
+                &rig,
+                "ic-ref-4",
+                Some("lint-clean".into()),
+                Some("r".into())
+            ),
+            "not among the standing violated items"
+        ),
+        RejectionCode::InvalidRequest
+    );
+
+    // A pause that is not the violation hold refuses the override
+    // entirely — the disposition answers that pause alone.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w2, e2, _r) = admit(&store, "ic-override-nonviol", vec![]);
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e2)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("operator hold".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-ref-nonviol".into(),
+            body: CommandBody::Resume {
+                override_invariant: Some("no-todo".into()),
+                rationale: Some("r".into()),
+                note: None,
+                work_id: w2,
+                expected_work_version: 1,
+                execution_id: e2,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        rejected(d, "not paused on an invariant violation"),
+        RejectionCode::Ineligible
+    );
+
+    // A repeat discharge of the same item refuses — the recorded
+    // override already covers it.
+    let d = resume_answer(
+        &rig,
+        "ic-ref-5",
+        Some("no-todo".into()),
+        Some("pre-existing TODOs".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert_eq!(
+        rejected(
+            resume_answer(
+                &rig,
+                "ic-ref-6",
+                Some("no-todo".into()),
+                Some("again".into())
+            ),
+            "already discharged"
+        ),
+        RejectionCode::InvalidRequest
+    );
+}
+
+/// A `proof:`-bound item is machine-verified safety evidence — the
+/// operator-override disposition refuses it by name, whatever the
+/// check's member verdict claimed.
+#[test]
+fn a_proof_bound_invariant_refuses_the_override() {
+    // Only a stamped spec carries machine-proof authority — under an
+    // unstamped one `proof:` degrades to a semantic item the approval
+    // never granted (#602 Stage C), so this shape is the only place
+    // the refusal exists.
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-bound",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        items,
+    );
+    // The bound item's machine evidence must resolve before the
+    // checker's semantic verdict can settle the lane — a pending
+    // `proof:` requirement holds every check mint.
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    authorize_push(&rig.store);
+    // The lane mints and dispatches its own check — `run_once`
+    // consumes the pending request the pass minted — so the loop
+    // simply waits out the violation pause.
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the semantic violation paused: {e:?}"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-bound-answer",
+        Some("tests-pass".into()),
+        Some("the suite is flaky".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a bound invariant refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("proof-bound"),
+        "the refusal names why no operator call discharges it: {evidence}"
+    );
+}
+
+/// Fail-closed by construction (#772): an `invariant_violation`
+/// pause whose judged evidence is unenumerable — a check report
+/// recorded before `violated_ids` existed, or pruned since — can
+/// never be discharged: the standing set is empty and the override
+/// refuses instead of releasing on nothing.
+#[test]
+fn a_violation_without_item_evidence_stays_paused() {
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-override-unenumerable",
+        v2_argv("clean-exit", &["--report-mode", "success"]),
+        false,
+        &cfg,
+    );
+    // The pause as a legacy hold reads: the recorded decision names
+    // the violation class but no enumerable item evidence stands —
+    // discharge can never be derived from nothing.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("invariant check report classified negative".into());
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: new_id("rd"),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    classification: "invariant_violation".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "invariant check report classified negative".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-legacy-answer",
+        Some("no-todo".into()),
+        Some("accept the TODOs".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("an unenumerable violation refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::Ineligible);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no standing invariant violation"),
+        "the refusal names the unenumerable evidence: {evidence}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the unenumerable violation keeps the hold"
     );
 }

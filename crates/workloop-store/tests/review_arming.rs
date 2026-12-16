@@ -3363,6 +3363,7 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -3423,6 +3424,7 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
             invocation_id: InvocationId("review-2".into()),
             request_id: request_id2.clone(),
             classification: ReportClassification::Failure {
@@ -3505,6 +3507,7 @@ fn a_review_failure_without_a_bound_body_never_parks() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -3624,6 +3627,7 @@ fn a_bound_review_verdict_parks_after_an_abandoned_retry() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {

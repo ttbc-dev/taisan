@@ -5101,6 +5101,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: None,
                     report: None,
                     log: None,
+                    violated_ids: vec![],
                 }),
             };
             if let Some(fact) = fact {

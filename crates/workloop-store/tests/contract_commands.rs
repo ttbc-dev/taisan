@@ -688,6 +688,8 @@ fn stale_work_version_is_rejected() {
         &req(
             "v2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 99,
@@ -712,6 +714,8 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
@@ -731,6 +735,8 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p3",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -1225,6 +1231,8 @@ fn resume_readmission_keeps_reservations_sequence_and_budget_anchor() {
         &req(
             "m2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -1356,6 +1364,8 @@ fn resume_replays_and_readmits_once() {
     let resume = req(
         "rp2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1735,6 +1745,8 @@ fn resume_fails_when_invocation_budget_exhausted() {
     let resume = req(
         "rb2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1823,6 +1835,8 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume = req(
         "rbo2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1884,6 +1898,8 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume_after = req(
         "rbo3",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1969,6 +1985,8 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
     let resume = req(
         "rbd2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -2696,6 +2714,8 @@ fn cancel_resumed_queued_execution_releases_retained_reservations() {
             &req(
                 "cr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -4452,6 +4472,8 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
@@ -4491,6 +4513,8 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
@@ -4732,6 +4756,8 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
@@ -4764,6 +4790,8 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
@@ -5039,6 +5067,8 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(req(
             "mx-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -5861,6 +5891,8 @@ fn cancel_queued_releases_the_resumed_executions_reservations() {
             &req(
                 "n5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -6013,6 +6045,8 @@ fn resumed_execution_reuses_its_own_reservations() {
             &req(
                 "rr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 1,
@@ -6060,6 +6094,8 @@ fn invocation_budget_exhaustion_is_a_committed_failure() {
             &req(
                 "b2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 1,
@@ -6459,6 +6495,8 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
         &req(
             "lr-role-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6553,6 +6591,8 @@ fn dispatch_refused_refunds_the_judged_role() {
         &req(
             "dr-fix-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6650,6 +6690,8 @@ fn dispatch_refused_refunds_the_review_round_ledger() {
         &req(
             "dr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w,
                 expected_work_version: version,
@@ -6755,6 +6797,8 @@ fn launch_refused_refunds_the_review_round_ledger() {
         &req(
             "lr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: e.work_id.clone(),
                 expected_work_version: version,
@@ -6822,6 +6866,8 @@ fn a_stale_launch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "lr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6897,6 +6943,8 @@ fn a_stale_dispatch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "dr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -7744,6 +7792,8 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     let resume = req(
         "pr2-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -7770,6 +7820,8 @@ fn resume_requeues_a_paused_execution_past_the_old_wall_deadline() {
     let resume = req(
         "pr4-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -7846,6 +7898,8 @@ fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     let resume = req(
         "pr6-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -7881,6 +7935,8 @@ fn a_resume_note_is_recorded_and_consumed_by_the_next_mint() {
     let resume = req(
         "rn1-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: Some("fix only the TS2554 errors".into()),
             work_id,
             expected_work_version: 1,
@@ -7929,6 +7985,8 @@ fn a_note_less_resume_clears_a_pending_resume_note() {
             &req(
                 "rn2-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("first instruction".into()),
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -7954,6 +8012,8 @@ fn a_note_less_resume_clears_a_pending_resume_note() {
             &req(
                 "rn2-resume-bare",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 2,
@@ -7998,6 +8058,8 @@ fn launch_refused_restores_the_consumed_resume_note() {
             &req(
                 "rn5-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("rebase onto main first".into()),
                     work_id,
                     expected_work_version: 1,
@@ -8060,6 +8122,8 @@ fn dispatch_refused_restores_the_consumed_resume_note() {
             &req(
                 "rn6-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("keep the public API unchanged".into()),
                     work_id,
                     expected_work_version: 1,
@@ -8119,6 +8183,8 @@ fn an_over_bound_resume_note_is_a_typed_refusal() {
         &req(
             "rn3-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: Some(note.clone()),
                 work_id,
                 expected_work_version: 1,
@@ -8165,6 +8231,8 @@ fn a_resume_note_at_the_byte_bound_is_accepted() {
             &req(
                 "rn4-resume",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some(note.clone()),
                     work_id,
                     expected_work_version: 1,
@@ -8235,6 +8303,8 @@ fn restart_mid_pause_preserves_the_paused_subtraction() {
     let resume = req(
         "pr8-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -8287,6 +8357,8 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-1",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -8313,6 +8385,8 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 2,
@@ -8368,6 +8442,8 @@ fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
     let resume = req(
         "ppa-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -8443,6 +8519,8 @@ fn resume_fails_a_paused_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr11-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -8471,6 +8549,8 @@ fn admission_fails_an_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr12-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -9554,6 +9634,7 @@ fn record_check_report(
                 subject_work_id: None,
                 subject_execution_id: Some(eid.clone()),
                 fact: ObservationFact::WorkerReport {
+                    violated_ids: vec![],
                     invocation_id: InvocationId(check_invocation_id.into()),
                     request_id: request_id.into(),
                     classification,
@@ -9586,6 +9667,7 @@ fn emit_check_report(
             subject_work_id: Some(w.clone()),
             subject_execution_id: Some(eid.clone()),
             fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
                 invocation_id: InvocationId(check_invocation_id.into()),
                 request_id: request_id.into(),
                 classification,
@@ -17380,6 +17462,8 @@ fn resume_execution(
     req(
         key,
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: expected_version,

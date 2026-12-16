@@ -226,6 +226,18 @@ enum Commands {
         /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
         #[arg(long)]
         note: Option<String>,
+        /// The operator-override disposition (#772): discharge one
+        /// approved-set invariant id whose recorded violation paused
+        /// the lane, durably attributed on the recovery ledger.
+        /// Requires `--rationale`; semantic items only — `proof:`-bound
+        /// safety invariants cannot be overridden.
+        #[arg(long)]
+        override_invariant: Option<String>,
+        /// The human justification recorded verbatim with the
+        /// decision — required and bounded at 2048 UTF-8 bytes when
+        /// `--override-invariant` is given, refused otherwise.
+        #[arg(long)]
+        rationale: Option<String>,
     },
     /// Extend a Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
@@ -996,11 +1008,15 @@ fn run(cli: Cli) -> i32 {
             target,
             execution,
             note,
+            override_invariant,
+            rationale,
         } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
             note,
+            override_invariant,
+            rationale,
         })),
         Commands::ExtendBudget {
             target,

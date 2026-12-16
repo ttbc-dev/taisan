@@ -597,6 +597,8 @@ fn resume_bypasses_the_pending_limit() {
         &req(
             "resume-a-1",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: wa.clone(),
                 expected_work_version: work_version(&store, &wa),
