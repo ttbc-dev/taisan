@@ -16169,7 +16169,10 @@ fn a_bare_resume_on_an_unrelated_pause_keeps_the_default_role() {
 /// an honest outcome naming the override.
 #[test]
 fn a_violation_override_releases_the_pending_revision_to_publish() {
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
     cfg.allowed_effects.host_write = true;
     // The review lane is orthogonal evidence — this probe exercises
     // the invariant gate's completion rule alone.
@@ -16355,7 +16358,10 @@ fn a_violation_override_releases_the_pending_revision_to_publish() {
 /// lane never re-pauses on the judgment it keeps durably.
 #[test]
 fn a_violation_override_completes_the_bound_assessment_lane() {
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
     cfg.allowed_effects.host_write = true;
     cfg.lanes = LanePolicy {
         invariant_check: true,
@@ -16416,7 +16422,10 @@ fn a_violation_override_completes_the_bound_assessment_lane() {
 /// next gate pass anyway. Discharging it too releases the lane.
 #[test]
 fn an_uncovered_violation_keeps_the_lane_paused_until_fully_discharged() {
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
     cfg.allowed_effects.host_write = true;
     let rig = violating_rig("ic-override-partial", IC_TWO_VIOLATIONS, false, &cfg);
     authorize_push(&rig.store);
@@ -16559,6 +16568,34 @@ fn an_override_answer_refuses_ineligible_and_malformed_shapes() {
             "not among the standing violated items"
         ),
         RejectionCode::InvalidRequest
+    );
+
+    // The id itself is bounded like every audit field: blank is
+    // malformed, and an oversized value refuses with its length and
+    // digest — never the value itself.
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-4a", Some("  ".into()), Some("r".into())),
+            "override invariant id is blank"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    let oversized = "x".repeat(2049);
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = resume_answer(&rig, "ic-ref-4b", Some(oversized.clone()), Some("r".into()))
+    else {
+        panic!("an oversized invariant id is a typed refusal");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("exceeds 2048 bytes") && evidence.contains("sha256:"),
+        "the refusal names the bound and the digest: {evidence}"
+    );
+    assert!(
+        !evidence.contains(&oversized),
+        "the refusal never echoes the refused value"
     );
 
     // A pause that is not the violation hold refuses the override
@@ -16830,7 +16867,10 @@ fn a_repair_fix_binds_the_judged_violations_as_origin_evidence() {
 /// rather than publishing or parking at `waiting` forever.
 #[test]
 fn an_override_with_a_sibling_inconclusive_settles_the_pending_revision_unproven() {
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
     cfg.allowed_effects.host_write = true;
     let rig = violating_rig(
         "ic-override-mixed",
@@ -16882,7 +16922,10 @@ fn an_override_with_a_sibling_inconclusive_settles_the_pending_revision_unproven
 /// shapes (#772 review).
 #[test]
 fn an_override_with_a_sibling_inconclusive_settles_the_bound_head_unproven() {
-    let mut cfg = config();
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
     cfg.allowed_effects.host_write = true;
     cfg.lanes = LanePolicy {
         invariant_check: true,
@@ -16933,5 +16976,344 @@ fn an_override_with_a_sibling_inconclusive_settles_the_bound_head_unproven() {
         e.terminal_code.as_deref(),
         Some("invariant_unproven"),
         "{e:?}"
+    );
+}
+
+/// An unstamped (set-less) approved spec carries no approved member an
+/// override could name — the degraded semantic-only set is mint-side
+/// derivation, not operator-approved authority. The disposition
+/// refuses fail-closed instead of waiving evidence nobody approved
+/// (#772 review).
+#[test]
+fn a_set_less_lane_refuses_the_override() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-setless", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-setless-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a set-less lane refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no invariant set"),
+        "the refusal names the missing approved set: {evidence}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the refused override keeps the hold"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_override"),
+        "a refused override records no discharge"
+    );
+}
+
+/// An `invariant_violation` pause whose budget bound is already spent
+/// has no live lane an override could discharge: accepting would
+/// settle the Execution terminally while silently dropping the
+/// recorded disposition and its rationale. The answer is a typed
+/// refusal naming the spent bound — the terminal settlement itself
+/// belongs to recovery-intent firing, which carries no operator
+/// answer (#772 review).
+#[test]
+fn an_override_on_a_spent_pause_refuses_instead_of_silently_settling() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-spent", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.invocations_used = e.budget.max_invocations;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-spent-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a spent pause refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::Ineligible);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("bound is already spent"),
+        "the refusal names the spent bound: {evidence}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the refused answer leaves the spent pause to its terminal settlement: {e:?}"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_override"),
+        "no discharge lands on a lane the override never reached"
+    );
+}
+
+/// The CLI names no produced revision, so one override answer
+/// discharges the id on every produced scope it currently stands on —
+/// waiving only the newest would leave a scope no later answer could
+/// reach and the pause permanently wedged (#772 review). Each covered
+/// scope gets its own recorded `invariant_override` decision.
+#[test]
+fn an_override_discharges_the_id_on_every_produced_it_stands() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-scopes", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    let check_id = rig
+        .store
+        .transact(|tx| {
+            Ok::<_, StoreError>(
+                tx.invocations_for_execution(&rig.execution_id)?
+                    .into_iter()
+                    .find(|i| i.role == InvocationRole::InvariantCheck)
+                    .expect("the violation check ran")
+                    .id,
+            )
+        })
+        .unwrap();
+
+    // The head moves to a second produced revision whose bound
+    // assessment judges the same id `Negative` — the same standing
+    // evidence the first produced's pause reads.
+    let produced2 = "f".repeat(40);
+    let head2 = CommitRevision::new(repo(), produced2.clone()).unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: head2,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let target2 = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("the second head is the current target");
+    assert_eq!(target2.head.object, produced2);
+    let set_digest = InvariantSetBody::new("invariants-1", 1, items).wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target2,
+                        set_digest,
+                        complete: false,
+                        items: vec![workloop_core::observation::AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                        invocation_id: Some(check_id),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-scopes-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate both revisions".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the multi-scope discharge records its effect: {d:?}");
+    };
+    assert!(
+        uncovered_remaining.is_empty(),
+        "one answer discharges every produced the id stands on: {uncovered_remaining:?}"
+    );
+
+    let overrides: Vec<_> = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "invariant_override")
+        .collect();
+    assert_eq!(
+        overrides.len(),
+        2,
+        "each covered produced scope gets its own recorded decision: {overrides:?}"
+    );
+    for produced in [&rig.produced, &produced2] {
+        assert!(
+            overrides.iter().any(|d| d
+                .signature
+                .as_deref()
+                .is_some_and(|s| s.contains(produced.as_str()))),
+            "a decision scopes the discharge to produced {produced}: {overrides:?}"
+        );
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "fully discharged on every scope, the lane re-evaluates"
+    );
+}
+
+/// A standing mechanical `Negative` — a `proof:`-bound item whose
+/// newest bound verification row is `Fail` — keeps a discharged lane
+/// paused the same way a judged one does: the uncovered set is what
+/// the next gate pass would pause on, never only the items the
+/// checker's report named (#772 review).
+#[test]
+fn a_standing_mechanical_negative_keeps_the_discharged_lane_paused() {
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-mechneg",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        items,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    authorize_push(&rig.store);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the semantic violation paused"
+    );
+
+    // The bound item's machine evidence turns conclusively negative:
+    // the newest row for `verification_argv[0]` on the produced
+    // revision is `Fail` — a standing mechanical violation the
+    // override's uncovered set must name.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-mechneg".into(),
+                    artifact_id: rig.artifact_id.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: vec!["cargo".to_string(), "test".to_string()],
+                    produced: rig.produced.clone(),
+                    environment_digest: "env-1".into(),
+                    result: VerificationOutcome::Fail,
+                    output: "test result: FAILED. 1 failed".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-mechneg-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the discharge records the machine-judged remainder: {d:?}");
+    };
+    assert_eq!(
+        uncovered_remaining,
+        vec!["tests-pass".to_string()],
+        "the standing mechanical negative is the uncovered remainder"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the lane stays paused on the evidence the next gate pass would hold"
     );
 }

@@ -2288,6 +2288,24 @@ fn decide_resume(
             vec![],
         ));
     }
+    if let Some(id) = override_invariant
+        && id.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "override invariant id exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    id.len(),
+                    sha256_hex("resume-override-invariant-v1", id.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
     if override_invariant.is_some() && rationale.is_none() {
         return Ok((
             rejected_now(
@@ -2378,6 +2396,28 @@ fn decide_resume(
                 Some(work_id.clone()),
                 vec![format!(
                     "terminal {} defers until outstanding host writes reconcile",
+                    limit.terminal_code()
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // A spent pause has no live lane for an override to discharge:
+    // refusing is the honest answer — accepting would settle the row
+    // terminally while silently dropping the recorded disposition and
+    // its rationale. The terminal settlement itself belongs to
+    // recovery-intent firing, which carries no operator answer.
+    if let Some(limit) = paused_exhausted_limit(&execution, now_unix_seconds)
+        && override_invariant.is_some()
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![format!(
+                    "the pause's {} bound is already spent — the lane settles \
+                     terminally and an override discharges nothing on it",
                     limit.terminal_code()
                 )],
             ),
@@ -2553,10 +2593,34 @@ fn standing_violations(
             .or_default()
             .extend(check_report_violated_ids(tx, &execution.id, check)?);
     }
+    // Machine-derived negatives stand the same way the lane's next
+    // settle pass would pause on them: the live mechanical resolution
+    // — not only minted facts — contributes its `Negative` items, so a
+    // discharge that ignores them would release the lane into an
+    // immediate re-pause churn.
+    if let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))?
+        && let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)?
+        && let Some(resolution) = mechanical_lane_resolution(tx, work, &spec)?
+    {
+        standing
+            .entry(artifact.produced.clone())
+            .or_default()
+            .extend(
+                resolution
+                    .items
+                    .iter()
+                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                    .map(|i| i.id.clone()),
+            );
+    }
     if let Some(target) = current_target(tx, &work.id)? {
-        let bound_to = check
-            .filter(|c| c.state == InvocationState::Done)
-            .map(|c| c.id);
+        // The same binding rule the gate applies (:9674): only a
+        // request-body-bearing check binds assessments — a v1 check
+        // leaves the unbound facts the pause read.
+        let bound_to = match &check {
+            Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
+            _ => None,
+        };
         if let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
             &tx.observations_for_work(&work.id)?,
             &target,
@@ -2649,40 +2713,56 @@ fn decide_resume_override(
     // Approved-set membership and bound-ness come from the stamped
     // spec: an unknown id can never have been judged, and a
     // `proof:`-bound item is machine-verified — no operator call can
-    // discharge a bound safety invariant.
-    if let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))?
-        && let Some(set) = &spec.payload.invariant_set
-    {
-        match set.items.iter().find(|i| i.id() == invariant_id) {
-            Some(item) if item.proof().is_some() => {
-                return Ok((
-                    rejected_now(
-                        tx,
-                        RejectionCode::InvalidRequest,
-                        Some(work.id.clone()),
-                        vec![format!(
-                            "invariant {invariant_id} is proof-bound — mechanical \
-                             verification results cannot be overridden"
-                        )],
-                    ),
-                    vec![],
-                ));
-            }
-            None => {
-                return Ok((
-                    rejected_now(
-                        tx,
-                        RejectionCode::InvalidRequest,
-                        Some(work.id.clone()),
-                        vec![format!(
-                            "invariant {invariant_id} is not in the approved invariant set"
-                        )],
-                    ),
-                    vec![],
-                ));
-            }
-            _ => {}
+    // discharge a bound safety invariant. A spec carrying no set at
+    // all — the unstamped/legacy/s1 shape — owns no approved member
+    // an override could name; discharging on its raw items would let
+    // an operator call waive machine-measured evidence, so it refuses
+    // fail-closed.
+    let spec = tx.spec(&work.id, Some(work.approved_spec))?;
+    let Some(set) = spec.as_ref().and_then(|s| s.payload.invariant_set.as_ref()) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work.id.clone()),
+                vec![
+                    "the approved spec carries no invariant set — there is no \
+                     approved member an override can name"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    };
+    match set.items.iter().find(|i| i.id() == invariant_id) {
+        Some(item) if item.proof().is_some() => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    Some(work.id.clone()),
+                    vec![format!(
+                        "invariant {invariant_id} is proof-bound — mechanical \
+                         verification results cannot be overridden"
+                    )],
+                ),
+                vec![],
+            ));
         }
+        None => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    Some(work.id.clone()),
+                    vec![format!(
+                        "invariant {invariant_id} is not in the approved invariant set"
+                    )],
+                ),
+                vec![],
+            ));
+        }
+        _ => {}
     }
     // The violation must still stand: the same durable evidence the
     // lane gates read decides which item ids are overrideable.
@@ -2698,12 +2778,17 @@ fn decide_resume_override(
             vec![],
         ));
     }
-    let produced = standing
+    // The CLI names no produced revision, so the override discharges
+    // the id on every produced scope it currently stands on — waiving
+    // only the newest would leave a scope the next override can never
+    // reach (`already discharged` on the max it re-derives), wedging
+    // the pause permanently.
+    let scopes: Vec<String> = standing
         .iter()
         .filter(|(_p, ids)| ids.contains(invariant_id))
         .map(|(p, _)| p.clone())
-        .max();
-    let Some(produced) = produced else {
+        .collect();
+    if scopes.is_empty() {
         let standing_ids: Vec<String> = standing
             .values()
             .flatten()
@@ -2723,8 +2808,14 @@ fn decide_resume_override(
             ),
             vec![],
         ));
-    };
-    if invariant_overrides_for(tx, &work.id, &produced)?.contains(invariant_id) {
+    }
+    let mut uncovered_scopes = Vec::new();
+    for p in &scopes {
+        if !invariant_overrides_for(tx, &work.id, p)?.contains(invariant_id) {
+            uncovered_scopes.push(p.clone());
+        }
+    }
+    if uncovered_scopes.is_empty() {
         return Ok((
             rejected_now(
                 tx,
@@ -2732,7 +2823,11 @@ fn decide_resume_override(
                 Some(work.id.clone()),
                 vec![format!(
                     "invariant {invariant_id} on produced {} is already discharged by a recorded override",
-                    short_revision(&produced)
+                    scopes
+                        .iter()
+                        .map(|p| short_revision(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )],
             ),
             vec![],
@@ -2740,15 +2835,20 @@ fn decide_resume_override(
     }
     // Any uncovered item still standing keeps the pause: the lane's
     // next gate pass would re-pause on it anyway, so staying paused is
-    // the honest state rather than a churning release.
+    // the honest state rather than a churning release. The receipt
+    // names each standing id once — an id violated on two produced
+    // revisions is one uncovered item.
     let mut uncovered = Vec::new();
     for (p, ids) in &standing {
-        let mut discharged = invariant_overrides_for(tx, &work.id, p)?;
-        if p == &produced {
-            discharged.insert(invariant_id.to_string());
-        }
-        uncovered.extend(ids.iter().filter(|i| !discharged.contains(*i)).cloned());
+        let discharged = invariant_overrides_for(tx, &work.id, p)?;
+        uncovered.extend(
+            ids.iter()
+                .filter(|i| i.as_str() != invariant_id && !discharged.contains(*i))
+                .cloned(),
+        );
     }
+    uncovered.sort();
+    uncovered.dedup();
     let seq = tx.alloc_seq()?;
     let mut next_work = work.clone();
     next_work.version += 1;
@@ -2760,12 +2860,13 @@ fn decide_resume_override(
     let usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
-    let mut effects = vec![
-        Effect::UpdateWork {
-            work: next_work,
-            expected: work.version,
-        },
-        Effect::InsertRecoveryDecision {
+    let mut effects = vec![Effect::UpdateWork {
+        work: next_work,
+        expected: work.version,
+    }];
+    for produced in &uncovered_scopes {
+        let decision_seq = tx.alloc_seq()?;
+        effects.push(Effect::InsertRecoveryDecision {
             decision: RecoveryDecision {
                 id: new_id("rd"),
                 work_id: work.id.clone(),
@@ -2782,14 +2883,14 @@ fn decide_resume_override(
                 detail: format!(
                     "invariant {invariant_id} on produced {} overridden \
                      by {actor_kind} {}: {rationale}",
-                    short_revision(&produced),
+                    short_revision(produced),
                     req.actor.external_id
                 ),
                 usage_after: serde_json::to_value(&usage).unwrap_or_default(),
-                seq,
+                seq: decision_seq,
             },
-        },
-    ];
+        });
+    }
     if uncovered.is_empty() {
         // Fully discharged: return the lane to `waiting|reconciliation`
         // so the publish/completion gates re-evaluate under the

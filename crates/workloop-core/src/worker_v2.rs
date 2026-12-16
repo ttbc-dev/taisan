@@ -729,7 +729,9 @@ pub struct FailedEvidenceBody {
     pub artifact_id: String,
     /// The durable evidence identity (`FailedEvidence.evidence_id`).
     pub evidence_id: String,
-    /// The evidence kind — `verification` today.
+    /// The evidence kind — `verification` for a recorded
+    /// `VerificationResult` row, `invariant` for a judged violation
+    /// item the fix is scoped to repair (#772).
     pub kind: String,
     /// The declared requirement the run was bound to.
     pub requirement: String,
