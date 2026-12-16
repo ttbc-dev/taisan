@@ -3720,6 +3720,42 @@ pub fn admit_queued(
             }
         }
     };
+    // A resolved `Review` whose current diff target already carries a
+    // sealed `complete` round is a re-review with nothing to learn:
+    // the mint binds `current_target`, which is exactly what the round
+    // covered (#773). Coverage is re-derived here — at the mint, not at
+    // arm time — because the two recorded-role producers can outlive
+    // the round they were armed against: an arm's `paused`-dispatch
+    // `next_role = Review`, or a `review_arm` successor's unarmed
+    // default, resolves only when a resume/requeue readmits, and a
+    // sealed round may have landed in the gap (production w-145:
+    // findings seal → resume → requeue re-reviewed the identical head,
+    // burning `review_rounds_used` on the same findings). The
+    // suppression parks the Execution on the settle lane rather than
+    // minting: undispositioned findings re-enter the level-triggered
+    // `pause_for_undispositioned_findings` human gate — the only legal
+    // continuation while dispositions are owed — and a clean or judged
+    // round converges through `release_judgment`/discharge. Explicit
+    // mints (`admit_queued_role`: the arm's coverage-gated dispatch,
+    // the transient retry, conflict and empty-produce re-drives) mint
+    // under their own authority, and a moved diff target has no
+    // matching round, so legitimate re-reviews are untouched.
+    if execution.state == ExecutionState::Queued
+        && role == InvocationRole::Review
+        && let Some(target) = current_target(tx, &execution.work_id)?
+        && latest_round_for_target(tx, &execution.work_id, &target)?
+            .is_some_and(|round| round.completeness == "complete")
+    {
+        let mut next = execution.clone();
+        next.state = ExecutionState::Waiting;
+        next.waiting_reason = Some(WaitingReason::Reconciliation);
+        next.next_role = None;
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+        return Ok(None);
+    }
     // The judged round still binds the current target, is complete,
     // and every decision in it resolved accept/dismiss: the judgment's
     // own continuation is completion over the reviewed head — the
