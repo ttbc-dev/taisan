@@ -6215,7 +6215,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // Invocation does. Requests an Invocation covers stay
                 // on those scans.
                 let requests = store.transact(|tx| tx.requests_for_execution(&execution.id))?;
-                let mut remote_live = false;
+                // The durable 'dispatch finished' witness: the consume
+                // mark lands either in the dispatch's own commit
+                // (Invocation + consumed, after a `started` answer) or
+                // in the gate's tombstone. A request row still pending
+                // is not yet closed — a remote-bound one may already
+                // hold a committed binding (or a prepared op) its
+                // dispatch can still mint a start under, and settling
+                // here would release the Execution while a remote
+                // writer can still be launched under it
+                // (docs/executor-transport-contract.md §14).
+                let pending: HashSet<String> = store
+                    .transact(|tx| tx.pending_requests())?
+                    .into_iter()
+                    .map(|request| request.request_id)
+                    .collect();
+                let mut blocked = false;
                 for request in &requests {
                     if invocations
                         .iter()
@@ -6223,12 +6238,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     {
                         continue;
                     }
-                    if self.remote_writer_possibly_live(store, &request.request_id)? {
-                        remote_live = true;
+                    if pending.contains(&request.request_id)
+                        || self.remote_writer_possibly_live(store, &request.request_id)?
+                    {
+                        blocked = true;
                         break;
                     }
                 }
-                if remote_live {
+                if blocked {
                     continue;
                 }
                 // Every recorded writer is resolved and every recorded

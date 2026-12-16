@@ -2029,6 +2029,45 @@ fn a_resolved_invocation_does_not_mask_a_live_remote_tombstone() {
     );
 }
 
+/// #711 (review): a request row still pending is not dispatch-finished —
+/// a remote-bound one may already hold a committed binding (or a
+/// prepared op) its dispatch can still mint a start under, the shape a
+/// concurrent consume pass leaves between the Ready gate and the start
+/// commit. The settle must wait on the durable consume mark before it
+/// can release the Execution; once the mark lands with no recorded
+/// start the writer question is closed and the settle proceeds.
+#[test]
+fn an_unconsumed_bound_request_blocks_the_stop_settle() {
+    let store = rig("pending-bound-settle");
+    let seeded = seed_pending(&store, "pending-bound-settle", INCARNATION);
+    set_stopping(&store, &seeded);
+    // No tombstone: the consume mark is the durable witness that
+    // dispatch is finished, and it has not landed for this request.
+
+    local_supervisor("pending-bound-settle")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Stopping,
+        "a request whose dispatch can still mint a start holds the settle"
+    );
+
+    // The gate's tombstone is the durable 'dispatch finished' answer:
+    // no start was ever recorded under the binding, so the writer
+    // question closes empty and the settle proceeds.
+    tombstone(&store, &seeded);
+    local_supervisor("pending-bound-settle")
+        .drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        exec_state(&store, &seeded.execution_id),
+        ExecutionState::Cancelled
+    );
+}
+
 /// #711's remote half of the wedge: a tombstoned request has no
 /// pending dispatch left to replay its unanswered start, so the
 /// reconcile pass drives the durable stop intent itself — and the
