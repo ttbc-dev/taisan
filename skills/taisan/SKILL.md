@@ -195,11 +195,12 @@ takes `<occurrence_id>:fix|dismiss|accept|wait[:rationale]`; the Core
 enforces current finding-set coverage — a stale head or an incomplete or
 grown finding set is `rejected` (`stale_head`, `invalid_request`).
 Conversational approval alone authorizes nothing. An accepted answer is
-`judgment_recorded`: `result.convergence` names the judged round and its
-cross-round context — ordinal among sealed rounds, per-round/cumulative
-finding counts, recurring vs new finding keys, `review_rounds_used` vs
-`max_review_rounds`, `fix_invocations_used` vs `max_fix_invocations`, and
-the heads reviewed. `work-detail`'s `result.review_convergence` carries
+`judgment_recorded`: `result.round_id` names the judged round and
+`result.convergence` carries its cross-round context — ordinal among
+sealed rounds, per-round/cumulative finding counts, recurring vs new
+finding keys, `review_rounds_used` vs `max_review_rounds`,
+`fix_invocations_used` vs `max_fix_invocations`, and the heads
+reviewed. `work-detail`'s `result.review_convergence` carries
 the same context whenever a sealed round covers the current target —
 read it before answering; it is read-only and gates nothing.
 

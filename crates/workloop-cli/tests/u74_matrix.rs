@@ -595,10 +595,9 @@ fn mask_round_ids(s: &str) -> String {
     while let Some(pos) = rest.find("round-") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "round-".len()..];
-        let is_uuid = after.len() >= UUID_LEN
-            && after[..UUID_LEN]
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == '-');
+        let is_uuid = after
+            .get(..UUID_LEN)
+            .is_some_and(|head| head.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
         if is_uuid {
             out.push_str("<ROUND>");
             rest = &after[UUID_LEN..];
@@ -609,6 +608,19 @@ fn mask_round_ids(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The fixed-width UUID probe must be boundary-safe: `round-` followed
+/// by multi-byte text whose byte 36 lands inside a character has no
+/// char boundary there, and the occurrence is not a UUID anyway — it
+/// passes through unmasked instead of panicking.
+#[test]
+fn mask_round_ids_passes_multi_byte_round_prefixes_through() {
+    // 10 three-byte chars + 5 ASCII bytes place byte 36 inside `明`.
+    let unmasked = "result: round-日本語でラウンドを説abcde明 end";
+    assert_eq!(mask_round_ids(unmasked), unmasked);
+    let masked = mask_round_ids("round-3f8a9c2e-1b4d-4e5f-9a6b-7c8d9e0f1a2b and round-ß tail");
+    assert_eq!(masked, "<ROUND> and round-ß tail");
 }
 
 fn status_surface(
