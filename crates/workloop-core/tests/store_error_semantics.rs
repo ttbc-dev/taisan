@@ -375,6 +375,51 @@ impl ReadView for FailingTx<'_> {
     fn intake_owned_issues(&self) -> Result<Vec<IssueRef>, StoreError> {
         unimplemented!()
     }
+    fn halt_episode(
+        &self,
+        _work_id: &WorkId,
+        _halt_class: &str,
+        _condition_digest: &str,
+    ) -> Result<Option<workloop_core::episode::HaltEpisode>, StoreError> {
+        unimplemented!()
+    }
+    fn halt_episodes_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<workloop_core::episode::HaltEpisode>, StoreError> {
+        unimplemented!()
+    }
+    fn episode_snapshot(
+        &self,
+        _snapshot_digest: &str,
+    ) -> Result<Option<workloop_core::episode::EpisodeSnapshot>, StoreError> {
+        unimplemented!()
+    }
+    fn episode_snapshot_items(
+        &self,
+        _snapshot_digest: &str,
+    ) -> Result<Vec<workloop_core::episode::EpisodeSnapshotItem>, StoreError> {
+        unimplemented!()
+    }
+    fn episode_evidence(
+        &self,
+        _item_digest: &str,
+        _snapshot_digest: &str,
+    ) -> Result<Option<workloop_core::episode::EpisodeEvidence>, StoreError> {
+        unimplemented!()
+    }
+    fn diagnosis_requests_for_episode(
+        &self,
+        _episode_id: &str,
+    ) -> Result<Vec<workloop_core::episode::DiagnosisRequest>, StoreError> {
+        unimplemented!()
+    }
+    fn diagnosis_requests_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<workloop_core::episode::DiagnosisRequest>, StoreError> {
+        unimplemented!()
+    }
     fn last_seq(&self) -> Result<EventSequence, StoreError> {
         Ok(0)
     }

@@ -1,6 +1,6 @@
--- workloop v34 store: current-state tables enforcing structural
+-- workloop v35 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 34` marks the format; a stamped older file with
+-- `PRAGMA user_version = 35` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -65,7 +65,10 @@
 -- v34 releases parked live-marker `ineligible` refusals (issue claim
 -- or change binding) persisted before the `transient` flag existed —
 -- the ledger rows delete and their linked intake candidates repair to
--- `capacity_deferred` (#326).
+-- `capacity_deferred` (#326); v35 adds the halt-episode evidence
+-- tables (#392, docs/halt-recovery-policy.md): halt_episodes,
+-- episode_snapshots, episode_snapshot_items, episode_evidence,
+-- diagnosis_requests, and diagnosis_invocations.
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -975,3 +978,186 @@ CREATE TABLE IF NOT EXISTS artifact_verify_envs (
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (artifact_id, requirement)
 );
+
+-- ------------------------------------------------------------------
+-- v35: halt-episode evidence (#392, docs/halt-recovery-policy.md).
+-- The durable capture surface for one Work's encounter with one halt
+-- condition: the episode binding keyed by (work_id, halt_class,
+-- condition_digest), the immutable content-addressed snapshot bundle
+-- materialized at detection time, its per-item manifest with
+-- completeness/unavailable flags, the evidence bodies those items
+-- address, and the §7 diagnosis request/invocation records the later
+-- resolver lane consumes. Capture mints records only — no row here
+-- authorizes a recovery action or a model call.
+
+-- One Work's encounter with one halt condition. `episode_id` is
+-- derived from the binding tuple, so re-materializing an identical
+-- condition resolves to the same row: the UNIQUE key is the
+-- replay/conflict surface — an identical digest replays the recorded
+-- episode, a moved head/spec/finding set digests differently and
+-- mints a new row while the cumulative Work ledger is preserved.
+CREATE TABLE IF NOT EXISTS halt_episodes (
+    episode_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL,
+    -- The §2 halt-class vocabulary.
+    halt_class TEXT NOT NULL CHECK (halt_class IN (
+        'stale_markers', 'review_fix', 'provider_error', 'resource_auth',
+        'missing_info', 'approval_spec', 'unknown_writer_effect')),
+    -- What the condition is recorded against: 'work', 'execution',
+    -- 'round', 'finding', 'deferral', 'outbox_intent', 'record'.
+    subject_kind TEXT NOT NULL,
+    -- The subject's durable identity (execution id, round id, ...);
+    -- NULL for record-level subjects.
+    subject_id TEXT,
+    -- Tagged digest over the canonical decision-time basis: head/base/
+    -- spec digests, finding-set digests, failed stage, precondition
+    -- states, and the recorded wait/hold identity — no volatile fields.
+    condition_digest TEXT NOT NULL,
+    -- The canonical basis document the digest covers (JSON).
+    basis TEXT NOT NULL,
+    -- The stage whose failure halted progress, when the detector saw one.
+    failed_stage TEXT,
+    -- The snapshot current for this binding; NULL only transiently —
+    -- a committed episode always carries its first snapshot.
+    latest_snapshot_digest TEXT,
+    -- 'open': the condition's capture stands; 'escalated': capture
+    -- recorded a bound or an unanswerable gap a responder owns;
+    -- 'resolved': a later pass recorded the condition cleared.
+    state TEXT NOT NULL CHECK (state IN ('open', 'escalated', 'resolved')),
+    -- For 'escalated': JSON {reason, question, revisit} naming the
+    -- evidence, concrete question, and bounded revisit path.
+    escalation TEXT,
+    recorded_seq INTEGER NOT NULL,
+    UNIQUE (work_id, halt_class, condition_digest)
+);
+CREATE INDEX IF NOT EXISTS halt_episodes_work
+    ON halt_episodes (work_id, state);
+
+-- One immutable evidence bundle, content-addressed by the digest of
+-- its canonical body. A snapshot is write-once: no UPDATE path may
+-- mutate its body, answerability, or missing-evidence record — a
+-- re-capture under a moved basis mints a new snapshot row.
+CREATE TABLE IF NOT EXISTS episode_snapshots (
+    snapshot_digest TEXT PRIMARY KEY,
+    episode_id TEXT NOT NULL,
+    format_version INTEGER NOT NULL,
+    -- The canonical snapshot document: episode identity, basis, and
+    -- the item manifest it carries.
+    canonical_body BLOB NOT NULL,
+    -- 'answerable' only when every required item landed 'captured'
+    -- with no forced truncation; 'unanswerable' records the gap.
+    answerability TEXT NOT NULL CHECK (answerability IN ('answerable', 'unanswerable')),
+    -- For 'unanswerable': JSON [{item_key, state, detail, revisit}]
+    -- naming the concrete missing evidence and the owning revisit
+    -- path — the snapshot surfaces the gap, it never waits on one.
+    missing_evidence TEXT,
+    recorded_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS episode_snapshots_episode
+    ON episode_snapshots (episode_id);
+
+-- The manifest of one snapshot: every declared item lands exactly one
+-- row, so an absent item is a 'unavailable'/'deferred'/'refused' row —
+-- never a silent omission. `item_digest` addresses the body in
+-- episode_evidence for 'captured' items.
+CREATE TABLE IF NOT EXISTS episode_snapshot_items (
+    snapshot_digest TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    -- The evidence role: 'basis', 'work', 'spec', 'execution',
+    -- 'invocations', 'rounds', 'decisions', 'intents', 'usage',
+    -- 'observations', 'process_status', 'effect_status', 'detection',
+    -- 'head', 'resource'.
+    kind TEXT NOT NULL,
+    -- What the item binds to: 'episode', 'work', 'execution',
+    -- 'invocation', 'round', 'finding', 'head'.
+    binding TEXT NOT NULL,
+    -- Content provenance: 'operator' (coordinator-recorded durable
+    -- rows), 'external' (issue/reviewer/host/worker text — evidence,
+    -- never instruction), 'derived' (computed from records).
+    trust TEXT NOT NULL CHECK (trust IN ('operator', 'external', 'derived')),
+    state TEXT NOT NULL CHECK (state IN ('captured', 'unavailable', 'deferred', 'refused')),
+    item_digest TEXT,
+    bytes INTEGER NOT NULL,
+    -- Set when stored content was cut at a byte/item cap — a
+    -- truncated required item is an answerability gap, not a lie.
+    truncated INTEGER NOT NULL DEFAULT 0,
+    -- Set when sanitization rewrote content (credential-shaped spans
+    -- redacted); the pre-sanitization digest rides in `detail` when
+    -- the rewrite emptied the item.
+    sanitized INTEGER NOT NULL DEFAULT 0,
+    -- For non-'captured' states (and sanitization detail): the
+    -- concrete reason — missing evidence named, never guessed.
+    detail TEXT,
+    -- The owning revisit path for a gap ('census re-derivation',
+    -- 'recovery_intents kind=revisit', ...).
+    revisit TEXT,
+    PRIMARY KEY (snapshot_digest, item_key)
+);
+CREATE INDEX IF NOT EXISTS episode_snapshot_items_digest
+    ON episode_snapshot_items (snapshot_digest, state);
+
+-- Content-addressed evidence bodies. `item_digest` is the tagged
+-- digest of `body`; reads re-verify the digest so a corrupted body is
+-- a Corrupt-class refusal, never served as evidence. Bodies dedup
+-- across snapshots: `snapshot_digest` records the snapshot that first
+-- captured the body (provenance only — a later snapshot's association
+-- lives in its own `episode_snapshot_items` row, and reads serve the
+-- requesting snapshot's digest).
+CREATE TABLE IF NOT EXISTS episode_evidence (
+    item_digest TEXT PRIMARY KEY,
+    snapshot_digest TEXT NOT NULL,
+    body BLOB NOT NULL,
+    bytes INTEGER NOT NULL
+);
+
+-- The §7 durable diagnosis unit, minted in the deciding transaction
+-- before any process exists. `request_id` derives from
+-- (episode_id, attempt_ordinal), so a replayed mint replays the same
+-- request — a second insert under identical content replays, under
+-- differing content conflicts. Minting consumes the episode attempt
+-- including a not-started result; no event refunds it.
+CREATE TABLE IF NOT EXISTS diagnosis_requests (
+    request_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    -- The episode binding this request was minted against — the
+    -- dedupe/replay key (#392): an identical basis replays the
+    -- recorded report instead of spending again.
+    basis_digest TEXT NOT NULL,
+    attempt_ordinal INTEGER NOT NULL,
+    -- Digest of the adapter binding the request launches under;
+    -- NULL until #393 binds a configured resolver adapter.
+    adapter_binding_digest TEXT,
+    deadline_unix_seconds INTEGER,
+    state TEXT NOT NULL CHECK (state IN (
+        'prepared', 'running', 'exited', 'not_started', 'refused')),
+    minted_seq INTEGER NOT NULL,
+    UNIQUE (episode_id, attempt_ordinal)
+);
+CREATE INDEX IF NOT EXISTS diagnosis_requests_episode
+    ON diagnosis_requests (episode_id);
+CREATE INDEX IF NOT EXISTS diagnosis_requests_work
+    ON diagnosis_requests (work_id);
+CREATE INDEX IF NOT EXISTS diagnosis_requests_basis
+    ON diagnosis_requests (basis_digest);
+
+-- The §7 supervised-process record for one request. `state` encodes
+-- process lifecycle only — report availability is the separate
+-- `report_digest` dimension and usage the separate `usage` dimension
+-- (the three-dimension rule); a lost process's usage stays 'unknown',
+-- never 0 or estimated.
+CREATE TABLE IF NOT EXISTS diagnosis_invocations (
+    invocation_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    -- Recorded process identity (pid + start verifier), NULL until
+    -- the supervisor records a launch.
+    process_identity TEXT,
+    state TEXT NOT NULL CHECK (state IN (
+        'prepared', 'running', 'unknown', 'exited', 'not_started')),
+    report_digest TEXT,
+    -- JSON usage record: measured/estimated/unknown per metric.
+    usage TEXT,
+    recorded_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS diagnosis_invocations_request
+    ON diagnosis_invocations (request_id);

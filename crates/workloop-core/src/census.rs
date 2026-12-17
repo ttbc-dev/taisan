@@ -36,9 +36,10 @@
 
 use serde::Serialize;
 
+use crate::command::{CommandDecision, CommandId};
 use crate::domain::{
-    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
-    RoundJudgment, WaitingReason, Work, WorkId,
+    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, RepairPrerequisite,
+    ReviewRound, RoundJudgment, WaitingReason, Work, WorkId,
 };
 use crate::identity::{HostInstanceId, RepositoryRef, SourceGate};
 use crate::store::{CommandRecord, OutboxHoldKind, ReadView, StoreError};
@@ -165,19 +166,36 @@ pub enum JudgmentWaitItem {
         work_id: WorkId,
         execution_id: ExecutionId,
         pause_reason: Option<String>,
+        /// The pause's recorded prerequisites — halt classification
+        /// needs them to distinguish an operator-decision wait from a
+        /// provider or budget stop without a second read.
+        repair_prerequisites: Vec<RepairPrerequisite>,
         paused_since_unix_seconds: Option<i64>,
     },
     /// A durable record the census could not decode; reported instead
     /// of guessing clean state. `record` names the table-level read
     /// (`executions`, `review_rounds`, `finding_occurrences`,
     /// `round_judgments`, `attention_acks`, `invocations`).
+    /// `record_id` names the failed record where the read is scoped
+    /// to one (`finding_occurrences`/`round_judgments` → the round id,
+    /// `invocations` → the execution id); `None` for whole-Work reads.
     UnreadableRecord {
         work_id: Option<WorkId>,
         record: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
         detail: String,
     },
     /// A commands row whose canonical payload could not be decoded.
-    UnreadableCommand { command_id: String, detail: String },
+    /// `work_id` is the owner recovered through durable links — the
+    /// recorded decision's target, then the intake candidate that
+    /// linked the command; `None` when neither names one.
+    UnreadableCommand {
+        command_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        work_id: Option<WorkId>,
+        detail: String,
+    },
 }
 
 /// A recorded Command reduced to release-path evidence.
@@ -362,8 +380,14 @@ fn ack_names_current_wait(ack: &str, execution: &Execution) -> bool {
 
 /// Attention-id structural match: `att:{work}:{reason}:{anchor}:{exec}:{seq}:{count}`.
 /// Prefix + reason + current-generation suffix; tolerant of anchor and
-/// evidence-count drift within the generation.
-fn ack_matches(ack: &str, work_id: &WorkId, reason: &str, execution: &Execution) -> bool {
+/// evidence-count drift within the generation. Shared with episode
+/// revalidation, which re-checks the same predicate in-transaction.
+pub(crate) fn ack_matches(
+    ack: &str,
+    work_id: &WorkId,
+    reason: &str,
+    execution: &Execution,
+) -> bool {
     ack.starts_with(&format!("att:{}:{}:", work_id.0, reason))
         && ack_names_current_wait(ack, execution)
 }
@@ -440,6 +464,28 @@ fn classify_ownership(
     )
 }
 
+/// The Work an undecodable command still attributes to, recovered
+/// through links that survive payload corruption: the recorded
+/// decision's own target first, then the intake candidate that
+/// linked the command. A read failure or an absent link leaves the
+/// record unattributable — `None`.
+fn command_owner(tx: &dyn ReadView, command_id: &CommandId) -> Option<WorkId> {
+    if let Ok(Some(decision)) = tx.command_decision(command_id) {
+        let work_id = match decision {
+            CommandDecision::Accepted { work_id, .. } => work_id,
+            CommandDecision::Rejected {
+                current_work_id, ..
+            } => current_work_id,
+        };
+        if work_id.is_some() {
+            return work_id;
+        }
+    }
+    tx.intake_candidates_for_command(command_id)
+        .ok()
+        .and_then(|candidates| candidates.iter().find_map(|c| c.work_id.clone()))
+}
+
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
@@ -466,6 +512,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "executions".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -483,6 +530,7 @@ pub fn anomaly_census(
                                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                                     work_id: Some(work_id.clone()),
                                     record: "finding_occurrences".into(),
+                                    record_id: Some(round_id.clone()),
                                     detail: format!("round {round_id}: {e}"),
                                 });
                                 None
@@ -495,6 +543,7 @@ pub fn anomaly_census(
                                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                                     work_id: Some(work_id.clone()),
                                     record: "round_judgments".into(),
+                                    record_id: Some(round_id.clone()),
                                     detail: format!("round {round_id}: {e}"),
                                 });
                                 (None, true)
@@ -513,6 +562,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "review_rounds".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -524,6 +574,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "attention_acks".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -539,11 +590,15 @@ pub fn anomaly_census(
     }
 
     // Commands whose payload could not be decoded are unreadable
-    // records too — they can never prove a release happened.
+    // records too — they can never prove a release happened. The
+    // owning Work is recovered through links that survive payload
+    // corruption: the recorded decision's own target, then the
+    // intake candidate that linked the command.
     for c in &commands {
         if c.kind.is_none() {
             unreadable.push(JudgmentWaitItem::UnreadableCommand {
                 command_id: c.command_id.0.clone(),
+                work_id: command_owner(tx, &c.command_id),
                 detail: "canonical command payload undecodable".into(),
             });
         }
@@ -576,6 +631,7 @@ pub fn anomaly_census(
                     unreadable.push(JudgmentWaitItem::UnreadableRecord {
                         work_id: Some(work_id.clone()),
                         record: "invocations".into(),
+                        record_id: Some(e.id.0.clone()),
                         detail: format!("execution {}: {err}", e.id.0),
                     });
                     ok = false;
@@ -646,6 +702,7 @@ pub fn anomaly_census(
                         work_id: work_id.clone(),
                         execution_id: e.id.clone(),
                         pause_reason: e.pause_reason.clone(),
+                        repair_prerequisites: e.repair_prerequisites.clone(),
                         paused_since_unix_seconds: e.paused_since_unix_seconds,
                     });
                 }

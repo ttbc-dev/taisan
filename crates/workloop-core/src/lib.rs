@@ -4,6 +4,7 @@ pub mod command;
 pub mod coverage;
 pub mod credential;
 pub mod domain;
+pub mod episode;
 pub mod executor;
 pub mod identity;
 pub mod mergeability;

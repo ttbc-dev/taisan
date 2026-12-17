@@ -433,6 +433,27 @@ pub enum Effect {
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
     },
+    /// Atomically commits one halt-episode capture: the episode
+    /// binding, its immutable content-addressed snapshot, the item
+    /// manifest rows, and the evidence bodies. The UNIQUE key
+    /// `(work_id, halt_class, condition_digest)` is the replay/conflict
+    /// surface — an identical binding replays, a differing one under
+    /// the same key is a `ConstraintConflict` (#392,
+    /// docs/halt-recovery-policy.md).
+    MaterializeHaltEpisode {
+        episode: crate::episode::HaltEpisode,
+        snapshot: crate::episode::EpisodeSnapshot,
+        items: Vec<crate::episode::EpisodeSnapshotItem>,
+        bodies: Vec<crate::episode::EpisodeEvidence>,
+    },
+    /// Mints one `prepared` diagnosis request bound to an episode at
+    /// mint. The request records intent only — it launches nothing.
+    /// `request_id` derives from `(episode_id, attempt_ordinal)`, so an
+    /// identical re-mint replays; differing content under the same key
+    /// is a `ConstraintConflict`.
+    InsertDiagnosisRequest {
+        request: crate::episode::DiagnosisRequest,
+    },
 }
 
 /// The active installation intake-settings record: the content
@@ -1410,6 +1431,63 @@ pub trait ReadView {
     /// which Commands were ever accepted (e.g. whether a released wait
     /// ever saw its resume/retry).
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
+
+    /// The episode binding keyed by `(work_id, halt_class,
+    /// condition_digest)` — the replay/conflict lookup materialization
+    /// runs before minting.
+    fn halt_episode(
+        &self,
+        work_id: &WorkId,
+        halt_class: &str,
+        condition_digest: &str,
+    ) -> Result<Option<crate::episode::HaltEpisode>, StoreError>;
+
+    /// Every episode recorded for a Work — the cumulative ledger the
+    /// Work-level bounds count.
+    fn halt_episodes_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::episode::HaltEpisode>, StoreError>;
+
+    /// One snapshot by digest — the content-addressed read re-verifies
+    /// the body digest against the stored `canonical_body`.
+    fn episode_snapshot(
+        &self,
+        snapshot_digest: &str,
+    ) -> Result<Option<crate::episode::EpisodeSnapshot>, StoreError>;
+
+    /// The item manifest of one snapshot, in `item_key` order.
+    fn episode_snapshot_items(
+        &self,
+        snapshot_digest: &str,
+    ) -> Result<Vec<crate::episode::EpisodeSnapshotItem>, StoreError>;
+
+    /// One evidence body by item digest, scoped to the snapshot
+    /// manifest that references it. Bodies dedup across snapshots by
+    /// `item_digest`, so the read joins `episode_snapshot_items` to
+    /// prove the body belongs to `snapshot_digest` — the returned
+    /// `snapshot_digest` is the requesting snapshot's, never another
+    /// snapshot's. The read also re-verifies the tagged body digest:
+    /// a corrupted body is a `Corrupt`-class refusal, never served as
+    /// evidence.
+    fn episode_evidence(
+        &self,
+        item_digest: &str,
+        snapshot_digest: &str,
+    ) -> Result<Option<crate::episode::EpisodeEvidence>, StoreError>;
+
+    /// Every diagnosis request minted against one episode.
+    fn diagnosis_requests_for_episode(
+        &self,
+        episode_id: &str,
+    ) -> Result<Vec<crate::episode::DiagnosisRequest>, StoreError>;
+
+    /// Every diagnosis request minted for a Work — the cumulative
+    /// ledger `max_invocations` counts.
+    fn diagnosis_requests_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::episode::DiagnosisRequest>, StoreError>;
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
 }
