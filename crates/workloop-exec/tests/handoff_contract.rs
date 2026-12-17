@@ -79,6 +79,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -2937,6 +2939,9 @@ fn contained_verification_refuses_when_the_containment_gate_fails() {
     port.set_default_probe(Ok(workloop_core::ports::ProbeOutcome::Exited {
         stdout: vec![],
         success: false,
+        exit_code: Some(1),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let (_bwrap, _relay, bwrap_log, _relay_log) =
         install_sandbox(&mut layout, &root, port, vec![], vec![]);

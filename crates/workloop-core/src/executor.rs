@@ -2151,6 +2151,20 @@ pub struct ExecutorReconcile {
     pub next_attempt_unix_ms: i64,
     /// Compare-and-set sequence; `0` on a row not yet committed.
     pub updated_seq: i64,
+    /// The request's reconcile work is done: the durable record
+    /// proves its binding can never hold a live writer — a
+    /// bound-incarnation terminal receipt adopted while the
+    /// Invocation stood resolved, a sealed never-started verdict
+    /// with the writer question closed, or a dead bound incarnation
+    /// under a start that provably spawned nothing (#756) — so no
+    /// reconcile pass ever reads its `executor_operations` rows
+    /// again (#733 — the per-pass full-body ledger load is what this
+    /// flag exists to skip). A later fence write clears it: a fenced
+    /// request owes the at-least-once `RemoteFence` fact repair
+    /// every pass. `#[serde(default)]` keeps cursors serialized
+    /// before the column existed loadable.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 /// The `phase` vocabulary a [`VerificationRunRecord`] may carry —
@@ -2247,6 +2261,48 @@ impl VerificationRunRecord {
             .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
             .and_then(|v| v.get("deterministic_refusal").and_then(|b| b.as_bool()))
             .unwrap_or(false)
+    }
+
+    /// Whether a `refused` run's recorded detail proves the remote
+    /// run never started — a `bound`/`prepared` deadline miss with no
+    /// start operation ever minted is coordinator-side slowness,
+    /// transient and retry-eligible: it never consumes the
+    /// `MAX_VERIFY_ATTEMPTS` budget (#726). The durable flag is what
+    /// current mints write; a row minted before the flag existed is
+    /// recognized by the deadline-elapsed note plus a start ordinal
+    /// never spent (`op_counts.start`) — a spent start leaves the
+    /// endpoint's hold unknown, so that refusal keeps its attempt.
+    /// Anything unparseable fails closed to attempt-consuming.
+    pub fn refused_before_remote_start(&self) -> bool {
+        if self.phase != "refused" {
+            return false;
+        }
+        let Some(detail) = self
+            .detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        else {
+            return false;
+        };
+        if detail
+            .get("refused_before_remote_start")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let deadline_note = matches!(
+            detail.get("note").and_then(|n| n.as_str()),
+            Some("verification deadline elapsed before the remote run started")
+                | Some("verification staging deadline elapsed before the remote run started")
+        );
+        let start_spent = detail
+            .get("op_counts")
+            .and_then(|c| c.get("start"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+            > 0;
+        deadline_note && !start_spent
     }
 }
 

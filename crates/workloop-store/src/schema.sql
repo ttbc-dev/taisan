@@ -1,6 +1,6 @@
--- workloop v28 store: current-state tables enforcing structural
+-- workloop v34 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 28` marks the format; a stamped older file with
+-- `PRAGMA user_version = 34` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -43,9 +43,29 @@
 -- environment pin that joins an artifact's own verify environment to
 -- the one baseline row allowed to classify its failures; v27 widens
 -- review_coverage.class for the `declined` coverage class (#694); v28
--- releases parked claim-conflict `ineligible` refusals persisted
--- before the `transient` flag existed — the ledger rows delete and
--- their linked intake candidates repair to `capacity_deferred` (#326).
+-- drops the `REFERENCES artifact_handoffs` fence from
+-- verification_results and verification_runs so an adopted_artifacts
+-- row is a durable verification subject — the union cannot be a schema
+-- foreign key, so the write path enforces it — and adds the
+-- adopted_artifacts.verification_placement pin (#664,
+-- docs/existing-pr-adoption.md); v29 adds the observations_fact_kind,
+-- observations_change, and observations_work expression/column indexes
+-- so per-pass scoped reads stop full-scanning the append-only log, and
+-- the executor_reconcile.settled flag marking a terminal-adopted
+-- request whose operation ledger a later pass never re-reads (#733);
+-- v30 adds executions.paused_seconds_total, the durable per-Execution
+-- pause accumulation the active-time runtime bound subtracts (#710);
+-- v31 adds the executions.resume_note and
+-- invocation_requests.resume_note operator-instruction columns (#704);
+-- v32 adds work_usage.last_dispatch_unix_seconds, the durable stamp
+-- anchoring the no-progress clock at the latest dispatch commit (#748);
+-- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
+-- the CLI `adopt` acceptance commit's re-bind names its own write path
+-- instead of sharing `adopted` with the review-arm gate's D2 adoption;
+-- v34 releases parked live-marker `ineligible` refusals (issue claim
+-- or change binding) persisted before the `transient` flag existed —
+-- the ledger rows delete and their linked intake candidates repair to
+-- `capacity_deferred` (#326).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -121,6 +141,10 @@ CREATE TABLE IF NOT EXISTS work_usage (
     equivalent_signature TEXT,
     automatic_seconds_used INTEGER NOT NULL DEFAULT 0,
     first_dispatch_unix_seconds INTEGER,
+    -- The latest invocation-request admission; the no-progress clock
+    -- re-anchors at each mint (#748). Null on rows written before the
+    -- column existed — the derivation then anchors as it did before.
+    last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
     last_progress_basis TEXT,
@@ -150,7 +174,14 @@ CREATE TABLE IF NOT EXISTS executions (
     recovery_deadline_unix_seconds INTEGER,
     uncertain_since_unix_seconds INTEGER,
     paused_since_unix_seconds INTEGER,
+    -- Completed pause spans folded in at each paused->queued exit; the
+    -- active-time runtime bound subtracts this plus the open span (#710).
+    paused_seconds_total INTEGER NOT NULL DEFAULT 0,
     next_role TEXT,
+    -- The operator `resume --note` instruction recorded on this
+    -- Execution (#704), consumed one-shot by the next Coding/Fix
+    -- request mint; null on rows written before the field existed.
+    resume_note TEXT,
     UNIQUE (work_id, ordinal)
 );
 
@@ -193,6 +224,10 @@ CREATE TABLE IF NOT EXISTS invocation_requests (
     -- The immutable executor-placement binding recorded at admission
     -- (#379); null only on rows written before placement existed.
     placement_binding TEXT,
+    -- The operator resume note this mint consumed (#704); the wire
+    -- body builder appends it to task.constraints as the trailing
+    -- marked entry. Null on rows written before the field existed.
+    resume_note TEXT,
     consumed INTEGER NOT NULL DEFAULT 0
 );
 
@@ -248,6 +283,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS observations_dedupe
 -- retry; keep that lookup from scanning the whole append-only log.
 CREATE INDEX IF NOT EXISTS observations_execution
     ON observations (subject_execution_id);
+
+-- The Work-scoped half of `observations_for_work` (#733): without a
+-- key on `subject_work_id` the OR-ed read degrades to a full-log scan
+-- inside per-item pass loops.
+CREATE INDEX IF NOT EXISTS observations_work
+    ON observations (subject_work_id);
+
+-- Kind-scoped reads (capability reports, host reads, branch states)
+-- filter the serialized `$.kind` tag; key the tag so they read only
+-- matching rows in durable order instead of deserializing the whole
+-- log (#733).
+CREATE INDEX IF NOT EXISTS observations_fact_kind
+    ON observations (json_extract(fact,'$.kind'), id);
+
+-- Change-scoped reads bind on the recorded (repository,
+-- change_request) in whichever slot the fact carries it — `$.change`
+-- (change_head, check, merge_check, change_merged, change_closed),
+-- `$.subject.change` (a host_read of a pr/check/review subject), or
+-- `$.target.change` (mergeability, review, assessment). The host half
+-- stays out of the key: rows written before host-instance unification
+-- carry raw endpoint spellings only the canonicalized Rust comparison
+-- can match (#733).
+CREATE INDEX IF NOT EXISTS observations_change
+    ON observations (
+        COALESCE(
+            json_extract(fact,'$.change.repository.repository'),
+            json_extract(fact,'$.subject.change.repository.repository'),
+            json_extract(fact,'$.target.change.repository.repository')),
+        COALESCE(
+            json_extract(fact,'$.change.change_request'),
+            json_extract(fact,'$.subject.change.change_request'),
+            json_extract(fact,'$.target.change.change_request')),
+        id);
 
 -- Why each held pending outbox intent stayed unattempted in the pass
 -- that last recorded it (skipped / credential_blocked / deferred),
@@ -351,23 +419,30 @@ CREATE TABLE IF NOT EXISTS artifact_handoffs (
 -- artifact_handoffs row, which an externally produced head can never
 -- carry. One row per observed head, minted inside the dispatch
 -- transaction; `artifact_id` is `adopted/<work_id>/<produced>` so it can
--- never collide with a real handoff id, and verification_results — keyed
--- by handoff ids — can never name it.
+-- never collide with a real handoff id. Since #664 the row is also the
+-- durable verification subject: `verification_results` and
+-- `verification_runs` name it, and `verification_placement` carries the
+-- same immutable placement pin the handoff row's column carries.
 CREATE TABLE IF NOT EXISTS adopted_artifacts (
     artifact_id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL REFERENCES works(id),
     produced TEXT NOT NULL,
     base TEXT NOT NULL,
     manifest_digest TEXT NOT NULL,
+    -- The verification placement pinned on the first verification pass:
+    -- target plus bound executor, JSON-encoded. Null while unpinned.
+    verification_placement TEXT,
     recorded_seq INTEGER NOT NULL
 );
 
--- One bounded result per declared verification argv on a handed-off
+-- One bounded result per declared verification argv on a verified
 -- artifact; each argv runs on an independent clean worktree of the
--- exact produced commit.
+-- exact produced commit. `artifact_id` names an `artifact_handoffs`
+-- row or an `adopted_artifacts` row (#664) — the union cannot be a
+-- schema foreign key, so the write path enforces it instead.
 CREATE TABLE IF NOT EXISTS verification_results (
     id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     requirement TEXT NOT NULL,
     argv TEXT NOT NULL,
     produced TEXT NOT NULL,
@@ -584,7 +659,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
     consecutive_faults INTEGER NOT NULL,
     fenced_class TEXT,
     next_attempt_unix_ms INTEGER NOT NULL,
-    updated_seq INTEGER NOT NULL
+    updated_seq INTEGER NOT NULL,
+    -- #733: a bound-incarnation terminal proof was adopted while the
+    -- Invocation stood resolved — the reconcile pass skips this
+    -- request's `executor_operations` rows entirely. A fence write
+    -- clears it (the RemoteFence fact owes at-least-once repair).
+    settled INTEGER NOT NULL DEFAULT 0
 );
 
 -- The durable supervisor-authorized remote-verification record
@@ -597,10 +677,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
 -- re-issued commands, so the row stores only the milestone state a
 -- crashed drive resumes from — never a second request under a
 -- different identity. `updated_seq` is the compare-and-set cursor
--- `UpsertVerificationRun` guards.
+-- `UpsertVerificationRun` guards. `artifact_id` names an
+-- `artifact_handoffs` row or an `adopted_artifacts` row (#664); the
+-- write path enforces the union.
 CREATE TABLE IF NOT EXISTS verification_runs (
     verification_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     endpoint_id TEXT NOT NULL,
     bound_incarnation_id TEXT NOT NULL,
     endpoint_identity_digest TEXT NOT NULL,
@@ -754,7 +836,7 @@ CREATE TABLE IF NOT EXISTS change_bindings (
     -- revision the review diff/target_revision bind (JSON CommitRevision).
     base TEXT,
     target_revision TEXT,
-    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted','cli_adopted')),
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (repository, change_request)
 );

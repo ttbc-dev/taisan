@@ -16,7 +16,7 @@ taisan adopt \
   --issue <repo:number> --issue-revision <r> --issue-digest <d>   (repeatable triples)
   --constraint <text> --verification <argv>                      (repeatable)
   --change <id> [--change-number <n>] --source-branch <b> --target-branch <b> \
-  --head <sha> --base <sha>
+  --head <sha> --base <sha> [--invariant-set <id>]
 ```
 
 The spec fields mirror `submit` verbatim, including the paired-issue rule:
@@ -35,6 +35,15 @@ number as presentation metadata only. A bare numeric `--change` with no
 `--change-number` is refused as a usage error rather than recorded as a
 binding that can never match the host's view of the change.
 
+`--invariant-set` (#688) approves this Work under a named invariant set
+instead of the installation default. The id must resolve against the
+approved registry — the installation's `worker_dispatch.invariant_set`
+plus every `worker_dispatch.invariant_sets` entry — or admission refuses.
+The flag selects *which* approved set the spec stamps; it never weakens
+what the stamped set requires, and a proof-bound set named this way keeps
+its proof bindings — the adopted head verifies through the sweep like any
+produced commit (#664).
+
 ## What an accepted adopt binds
 
 All of the following commits in the single acceptance transaction:
@@ -51,7 +60,9 @@ All of the following commits in the single acceptance transaction:
   so none is required for the target to exist.
 - **Immutable spec.** The same Specification record `submit` writes: intent,
   ordered source snapshots, constraints, verification argv — the goal the
-  adopted Work reviews and fixes toward.
+  adopted Work reviews and fixes toward — stamped with the approved
+  invariant set: the installation default, or the set `--invariant-set`
+  resolved (#688).
 - **Review policy and capabilities.** The adopted capability set is
   `submit`'s minus change-request create: the Work pushes refs and reads
   the one change request that exists, and an undeclared capability is
@@ -59,7 +70,11 @@ All of the following commits in the single acceptance transaction:
 - **First role.** The seeded Execution's first Invocation is `review` —
   convergence enters at review, not at coding.
 - **Source ownership.** One live Work per change request; declared source
-  issues obey the same claim exclusion as `submit`.
+  issues obey the same claim exclusion as `submit`. The acceptance commit
+  also writes the durable `change_bindings` row (review-arming.md §4)
+  naming the admitted Work, stamped provenance `cli_adopted` —
+  re-binding a row left on a terminal Work, refusing `ineligible`
+  while the row names a live one (#599).
 
 ## Provenance of externally produced commits
 
@@ -74,6 +89,18 @@ adopted head receives fresh verification and assessment like any produced
 commit. Objects the source mirror cannot supply leave the request pending
 as a typed fault — they never degrade to an unverified dispatch.
 
+The same row is the adopted head's verification subject (#664): the
+provenance row mints before the verification pass needs it — the
+supervisor's adopted sweep mints it itself when no dispatch has consumed
+the head yet — and carries the Work's durable verification-placement pin.
+The sweep fetches the head and the fork-point base from the configured
+source mirror into the handoff repository under the durable artifact ref,
+then runs the spec-declared `verification_argv` under the shared local or
+remote machinery, recording results and runs keyed on the adopted artifact
+id. Custody the mirror cannot supply records the typed repair-owed marker
+the runner owns — never a silent pending — and a head change mints a new
+artifact id so recorded evidence never transfers across heads.
+
 ## Admission refusals
 
 Every refusal is a typed rejection with evidence, durably recorded under
@@ -84,7 +111,7 @@ the command's idempotency key:
 | `invalid_request` | Empty intent; a non-exact branch name; `source_branch == target_branch`; a non-exact head or base object (not 40-hex); a duplicated source issue |
 | `ineligible` | The change, head, or base repository is not the bound repository (the fork-PR shape); a live Work is already bound to this change — the rejection names the owning Work id; a declared source issue is already claimed |
 | `stale_head` | A recorded `ChangeHead` observation for this change names a different head than the one being bound |
-| `unsupported_capability` | A capability the spec requires is undeclared |
+| `unsupported_capability` | A capability the spec requires is undeclared; `--invariant-set` names an id the approved registry does not carry |
 | `capacity_exhausted` | The pending queue is at its configured limit |
 
 Absence of an observation is not disagreement: when no `ChangeHead` fact
@@ -133,6 +160,11 @@ Admission is deliberately narrow; each refusal names the operator path:
   owning Work. Inspect it (`work-detail`), or cancel it and let its
   terminal release free the change and the issue claims before adopting
   again.
+- **Unapproved invariant set.** The rejection lists the approved ids.
+  Re-issue `adopt --invariant-set <id>` with one of them, or run `adopt`
+  under an alternate `--config` whose `worker_dispatch` carries the
+  intended approved set — declaring the set in configuration is the
+  approval step, never the flag itself.
 - **Non-exact ref forms.** `refs/pull/N/head`, `owner:branch`, and
   unqualified SHAs-as-branches are refused at admission. Name the real
   branch in the bound repository.

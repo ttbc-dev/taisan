@@ -81,6 +81,16 @@ const INLINE_COLLECT_BUDGET: u64 = (MAX_RECEIPT_BYTES - INLINE_RECEIPT_RESERVE) 
 /// coordinator's input direction declares.
 const COLLECT_CHUNK_BYTES: u64 = 384 * 1024;
 
+/// The endpoint-side retention bound for a `collected` request's
+/// staged bodies (#667), anchored on the collection record's own
+/// `collected_at` timestamp — the endpoint's clock, so no coordinator
+/// liveness or skew conversion enters it. Well past the coordinator's
+/// acknowledge bound (its run deadline plus its margin), so in the
+/// ordinary wedge the run's `lost` verdict lands while the staged set
+/// is still held and this sweep is the backstop for a coordinator
+/// that never returns.
+const COLLECTION_RETENTION_SECONDS: i64 = 86_400;
+
 /// Poll cadence while a stop escalation waits out the grace period
 /// and the post-KILL settle window.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -2297,6 +2307,20 @@ impl Runner {
         let process = match self.state.process(&record.request_id) {
             Ok(Some(p)) => p,
             Ok(None) => {
+                // `prepared` plus durable stop intent is terminal
+                // never-started proof — the same close `stop` gives.
+                if record.state == "prepared"
+                    && self
+                        .state
+                        .stop_intent(&record.request_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return ObserveOutcome::Stopped {
+                        proof: self.prove_never_started(record, ""),
+                    };
+                }
                 return ObserveOutcome::Unknown {
                     code: "unknown",
                     detail: "no process record exists".into(),
@@ -2408,6 +2432,36 @@ impl Runner {
                 self.release_credential(&record);
                 continue;
             }
+            // A `collected` record's staged bodies are retained for
+            // the acknowledgement, but only for a bounded window
+            // anchored on the collection record's own timestamp
+            // (#667): an acknowledgement that can never arrive — a
+            // lost incarnation, a permanently gone coordinator —
+            // must not pin the staged set forever. The sweep never
+            // writes an acknowledgement tombstone and the record
+            // stays `collected`: a late `op_acknowledge` still
+            // digests against the durable collection identity,
+            // commits its tombstone, and answers `acknowledged`.
+            // Like the `prepared` release this runs before the
+            // incarnation check — a record orphaned by a restart
+            // reaches the same removal point.
+            if record.state == "collected" {
+                match self.state.collection(&record.request_id) {
+                    Ok(Some(collection))
+                        if Self::now_seconds()
+                            >= collection
+                                .collected_at_unix_seconds
+                                .saturating_add(COLLECTION_RETENTION_SECONDS) =>
+                    {
+                        let _ = self.state.reclaim_bodies(&record.request_id);
+                    }
+                    // An unreadable or absent collection record
+                    // proves no timestamp — retention fails closed
+                    // and the bodies stay.
+                    _ => {}
+                }
+                continue;
+            }
             if record.bound_incarnation_id != current_incarnation {
                 continue;
             }
@@ -2493,6 +2547,25 @@ impl Runner {
         let process = match self.state.process(&record.request_id) {
             Ok(Some(p)) => p,
             Ok(None) => {
+                // A record still `prepared` never committed a start
+                // intent — identity before effect, so no writer can
+                // exist — and the durable stop intent the caller just
+                // recorded fences every later start. The pair is the
+                // terminal fact a `stopped` proof names for a
+                // never-spawned Invocation (#756): the residue closes
+                // instead of answering `unknown` forever.
+                if record.state == "prepared"
+                    && self
+                        .state
+                        .stop_intent(&record.request_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return StopOutcome::Stopped {
+                        proof: self.prove_never_started(record, ""),
+                    };
+                }
                 return StopOutcome::Unknown {
                     code: "unknown",
                     detail: "no process record to stop".into(),
@@ -2682,6 +2755,47 @@ impl Runner {
             advanced.state = "stopped".into();
             let _ = self.state.put_request(&advanced);
         }
+        proof
+    }
+
+    /// The terminal proof for a request that never committed a start
+    /// intent: a `prepared` record plus durable stop intent can never
+    /// produce a writer — the start intent is what spawns (identity
+    /// before effect) and the intent fences it for good. The proof
+    /// carries no recorded identities because none exist; it binds
+    /// the bound incarnation like every `stopped` answer so the
+    /// coordinator adopts it through the normal terminal path and
+    /// releases the slot the `prepared` residue held (#756).
+    fn prove_never_started(&self, record: &RequestRecord, operation_id: &str) -> StopProof {
+        let mut proof = StopProof {
+            manner: "never_started".into(),
+            leader_identity_digest: String::new(),
+            snapshot_digest: String::new(),
+            incarnation_id: record.bound_incarnation_id.clone(),
+            proven_at_unix_seconds: Self::now_seconds(),
+            proving_operation_id: operation_id.into(),
+            proof_digest: String::new(),
+        };
+        proof.proof_digest = sha256_hex(
+            "taisan.executor.stop-proof.v1",
+            &workloop_core::domain::canonical_json(&serde_json::json!({
+                "manner": proof.manner,
+                "leader_identity_digest": proof.leader_identity_digest,
+                "snapshot_digest": proof.snapshot_digest,
+                "incarnation_id": proof.incarnation_id,
+            })),
+        );
+        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        self.release_credential(record);
+        // The verifier's declared-host grant ends with the proof —
+        // the same release `prove_stopped` runs.
+        self.release_egress_proxy(record);
+        // A `prepared` record is not `is_live()`, so the advance is
+        // unconditional here — the terminal state is what frees the
+        // reservation the residue held.
+        let mut advanced = record.clone();
+        advanced.state = "stopped".into();
+        let _ = self.state.put_request(&advanced);
         proof
     }
 

@@ -140,6 +140,14 @@ taisan resume --work <WORK_ID> --expected-version <N> --execution <EXECUTION_ID>
 ```
 
 ```
+taisan extend-budget --work <WORK_ID> --expected-version <N> --seconds <SECONDS> --rationale <TEXT> --idempotency-key <KEY>
+```
+
+```
+taisan extend-fix-budget --work <WORK_ID> --expected-version <N> --invocations <INVOCATIONS> --rationale <TEXT> --idempotency-key <KEY>
+```
+
+```
 taisan cancel --work <WORK_ID> --expected-version <N> --idempotency-key <KEY>
 ```
 
@@ -149,12 +157,26 @@ taisan acknowledge --work <WORK_ID> --expected-version <N> --attention <ATTENTIO
 
 Use the observed version and target identities from the Queries above.
 `retry` creates a new Execution after confirmed failure; `resume`
-continues a paused one; `cancel` is an intervention, not writer-safety
+continues a paused one; `extend-budget` adds `--seconds` to the Work's
+recorded `automatic_time_limit_seconds` with a `--rationale` recorded
+on the ledger (at most 2048 UTF-8 bytes) — the recorded operator answer
+to an `automatic_time_exhausted` halt, after which `retry` mints an
+Execution that can dispatch instead of instantly re-failing the
+unchanged ceiling; `extend-fix-budget` is the same answer for the
+Work-wide fix-invocation bound — `--invocations` adds to the recorded
+`max_fix_invocations`, the recorded operator answer to a
+`fix_budget_exhausted` pause, after which `resume` lets the paused
+Execution mint its Fix instead of instantly re-pausing on the
+unchanged bound; `cancel` is an intervention, not writer-safety
 proof: a queued or paused Execution is cancelled immediately, while a
 live one settles through the uncertain-stop path until writer safety is
 established — cancellation is never stop proof. `acknowledge` applies
 only to the currently derivable Attention version and releases nothing.
 `cancel` optionally takes `--execution <EXECUTION_ID>`.
+`resume` optionally takes `--note "<text>"`: a bounded operator
+instruction (at most 2048 UTF-8 bytes) recorded on the Execution and
+carried, one-shot, as a marked trailing constraints entry into the next
+Coding/Fix request.
 Ineligible or stale preconditions are `rejected` at exit 1 (`reason.code`
 such as `ineligible` / `stale_work_version`), never silently retargeted.
 

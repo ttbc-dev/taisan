@@ -111,7 +111,12 @@ intents, receipts, and observations — sufficient for the gate itself,
 but it can only answer after lane history exists. §4 specifies a durable
 `change_binding` record written when `open_change_request` applies (and
 by adoption for #382-style foreign PRs), so the gate reads a committed
-mapping and the proof-pending deferral has a write to wait on.
+mapping and the proof-pending deferral has a write to wait on. Its
+`provenance` names the write path — `lane` (receipt/fallback),
+`adopted` (the D2 review-only Work), or `cli_adopted` (the `adopt`
+command's acceptance re-bind, #599) — never the bound Work's
+capabilities; whether a bound Work is review-only is a property of the
+Work record itself.
 
 Producer crash or abandon without a terminal state cannot hold a
 deferral forever: the existing writer-resolution machinery (stop proof,

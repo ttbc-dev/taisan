@@ -139,6 +139,8 @@ fn config(repository: &RepositoryRef) -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -296,6 +298,7 @@ fn seed_remote_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -650,6 +653,7 @@ fn seed_review_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -3294,6 +3298,7 @@ fn seed_fix_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -4408,6 +4413,7 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: other_request.into(),
                     work_id: seeded.work_id.clone(),

@@ -15,6 +15,7 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
+use workloop_core::worker_v2::ReportClassification;
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -76,6 +77,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -897,6 +900,574 @@ fn a_foreign_change_without_base_evidence_is_a_capability_skip() {
     assert_eq!(arm.closed_reason.as_deref(), Some("capability"));
 }
 
+// --- #599: adopt re-binds change_bindings to the live Work ----------------
+
+/// A 40-hex object spelling — `adopt` pins exact commit objects, so
+/// bound test heads/bases are hex-shaped.
+fn hex40(tag: char) -> String {
+    tag.to_string().repeat(40)
+}
+
+/// An operator `adopt` over `cr-1` (#382): acceptance mints the Work,
+/// its queued Execution, and — since #599 — the durable
+/// `change_bindings` row naming it.
+fn adopt_decision(store: &SqliteStore, key: &str, head: &str) -> CommandDecision {
+    handle_command(
+        store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Adopt {
+                intent: "converge the existing change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: change(),
+                    source_branch: "contrib/feature".into(),
+                    target_branch: "main".into(),
+                    head: rev(head),
+                    base: rev(&"0".repeat(40)),
+                }),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+fn adopt(store: &SqliteStore, key: &str, head: &str) -> (WorkId, ExecutionId, EventSequence) {
+    let decision = adopt_decision(store, key, head);
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        committed_at,
+        ..
+    } = decision
+    else {
+        panic!("adopt must succeed: {decision:?}")
+    };
+    (work, execution_id, committed_at)
+}
+
+fn bound_row(store: &SqliteStore) -> workloop_core::arm::ChangeBinding {
+    store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the adoption writes the durable binding row")
+}
+
+/// The observed shape (#599): sequential adopts — w-1 cancelled, w-2
+/// confirmed-failed, w-3 live — leave the `change_bindings` row naming
+/// the live Work, re-bound inside each acceptance commit. The arm gate
+/// then resolves the live Work and mints under it; the dead producers
+/// receive nothing.
+#[test]
+fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, seq1) = adopt(&store, "adopt-1", &head);
+    // The acceptance commit itself leaves the row naming the admitted
+    // Work, carrying the adopted binding's target/base revisions.
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w1);
+    assert_eq!(
+        binding.provenance,
+        BindingProvenance::CliAdopted,
+        "the CLI-adopt re-bind names its own write path, not the D2 tag"
+    );
+    assert_eq!(binding.target_branch.as_deref(), Some("main"));
+    assert_eq!(
+        binding.base.as_ref().map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str())
+    );
+    assert_eq!(
+        binding.recorded_seq, seq1,
+        "the row's recorded position is the acceptance commit"
+    );
+
+    // While the bound Work is live a second adopt stays `ineligible`,
+    // naming the owning Work.
+    let d = adopt_decision(&store, "adopt-live", &head);
+    assert!(
+        matches!(
+            &d,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == w1
+        ),
+        "a live bound Work refuses the adoption: {d:?}"
+    );
+
+    // w-1 cancelled → the next adopt re-binds inside its commit.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, e2, _) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    // w-2 confirmed-failed → w-3's acceptance re-binds the same way.
+    set_execution_state(&store, &e2, ExecutionState::Queued, ExecutionState::Failed);
+    let (w3, e3, seq3) = adopt(&store, "adopt-3", &head);
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w3);
+    assert_eq!(
+        binding.recorded_seq, seq3,
+        "the row's recorded position is w-3's acceptance commit"
+    );
+
+    // A re-review arm on the moved head resolves the row to the live
+    // Work and mints its review under it — nothing mints under the
+    // terminal works.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arm_latest(&store, "cr-1").expect("the arm recorded");
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    assert_eq!(
+        arm.bound_work_id.as_ref(),
+        Some(&w3),
+        "the arm resolves the live bound Work"
+    );
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w3 && r.execution_id == e3),
+        "the re-review mints under the live Work: {requests:?}"
+    );
+    for dead in [&w1, &w2, &w3] {
+        assert_eq!(
+            store
+                .transact(|tx| tx.executions_for_work(dead))
+                .unwrap()
+                .len(),
+            1,
+            "no successor Execution mints under {dead:?}"
+        );
+    }
+
+    // The settle gate's work-scoped round lookup resolves the live
+    // Work's own seal on the current target — the PR-cluster wedge
+    // where rounds could only ever seal under the dead producer is
+    // gone.
+    store
+        .transact(|tx| {
+            let target = workloop_core::work::current_target(tx, &w3)?
+                .expect("the adopted Work derives a diff target");
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-w3".into(),
+                    work_id: w3.clone(),
+                    target: target.clone(),
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "set-w3".into(),
+                    generation: 0,
+                    seq,
+                },
+                occurrences: vec![],
+            })?;
+            let sealed = workloop_core::work::latest_round_for_target(tx, &w3, &target)?;
+            assert_eq!(
+                sealed.map(|r| r.id),
+                Some("round-w3".to_string()),
+                "the live Work's own sealed round satisfies the gate"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The row check carries the same `ineligible` shape when the bound
+/// Work is a live lane Work the `change_binding` column never carried
+/// (#599): adoption stays refused, naming the owner.
+#[test]
+fn an_adopt_against_a_live_bound_lane_work_is_ineligible() {
+    let store = store();
+    let (work, _execution) = submit(&store, "lane");
+    bind_change(&store, &work);
+    let d = adopt_decision(&store, "adopt-vs-lane", &hex40('a'));
+    assert!(
+        matches!(
+            &d,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == work
+        ),
+        "a live bound lane Work refuses the adoption: {d:?}"
+    );
+}
+
+/// Regression (#326): a live-binding adopt refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the bound Work settles is decided
+/// fresh, not replayed as a stale rejection.
+#[test]
+fn an_adopt_binding_refusal_is_rechecked_never_replayed() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _) = adopt(&store, "adopt-holder", &head);
+    let refused = adopt_decision(&store, "adopt-recheck", &head);
+    assert!(
+        matches!(
+            &refused,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == w1
+        ),
+        "a live bound Work refuses the adoption: {refused:?}"
+    );
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                "adopt-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a live-binding adopt refusal must never persist for replay"
+    );
+    // The bound Work settles and the identical resubmission re-decides
+    // — admitted, re-binding the row inside its commit.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let retried = adopt_decision(&store, "adopt-recheck", &head);
+    let CommandDecision::Accepted {
+        work_id: Some(w2), ..
+    } = &retried
+    else {
+        panic!("the freed binding admits the resubmission fresh: {retried:?}")
+    };
+    assert_ne!(*w2, w1);
+    assert_eq!(bound_row(&store).work_id, *w2);
+}
+
+/// A CLI-`adopt`ed Work is write-capable (#382): the `cli_adopted`
+/// provenance its binding row carries (#599) must not exempt it from
+/// the producer-liveness clauses — an outstanding head-moving intent
+/// defers the arm `producer_live` exactly as it would on a lane
+/// binding, and the arm releases once the intent applies
+/// (review-arming.md §2.7 invariant 1).
+#[test]
+fn an_adopted_works_pending_head_moving_intent_defers_the_arm() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-push", &hex40('a'));
+    // The adopted Work converged and now waits on its own evidence
+    // while a republish of its produced head is still outstanding.
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Waiting);
+    insert_intent(
+        &store,
+        &w1,
+        "push-1",
+        HostAction::PushRef {
+            branch: "contrib/feature".into(),
+            produced: rev(&hex40('b')),
+            expected_prior: Some(rev(&hex40('a'))),
+        },
+        HostActionStatus::Pending,
+    );
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+    assert_eq!(arm.bound_work_id.as_ref(), Some(&w1));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review mints while a head-moving intent is outstanding"
+    );
+
+    // The push lands — the next pass releases the arm and admits the
+    // review under the waiting Execution (D3).
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: "push-1".into(),
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    let report = service(&store, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(report.armed, 1);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w1 && r.execution_id == e1),
+        "the released arm mints its review under the adopted Work: {requests:?}"
+    );
+}
+
+/// A queued Execution on a write-capable adopted Work whose recorded
+/// next role is not Review is a queued producer, not the arm's review
+/// vehicle — the arm defers `producer_live` on it, then mints a
+/// review successor once the producer settles. The adoption-vehicle
+/// exemption covers `next_role = Review` only.
+#[test]
+fn an_adopted_works_queued_producer_defers_the_arm() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-coding", &hex40('a'));
+    // A convergence re-queue: the bound Execution is queued to
+    // produce, not to review.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            execution.next_role = Some(InvocationRole::Coding);
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &hex40('c')),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = open_arm(&store).unwrap();
+    assert_eq!(arm.state, ArmState::Deferred);
+    assert_eq!(arm.hold_reason, Some(ArmHold::ProducerLive));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review mints into a queued producer vehicle"
+    );
+
+    // The producer settles terminal — the arm mints its review
+    // successor under the live adopted Work.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let report = service(&store, NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(report.armed, 1);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w1 && r.execution_id != e1),
+        "the successor mints under the adopted Work: {requests:?}"
+    );
+}
+
+/// Re-binding the durable row to the admitted Work re-attributes
+/// arm-observed heads to it (#599): `resolve_change_work` reads the
+/// live binding before the fallback's stale intents and subject-bound
+/// observations — the prior bound Work's own recorded intent still
+/// names it — so the head-claim lands on the live Work's subject and
+/// `current_target` derives the arm-claimed head, never the admission
+/// anchor.
+#[test]
+fn a_rebound_adoption_attributes_arm_heads_to_the_live_work() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-attr-1", &hex40('a'));
+    // The prior bound Work's recorded intent still carries the
+    // change — the attribution the fallback would resolve ahead of
+    // the re-bound row.
+    insert_intent(
+        &store,
+        &w1,
+        "upd-1",
+        HostAction::UpdateChangeRequest {
+            change: change(),
+            expected_head: rev(&hex40('a')),
+            title: None,
+            body: None,
+        },
+        HostActionStatus::Applied,
+    );
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, _e2, _) = adopt(&store, "adopt-attr-2", &hex40('a'));
+
+    let resolved = store
+        .transact(|tx| workloop_core::coverage::resolve_change_work(tx, &change()))
+        .unwrap();
+    assert_eq!(
+        resolved,
+        Some(w2.clone()),
+        "the durable binding row is the live owner, not the stale intent's Work"
+    );
+
+    // An arm claim for the moved head subject-binds to the live bound
+    // Work — the row — not the prior owner's intents.
+    let mut req = request(Some("contrib/feature"), &hex40('c'));
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+    let subjects: Vec<Option<WorkId>> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&change())?
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        &o.fact,
+                        ObservationFact::ChangeHead { head, .. } if *head == rev(&hex40('c'))
+                    )
+                })
+                .map(|o| o.subject_work_id.clone())
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        subjects,
+        vec![Some(w2.clone())],
+        "the arm-observed head attributes to the rebound Work: {subjects:?}"
+    );
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &w2))
+        .unwrap()
+        .expect("the adopted Work derives a diff target");
+    assert_eq!(
+        target.head,
+        rev(&hex40('c')),
+        "the bound Work's current target resolves the arm-observed head, \
+         not the admission anchor"
+    );
+}
+
+/// A re-bind never inherits the previous bound Work's recorded
+/// revisions (#599): the adoption write replaces `base` and
+/// `target_revision` outright — no arm evidence means NULL — and
+/// carries the freshest arm-recorded base-branch revision when the
+/// ledger holds one.
+#[test]
+fn a_rebound_adoption_replaces_the_stale_target_revision() {
+    let store = store();
+    let (w1, e1, _) = adopt(&store, "adopt-stale-1", &hex40('a'));
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    // A stale row left by the prior owner: recorded revisions that no
+    // longer name the re-bound Work's evidence.
+    let prior_seq = bound_row(&store).recorded_seq;
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change().change_request.as_str().to_string(),
+                    work_id: w1.clone(),
+                    target_branch: Some("main".into()),
+                    base: Some(rev(&hex40('9'))),
+                    target_revision: Some(rev(&hex40('9'))),
+                    provenance: BindingProvenance::Adopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: prior_seq,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        bound_row(&store).target_revision,
+        Some(rev(&hex40('9'))),
+        "the seeded stale revision is on file"
+    );
+
+    // With no arm-recorded base-branch revision on file the re-bind
+    // clears the column — the stale value cannot survive.
+    let (w2, e2, _) = adopt(&store, "adopt-stale-2", &hex40('a'));
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w2);
+    assert_eq!(binding.provenance, BindingProvenance::CliAdopted);
+    assert_eq!(
+        binding.target_revision, None,
+        "the previous bound Work's recorded revision does not ride the re-bind"
+    );
+    assert_eq!(
+        binding.base.as_ref().map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str()),
+        "the row's base is the adoption record's own fork point"
+    );
+
+    // When the arm ledger holds a host-read base-branch revision for
+    // the change, the re-bind carries the freshest one — exactly as
+    // the arm-side adoption records `arm.target_revision` (D2).
+    set_execution_state(
+        &store,
+        &e2,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let mut req = request(Some("contrib/feature"), &hex40('c'));
+    req.target_revision = Some(rev("main-tip"));
+    req.emitted_at_unix_seconds = Some(NOW + 10);
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+    // The arm's head claim is the newest recorded position, so the
+    // adoption binds that head.
+    let (w3, _e3, _) = adopt(&store, "adopt-stale-3", &hex40('c'));
+    let binding = bound_row(&store);
+    assert_eq!(binding.work_id, w3);
+    assert_eq!(
+        binding.target_revision,
+        Some(rev("main-tip")),
+        "the freshest arm-recorded base-branch revision rides the re-bind"
+    );
+}
+
 // --- Idempotent delivery --------------------------------------------------
 
 #[test]
@@ -1231,6 +1802,80 @@ fn a_refused_armed_review_frees_the_head_for_rearm() {
     service(&store, NOW + 5 + DEBOUNCE as i64);
     let rearmed = arms_for_change(&store).into_iter().last().unwrap();
     assert_eq!(rearmed.state, ArmState::Armed);
+}
+
+#[test]
+fn a_parked_review_failure_keeps_its_head_covered() {
+    let store = store();
+    let (work, execution) = submit(&store, "cov-4");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    service(&store, NOW + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().next().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // The #320 park shape: the minted request was consumed, the
+    // review Invocation resolved, and the failure settle parked the
+    // recorded vehicle with `next_role = Review` — the continuation
+    // the resume mint consumes. A failure-class report binds no
+    // `Review` observation, so without the vehicle check the coverage
+    // scan re-arms the deterministically-refused review the taxonomy
+    // already parked.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-1".into()),
+                    request_id,
+                    execution_id: execution.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let mut parked = tx.execution(&execution)?.unwrap();
+            parked.state = ExecutionState::Paused;
+            parked.next_role = Some(InvocationRole::Review);
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: ExecutionState::Ready,
+            })
+        })
+        .unwrap();
+
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 5).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "a parked review vehicle must keep its head covered: {outcome:?}"
+    );
+
+    // The vehicle dies before the resume mints — the park frees the
+    // head and a re-emit records a fresh arm.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Paused,
+        ExecutionState::Failed,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "aaa"), NOW + 10).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a dead parked vehicle frees the head: {outcome:?}"
+    );
 }
 
 // --- A re-affirmed deferral writes nothing --------------------------------
@@ -1776,7 +2421,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 28, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 34, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -1865,7 +2510,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 28,
+            version, 34,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -1890,6 +2535,91 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A v32 store — `change_bindings` carrying the two-tag provenance
+/// CHECK — migrates forward: the table is reshaped for the
+/// `cli_adopted` tag (#599), its rows carry over, and the widened
+/// constraint admits the new tag.
+#[test]
+fn a_v32_store_widens_the_binding_provenance_check() {
+    let dir = std::env::temp_dir().join(format!("workloop-arming-v32-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let (work, _) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, execution) = submit(&store, "m");
+        bind_change(&store, &work);
+        (work, execution)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Rebuild the table in its pre-v33 shape — the two-tag CHECK —
+        // carrying the lane row, then stamp the file v32.
+        conn.execute_batch(
+            "ALTER TABLE change_bindings RENAME TO change_bindings_cur; \
+             DROP INDEX change_bindings_work; \
+             CREATE TABLE change_bindings ( \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 work_id TEXT NOT NULL REFERENCES works(id), \
+                 target_branch TEXT, \
+                 base TEXT, \
+                 target_revision TEXT, \
+                 provenance TEXT NOT NULL \
+                     CHECK (provenance IN ('lane','adopted')), \
+                 recorded_seq INTEGER NOT NULL, \
+                 PRIMARY KEY (repository, change_request)); \
+             CREATE INDEX change_bindings_work ON change_bindings (work_id); \
+             INSERT INTO change_bindings (repository, change_request, work_id, \
+                 target_branch, base, target_revision, provenance, recorded_seq) \
+             SELECT repository, change_request, work_id, target_branch, base, \
+                 target_revision, provenance, recorded_seq \
+             FROM change_bindings_cur; \
+             DROP TABLE change_bindings_cur; \
+             PRAGMA user_version=32;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let version: i64 = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, 34, "the v32 upgrade lands on the current format");
+    let migrated = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the v32 binding row survives the reshape");
+    assert_eq!(migrated.work_id, work);
+    assert_eq!(migrated.provenance, BindingProvenance::Lane);
+    // The widened constraint admits the CLI-adopt tag.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change().change_request.as_str().to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::CliAdopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: migrated.recorded_seq,
+            })
+        })
+        .unwrap();
+    let rebound = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("the upserted binding reads back");
+    assert_eq!(rebound.provenance, BindingProvenance::CliAdopted);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- Supersession moves the delivery-dedup identity to the newer event ----
@@ -2782,6 +3512,31 @@ fn emit_fact(store: &SqliteStore, w: &WorkId, fact: ObservationFact, at: i64) {
     .unwrap();
 }
 
+/// The same delivery pinned to one Execution — the shape a
+/// `WorkerReport` fact takes, since the report binds the Invocation
+/// it resolves, never the Work's current lane.
+fn emit_fact_on(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    fact: ObservationFact,
+    at: i64,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(eid.clone()),
+            fact,
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
 fn lane_target(head: &str) -> DiffTarget {
     DiffTarget {
         change: change(),
@@ -2827,6 +3582,99 @@ fn resolve_armed_review(
         .unwrap()
         .state;
     set_execution_state(store, execution_id, current, ExecutionState::Waiting);
+}
+
+/// The durable v2 `CodeReview` body a real dispatch records for the
+/// armed request — the only proof of which `(change, head, target
+/// revision)` the review Invocation examined. Bound under the
+/// request id the arm minted.
+fn bind_review_request_body(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    review_invocation_id: &str,
+    head: &str,
+    target_revision: &str,
+) {
+    use workloop_core::worker_v2::*;
+    let repository = WireRepository {
+        host: "test-host".into(),
+        repository: "local-repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: review_invocation_id.into(),
+        request_digest: String::new(),
+        store_id: "store".into(),
+        work_id: w.0.clone(),
+        execution_id: eid.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1_048_576,
+            max_log_bytes: 33_554_432,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![
+                "taisan.worker.request/2".into(),
+                "taisan.worker.report/2".into(),
+            ],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: DiffTarget {
+                change: change().change_request.as_str().to_string(),
+                base: "0".repeat(40),
+                head: head.to_string(),
+                diff_digest: "5".repeat(64),
+                target_revision: Some(target_revision.to_string()),
+            },
+            review_source: ReviewSourceRef {
+                source: "reviewer".into(),
+                bytes: 0,
+                digest: "6".repeat(64),
+                source_revision: "0".repeat(40),
+            },
+        },
+    };
+    request.request_digest = request.digest();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: request.request_id.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: request.to_canonical_bytes(),
+                    body_digest: request.digest(),
+                },
+            })
+        })
+        .unwrap();
 }
 
 fn review_fact(head: &str) -> ObservationFact {
@@ -3089,6 +3937,374 @@ fn a_stale_head_round_does_not_discharge_the_review_arm_successor() {
         "the current target's own round discharges: {settled:?} {report:?}"
     );
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// #320 regression: a review failure settles only the target the
+/// request bound. A deterministic refusal recorded under a request
+/// dispatched against the superseded head is stale fact — the
+/// vehicle stays `waiting`, and the moved head's own review arms and
+/// mints. The same refusal bound to the *current* head still earns
+/// the named park.
+#[test]
+fn a_superseded_head_review_failure_never_parks_the_current_target() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-stale-fail");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    // The target-branch revision every real review dispatch pins
+    // (request_v2 refuses to mint without it) — observed after the
+    // ship settles so the arm mints a successor vehicle.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::BranchState {
+            repository: repo(),
+            branch: "main".into(),
+            state: BranchState::At {
+                revision: rev("tr-1"),
+            },
+        },
+        NOW + 6,
+    );
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    assert_ne!(e2, e1, "the vehicle is a successor, not the dead ship");
+    let request_id = arm.armed_request_id.clone().unwrap();
+    // The dispatch bound sha-1 + tr-1 — the durable body the settle
+    // reads to know which target this review examined.
+    bind_review_request_body(&store, &work, &e2, &request_id, "review-1", "sha-1", "tr-1");
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+
+    // The head moves before the stale review's report lands.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 15,
+    );
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 20,
+    );
+
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let after = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        ExecutionState::Waiting,
+        "a refusal bound to the superseded head is stale fact — it parks nothing: {after:?} {report:?}"
+    );
+    assert_eq!(
+        after.next_role, None,
+        "no park continuation is minted: {after:?}"
+    );
+
+    // The moved head owes its own review: a fresh arm records, the
+    // waiting vehicle admits it, and the mint happens — never
+    // covered-as-parked by a verdict sha-2 never earned.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 40).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 40 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(rearmed.armed_execution_id.as_ref(), Some(&e2));
+    assert!(
+        rearmed.armed_request_id.is_some(),
+        "the current head's review must mint, not wait on a stale park: {rearmed:?}"
+    );
+
+    // The same refusal bound to the current head still earns the
+    // named park — the settle is bound, not disabled.
+    let request_id2 = rearmed.armed_request_id.clone().unwrap();
+    bind_review_request_body(
+        &store,
+        &work,
+        &e2,
+        &request_id2,
+        "review-2",
+        "sha-2",
+        "tr-1",
+    );
+    resolve_armed_review(&store, &e2, &request_id2, "review-2");
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+            invocation_id: InvocationId("review-2".into()),
+            request_id: request_id2.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 60,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 70).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Paused,
+        "a refusal bound to the current head still parks: {parked:?} {report:?}"
+    );
+    assert_eq!(parked.next_role, Some(InvocationRole::Review));
+    assert!(
+        parked
+            .pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("review refused")),
+        "{parked:?}"
+    );
+    // And the legitimately parked vehicle keeps its head covered —
+    // no fresh arm re-spends a deterministic refusal.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-2"), NOW + 80).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Skipped { ref reason, .. } if reason == "covered"),
+        "the parked vehicle still owns the head it legitimately earned: {outcome:?}"
+    );
+}
+
+/// The same refusal recorded under a request with no retained v2
+/// body — a legacy v1 dispatch — proves no binding at all, so it can
+/// never park the current lane: the verdict keeps the retry-eligible
+/// reading the arm ledger bounds.
+#[test]
+fn a_review_failure_without_a_bound_body_never_parks() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-unbound-fail");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    // No `worker_request_body` — the v1 shape, where nothing proves
+    // which head the review examined.
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 20,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
+    let after = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        ExecutionState::Waiting,
+        "an unbound refusal is retry-eligible evidence, never a park: {after:?} {report:?}"
+    );
+    assert_eq!(after.next_role, None, "{after:?}");
+}
+
+/// The bound verdict decides even when a newer retry resolved
+/// `Abandoned` without a report: the abandoned attempt adds no
+/// verdict, so the older review bound to this target still parks —
+/// the classes that park are exactly the ones an identical re-issue
+/// reproduces.
+#[test]
+fn a_bound_review_verdict_parks_after_an_abandoned_retry() {
+    let store = store();
+    let (work, e1) = submit(&store, "d2-late-report");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW + 1,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::BranchState {
+            repository: repo(),
+            branch: "main".into(),
+            state: BranchState::At {
+                revision: rev("tr-1"),
+            },
+        },
+        NOW + 6,
+    );
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    let request_id = arm.armed_request_id.clone().unwrap();
+    bind_review_request_body(&store, &work, &e2, &request_id, "review-1", "sha-1", "tr-1");
+    resolve_armed_review(&store, &e2, &request_id, "review-1");
+
+    // The head never moved: coverage re-arms the uncovered head and
+    // mints the retry — the shape a transient-driven re-arm leaves.
+    let outcome = arm_review(&store, &config(), &request(None, "sha-1"), NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "{outcome:?}"
+    );
+    service(&store, NOW + 20 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    assert_eq!(rearmed.armed_execution_id.as_ref(), Some(&e2));
+    let request_id2 = rearmed.armed_request_id.clone().unwrap();
+    // The retry resolved `Abandoned` without a report — a resolved
+    // non-`Done` newest review is the only shape that reaches the
+    // verdict picker (`assess_completion` defers entirely while any
+    // invocation is unresolved).
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-2".into()),
+                    request_id: request_id2.clone(),
+                    execution_id: e2.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Abandoned,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    set_execution_state(&store, &e2, ExecutionState::Ready, ExecutionState::Waiting);
+
+    // The resolved review's report lands late — after its retry was
+    // already minted and abandoned. Its verdict is still the freshest
+    // bound verdict for this target.
+    emit_fact_on(
+        &store,
+        &work,
+        &e2,
+        ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+            invocation_id: InvocationId("review-1".into()),
+            request_id: request_id.clone(),
+            classification: ReportClassification::Failure {
+                code: "provider_refused".into(),
+            },
+            reason_code: None,
+            detail: None,
+            report: None,
+            log: None,
+        },
+        NOW + 40,
+    );
+    let report = workloop_core::work::sweep(&store, &config(), NOW + 50).unwrap();
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        parked.state,
+        ExecutionState::Paused,
+        "a bound verdict parks even while the retry it makes pointless is in flight: {parked:?} {report:?}"
+    );
+    assert_eq!(parked.next_role, Some(InvocationRole::Review));
 }
 
 /// The unarmed default on the lane flavor: a `kind: review_arm`
@@ -3355,6 +4571,285 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
         "the judged round discharges the successor: {settled:?} {report:?}"
     );
     assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+}
+
+/// #773: the production incident — a pause → resume cycle on a
+/// `review_arm` successor must never re-review the head a sealed
+/// `complete` round already covers. The requeue's resolved `Review`
+/// parks on the settle lane, charges no round, and the level-triggered
+/// findings gate re-asserts the human-disposition hold — the only
+/// legal continuation while findings stay undispositioned.
+#[test]
+fn a_resume_after_findings_seal_never_re_reviews_the_same_head() {
+    let store = store();
+    let (work, e1) = submit(&store, "i773-incident");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::Assessment {
+            invocation_id: None,
+            target: lane_target("sha-1"),
+            set_digest: "invariants".into(),
+            complete: true,
+            items: vec![AssessmentItem {
+                id: "tests-pass".into(),
+                verdict: AssessmentVerdict::Inconclusive,
+                refs: vec![],
+            }],
+        },
+        NOW,
+    );
+    workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    let e2 = arm.armed_execution_id.clone().unwrap();
+    resolve_armed_review(
+        &store,
+        &e2,
+        &arm.armed_request_id.clone().unwrap(),
+        "review-1",
+    );
+    assert!(
+        store
+            .transact(|tx| tx.execution(&e2))
+            .unwrap()
+            .unwrap()
+            .next_role
+            .is_none(),
+        "the minted armed request discharges the recorded continuation"
+    );
+
+    // The review's findings seal a complete round on the claimed head
+    // and the undispositioned-finding gate pauses the successor —
+    // exactly where w-145's operator ran `resume`.
+    emit_fact(
+        &store,
+        &work,
+        review_fact_with(
+            "sha-1",
+            vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: None,
+                position: None,
+                thread_id: None,
+                summary: None,
+            }],
+        ),
+        NOW + 20,
+    );
+    let parked = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(parked.state, ExecutionState::Paused);
+    assert_eq!(
+        parked.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        parked.review_rounds_used, 1,
+        "the armed review charged one round"
+    );
+
+    // The resume requeues; the requeue's resolved `Review` must not
+    // mint a second covering pass over the identical head.
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: e2.clone(),
+                note: None,
+            },
+        ),
+        NOW + 30,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e2, NOW + 30))
+            .unwrap()
+            .is_none(),
+        "the suppressed re-review mints no request"
+    );
+    let suppressed = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(suppressed.state, ExecutionState::Waiting);
+    assert_eq!(
+        suppressed.waiting_reason,
+        Some(WaitingReason::Reconciliation)
+    );
+    assert_eq!(
+        suppressed.next_role, None,
+        "the discharged review continuation clears durably"
+    );
+    assert_eq!(
+        suppressed.review_rounds_used, 1,
+        "the suppressed mint charges nothing"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no second review request exists"
+    );
+
+    // The disposition path is the legal continuation: the sweep's
+    // level-triggered findings gate re-asserts the human hold instead
+    // of a second review pass.
+    workloop_core::work::sweep(&store, &config(), NOW + 40).unwrap();
+    let reheld = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(
+        reheld.pause_reason.as_deref(),
+        Some("review findings require human disposition"),
+        "the disposition hold re-asserts, not another review: {reheld:?}"
+    );
+    assert_eq!(reheld.state, ExecutionState::Paused);
+}
+
+/// #773: the recorded-role producer — an arm's `paused`-dispatch
+/// `next_role = Review` armed while the head was uncovered — resolves
+/// only when the resume readmits. A complete round sealing inside the
+/// pause discharges the recorded continuation without a mint; a moved
+/// head afterwards legitimately re-arms and mints.
+#[test]
+fn a_recorded_review_on_a_now_covered_head_discharges_without_a_mint() {
+    let store = store();
+    let (work, e1) = submit(&store, "i773-recorded");
+    bind_change(&store, &work);
+    seed_prior_ship(&store, &work, &e1, "sha-1");
+    set_execution_state(&store, &e1, ExecutionState::Waiting, ExecutionState::Paused);
+
+    // The arm evaluates while the head is uncovered and the vehicle is
+    // paused: the paused dispatch records `next_role = Review` for the
+    // resume to carry, under an `armed` arm that owes the request.
+    arm_review(
+        &store,
+        &config(),
+        &request(Some(&format!("work/{}", work.0)), "sha-1"),
+        NOW + 10,
+    )
+    .unwrap();
+    service(&store, NOW + 10 + DEBOUNCE as i64);
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed);
+    assert!(arm.armed_request_id.is_none());
+    let recorded = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(recorded.state, ExecutionState::Paused);
+    assert_eq!(recorded.next_role, Some(InvocationRole::Review));
+
+    // Inside the pause the head gets covered: a complete sealed round
+    // lands on the identical target the armed review would re-examine.
+    emit_fact(
+        &store,
+        &work,
+        review_fact_with(
+            "sha-1",
+            vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: None,
+                position: None,
+                thread_id: None,
+                summary: None,
+            }],
+        ),
+        NOW + 20,
+    );
+
+    let version = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &acknowledge(
+            "resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+                note: None,
+            },
+        ),
+        NOW + 30,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert!(
+        store
+            .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30))
+            .unwrap()
+            .is_none(),
+        "the covered head must not mint the recorded re-review"
+    );
+    let suppressed = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(suppressed.state, ExecutionState::Waiting);
+    assert_eq!(suppressed.next_role, None);
+    assert_eq!(
+        suppressed.review_rounds_used, 0,
+        "the suppressed mint charged nothing"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Legitimate re-review is untouched: the head moves, the arm
+    // re-evaluates, and its dispatch mints the review the uncovered
+    // target owes — the same `admit_queued` family, charged exactly
+    // once.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("sha-2"),
+        },
+        NOW + 50,
+    );
+    arm_review(&store, &config(), &request(None, "sha-2"), NOW + 60).unwrap();
+    service(&store, NOW + 60 + DEBOUNCE as i64);
+    let rearmed = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(rearmed.state, ArmState::Armed);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.execution_id == e1),
+        "the moved head's review mints: {pending:?}"
+    );
+    let minted = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(
+        minted.review_rounds_used, 1,
+        "only the genuinely new head's review charges a round"
+    );
 }
 
 /// The bound ship's terminal class carries forward: a successor minted

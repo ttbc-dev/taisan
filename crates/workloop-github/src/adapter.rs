@@ -38,7 +38,7 @@
 //!   [`crate::api::GitHubApi`] operation can merge; `succeeded` turns
 //!   on evidence, never on a merge.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::time::{Duration, Instant};
 
 use workloop_core::coverage::{CoverageReport, ScanBounds};
@@ -46,8 +46,9 @@ use workloop_core::domain::{
     ExecutionId, ExecutionState, WorkId, canonical_json, new_id, sha256_hex,
 };
 use workloop_core::identity::{
-    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, HostActorId,
-    HostActorRef, HostCapability, HostInstanceId, RepositoryRef, canonical_host_instance,
+    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef,
+    canonical_host_instance,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -1406,20 +1407,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// transport's own login; a slot that cannot resolve probes
     /// nothing, so the report records `unknown` rather than an
     /// authorization the adapter cannot prove.
-    fn capability_probe_credential(&self, config: &WorkloopConfig) -> ProbeCredential {
+    fn capability_probe_credential(
+        &self,
+        credential_ref: Option<&CredentialRef>,
+    ) -> ProbeCredential {
         let Some(providers) = &self.credentials else {
             return ProbeCredential::Ambient;
         };
-        let reference = config
-            .host
-            .actors
-            .iter()
-            .find(|binding| binding.role == ActorRole::Publication)
-            .map(|binding| binding.credential_ref.clone());
-        match reference.as_ref() {
+        match credential_ref {
             None => ProbeCredential::Ambient,
             Some(r) if r.as_str() == "default" => ProbeCredential::Ambient,
-            Some(_) => match resolve_credential(reference.as_ref(), &**providers) {
+            Some(r) => match resolve_credential(Some(r), &**providers) {
                 Ok(resolved) => ProbeCredential::Resolved(resolved),
                 Err(_) => ProbeCredential::Unresolvable,
             },
@@ -1434,25 +1432,103 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// read that fails records `unknown` for every entry: unconfirmed
     /// is never granted. The report is re-emitted only when its content
     /// changes, so an unchanged credential costs no durable rows.
+    ///
+    /// An unscoped pass issues the host's complete declaration. A
+    /// scoped (`run --work`) pass issues a bounded report instead
+    /// (#454): the probe reads the scoped Work's bound repository under
+    /// its bound publication credential, and an entry is refreshed
+    /// only when the capability sits in the Work's required set —
+    /// every other entry repeats the previous report's row verbatim,
+    /// so the bounded report can neither widen authorization beyond
+    /// the scope's granted set nor, when its probe cannot prove the
+    /// bound credential, poison entries a stronger report recorded.
+    /// A scope whose frozen publication binding no longer matches the
+    /// configured one emits nothing: stale-generation evidence never
+    /// speaks for the current binding. The observation carries the
+    /// scoped Work as subject, bounding Core's `capability_held`
+    /// re-drive to it — the diagnostic pass mints no intents for
+    /// out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         now_unix_seconds: i64,
+        scope: Option<&WorkId>,
     ) -> Result<(), StoreError> {
-        let host = config.host.repository.host.clone();
+        // The scoped pass's probe subject: the Work's own binding —
+        // its repository, publication credential, and required
+        // capability set — is what the scope bounds the probe to. A
+        // scope naming no servable Work — absent, bound to a host
+        // this transport does not serve, or frozen onto a publication
+        // binding the config no longer binds — emits nothing: the
+        // `work_bound_to_config` rule the source reads apply, plus
+        // the report's own host-global rule that stale-generation
+        // evidence never speaks for the current binding.
+        let scoped_work = match scope {
+            Some(work_id) => {
+                let work = store.transact(|tx| tx.work(work_id))?;
+                let served = work.as_ref().is_some_and(|work| {
+                    work.binding.adapter == config.host.adapter
+                        && work.binding.repository == config.host.repository
+                        && work.binding.contract_version == config.host.contract_version
+                        && self
+                            .bound_host
+                            .as_ref()
+                            .is_none_or(|bound| *bound == work.binding.repository.host)
+                        // The bounded report is host-global evidence
+                        // about this installation's publish path: a
+                        // Work whose frozen publication binding no
+                        // longer matches the configured one — a
+                        // credential rotation since acceptance — is
+                        // not served by this binding, and its probe
+                        // must not flip host-wide state for Works on
+                        // the current binding.
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Publication)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Publication)
+                });
+                if !served {
+                    return Ok(());
+                }
+                work
+            }
+            None => None,
+        };
+        let (host, repository, publication) = match &scoped_work {
+            Some(work) => (
+                work.binding.repository.host.clone(),
+                work.binding.repository.clone(),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Publication),
+            ),
+            None => (
+                config.host.repository.host.clone(),
+                config.host.repository.clone(),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Publication),
+            ),
+        };
         // Authorization is probed under the credential that owns the
         // publish path — the publication role's bound slot — never the
         // ambient login or a credential a previous intent left bound.
         // `default` is the ambient slot; an unresolvable slot reports
         // `unknown` for every entry: unconfirmed is never granted.
-        let bound_actor = config
-            .host
-            .actors
-            .iter()
-            .find(|binding| binding.role == ActorRole::Publication)
-            .map(|binding| binding.actor.clone());
-        let permissions = match self.capability_probe_credential(config) {
+        let bound_actor = publication.map(|binding| binding.actor.clone());
+        let permissions = match self
+            .capability_probe_credential(publication.map(|binding| &binding.credential_ref))
+        {
             ProbeCredential::Resolved(credential) => {
                 // The authorization axis is the bound publication
                 // actor's rights: the resolved credential must
@@ -1463,7 +1539,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 match (bound_actor, proven) {
                     (Some(bound), Some(actor)) if actor == bound => {
                         self.client.set_credential(Some(credential));
-                        self.client.read_permissions(&config.host.repository).ok()
+                        self.client.read_permissions(&repository).ok()
                     }
                     _ => None,
                 }
@@ -1480,13 +1556,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 self.client.set_credential(None);
                 let proven = self.client.viewer().ok().flatten().and_then(|login| {
                     HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: config.host.repository.host.clone(),
+                        host: host.clone(),
                         actor,
                     })
                 });
                 match (bound_actor, proven) {
                     (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.read_permissions(&config.host.repository).ok()
+                        self.client.read_permissions(&repository).ok()
                     }
                     _ => None,
                 }
@@ -1497,25 +1573,98 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass: source and issue reads after the report run under the
         // ambient identity, exactly as before the probe.
         self.client.set_credential(None);
+        let latest = latest_capability_entries(store, &host)?;
+        // A scoped pass whose probe could not prove the bound
+        // credential is a no-op over an existing report: every merged
+        // entry would carry or synthesize nothing the pass confirmed,
+        // and recording it or re-driving waiters on it would release
+        // parked publishes on carried grants the pass never proved —
+        // a revoked credential's stale `authorized` kept current by
+        // verbatim carry. An empty ledger still gets the honest
+        // `unknown` synthesis the unscoped failure path records; a
+        // partial ledger (a capability first declared after the last
+        // report) defers that synthesis to the next proving pass.
+        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+            return Ok(());
+        }
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
-            .map(|capability| CapabilityEntry {
-                capability: *capability,
-                support: if Self::implements(*capability) {
-                    CapabilityState::Supported
-                } else {
-                    CapabilityState::Denied
-                },
-                authorization: capability_authorization(*capability, permissions),
+            .map(|capability| {
+                // The scope's granted set is the Work's required
+                // capability set: under a scope only those entries
+                // take the fresh probed declaration; every other
+                // entry repeats the previous report's row verbatim —
+                // `support` included — so the bounded report cannot
+                // widen authorization beyond the scope's grant, and a
+                // carried grant can never become usable through a
+                // support bit a pass neither owns nor probed. A probe
+                // that could not prove the bound credential writes
+                // back exactly what it read: the in-scope entry
+                // carries the previous row verbatim too — `support`
+                // included — so the failed probe can neither promote
+                // a carried grant through a fresh support bit nor
+                // downgrade what a stronger report recorded.
+                let scoped_refresh = scoped_work
+                    .as_ref()
+                    .is_none_or(|work| work.binding.required_capabilities.contains(capability));
+                let carries_previous =
+                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                if carries_previous
+                    && let Some(previous) = latest
+                        .as_ref()
+                        .and_then(|entries| entries.iter().find(|e| e.capability == *capability))
+                {
+                    return previous.clone();
+                }
+                CapabilityEntry {
+                    capability: *capability,
+                    support: if Self::implements(*capability) {
+                        CapabilityState::Supported
+                    } else {
+                        CapabilityState::Denied
+                    },
+                    authorization: if permissions.is_some() && scoped_refresh {
+                        capability_authorization(*capability, permissions)
+                    } else if scoped_work.is_some() {
+                        latest
+                            .as_ref()
+                            .and_then(|entries| {
+                                entries.iter().find(|e| e.capability == *capability)
+                            })
+                            .map(|entry| entry.authorization)
+                            .unwrap_or(CapabilityState::Unknown)
+                    } else {
+                        capability_authorization(*capability, permissions)
+                    },
+                }
             })
             .collect();
         capabilities.sort_by_key(|entry| entry.capability);
-        let latest = latest_capability_entries(store, &host)?;
         if latest
             .as_ref()
             .is_some_and(|entries| same_capability_set(entries, &capabilities))
         {
+            // An unchanged report costs no durable row — but the pass
+            // still owes the `capability_held` re-drive the suppressed
+            // ingest would have run: the sweep is the only event that
+            // releases a parked publish chain, and a Work whose merged
+            // report repeats the latest (an earlier bounded report
+            // already recorded its grant) would otherwise stay parked
+            // behind an authorized ledger forever. The re-drive takes
+            // the suppressed observation's bound: the scoped Work for
+            // a bounded pass, host-wide for an unscoped one. A pass
+            // that proved nothing re-drives nothing: the released rows
+            // are always ones this pass freshly confirmed.
+            if permissions.is_some() {
+                workloop_core::work::reassess_capability_waiters(
+                    store,
+                    config,
+                    &host,
+                    scoped_work.as_ref().map(|work| &work.id),
+                    now_unix_seconds,
+                )?;
+            }
             return Ok(());
         }
         self.ingest(
@@ -1523,7 +1672,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             config,
             Observation {
                 delivery: None,
-                subject_work_id: None,
+                subject_work_id: scoped_work.map(|work| work.id),
                 subject_execution_id: None,
                 fact: ObservationFact::CapabilityReport { host, capabilities },
                 observed_unix_seconds: now_unix_seconds,
@@ -1605,15 +1754,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             self.client
                 .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
         }
-        // A scoped (`run --work`) pass is diagnostic: the CapabilityReport
-        // ingest re-drives `maybe_publish` for every Waiting execution on
-        // this host, so emitting it here would record publish intents for
-        // Works outside the scope. The scoped work's own chain still
-        // advances through its own ingest events; the unscoped driver owns
-        // the host-wide capability redrive.
-        if scope.is_none() {
-            self.report_capabilities(store, config, now)?;
-        }
+        // Every pass issues the capability report it can honestly
+        // emit. The unscoped pass owns the host's complete
+        // declaration; a scoped (`run --work`) pass issues a bounded
+        // report carrying the scoped Work as subject, so the
+        // ingest's `capability_held` re-drive touches only that
+        // Work's lane and a scoped-only installation recovers a
+        // poisoned ledger without an unscoped pass (#454).
+        self.report_capabilities(store, config, now, scope)?;
         let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             if !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)? {
@@ -1806,12 +1954,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// [`MAX_CONFLICT_RECHECKS_PER_PASS`] shared across every merge.
     /// Detecting the merge itself is bounded the same way: a recorded
     /// change with no recorded merge pays at most
-    /// [`MAX_MERGE_CHECKS_PER_PASS`] pull reads per pass. Detection
-    /// reads and merge scans share one least-recently-serviced
-    /// ordering — a consumed detection read and a consumed scan slot
-    /// both stamp the same durable service cursor — so a deferred pair
-    /// is reached on a later pass and a terminal Work's change cannot
-    /// re-read unboundedly or starve behind a constant leading set.
+    /// [`MAX_MERGE_CHECKS_PER_PASS`] pull reads per pass. The worklist
+    /// is keyed per change (#744): several Works bound to the same pull
+    /// share one candidate — one read stamps every bound Work's
+    /// service cursor and records each lane's merge evidence, so
+    /// fan-out can neither duplicate a `merge-check:` deferred key nor
+    /// multiply the reads a pass issues. Detection reads and merge
+    /// scans share one least-recently-serviced ordering — a consumed
+    /// detection read and a consumed scan slot both stamp the same
+    /// durable service cursor — so a deferred change is reached on a
+    /// later pass and a terminal Work's change cannot re-read
+    /// unboundedly or starve behind a constant leading set.
     /// The bound orders the candidates, not just their count: siblings
     /// with no recorded verdict for the current `(head, base)` pair and
     /// siblings whose recorded verdict is still provisional are checked
@@ -1841,24 +1994,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Works included, whose change can still merge — cannot make
         // remote reads unbounded.
         let mut merge_checks = 0usize;
+        /// One Work bound to a change: its own service cursor and its
+        /// own merge evidence slot — a shared change still records
+        /// per-work state, it just costs the pass one remote read.
+        struct MergeMember {
+            work_id: WorkId,
+            /// The member's recorded merge evidence `(head, base,
+            /// target)` — durable proof that needs no pull re-read.
+            recorded: Option<(CommitRevision, CommitRevision, String)>,
+        }
+        /// #744: the worklist is derived per change, not per
+        /// (Work, change) pair — several Works bound to the same pull
+        /// produce one candidate, so the deferred remainder names each
+        /// change once and one remote read services every bound Work.
         struct MergeCandidate {
-            /// Sort key: the pair's least-recently-serviced record
+            /// Sort key: the least-recently-serviced member's record
             /// position, shared across recorded merges and unmerged
             /// pairs — a consumed detection read and a consumed merge
             /// scan both stamp the same durable service record, so
-            /// a deferred pair is reached on a later pass (`i64::MIN`
+            /// a deferred change is reached on a later pass (`i64::MIN`
             /// when never serviced). The service sequence breaks the
-            /// same-second tie, so once every pair is serviced the
+            /// same-second tie, so once every change is serviced the
             /// rotation keeps moving instead of freezing on a constant
             /// leading set.
             key: (i64, i64),
-            work_id: WorkId,
             change: ChangeRequestRef,
-            /// The recorded merge evidence `(head, base, target)` —
-            /// durable proof that needs no pull re-read.
-            recorded: Option<(CommitRevision, CommitRevision, String)>,
+            members: Vec<MergeMember>,
         }
         let mut candidates: Vec<MergeCandidate> = Vec::new();
+        let mut positions: HashMap<ChangeRequestRef, usize> = HashMap::new();
         for (work_id, change) in recorded_change_pairs(store, scope)? {
             if change.repository != config.host.repository
                 || !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)?
@@ -1875,27 +2039,39 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // so pairs serviced within the same second still rotate.
             let key =
                 latest_recorded_merge_check(store, &work_id, &change)?.unwrap_or((i64::MIN, 0));
-            candidates.push(MergeCandidate {
-                key,
-                work_id,
-                change,
-                recorded,
-            });
+            let member = MergeMember { work_id, recorded };
+            match positions.entry(change.clone()) {
+                Entry::Occupied(slot) => {
+                    // One stale bound Work keeps the whole change at
+                    // the head of the queue; equal keys keep
+                    // first-seen order so the sort below is fully
+                    // deterministic.
+                    let candidate = &mut candidates[*slot.get()];
+                    candidate.key = candidate.key.min(key);
+                    candidate.members.push(member);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(candidates.len());
+                    candidates.push(MergeCandidate {
+                        key,
+                        change,
+                        members: vec![member],
+                    });
+                }
+            }
         }
         candidates.sort_by_key(|c| c.key);
         let check_epoch = new_id("merge-check");
         for MergeCandidate {
-            work_id,
-            change,
-            recorded,
-            ..
+            change, members, ..
         } in candidates
         {
-            // A merge already recorded needs no pull re-read: its head,
-            // base and target branch are durable evidence. Only an
-            // unobserved merge is read to detect it — and that read
-            // holds the same deadline and per-pass bound as every other
-            // remote read in this loop.
+            // A merge already recorded on any bound Work needs no pull
+            // re-read: its head, base and target branch are durable
+            // evidence. Only an unobserved merge is read to detect it —
+            // and that read holds the same deadline and per-pass bound
+            // as every other remote read in this loop.
+            let recorded = members.iter().find_map(|member| member.recorded.clone());
             let (head, target_branch, base_hint, newly_detected) = match recorded {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
@@ -1918,65 +2094,71 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         Ok(pull) => pull,
                         // A read outage invents no merge and no conflict,
                         // but the read still ran — it must leave the
-                        // durable ordering record or the failing pair
-                        // leads the queue again on every later pass and
-                        // starves the deferred tail.
+                        // durable ordering record on every bound Work or
+                        // the failing change leads the queue again on
+                        // every later pass and starves the deferred tail.
                         Err(_) => {
-                            self.record_merge_check(
-                                store,
-                                config,
-                                &work_id,
-                                &change,
-                                None,
-                                &check_epoch,
-                                now,
-                            )?;
+                            for member in &members {
+                                self.record_merge_check(
+                                    store,
+                                    config,
+                                    &member.work_id,
+                                    &change,
+                                    None,
+                                    &check_epoch,
+                                    now,
+                                )?;
+                            }
                             continue;
                         }
                     };
                     if !pull.merged {
-                        // A closed-unmerged pull retires the bound open
+                        // A closed-unmerged pull retires each bound open
                         // stage the same way the bound-change refresh
                         // reports it (#578). The durable check record
                         // still advances the ordering key.
                         if pull.state == PullState::Closed {
-                            self.poll_ingest(
-                                store,
-                                config,
-                                Observation {
-                                    delivery: Some(DeliveryId {
-                                        scope: DeliveryScope::Host {
-                                            host: change.repository.host.clone(),
+                            for member in &members {
+                                self.poll_ingest(
+                                    store,
+                                    config,
+                                    Observation {
+                                        delivery: Some(DeliveryId {
+                                            scope: DeliveryScope::Host {
+                                                host: change.repository.host.clone(),
+                                            },
+                                            source: "github.merge".into(),
+                                            event_id: format!(
+                                                "merge-closed:{}:{change}#{check_epoch}",
+                                                member.work_id.0.as_str(),
+                                            ),
+                                        }),
+                                        subject_work_id: Some(member.work_id.clone()),
+                                        subject_execution_id: None,
+                                        fact: ObservationFact::ChangeClosed {
+                                            change: change.clone(),
                                         },
-                                        source: "github.merge".into(),
-                                        event_id: format!(
-                                            "merge-closed:{}:{change}#{check_epoch}",
-                                            work_id.0.as_str(),
-                                        ),
-                                    }),
-                                    subject_work_id: Some(work_id.clone()),
-                                    subject_execution_id: None,
-                                    fact: ObservationFact::ChangeClosed {
-                                        change: change.clone(),
+                                        observed_unix_seconds: now,
                                     },
-                                    observed_unix_seconds: now,
-                                },
-                                now,
-                            )?;
+                                    now,
+                                )?;
+                            }
                         }
                         // The durable check record is the ordering key
                         // the next pass sorts on; without it the same
-                        // leading pairs would be re-read every pass and
+                        // leading changes would be re-read every pass and
                         // the deferred tail would never be reached.
-                        self.record_merge_check(
-                            store,
-                            config,
-                            &work_id,
-                            &change,
-                            Some(&pull.head_sha),
-                            &check_epoch,
-                            now,
-                        )?;
+                        for member in &members {
+                            self.record_merge_check(
+                                store,
+                                config,
+                                &member.work_id,
+                                &change,
+                                Some(&pull.head_sha),
+                                &check_epoch,
+                                now,
+                            )?;
+                        }
                         continue;
                     }
                     let Ok(head) =
@@ -1985,15 +2167,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         // A merged pull whose reported head cannot be
                         // bound still consumed the read — advance the
                         // ordering key the same way a failed read does.
-                        self.record_merge_check(
-                            store,
-                            config,
-                            &work_id,
-                            &change,
-                            Some(&pull.head_sha),
-                            &check_epoch,
-                            now,
-                        )?;
+                        for member in &members {
+                            self.record_merge_check(
+                                store,
+                                config,
+                                &member.work_id,
+                                &change,
+                                Some(&pull.head_sha),
+                                &check_epoch,
+                                now,
+                            )?;
+                        }
                         continue;
                     };
                     let hint = (!pull.base_sha.is_empty())
@@ -2007,11 +2191,22 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             };
             if let Some(scanned_base) = scanned_targets.get(&target_branch) {
                 // This pass already scanned the target; another merge on
-                // the same branch adds no new base or sibling set.
-                if newly_detected {
-                    // Record the newly seen merge against the target's
-                    // fresh base so a later pass does not read its pull
-                    // again. It needs no second sibling scan.
+                // the same branch adds no new base or sibling set. A
+                // bound Work lacking the merge record still receives it —
+                // a just-detected merge binds the scanned base, a
+                // recorded merge binds its durable tuple — and every
+                // member's cursor advances: the scan that already ran
+                // covered this change's service, so it must not lead
+                // the queue again for a redundant rescan next pass.
+                for member in &members {
+                    if member.recorded.is_some() {
+                        continue;
+                    }
+                    let evidence_base = if newly_detected {
+                        scanned_base.clone()
+                    } else {
+                        base_hint.clone().unwrap_or_else(|| scanned_base.clone())
+                    };
                     self.poll_ingest(
                         store,
                         config,
@@ -2023,19 +2218,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 source: "github.merge".into(),
                                 event_id: format!(
                                     "merge:{}:{}@{}:{}",
-                                    work_id.0, change, head.object, scanned_base.object
+                                    member.work_id.0, change, head.object, evidence_base.object
                                 ),
                             }),
-                            subject_work_id: Some(work_id.clone()),
+                            subject_work_id: Some(member.work_id.clone()),
                             subject_execution_id: None,
                             fact: ObservationFact::ChangeMerged {
                                 change: change.clone(),
                                 head: head.clone(),
-                                base: scanned_base.clone(),
+                                base: evidence_base,
                                 target_branch: target_branch.clone(),
                             },
                             observed_unix_seconds: now,
                         },
+                        now,
+                    )?;
+                }
+                for member in &members {
+                    self.record_merge_check(
+                        store,
+                        config,
+                        &member.work_id,
+                        &change,
+                        Some(&head.object),
+                        &check_epoch,
                         now,
                     )?;
                 }
@@ -2059,45 +2265,60 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 .read_branch(&change.repository, &target_branch)
                 .ok()
                 .flatten()
-                .or_else(|| base_hint.map(|base| base.object));
+                .or_else(|| base_hint.as_ref().map(|base| base.object.clone()));
             let Some(base_object) = base_object else {
                 // A merge whose new base cannot be established cannot
                 // bind a repair; nothing is guessed. A detection read
-                // still ran for a newly seen pair, so it advances the
+                // still ran for a newly seen change, so it advances the
                 // ordering key rather than leading the queue forever.
                 if newly_detected {
-                    self.record_merge_check(
-                        store,
-                        config,
-                        &work_id,
-                        &change,
-                        Some(&head.object),
-                        &check_epoch,
-                        now,
-                    )?;
+                    for member in &members {
+                        self.record_merge_check(
+                            store,
+                            config,
+                            &member.work_id,
+                            &change,
+                            Some(&head.object),
+                            &check_epoch,
+                            now,
+                        )?;
+                    }
                 }
                 continue;
             };
             let Ok(base) = CommitRevision::new(change.repository.clone(), base_object) else {
                 if newly_detected {
-                    self.record_merge_check(
-                        store,
-                        config,
-                        &work_id,
-                        &change,
-                        Some(&head.object),
-                        &check_epoch,
-                        now,
-                    )?;
+                    for member in &members {
+                        self.record_merge_check(
+                            store,
+                            config,
+                            &member.work_id,
+                            &change,
+                            Some(&head.object),
+                            &check_epoch,
+                            now,
+                        )?;
+                    }
                 }
                 continue;
             };
-            // Only a merge this pass just observed mints evidence: the
-            // recorded fact's base is the target revision observed
-            // immediately after the merge — durable proof that must
-            // never be re-stamped with a later pass's fresh base. The
-            // fresh base still drives the sibling scan below.
-            if newly_detected {
+            // Mint the merge evidence for every bound Work lacking it:
+            // a merge this pass just observed binds the fresh base —
+            // the recorded fact's base is the target revision observed
+            // immediately after the merge, durable proof that must
+            // never be re-stamped with a later pass's fresh base — so
+            // a bound Work that never recorded the merge receives the
+            // recorded tuple. The fresh base still drives the sibling
+            // scan below.
+            for member in &members {
+                if member.recorded.is_some() {
+                    continue;
+                }
+                let evidence_base = if newly_detected {
+                    base.clone()
+                } else {
+                    base_hint.clone().unwrap_or_else(|| base.clone())
+                };
                 self.poll_ingest(
                     store,
                     config,
@@ -2109,15 +2330,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             source: "github.merge".into(),
                             event_id: format!(
                                 "merge:{}:{}@{}:{}",
-                                work_id.0, change, head.object, base.object
+                                member.work_id.0, change, head.object, evidence_base.object
                             ),
                         }),
-                        subject_work_id: Some(work_id.clone()),
+                        subject_work_id: Some(member.work_id.clone()),
                         subject_execution_id: None,
                         fact: ObservationFact::ChangeMerged {
                             change: change.clone(),
                             head: head.clone(),
-                            base: base.clone(),
+                            base: evidence_base,
                             target_branch: target_branch.clone(),
                         },
                         observed_unix_seconds: now,
@@ -2129,18 +2350,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             merge_scans += 1;
             scanned_targets.insert(target_branch.clone(), base.clone());
             // A consumed scan slot stamps the same durable service
-            // cursor a detection read does: the pair sorts behind the
-            // never-serviced remainder next pass instead of leading
-            // the queue again and starving the deferred tail.
-            self.record_merge_check(
-                store,
-                config,
-                &work_id,
-                &change,
-                Some(&head.object),
-                &check_epoch,
-                now,
-            )?;
+            // cursor a detection read does — on every bound Work: the
+            // change sorts behind the never-serviced remainder next
+            // pass instead of leading the queue again and starving
+            // the deferred tail.
+            for member in &members {
+                self.record_merge_check(
+                    store,
+                    config,
+                    &member.work_id,
+                    &change,
+                    Some(&head.object),
+                    &check_epoch,
+                    now,
+                )?;
+            }
             let siblings = match self
                 .client
                 .list_open_pulls_on_base(&change.repository, &target_branch)
@@ -4179,7 +4403,7 @@ fn attribute_change(
                 return Ok(Some((intent.work_id.clone(), execution)));
             }
         }
-        for observation in tx.all_observations()? {
+        for observation in tx.observations_for_change(change)? {
             if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
                 && c == change
                 && let Some(work_id) = observation.subject_work_id
@@ -4249,7 +4473,11 @@ fn latest_capability_entries(
 ) -> Result<Option<Vec<CapabilityEntry>>, StoreError> {
     store.transact(|tx| {
         let mut latest: Option<(i64, usize, Vec<CapabilityEntry>)> = None;
-        for (index, o) in tx.all_observations()?.iter().enumerate() {
+        for (index, o) in tx
+            .observations_of_kind("capability_report")?
+            .iter()
+            .enumerate()
+        {
             if let ObservationFact::CapabilityReport {
                 host: report_host,
                 capabilities,

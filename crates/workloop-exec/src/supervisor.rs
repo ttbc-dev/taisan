@@ -6,10 +6,12 @@
 //! supervisor spawned.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -616,6 +618,98 @@ pub(crate) fn signal_probe_bound(pid: i32, recorded_lstart: &str) -> ProbeSignal
     plan
 }
 
+/// How much of a probe's stderr the diagnostic capture retains
+/// (#580). stderr is worker-controlled detail for a refused launch —
+/// never part of the declared stdout payload — so the capture keeps a
+/// fixed prefix and drains the rest.
+const PROBE_STDERR_KEEP: usize = 4096;
+
+/// How long the drain may still be catching up after the leader
+/// exited before the capture is reported clipped — a straggler
+/// holding the stderr pipe open must not stall the outcome behind
+/// the leader's proven exit.
+const PROBE_STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the bound-elapsed arm may wait for the waiter thread to
+/// reap the signalled leader before reporting `Bounded` — the
+/// outcome promises the leader reaped, so the call can outlive
+/// `timeout` by at most this teardown grace, once, never per
+/// attempt (#580).
+const PROBE_BOUND_REAP_GRACE: Duration = Duration::from_secs(2);
+
+/// The drain's poll tick: short enough that an abandoned drain
+/// thread exits promptly, long enough that an idle probe's stream
+/// does not busy-loop.
+const PROBE_DRAIN_TICK_MS: i32 = 100;
+
+/// How long the exited arm may wait for an abandoned drain to report
+/// the stderr prefix it already retained — the drain observes
+/// `abandon` within one poll tick, so a few ticks of slack collects
+/// the captured evidence rather than discarding it. This is
+/// post-signal teardown slack, like `PROBE_BOUND_REAP_GRACE`: it
+/// never extends the probe's own running time (#580).
+const PROBE_STDERR_DRAIN_SETTLE: Duration = Duration::from_millis(500);
+
+/// Drain a probe's stderr to EOF, retaining the first
+/// `PROBE_STDERR_KEEP` bytes — past the cap bytes are discarded, so a
+/// verbose probe can neither grow memory nor block on a full pipe.
+/// Each read is polled on a tick so `abandon` is observed even while
+/// no bytes arrive: a straggler that escaped the group (`setsid`)
+/// holding the pipe open past the drain grace must not pin this
+/// thread for its lifetime (#580). Returns `(retained, truncated)`:
+/// `truncated` marks a clipped prefix, a read failure, an abandoned
+/// drain, or any other incomplete capture — an incomplete capture is
+/// never reported as a clean empty stream.
+fn drain_probe_stderr<R: Read + AsRawFd>(mut reader: R, abandon: &AtomicBool) -> (Vec<u8>, bool) {
+    let fd = reader.as_raw_fd();
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        if abandon.load(Ordering::Relaxed) {
+            truncated = true;
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` names the probe's pipe read end, which
+        // `reader` owns for the whole call; polling it does not
+        // mutate it.
+        let ready = unsafe { libc::poll(&mut pfd, 1, PROBE_DRAIN_TICK_MS) };
+        if ready == 0 {
+            continue; // idle tick — re-check the abandon flag
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue; // a signal landing mid-poll is not stream end
+            }
+            truncated = true;
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = PROBE_STDERR_KEEP.saturating_sub(retained.len());
+                let take = room.min(n);
+                retained.extend_from_slice(&buf[..take]);
+                if n > take {
+                    truncated = true;
+                }
+            }
+            // A signal landing mid-read is not stream end.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (retained, truncated)
+}
+
 impl PosixProcessControl {
     /// Capture a reuse-resistant identity for an existing process —
     /// the caller's own pid when claiming the run lease. Returns an
@@ -1111,13 +1205,14 @@ impl ProcessControlPort for PosixProcessControl {
         };
         // Same containment as `spawn`: own process group so a bound can
         // reach the whole tree the leader did not let escape. stderr is
-        // dropped — only the declared stdout payload is evidence.
+        // captured bounded — diagnostic detail for a refused launch,
+        // never part of the declared stdout payload (#580).
         let mut cmd = Command::new(program);
         cmd.args(&argv[1..])
             .current_dir(cwd)
             .process_group(0)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         apply_worker_env(&mut cmd, env);
         // The bound is anchored before the spawn so a retried
         // `ETXTBSY` spends the probe's own budget, never extends it.
@@ -1146,15 +1241,62 @@ impl ProcessControlPort for PosixProcessControl {
                 });
             }
         };
+        // The stderr drain runs beside the waiter: it keeps reading to
+        // EOF past the retention cap, so a probe that writes more than
+        // we keep can neither grow memory nor stall on a full pipe.
+        // `abandon_stderr` releases it on every path that stops caring
+        // — a straggler that escaped the group (`setsid`) would
+        // otherwise pin the thread on its still-open write end for
+        // its whole lifetime.
+        let abandon_stderr = Arc::new(AtomicBool::new(false));
+        let stderr_pipe = child.stderr.take().expect("stderr was piped");
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        {
+            let abandon = abandon_stderr.clone();
+            std::thread::spawn(move || {
+                let _ = stderr_tx.send(drain_probe_stderr(stderr_pipe, &abandon));
+            });
+        }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(output)) => Ok(ProbeOutcome::Exited {
-                stdout: output.stdout,
-                success: output.status.success(),
-            }),
+            Ok(Ok(output)) => {
+                // The leader exited — its own stderr is flushed, but a
+                // straggler can still hold the pipe. The drain wait is
+                // capped by the probe's own deadline rather than the
+                // full grace: a straggler holding the pipe past the
+                // bound can never push the return past `timeout`. Past
+                // the wait the capture is reported clipped, never as a
+                // clean empty stream — the group is signalled so a
+                // same-group straggler cannot keep writing, and the
+                // drain is abandoned so a group-escaped (`setsid`)
+                // straggler cannot pin the drain thread and its fd
+                // either. The abandoned drain reports the prefix it
+                // already retained within one poll tick — that
+                // evidence is collected under a bounded settle rather
+                // than discarded as a bare clipped marker (#580).
+                let drain_budget = PROBE_STDERR_DRAIN_GRACE
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let (stderr, stderr_truncated) = match stderr_rx.recv_timeout(drain_budget) {
+                    Ok(report) => report,
+                    Err(_) => {
+                        signal_probe_bound(pid, &started_at);
+                        abandon_stderr.store(true, Ordering::Relaxed);
+                        stderr_rx
+                            .recv_timeout(PROBE_STDERR_DRAIN_SETTLE)
+                            .unwrap_or((Vec::new(), true))
+                    }
+                };
+                Ok(ProbeOutcome::Exited {
+                    stdout: output.stdout,
+                    success: output.status.success(),
+                    exit_code: output.status.code(),
+                    stderr,
+                    stderr_truncated,
+                })
+            }
             Ok(Err(e)) => {
                 // The wait itself failed and the child's fate is
                 // unknown — the bound still applies: signal whatever of
@@ -1163,6 +1305,7 @@ impl ProcessControlPort for PosixProcessControl {
                 // outlive the bound on a wait-channel error either.
                 signal_probe_bound(pid, &started_at);
                 let _ = self.reap(pid);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 Err(SpawnError::Unknown {
                     reason: format!("wait {program}: {e}"),
                     pgid: Some(pid),
@@ -1181,7 +1324,8 @@ impl ProcessControlPort for PosixProcessControl {
                 // leader were stopped, so an unsignalled wedged probe
                 // reports unknown fate instead.
                 let plan = signal_probe_bound(pid, &started_at);
-                let _ = receiver.recv_timeout(Duration::from_secs(2));
+                let _ = receiver.recv_timeout(PROBE_BOUND_REAP_GRACE);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 match plan {
                     ProbeSignalPlan::Nothing => Err(SpawnError::Unknown {
                         reason: format!(
@@ -1472,11 +1616,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             .join(format!("inv-{}", isolation::sanitize_key(invocation_id)))
     }
 
-    /// The disposable workspace snapshot an InvariantCheck Invocation
-    /// runs against — a full copy of the producing workspace taken at
-    /// consume time, so the check leg reads the produced state but can
-    /// never mutate it: its writes land in the copy, reclaimed with
-    /// the Invocation's lifecycle like the launch scratch. The
+    /// The disposable workspace snapshot a read-role Invocation —
+    /// InvariantCheck or Review — runs against. For the check it is a
+    /// clone of the produced commit; for the review, a clone of the
+    /// bound diff head carrying the bound diff base. The snapshot
+    /// reads produced state but can never mutate the producing
+    /// workspace: its writes land in the copy, reclaimed with the
+    /// Invocation's lifecycle like the launch scratch. The
     /// mount-level read-only bind the worker protocol specifies is the
     /// separate namespace slice; until it lands, the snapshot is the
     /// enforcement that keeps the producing workspace — and the
@@ -1531,12 +1677,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// Resolve the runtime boundary for one contained launch or probe.
     /// `Ok(None)` when no boundary is installed — the contained launch
     /// then binds no credential, provider config, or proxy (the
-    /// v1-compatible empty boundary). `Err` is a typed refusal
-    /// (`credential.*`, `provider_config.*`, `egress.*`) the caller
-    /// carries as a launch repair — never an ambient fallback.
-    fn boundary_grant(&self) -> Result<Option<BoundaryGrant>, String> {
+    /// v1-compatible empty boundary). `stage_credential` is false for
+    /// a caller that never mounts `/taisan/runtime-auth` — the grant
+    /// then skips writing the resolved secret to a staged file at all
+    /// while still resolving it for source masking and provider-config
+    /// validation (#580). `Err` is a typed refusal (`credential.*`,
+    /// `provider_config.*`, `egress.*`) the caller carries as a launch
+    /// repair — never an ambient fallback.
+    fn boundary_grant(&self, stage_credential: bool) -> Result<Option<BoundaryGrant>, String> {
         match &self.runtime_boundary {
-            Some(boundary) => boundary.ensure().map(Some),
+            Some(boundary) if stage_credential => boundary.ensure().map(Some),
+            Some(boundary) => boundary.ensure_without_staging().map(Some),
             None => Ok(None),
         }
     }
@@ -1546,8 +1697,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// runtime boundary becomes sandbox binds. The plan's boundary
     /// fields (`runtime_auth`, `provider_config`, `proxy_sock`) are
     /// filled from the grant here; a proxy grant also relay-wraps the
-    /// inner argv and exports `HTTPS_PROXY`. `Err` is a typed boundary
-    /// refusal; there is no unwrapped fallback.
+    /// inner argv and exports `HTTPS_PROXY`. `mount_runtime_auth`
+    /// keeps the resolved runtime credential out of describe probes —
+    /// a probe runs worker argv whose stderr now feeds a durable
+    /// refusal record, so a mounted credential would be a leak path;
+    /// the probe grant therefore never stages a credential file at
+    /// all (#580). Session launches always stage and mount it. `Err`
+    /// is a typed boundary refusal; there is no unwrapped fallback.
     fn contained_exec(
         &self,
         primitive: &Path,
@@ -1555,13 +1711,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
         inner_argv: &[String],
         inner_cwd: &str,
         env: &WorkerEnv,
+        mount_runtime_auth: bool,
     ) -> Result<(Vec<String>, WorkerEnv), String> {
-        let grant = self.boundary_grant()?;
+        let grant = self.boundary_grant(mount_runtime_auth)?;
         let proxy_granted = grant
             .as_ref()
             .is_some_and(|grant| grant.proxy_sock.is_some());
         if let Some(grant) = &grant {
-            plan.runtime_auth = grant.credential_file.clone();
+            if mount_runtime_auth {
+                plan.runtime_auth = grant.credential_file.clone();
+            }
             plan.provider_config = grant.provider_config.clone();
             plan.proxy_sock = grant.proxy_sock.clone();
             if let Some(source) = &grant.credential_source {
@@ -1658,7 +1817,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 } else {
                     "/tmp"
                 };
-                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env)
+                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env, false)
             }
         }
     }
@@ -1751,6 +1910,142 @@ impl<P: ProcessControlPort> Supervisor<P> {
             snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", produced])?;
         } else {
             copy_workspace_tree(&source, &dest)?;
+        }
+        Ok(dest)
+    }
+
+    /// The disposable workspace snapshot a v2 Review Invocation runs
+    /// against — the read-role counterpart of the check's snapshot,
+    /// cloned at the bound diff `head` and carrying the bound diff
+    /// `base` (#764). A review never mounts the shared `ws-<work>`
+    /// checkout: for an adopted Work nothing ever populates that tree
+    /// — mounting it handed the worker an empty directory where the
+    /// diff could resolve neither bound object and the review lane
+    /// parked on `unavailable` — and for a lane Work the reviewed
+    /// artifact is the committed produced state, not whatever
+    /// uncommitted residue the writer left. The object source is the
+    /// first trusted store carrying `head`: the installation-owned
+    /// durable handoff repository `ensure_adopted_custody` populates,
+    /// then the Work's configured source mirror, where an adopted
+    /// head lives before the handoff sweep exports it. The producing
+    /// workspace is never a fetch source — `ws-<work>` is
+    /// worker-writable, and the fetch-direction contract bounds
+    /// trusted snapshot sources to installation-owned stores and the
+    /// operator-configured mirror; a serving side would read the
+    /// source's repo-local config, which a worker controls inside its
+    /// own `.git`. The same trusted pair also supplies a `base`
+    /// unreachable from the head's history — a rebased change's fork
+    /// point the handoff repository already holds for an adopted Work
+    /// via `ensure_adopted_custody`, or the mirror under the raw-sha
+    /// fetch allowance `build_staging` already relies on. The snapshot fetches only the bound objects, never clones:
+    /// a local clone copies every advertised ref — and for the
+    /// installation-wide handoff repository every Work's export —
+    /// into the worker-visible `.git`, while a fetch-by-sha imports
+    /// just the bound head's closure; a fresh `.git` keeps the
+    /// worker-writable source's hooks, filters, and `core.worktree`
+    /// redirect off the supervisor side alike. Bound object ids are
+    /// proven `cat-file -t == commit` — the same type proof the
+    /// remote workspace builder requires — so a tree or blob bound in
+    /// the target refuses rather than launches. A launch whose bound
+    /// objects resolve nowhere refuses — it never mounts an empty
+    /// tree.
+    fn snapshot_review_workspace(
+        &self,
+        invocation: &Invocation,
+        base: &str,
+        head: &str,
+        mirror: Option<&Path>,
+    ) -> Result<PathBuf, ExecError> {
+        let dest = self.check_workspace(&invocation.id.0);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        // A bound object id is proven a commit, never merely present:
+        // `checkout --detach` would catch a non-commit `head`, but
+        // `base` is only ever read by the worker's diff — a tree or
+        // blob bound there would launch against the wrong target
+        // unless the snapshot demands `cat-file -t == commit` exactly
+        // as the remote workspace builder does.
+        let is_commit = |repo: &Path, object: &str| {
+            crate::workspace::git(repo, &["cat-file", "-t", object])
+                .map(|kind| kind == "commit")
+                .unwrap_or(false)
+        };
+        // Trusted stores only: the durable handoff repository first —
+        // it already owns produced/head custody — then the
+        // operator-configured mirror. The worker-writable `ws-<work>`
+        // is never consulted: a fetched-from repository's serving
+        // side reads its repo-local config, and the worker controls
+        // every bit inside its own `.git`.
+        let trusted_source_for = |sha: &str| {
+            self.handoff
+                .as_ref()
+                .filter(|layout| is_commit(&layout.repository, sha))
+                .map(|layout| layout.repository.clone())
+                .or_else(|| {
+                    mirror
+                        .filter(|mirror| is_commit(mirror, sha))
+                        .map(Path::to_path_buf)
+                })
+        };
+        let Some(object_source) = trusted_source_for(head) else {
+            return Err(ExecError::Fault(
+                "review snapshot: no repository carries the bound head".into(),
+            ));
+        };
+        std::fs::create_dir_all(&dest)?;
+        let snapshot_git = |dir: &Path, args: &[&str]| {
+            crate::workspace::git(dir, args).map_err(|e| {
+                ExecError::Fault(format!("review snapshot git {}: {e}", args.join(" ")))
+            })
+        };
+        // The worker-visible `.git` carries only the bound objects'
+        // closure — a fetch-by-sha, never a clone, so no source ref
+        // (workspace branches, the handoff repository's other-Work
+        // exports, mirror branches) lands in the checkout.
+        snapshot_git(&dest, &["init", "--quiet"])?;
+        snapshot_git(
+            &dest,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                object_source.to_string_lossy().as_ref(),
+                &format!("+{head}"),
+            ],
+        )?;
+        snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", head])?;
+        if !is_commit(&dest, base) {
+            // The bound fork point may be unreachable from the head's
+            // history; import the raw object from the first trusted
+            // store carrying it — the handoff repository holds the
+            // fork point `ensure_adopted_custody` imported for an
+            // adopted Work, the mirror is the store `build_staging`
+            // already fetches raw objects from under the same
+            // upload-pack allowance — never the worker-writable
+            // workspace.
+            let Some(base_source) = trusted_source_for(base) else {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            };
+            snapshot_git(
+                &dest,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    base_source.to_string_lossy().as_ref(),
+                    &format!("+{base}"),
+                ],
+            )?;
+            if !is_commit(&dest, base) {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            }
         }
         Ok(dest)
     }
@@ -2004,11 +2299,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // sandbox wherever a covered bind carries it unless the mount
         // plans shadow it — the same source `contained_exec` masks for
         // launches. Resolved once per pass (only when a verification
-        // sandbox is configured); a boundary refusal fails the
-        // verification closed — recorded `Inconclusive` — rather than
-        // masking nothing.
+        // sandbox is configured); this path only reads the source, so
+        // the grant is non-staging — a consumerless `runtime-auth.*`
+        // copy would be secret material written for nothing (#580).
+        // A boundary refusal fails the verification closed — recorded
+        // `Inconclusive` — rather than masking nothing.
         let credential_source = if layout.verification.is_some() {
-            self.boundary_grant()
+            self.boundary_grant(false)
                 .map(|grant| grant.and_then(|grant| grant.credential_source))
         } else {
             Ok(None)
@@ -2055,8 +2352,313 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
             }
         }
+        self.drive_adopted_verifications(
+            store,
+            layout,
+            scope,
+            clock,
+            deadline,
+            &credential_source,
+            &mut placement_conflict,
+        )?;
         if let Some(detail) = placement_conflict {
             return Err(ExecError::Fault(detail));
+        }
+        Ok(())
+    }
+
+    /// The adopted-head half of the verification drive (#664): an
+    /// adopted Work whose approved spec binds proof items owes its
+    /// adopted head the same verification a handoff gets — custody
+    /// first (the durable artifact ref names the head inside the
+    /// handoff repository), then the shared verify loop under the
+    /// provenance row's own placement pin. A subject whose row is not
+    /// yet minted is minted here from the configured source mirror;
+    /// when the mirror is missing or lacks the objects, every
+    /// unsettled requirement records the operational marker the
+    /// runner itself would write — repair-owed unavailability, never
+    /// a silent pending-forever. Custody fetch failures fall through
+    /// to `run_verifications`, which records the marker its own
+    /// runner produces for a missing ref (local `operational`,
+    /// remote `artifact_unavailable` bound to the pinned executor).
+    /// Live runs on an older adopted head are still owed their
+    /// acknowledge (#602 Stage D, R3's adopted twin).
+    #[allow(clippy::too_many_arguments)]
+    fn drive_adopted_verifications(
+        &self,
+        store: &impl Store,
+        layout: &crate::handoff::HandoffLayout,
+        scope: Option<&WorkId>,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        credential_source: &crate::handoff::CredentialMaskSource,
+        placement_conflict: &mut Option<String>,
+    ) -> Result<(), ExecError> {
+        let live: std::collections::BTreeSet<String> = store
+            .transact(|tx| tx.live_verification_runs())?
+            .into_iter()
+            .filter(|r| r.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX))
+            .map(|r| r.artifact_id)
+            .collect();
+        for work in store.transact(|tx| tx.works())? {
+            if deadline_reached(clock, deadline) {
+                break;
+            }
+            if let Some(work_id) = scope
+                && work.id != *work_id
+            {
+                continue;
+            }
+            if work.provenance != WorkProvenance::Adopted && work.change_binding.is_none() {
+                continue;
+            }
+            // The drive reads the spec the gate assesses — the Work's
+            // approved revision, never live configuration.
+            let Some(approved) =
+                store.transact(|tx| tx.spec(&work.id, Some(work.approved_spec)))?
+            else {
+                continue;
+            };
+            let proof_owed = approved.payload.lanes.invariant_check
+                && approved
+                    .payload
+                    .invariant_set
+                    .as_ref()
+                    .is_some_and(|s| s.items.iter().any(|i| i.proof().is_some()));
+            let spec = crate::handoff::VerifySpec {
+                verification_argv: approved.payload.verification_argv.clone(),
+                verification_egress_hosts: Vec::new(),
+                verification_writable_paths: approved
+                    .payload
+                    .verification_writable_paths
+                    .clone()
+                    .unwrap_or_default(),
+            };
+            let prefix = format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0);
+            let mut artifact_ids: Vec<String> = live
+                .iter()
+                .filter(|id| id.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let target = store.transact(|tx| workloop_core::work::current_target(tx, &work.id))?;
+            if proof_owed && let Some(target) = &target {
+                let current = format!("{prefix}{}", target.head.object);
+                if !artifact_ids.contains(&current) {
+                    artifact_ids.push(current);
+                }
+            }
+            for artifact_id in artifact_ids {
+                if deadline_reached(clock, deadline) {
+                    break;
+                }
+                self.drive_adopted_subject(
+                    store,
+                    layout,
+                    &work,
+                    &spec,
+                    &artifact_id,
+                    credential_source,
+                    clock,
+                    placement_conflict,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drive one adopted verification subject: mint or load the
+    /// provenance row, best-effort establish custody, then run the
+    /// shared verify loop. Error handling matches the handoff sweep —
+    /// a compare-and-set conflict or a transport failure is the next
+    /// pass's work, a placement conflict is permanent and reported
+    /// after the pass, a store or filesystem failure aborts it.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_adopted_subject(
+        &self,
+        store: &impl Store,
+        layout: &crate::handoff::HandoffLayout,
+        work: &Work,
+        spec: &crate::handoff::VerifySpec,
+        artifact_id: &str,
+        credential_source: &crate::handoff::CredentialMaskSource,
+        clock: &mut dyn FnMut() -> i64,
+        placement_conflict: &mut Option<String>,
+    ) -> Result<(), ExecError> {
+        let result = (|| -> Result<(), crate::handoff::HandoffError> {
+            let mut row = store.transact(|tx| tx.adopted_artifact(artifact_id))?;
+            if row.is_none() {
+                // The provenance row the dispatch path would mint on a
+                // review/fix build — minted here instead when the Work
+                // never reached a dispatch: the manifest digest reads
+                // the configured source mirror exactly like
+                // `mint_adopted_artifact`. A mirror that is missing or
+                // still lacks the objects leaves custody unmet, so
+                // every unsettled requirement records the operational
+                // marker — repair-owed unavailability, not a silent
+                // pending.
+                let minted = self.mint_adopted_row(store, work, artifact_id);
+                match minted {
+                    Ok(artifact) => row = Some(artifact),
+                    Err(crate::handoff::HandoffError::Transport(_)) => {
+                        self.record_adopted_custody_failure(
+                            store,
+                            artifact_id,
+                            spec,
+                            artifact_id.rsplit('/').next().unwrap_or_default(),
+                        )?;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut subject =
+                crate::handoff::VerifySubject::Adopted(row.expect("row established above"));
+            // Custody is best-effort before the drive: a failed fetch
+            // leaves the ref unmet and the runner below records the
+            // typed marker it owns — a local subject's operational
+            // custody marker, a remote subject's executor-bound
+            // `artifact_unavailable` deferral.
+            if let Some(source) = self
+                .v2
+                .as_ref()
+                .and_then(|d| d.source_for(&work.binding.repository))
+                .filter(|s| s.path.is_dir())
+            {
+                let _ = crate::handoff::ensure_adopted_custody(
+                    layout,
+                    &source.path,
+                    artifact_id,
+                    subject.produced().unwrap_or_default(),
+                    subject.base(),
+                );
+            }
+            crate::handoff::run_verifications(
+                store,
+                layout,
+                &mut subject,
+                spec,
+                credential_source,
+                clock,
+            )
+        })();
+        match result {
+            Ok(()) => {}
+            Err(crate::handoff::HandoffError::Transport(_)) => {}
+            Err(crate::handoff::HandoffError::Store(StoreError::ConstraintConflict { .. })) => {}
+            Err(crate::handoff::HandoffError::PlacementConflict(detail)) => {
+                if placement_conflict.is_none() {
+                    *placement_conflict = Some(detail);
+                }
+            }
+            Err(crate::handoff::HandoffError::Store(e)) => return Err(ExecError::Store(e)),
+            Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
+        }
+        Ok(())
+    }
+
+    /// Mint the adopted provenance row the sweep owes a subject —
+    /// same derivation `mint_adopted_artifact` performs inside the
+    /// dispatch build, run against the Work's bound source mirror.
+    /// `Store`/`Io` faults propagate; a missing mirror or missing
+    /// objects is a `Transport` failure — custody the next pass may
+    /// still meet once the mirror lands them.
+    fn mint_adopted_row(
+        &self,
+        store: &impl Store,
+        work: &Work,
+        artifact_id: &str,
+    ) -> Result<AdoptedArtifact, crate::handoff::HandoffError> {
+        let produced = artifact_id
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                crate::handoff::HandoffError::Transport(format!(
+                    "adopted artifact id {artifact_id} names no head"
+                ))
+            })?
+            .to_string();
+        let base = work
+            .change_binding
+            .as_ref()
+            .map(|b| b.base.object.clone())
+            .unwrap_or_default();
+        let source = self
+            .v2
+            .as_ref()
+            .and_then(|d| d.source_for(&work.binding.repository))
+            .filter(|s| s.path.is_dir())
+            .ok_or_else(|| {
+                crate::handoff::HandoffError::Transport(
+                    "no repository source is configured for this work".into(),
+                )
+            })?;
+        let manifest_digest = crate::handoff::canonical_manifest_digest(
+            &source.path,
+            work.binding.repository.repository.as_str(),
+            &base,
+            &produced,
+        )?;
+        let mut artifact = AdoptedArtifact {
+            artifact_id: artifact_id.to_string(),
+            work_id: work.id.clone(),
+            produced,
+            base,
+            verification_placement: None,
+            manifest_digest,
+            recorded_seq: 0,
+        };
+        store.transact(|tx| {
+            artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: artifact.clone(),
+            })
+        })?;
+        Ok(artifact)
+    }
+
+    /// Record the custody-failure marker the runner would own (#664):
+    /// one operational `Inconclusive` per unsettled requirement —
+    /// pre-pin rows name no executor, so the marker is the
+    /// executor-free operational form rather than a deferred
+    /// placement marker.
+    fn record_adopted_custody_failure(
+        &self,
+        store: &impl Store,
+        artifact_id: &str,
+        spec: &crate::handoff::VerifySpec,
+        produced: &str,
+    ) -> Result<(), crate::handoff::HandoffError> {
+        let recorded: std::collections::HashMap<String, VerificationResult> = store
+            .transact(|tx| tx.verification_results(artifact_id))?
+            .into_iter()
+            .map(|r| (r.requirement.clone(), r))
+            .collect();
+        for (i, argv) in spec.verification_argv.iter().enumerate() {
+            if argv.is_empty() {
+                continue;
+            }
+            let requirement = format!("verification_argv[{i}]");
+            if recorded.get(&requirement).is_some_and(|r| {
+                r.argv == *argv
+                    && r.produced == produced
+                    && (matches!(
+                        r.result,
+                        VerificationOutcome::Pass | VerificationOutcome::Fail
+                    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+            }) {
+                continue;
+            }
+            crate::handoff::record_operational(
+                store,
+                artifact_id,
+                &requirement,
+                argv,
+                produced,
+                "adopted-head custody unmet: the configured source mirror \
+                 is absent or does not carry the head objects"
+                    .to_string(),
+            )?;
         }
         Ok(())
     }
@@ -2614,8 +3216,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // The probe gets the same containment the launch
                     // will: the workspace bound read-only, the
                     // generated gitconfig, no writable surfaces — and
-                    // the same runtime boundary. A boundary refusal is
-                    // a configuration repair like a refused gate.
+                    // the same runtime boundary minus the session
+                    // credential, which a probe never mounts (#580).
+                    // A boundary refusal is a configuration repair
+                    // like a refused gate.
                     match self.contained_probe(
                         gate,
                         &probe_argv,
@@ -2895,6 +3499,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -3050,6 +3655,43 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(());
         }
 
+        // A fenced binding is parked on reconcile's named Attention:
+        // the pending dispatch mints nothing under it and must not
+        // fault on it either — the recorded-start incarnation gate
+        // would abort the whole consume pass for every later request.
+        // Lifting the fence re-arms the request (#756).
+        if store
+            .transact(|tx| tx.executor_reconcile(&request.request_id))?
+            .is_some_and(|cursor| cursor.fenced_class.is_some())
+        {
+            return Ok(());
+        }
+
+        // A recorded start the endpoint already answered with a
+        // never-started verdict can never run under the recorded
+        // binding again — and where the bound incarnation is dead the
+        // recorded-start gate refuses the mismatched session with a
+        // fault that would stall the consume pass. The sealed verdict
+        // makes the refusal durable: consume the request as the
+        // placement refusal it is (#756).
+        let recorded_ops =
+            store.transact(|tx| tx.executor_operations_for_request(&request.request_id))?;
+        if crate::remote_reconcile::start_verdict_proves_never_started(&recorded_ops) {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable {
+                    detail: "the recorded start's sealed verdict proves the \
+                             writer never ran; the binding's recorded incarnation \
+                             can never dispatch it again"
+                        .into(),
+                },
+                now_unix_seconds,
+            );
+        }
+
         let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
         let unavailable = |detail: String| DispatchRefusal::PlacementUnavailable { detail };
         let endpoint = request.placement.as_ref().and_then(|p| p.endpoint.as_ref());
@@ -3086,12 +3728,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // pass — the request simply stays `ready` — while racing the
         // start would spend the one start record a request admits
         // (`executor_operations` uniqueness) on a busy answer the
-        // reconcile pass must then re-drive.
-        if crate::remote_reconcile::remote_slot_busy(
-            store,
-            &_endpoint.endpoint_id,
-            &request.request_id,
-        )? {
+        // reconcile pass must then re-drive. A request that already
+        // carries its recorded start spends nothing by resending —
+        // the same operation id replays and re-runs admission — so it
+        // must not defer: two pending peers that each read the other's
+        // stored transient answer as possibly-live would otherwise
+        // wait on one another forever, and the wire's fresh verdict is
+        // the only thing that clears the probe (#756 review).
+        let has_recorded_start = recorded_ops
+            .iter()
+            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        if !has_recorded_start
+            && crate::remote_reconcile::remote_slot_busy(
+                store,
+                &_endpoint.endpoint_id,
+                &request.request_id,
+            )?
+        {
             // The stall must be explicable on the capacity surface:
             // the same `Deferral` row local admission records for
             // `capacity_exhausted` — cleared the pass the dispatch
@@ -3160,23 +3813,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
-        // The binding's absolute deadline anchors at the Execution's
-        // recorded start — written once at first dispatch — plus the
-        // authorized runtime budget: the same anchor the durable
-        // request body's `budget.deadline_unix_seconds` carries, so a
-        // replayed dispatch re-derives the identical binding and a
-        // restart can never refund runtime (contract §8).
-        let deadline_unix_ms = store
-            .transact(|tx| tx.execution(&request.execution_id))?
-            .map(|e| {
-                e.started_unix_seconds
-                    .unwrap_or(now_unix_seconds)
-                    .saturating_add(
-                        i64::try_from(e.budget.runtime_limit_seconds).unwrap_or(i64::MAX),
-                    )
-                    .saturating_mul(1000)
-            })
-            .unwrap_or(now_unix_seconds.saturating_mul(1000));
+        // The binding's absolute deadline is the one the durable
+        // request body itself recorded: the Execution's active-runtime
+        // bound — `started + runtime_limit` shifted by the durably
+        // excluded pause spans (#710) — as `budget.deadline_unix_seconds`
+        // carried it at build time. A replayed dispatch re-derives the
+        // identical binding and a restart can never refund runtime
+        // (contract §8); a body built after a resume carries the
+        // pause-shifted instant the worker was granted.
+        let deadline_unix_ms = WorkerRequestV2::parse(&body.canonical_body)
+            .map(|wire| wire.budget.deadline_unix_seconds)
+            .map_err(|e| {
+                ExecError::Fault(format!(
+                    "recorded worker request body for {} does not parse: {e}",
+                    request.request_id
+                ))
+            })?
+            .saturating_mul(1000);
         // The request's own bound endpoint descriptor carries the
         // limits this request was admitted under (contract §8, #670):
         // sealed at admission, so a config reload never rewrites an
@@ -3262,6 +3915,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             }
+            // The recorded binding's incarnation is dead and the
+            // driver sent nothing — whether the recorded start ran is
+            // reconcile's question (#756). Park the request pending
+            // exactly like a fenced one: the consume pass continues to
+            // the requests queued behind, and the reconcile drive that
+            // runs later in the same pass resends under the live
+            // session and settles or fences the binding.
+            Err(crate::remote_dispatch::RemoteDispatchError::IncarnationDrift { .. }) => Ok(()),
             Err(crate::remote_dispatch::RemoteDispatchError::Fault(detail)) => {
                 Err(ExecError::Fault(detail))
             }
@@ -3422,8 +4083,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         // launch will: the workspace bound read-only
                         // when it exists, the generated gitconfig, and
                         // no writable surfaces — `describe` answers
-                        // inside the boundary it declares for, runtime
-                        // credential and egress profile included.
+                        // inside the boundary it declares for, egress
+                        // profile included but the session credential
+                        // excluded: a probe never mounts
+                        // `/taisan/runtime-auth` (#580).
                         let probe_workspace = self.workspace_of(&request.work_id);
                         let selected = match self.contained_probe(
                             gate,
@@ -3564,10 +4227,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // Writer roles launch inside the exact prepared workspace —
         // `workspace::prepare` re-validates the durable body, the
         // pins, the reservations, and the predecessor against live git
-        // state and refuses rather than approximating. Read roles keep
-        // their existing launch trees: the check's per-Invocation
-        // snapshot and the review's managed workspace (mount-level
-        // read-only enforcement is the containment slice).
+        // state and refuses rather than approximating. Read roles
+        // launch inside their own per-Invocation snapshots — the
+        // check's clone of the produced commit and the review's clone
+        // of the bound diff target — never the shared `ws-<work>`
+        // checkout (mount-level read-only enforcement is the
+        // containment slice).
         let workspace = match request.role {
             InvocationRole::Coding | InvocationRole::Fix => {
                 let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
@@ -3626,7 +4291,39 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     }
                 }
             }
-            InvocationRole::Review => self.workspace_of(&work_id),
+            InvocationRole::Review => {
+                // The review diffs the wire target — cloned at
+                // `target.head`, carrying `target.base` — inside its
+                // own per-Invocation snapshot, never the shared
+                // `ws-<work>` checkout an adopted Work never populates
+                // (#764). A role/task mismatch is impossible, the
+                // builder proved the wire before consume.
+                let (base, head) = match &wire.task {
+                    workloop_core::worker_v2::TaskBody::CodeReview { target, .. } => {
+                        (target.base.as_str(), target.head.as_str())
+                    }
+                    _ => unreachable!("code review request carries a different task"),
+                };
+                let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
+                    ExecError::Fault(format!("request {} names no work", request.request_id))
+                })?;
+                let mirror = dispatch
+                    .source_for(&work.binding.repository)
+                    .map(|source| source.path.clone());
+                match self.snapshot_review_workspace(&invocation, base, head, mirror.as_deref()) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        self.refuse_launch(
+                            store,
+                            request,
+                            &invocation,
+                            format!("review workspace snapshot failed: {why}"),
+                            now_unix_seconds,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
         };
         std::fs::create_dir_all(&workspace)?;
 
@@ -3716,6 +4413,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -3758,8 +4456,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // writer workspace must go together with its `.prepare`
             // receipt — the tree is pinned to this consumed request's
             // head, and a re-bindable receipt that outlives the launch
-            // would let a retry adopt a stale tree sight-unseen — while
-            // a read role's workspace is never released.
+            // would let a retry adopt a stale tree sight-unseen — and
+            // a read role's per-Invocation snapshot is this launch's
+            // own scratch, released without touching the shared
+            // `ws-<work>` checkout.
             let reason = if deadline_ok {
                 "execution left Ready during launch preparation"
             } else {
@@ -3822,8 +4522,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
                 // prepared must not wedge a retry on 'receipt belongs
-                // to another request', and a read role's workspace is
-                // never released.
+                // to another request', and a read role's per-Invocation
+                // snapshot is released as this launch's own scratch.
                 self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
             }
@@ -3906,13 +4606,11 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// control area, not inside `ws-<work>`, so a deleted workspace
     /// alone still refuses the Work's next preparation on 'receipt
     /// belongs to another request' — and with the preserved-tree
-    /// archive entries no incomplete handoff still names. The
-    /// check's per-Invocation snapshot is this launch's own scratch.
-    /// The review leg's workspace is the shared writer checkout
-    /// `ws-<work>` — never released here:
+    /// archive entries no incomplete handoff still names. Each read
+    /// role's per-Invocation snapshot is this launch's own scratch —
+    /// releasing it never touches the shared `ws-<work>` checkout
     /// `run_recovery_scoped`/`drive_handoffs` still read the artifact
-    /// and recovery source from it, so a refused review launch must
-    /// not destroy the producing tree.
+    /// and recovery source from.
     fn release_launch_workspace(
         &self,
         store: &impl Store,
@@ -3920,8 +4618,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
         workspace: &Path,
     ) {
         match request.role {
-            InvocationRole::Review => {}
-            InvocationRole::InvariantCheck => isolation::release(workspace),
+            InvocationRole::Review | InvocationRole::InvariantCheck => {
+                isolation::release(workspace)
+            }
             _ => {
                 isolation::release(workspace);
                 crate::workspace::release_receipt(&self.workspace_root, &request.work_id.0);
@@ -4051,6 +4750,40 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(store
             .transact(|tx| tx.executor_binding(request_id))?
             .is_some())
+    }
+
+    /// Whether a remote-bound request's durable ops ledger still admits
+    /// a live writer — the same `possibly_live` vocabulary the
+    /// reconcile driver applies (`docs/executor-transport-contract.md`
+    /// §14). A binding or ops ledger that fails integrity is never
+    /// proof the writer is gone: unverifiable liveness fails closed per
+    /// request — matching the reconcile pass's `record_corrupt` fence —
+    /// so one corrupt row blocks only that request's settle instead of
+    /// aborting the stop sweep for every Execution in the pass.
+    fn remote_writer_possibly_live(
+        &self,
+        store: &impl Store,
+        request_id: &str,
+    ) -> Result<bool, ExecError> {
+        let binding = match store.transact(|tx| tx.executor_binding(request_id)) {
+            Ok(binding) => binding,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let Ok(fields) = binding.fields() else {
+            return Ok(true);
+        };
+        let ops = match store.transact(|tx| tx.executor_operations_for_request(request_id)) {
+            Ok(ops) => ops,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        Ok(crate::remote_reconcile::possibly_live(
+            &crate::remote_reconcile::writer_state(&ops, &fields.bound_incarnation_id),
+        ))
     }
 
     fn mark_consumed(&self, store: &impl Store, request_id: &str) -> Result<(), ExecError> {
@@ -4316,13 +5049,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             verification_placement,
             remote_verification_executor,
         };
-        crate::remote_driver::drive_remote(
+        crate::remote_driver::drive_remote_bounded(
             store,
             &self.config,
             port.as_ref(),
             &env,
             scope,
             now_unix_seconds,
+            clock,
+            deadline,
         )?;
         Ok(())
     }
@@ -4396,8 +5131,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
                             "report.unverifiable: report collection faulted: {e}"
                         )],
                     },
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
+                    violated_ids: vec![],
+                    inconclusive_ids: vec![],
                 }),
             };
             if let Some(fact) = fact {
@@ -4498,11 +5237,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: "invocation without execution".into(),
                 })
             })?;
+        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         // The directory this launch ran in — the producing workspace
-        // for a writer, the per-Invocation snapshot for the read-only
-        // check — is the attribution evidence, never the match alone.
+        // for a writer, the per-Invocation snapshot for the v2 read
+        // roles (the check's and the review's `check-<inv>` scratch;
+        // a v1 review still mounted the shared checkout) — is the
+        // attribution evidence, never the match alone.
         let launch_dir = match request.role {
             InvocationRole::InvariantCheck => self.check_workspace(&invocation.id.0),
+            InvocationRole::Review if body.is_some() => self.check_workspace(&invocation.id.0),
             _ => self.workspace_of(&request.work_id),
         };
         let canonical_dir =
@@ -4539,7 +5282,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // alone is never a v2 signature either — the spawn exec'd none
         // of it, so a foreign process running just those words must
         // neither adopt the launch nor hold absence open forever.
-        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         let mut signatures = Vec::new();
         if body.is_none() {
             signatures.push(binding.argv.join(" "));
@@ -4619,7 +5361,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     input: mounts_io.then(|| io_dir.join("input")),
                     out: mounts_io.then(|| io_dir.join("out")),
                     gitconfig: Some(self.launch_scratch(&invocation.id.0).join("gitconfig")),
-                    runtime_auth: None,
+                    // The rebuilt signature must carry the real
+                    // launch's `--ro-bind <staged> /taisan/runtime-auth`
+                    // token — `normalize_signature` folds every
+                    // staging-shaped name to `runtime-auth.*`, so a
+                    // placeholder path that is never written keeps the
+                    // token without materializing a credential file
+                    // for a call that never spawns (#580).
+                    runtime_auth: self
+                        .runtime_boundary
+                        .as_ref()
+                        .filter(|b| b.config().credential_ref.is_some())
+                        .map(|b| b.staging_placeholder()),
                     provider_config: None,
                     proxy_sock: None,
                     toolchain: None,
@@ -4639,6 +5392,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &WorkerEnv::default(),
+                    false,
                 ) {
                     Ok((argv, _)) => signatures.push(argv.join(" ")),
                     Err(reason) => {
@@ -5403,11 +6157,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 .iter()
                 .filter(|i| i.state.is_unresolved_writer())
             {
-                if self.remote_bound(store, &invocation.request_id)? {
-                    remote_unresolved = true;
-                    continue;
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Ok(false) => unresolved.push(invocation.clone()),
+                    // A binding that fails integrity is never proof the
+                    // writer is local — the request fails closed as
+                    // remote-bound for its Execution alone instead of
+                    // aborting the sweep.
+                    Err(e) if e.to_string().contains("integrity") => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
-                unresolved.push(invocation.clone());
             }
             // A resolved record is not stop proof on its own: an
             // unverified `Exited` report (e.g. a worker's own done claim)
@@ -5421,9 +6186,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     continue;
                 }
                 // A remote-bound writer's proof lives in the receipt
-                // store, not in local identities.
-                if self.remote_bound(store, &invocation.request_id)? {
-                    continue;
+                // store, not in local identities — and a binding that
+                // fails integrity can never be proven local, so it takes
+                // the same skip for its Execution alone.
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) if e.to_string().contains("integrity") => continue,
+                    Err(e) => return Err(e),
                 }
                 let intent = store.transact(|tx| tx.stop_intent(&invocation.id))?;
                 let unproven = match self.proof_identities(invocation, intent.as_ref()) {
@@ -5438,23 +6208,84 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
             if unresolved.is_empty() && !remote_unresolved {
+                // Request rows outlive tombstoning: a request the
+                // dispatch gate consumed without minting an Invocation
+                // is invisible to the invocation scans above, and a
+                // remote-bound one's recorded ops may still admit a
+                // live writer — an unresolved remote writer blocks the
+                // local settle the same way an unresolved remote-bound
+                // Invocation does. Requests an Invocation covers stay
+                // on those scans.
+                let requests = store.transact(|tx| tx.requests_for_execution(&execution.id))?;
+                // The durable 'dispatch finished' witness: the consume
+                // mark lands either in the dispatch's own commit
+                // (Invocation + consumed, after a `started` answer) or
+                // in the gate's tombstone. A request row still pending
+                // is not yet closed — a remote-bound one may already
+                // hold a committed binding (or a prepared op) its
+                // dispatch can still mint a start under, and settling
+                // here would release the Execution while a remote
+                // writer can still be launched under it
+                // (docs/executor-transport-contract.md §14).
+                let pending: HashSet<String> = store
+                    .transact(|tx| tx.pending_requests())?
+                    .into_iter()
+                    .map(|request| request.request_id)
+                    .collect();
+                let mut blocked = false;
+                for request in &requests {
+                    if invocations
+                        .iter()
+                        .any(|i| i.request_id == request.request_id)
+                    {
+                        continue;
+                    }
+                    if pending.contains(&request.request_id)
+                        || self.remote_writer_possibly_live(store, &request.request_id)?
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
                 // Every recorded writer is resolved and every recorded
                 // process is verified stopped (or none ever ran):
                 // reporting the exit fact lets `work` settle the
                 // stopping/uncertain Execution — without this it would
                 // wait forever for a process-exit observation that can
                 // never arrive.
-                if let Some(latest) = invocations.last()
-                    && let Some(request) = store.transact(|tx| tx.request(&latest.request_id))?
-                {
+                let settle_report = if let Some(latest) = invocations.last() {
+                    store
+                        .transact(|tx| tx.request(&latest.request_id))?
+                        .map(|request| {
+                            (request, latest.id.clone(), latest.process_identity.clone())
+                        })
+                } else {
+                    // No Invocation was ever minted: a request the
+                    // dispatch gate tombstoned without launching (a
+                    // consumed row with no writer) leaves nothing for
+                    // the loops above to resolve, so the settle is
+                    // exactly the wait-forever hole named above. The
+                    // request row survives without an Invocation and
+                    // names the fact's identity.
+                    requests.last().map(|request| {
+                        (
+                            request.clone(),
+                            InvocationId(request.request_id.clone()),
+                            None,
+                        )
+                    })
+                };
+                if let Some((request, invocation_id, identity)) = settle_report {
                     self.report_tagged(
                         store,
                         &request,
                         "stop-settle",
                         ObservationFact::ProcessState {
-                            invocation_id: latest.id.clone(),
-                            process_identity: latest
-                                .process_identity
+                            invocation_id,
+                            process_identity: identity
                                 .as_ref()
                                 .map(|i| format!("{}@{}", i.pid, i.started_at))
                                 .unwrap_or_default(),
@@ -6337,6 +7168,72 @@ pub fn write_artifact(path: &Path, content: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The stderr drain keeps a bounded prefix and keeps reading past
+    /// it: an over-cap stream is consumed to EOF (the child never
+    /// blocks on a full pipe) and reports `truncated`, never a clean
+    /// prefix masquerading as the whole stream.
+    #[test]
+    fn drain_probe_stderr_retains_a_bounded_prefix_and_keeps_draining() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        let body: Vec<u8> = std::iter::repeat_n(b'x', PROBE_STDERR_KEEP + 10_000).collect();
+        std::fs::write(&path, &body).unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained.len(), PROBE_STDERR_KEEP);
+        assert_eq!(retained, &body[..PROBE_STDERR_KEEP]);
+        assert!(truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A short stream is retained whole and reported clean; a read
+    /// failure marks the capture truncated rather than clean.
+    #[test]
+    fn drain_probe_stderr_marks_every_incomplete_capture() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        std::fs::write(&path, b"short\n").unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained, b"short\n");
+        assert!(!truncated);
+
+        // A write-only descriptor's read fails on the first call —
+        // the failure marks the capture truncated, never clean.
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (_, truncated) = drain_probe_stderr(write_only, &AtomicBool::new(false));
+        assert!(truncated, "a read failure is never a clean capture");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A straggler that escaped the group (`setsid`) keeps the pipe
+    /// open past the drain grace — `abandon` releases the blocked
+    /// drain within a poll tick rather than pinning its thread and
+    /// fd for the straggler's lifetime (#580).
+    #[test]
+    fn drain_probe_stderr_abandon_releases_a_blocked_read() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both pipe ends are wrapped in File so they close on
+        // drop; the write end stays open through the drain so the
+        // read blocks until `abandon` fires.
+        let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let _write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let abandon = Arc::new(AtomicBool::new(false));
+        let flag = abandon.clone();
+        let drained = std::thread::spawn(move || drain_probe_stderr(read_end, &flag));
+        std::thread::sleep(Duration::from_millis(2 * PROBE_DRAIN_TICK_MS as u64));
+        abandon.store(true, Ordering::Relaxed);
+        let (retained, truncated) = drained.join().expect("abandon released the drain");
+        assert!(retained.is_empty());
+        assert!(truncated);
+    }
+
     #[test]
     fn failed_ps_status_cannot_prove_absence() {
         use std::os::unix::process::ExitStatusExt;
@@ -7204,6 +8101,8 @@ mod tests {
                 lanes: Default::default(),
                 required_checks: vec![],
                 invariant_set: None,
+                invariant_sets: vec![],
+                invariant_set_error: None,
                 allowed_effects: AllowedEffects {
                     workspace_write: true,
                     host_write: false,
@@ -7324,6 +8223,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: false,
@@ -7588,6 +8489,65 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
     }
 
+    /// #580: a straggler that survives its leader can hold the stderr
+    /// pipe open past the drain grace — whatever of the group is
+    /// still ours is signalled so the abandoned drain thread and its
+    /// fd cannot be pinned by a worker-controlled process for its
+    /// whole lifetime, and the prefix the drain already retained is
+    /// still reported — the leader's diagnostic detail is not
+    /// discarded with the drain. `truncated` reads honest either way:
+    /// the signal may EOF the pipe before the drain observes the
+    /// abandon flag (a complete capture), or abandon may win.
+    #[test]
+    fn an_exited_probes_stderr_straggler_is_signalled_past_the_grace() {
+        let marker =
+            std::env::temp_dir().join(format!("workloop-probe-straggler-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        // The leader writes its diagnostic and exits at once; the
+        // straggler keeps the group — and the inherited stderr pipe —
+        // alive well past the drain grace. Its stdout is detached so
+        // the waiter does not block on the straggler's own lifetime.
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "(sleep 4; touch \"{}\") 1>/dev/null & echo detail >&2; exit 1",
+                marker.display()
+            ),
+        ];
+        let outcome = PosixProcessControl
+            .run_probe(
+                &argv,
+                Path::new("/tmp"),
+                &WorkerEnv::default(),
+                Duration::from_secs(30),
+            )
+            .expect("a spawned probe reports its outcome");
+        match outcome {
+            ProbeOutcome::Exited {
+                stdout,
+                success,
+                exit_code,
+                stderr,
+                ..
+            } => {
+                assert!(stdout.is_empty() && !success && exit_code == Some(1));
+                assert_eq!(
+                    stderr,
+                    b"detail\n".to_vec(),
+                    "the retained stderr prefix is reported, not discarded with the drain"
+                );
+            }
+            other => panic!("expected an exited probe, got {other:?}"),
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !marker.exists(),
+            "a straggler past the drain grace must be signalled with its group"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
     /// #530: the probe's retry gate reads the probe's own bound. A
     /// program held open for writing refuses every execve, so a call
     /// site that passed no deadline would spend the whole retry count
@@ -7728,6 +8688,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap_err();
         assert!(err.contains("credential.unresolvable"), "{err}");
@@ -7772,6 +8733,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");
@@ -7798,6 +8760,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A describe probe never touches the resolved runtime credential:
+    /// the probe runs worker argv and its stderr feeds a durable
+    /// refusal record, so a read-only credential bind in the sandbox
+    /// would ride that bounded excerpt straight back out — and a
+    /// staged copy with no mount consumer is secret material left on
+    /// disk for nothing (#580). The grant still resolves the credential
+    /// for source masking and validates the provider contract, but no
+    /// `runtime-auth.*` file may exist afterwards. The rest of the
+    /// grant surface — provider config, proxy, relay — still applies.
+    #[test]
+    fn contained_probe_never_mounts_the_session_credential() {
+        // SAFETY: test-only env mutation; the name is unique to this
+        // test so parallel tests cannot observe it.
+        unsafe { std::env::set_var("TAISAN_CONTAINED_PROBE_TOKEN", "sekrit-probe-value") };
+        let dir =
+            std::env::temp_dir().join(format!("taisan-boundary-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_config = dir.join("provider.json");
+        std::fs::write(
+            &provider_config,
+            "{\"format_version\":\"taisan.worker.bindings/1\",\"model\":\"demo\"}\n",
+        )
+        .unwrap();
+        let mut cfg = boundary_config(&dir);
+        cfg.credential_ref = Some("env:TAISAN_CONTAINED_PROBE_TOKEN".into());
+        cfg.provider_config = Some(provider_config.clone());
+        cfg.model_api_hosts = vec!["model.example".into()];
+        let sup = Supervisor::new(
+            crate::scripted::ScriptedProcessControl::new(),
+            dir.clone(),
+            vec![],
+            scripted_config(),
+        )
+        .with_runtime_boundary(crate::boundary::RuntimeBoundary::new(cfg));
+        let (argv, _env) = sup
+            .contained_probe(
+                &Gate::Ready {
+                    primitive: PathBuf::from("/opt/bwrap"),
+                    worker: Some(PathBuf::from("/opt/worker")),
+                },
+                &["/opt/worker".into()],
+                None,
+                &dir.join("gitconfig"),
+                &WorkerEnv::default(),
+            )
+            .unwrap();
+        let joined = argv.join("\n");
+        assert!(
+            !joined.contains("runtime-auth") && !joined.contains("sekrit-probe-value"),
+            "the resolved credential stays out of a describe probe: {joined}"
+        );
+        assert!(joined.contains("/taisan/provider-config"), "{joined}");
+        assert!(joined.contains("/taisan/proxy.sock"), "{joined}");
+        // With no mount consumer the grant stages nothing: a probe
+        // must leave no `runtime-auth.*` file behind.
+        let runtime_dir = dir.join("runtime");
+        let staged: Vec<_> = std::fs::read_dir(&runtime_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("runtime-auth"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            staged.is_empty(),
+            "a describe probe stages no credential file: {staged:?}"
+        );
+        unsafe { std::env::remove_var("TAISAN_CONTAINED_PROBE_TOKEN") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// No boundary installed is the v1-compatible empty boundary:
     /// contained argv carries no credential, provider config, proxy,
     /// or relay — and no proxy variables.
@@ -7820,6 +8856,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");

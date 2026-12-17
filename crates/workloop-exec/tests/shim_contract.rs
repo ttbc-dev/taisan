@@ -71,6 +71,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -324,6 +326,9 @@ fn a_lost_contained_launch_rebinds_by_the_wrapped_signature() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     // Spawn happened; the response was lost — the process may exist.
@@ -363,11 +368,11 @@ fn a_lost_contained_launch_rebinds_by_the_wrapped_signature() {
 /// The same lost contained launch, now with a runtime boundary
 /// installed: the spawn's argv bound the grant's per-launch staged
 /// credential (`runtime-auth.p<pid>.i<instance>.<seq>`) — a name the
-/// resolve pass can never rebuild, because its own `ensure` stages
-/// the NEXT seq (and a restarted supervisor stages under a new owner
-/// tag). The signature comparison must treat the staging-shaped
-/// token as canonical, or the orphan's real argv never compares
-/// equal and the lost writer is never re-bound.
+/// resolve pass can never rebuild, because a restarted supervisor
+/// stages under a new owner tag. Resolve binds a staging-shaped
+/// placeholder that is never written — the signature comparison
+/// treats the token as canonical while no second credential file is
+/// materialized for a call that never spawns (#580).
 #[test]
 fn a_lost_contained_launch_rebinds_past_the_rotating_staged_name() {
     use std::os::unix::fs::PermissionsExt;
@@ -381,6 +386,9 @@ fn a_lost_contained_launch_rebinds_past_the_rotating_staged_name() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     // Spawn happened; the response was lost — the process may exist.
@@ -425,11 +433,23 @@ fn a_lost_contained_launch_rebinds_past_the_rotating_staged_name() {
         1,
         "the lost start response never produces a second writer"
     );
+    // The rebind signature carries a staging-shaped placeholder — the
+    // resolve pass never writes a second credential file for a call
+    // that cannot consume one (#580).
+    let staged = std::fs::read_dir(root.join(".runtime"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("runtime-auth"))
+        .count();
+    assert_eq!(
+        staged, 1,
+        "the launch's own staged file is the only credential copy on disk"
+    );
     let e = store.transact(|tx| tx.execution(&eid)).unwrap().unwrap();
     assert_eq!(
         e.state,
         ExecutionState::Running,
-        "the orphan is re-bound though resolve staged a different credential name"
+        "the orphan is re-bound though resolve's credential token names no real file"
     );
     let invocation = only_invocation(&store, &eid);
     assert!(
@@ -1399,6 +1419,9 @@ fn a_sandbox_scoped_escapee_blocks_absence_without_leaking_the_port_contract() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     port.push_plan(SpawnPlan::Unknown {
@@ -1508,6 +1531,9 @@ fn a_recorded_sandbox_occupant_does_not_block_the_absence_proof() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     port.push_plan(SpawnPlan::Unknown {
@@ -1680,6 +1706,7 @@ fn a_v1_review_launch_mounts_the_workspace_read_only() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:7", eid.0),
                     work_id: w.clone(),
@@ -1842,6 +1869,9 @@ fn a_contained_assessment_binds_the_workspace_read_only() {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
     }
     let sup = Supervisor::new(port.clone(), root.clone(), vec!["/bin/sh".into()], config())
@@ -1873,6 +1903,7 @@ fn a_contained_assessment_binds_the_workspace_read_only() {
             })?;
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: format!("{}:inv:check", check_eid.0),
                     work_id: check_work.clone(),

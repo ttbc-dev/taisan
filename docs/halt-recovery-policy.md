@@ -112,9 +112,9 @@ permission.
 | H1 | Stale evidence / markers | A durable park, wait, deferral, or failure marker recorded against a superseded or resolved condition that continues to suppress selection | Terminal/archived retry-successor counted equivalent-active; stale `last_failure_error` parking ready work; source-gate false `changed` hold on `updated_at` churn (#703, fixed); deferred review arms past revisit (review-arming D4); capability ledger poisoned under scoped passes (#454); intake items consumed without a begin marker (#326 — stalled runs and claims are revalidated at the gates and a recorded run is operator-releasable; a held lease with no run row under a live owner has no operator verb — it releases on thread finish, dead-owner reclaim, or restart) | `resume`, `release-judgment`; `acknowledge` clears the Attention signal only — never a resolution; operator release per #326 (run markers under proven-gone owners only); `recovery_intents` revisit |
 | H2 | Review / fix failure | The bounded correction or review lane fails or exhausts its account: equivalent failures, invocation failures, review-round exhaustion | Judge crash terminalizing a review; deterministic credential failure looping as generic failure; thread-resolve permission gap blocking post-push processing (#320 motivation); deterministically-refused reviews burning the round budget (pre-#706, fixed) | `retry`, `resume`, `judge-findings`, `release-judgment`, `cancel`; equivalent-failure suppression and human handoff at `recovery.equivalent_failure_limit` |
 | H3 | Environment / provider error | Worker, runtime, provider, or transport failures distinct from the Work's semantic state | `unavailable`/`provider_unavailable` invocation result at exit 0 terminalizing the invariant lane (#456); non-transport publish refusals consuming the transport budget (#455); adapter errors flattened so non-retryable provider errors reach the retry classifier (#320) | `retry`, `resume`; transient requeue through `recovery_intents` under `recovery.transport.*` bounds |
-| H4 | Resource / auth condition | Capacity, cumulative budget, credential, or permission preconditions unmet | `automatic_time_exhausted` terminal with no in-band answer and `retry` minting instantly-failing executions (#709); absolute `runtime_limit_seconds` killing paused executions awaiting decision (#710); `transport_exhausted` with no release (#455); credential-denial scoped park (#320); intake failing closed on an unusable emitted id (#468) | `resume`/`retry` after recorded operator repair; `release-resources` for external claims; **no** automatic budget extension, reset, or credential renewal |
+| H4 | Resource / auth condition | Capacity, cumulative budget, credential, or permission preconditions unmet | `automatic_time_exhausted` terminal with no in-band answer until #709 shipped `extend-budget` — `retry` still mints instantly-failing executions while the recorded ceiling stands; `fix_budget_exhausted` pause with no in-band answer until #769 shipped `extend-fix-budget` — `resume` re-paused on the unchanged bound; absolute `runtime_limit_seconds` killing paused executions awaiting decision (#710, fixed); `transport_exhausted` with no release (#455); credential-denial scoped park (#320); intake failing closed on an unusable emitted id (#468) | `extend-budget` widens the recorded `automatic_time_limit_seconds` and `extend-fix-budget` the recorded `max_fix_invocations` — additive, actor/old/new/rationale recorded; `resume`/`retry` after recorded operator repair; `release-resources` for external claims; **no** automatic budget extension, reset, or credential renewal |
 | H5 | Missing information | A wait, continuation, or responder input lacks the evidence needed to answer it | `resume` carrying no instruction channel — failure detail never reaches the next writer round as first-class input (#704); detail-only waits neither an auto-judge nor a human can answer; finding waits whose answering evidence is missing or unprovable — a *provably* all-suppressed sealed round classifies H2 (the §3 `findings.all_suppressed` case), not H5 (#331 motivation) | Human judgment then `resume`; #392 snapshot materialization; #704 continuation evidence |
-| H6 | Approval / spec change | The approved spec, source intent, or adoption preconditions changed, or a required human decision is outstanding | Source Issue closed mid-flight → hold for explicit decision; spec reapproval resume path (#703); `adopt` refused `unsupported_capability` under proof-bound invariant sets with no per-work override (#688) | Explicit human decision → `resume`, `submit` of a new spec revision, or `cancel`; approval is never manufactured |
+| H6 | Approval / spec change | The approved spec, source intent, or adoption preconditions changed, or a required human decision is outstanding | Source Issue closed mid-flight → hold for explicit decision; spec reapproval resume path (#703); `adopt` refused `unsupported_capability` when `--invariant-set` names an id the approved registry does not carry (#688) | Explicit human decision → `resume`, `submit` of a new spec revision, or `cancel`; approval is never manufactured |
 | H7 | Unknown writer or remote effect | Writer liveness/stop is unproven, a host effect's outcome is unknown, or settlement is wedged | Capacity slot wedged in `waiting`/reconciliation with `retry` refused (#566); `collected` run re-sending `acknowledge` forever while the endpoint retains bodies (#667); zero-invocation `stopping` Executions that can never settle (#711); `work/w-N` branch collision across installations (#470) | `cancel` + stop/fencing proof; bounded reconciliation under `recovery.effect_reconcile_seconds` → `effect_unknown` Attention; **never** forced release |
 
 Two cross-cutting observations belong to every class: a halt
@@ -591,7 +591,13 @@ diagnosis it can no longer act on.
 ### Budget answerability (settled invariants)
 
 The governing invariants for #709/#710 are fixed here; the concrete
-operator command shape remains those issues' to own:
+operator command shape remains those issues' to own. #709 shipped
+`extend-budget`: an additive extension of the recorded
+`automatic_time_limit_seconds` under the Work-version precondition,
+recorded with actor, old and new limits, and rationale; #769 extended
+the same path to the Work-wide fix-invocation bound, shipping
+`extend-fix-budget` over `max_fix_invocations` recorded as a
+`fix_budget_extension` decision:
 
 - Consumed usage is preserved across `retry`, restart, and successor
   Executions — re-anchoring or resetting `automatic_seconds_used`
@@ -956,10 +962,6 @@ normative surface is complete in one document:
 
 Still open for the owner — none blocks downstream implementation:
 
-- **Adoption under proof-bound invariants (#688).** Per-work
-  `--invariant-set`/named approved set, or the alternate-config
-  pattern made discoverable in the refusal. Either preserves proof
-  semantics; the choice is a usability decision, not automation.
 - **Continuation evidence (#704).** Bound failure-evidence
   continuation into the resumed request is prerequisite to useful
   assisted resume; whether an operator-authored `--note` joins it is
@@ -968,9 +970,12 @@ Still open for the owner — none blocks downstream implementation:
   hold/release (a dedicated `hold`/`release-hold` pair or a flag on
   existing decisions) is #396's concrete shape; the semantics are
   settled here.
-- **Concrete budget-expansion command (#709/#710).** The recorded
-  operator-decision command's exact shape belongs to those issues;
-  the invariants it must preserve are settled in §8.
+- **Concrete budget-expansion command (#579).** #709 shipped
+  `extend-budget`, #710 landed the pause exclusion, and #769 shipped
+  `extend-fix-budget` for the Work-wide fix-invocation bound — the §8
+  invariants hold for all three; the remaining recorded
+  budget-expansion surface is #579's transport retry account
+  extension.
 - **Assisted-apply defaults.** The reference defaults every assisted
   class to propose-only; whether any class graduates to a
   recommended-on default after #397's evidence is an acceptance-time

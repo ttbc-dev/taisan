@@ -4,7 +4,10 @@
 //! the way out so a torn or tampered record reads as corrupt, never as
 //! absent. Receipts and acknowledgement tombstones are retained for
 //! the installation's life; WIP bodies are retained until a matching
-//! durable acknowledgement permits cleanup.
+//! durable acknowledgement permits cleanup — or, for a `collected`
+//! record once `collected_at` plus the bounded retention has passed on
+//! the endpoint's own clock, until the deadline sweep reclaims the
+//! staged bodies without a tombstone (#667).
 
 use std::path::{Path, PathBuf};
 
@@ -302,8 +305,10 @@ pub struct StopIntent {
 
 /// The durable stop proof (contract §4, §5): every recorded identity
 /// inspected gone, bound to the incarnation that ran them. `manner`
-/// is `signaled` (request_stop path) or `exit` (natural exit proved
-/// by inspection).
+/// is `signaled` (request_stop path), `exit` (natural exit proved by
+/// inspection), or `never_started` (a `prepared` record closed by
+/// durable stop intent — the identity set is empty by construction,
+/// not by inspection).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopProof {

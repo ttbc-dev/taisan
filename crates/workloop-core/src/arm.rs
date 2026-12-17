@@ -111,8 +111,17 @@ pub enum BindingProvenance {
     /// the `attribute_change` fallback.
     Lane,
     /// The review-arm gate adopted a foreign change into a review-only
-    /// Work (D2).
+    /// Work (D2). Whether the bound Work is review-only is a property
+    /// of the Work record (`Work.provenance`), never of this field.
+    /// Rows written by the CLI `adopt` path before v33 carry this tag
+    /// too — both adoption tags get the same vehicle exemption, so the
+    /// stale tag reads correctly everywhere it is consumed.
     Adopted,
+    /// The `adopt` command's acceptance commit bound the row to its
+    /// admitted convergence Work (#599). A CLI-adopted Work is
+    /// write-capable — it shares neither the D2 Work's review-only
+    /// provenance nor its read-only capabilities.
+    CliAdopted,
 }
 
 impl BindingProvenance {
@@ -120,7 +129,16 @@ impl BindingProvenance {
         match self {
             Self::Lane => "lane",
             Self::Adopted => "adopted",
+            Self::CliAdopted => "cli_adopted",
         }
+    }
+
+    /// Whether an adoption path wrote the row — the D2 gate or the CLI
+    /// `adopt` acceptance. Both admit their bound Work's first
+    /// Execution with `next_role = Review`, so a queued Review there is
+    /// the arm's own dispatch vehicle, never a producer.
+    pub fn is_adoption(&self) -> bool {
+        matches!(self, Self::Adopted | Self::CliAdopted)
     }
 }
 
@@ -386,7 +404,7 @@ pub(crate) fn arm_review_tx(
         .unwrap_or(now_unix_seconds);
     let claim_work = resolve_change_work(tx, &req.change)?;
     let claim_seen_at = tx
-        .all_observations()?
+        .observations_for_change(&req.change)?
         .iter()
         .filter(|o| {
             matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
@@ -1054,12 +1072,18 @@ fn gate(
         });
     }
 
-    // Producer liveness (§2.3). For adopted bindings the bound Execution
-    // is the review vehicle itself — the producing-writer and
-    // head-moving-intent clauses cannot apply, and the `queued` vehicle
-    // dispatches now rather than deferring on itself.
-    let adopted = binding.provenance == BindingProvenance::Adopted;
-    if adopted {
+    // Producer liveness (§2.3). A review-only Work (D2 `adopt_change`,
+    // `work.provenance == Adopted`) can never hold a producing writer
+    // or a head-moving intent — the bound Execution is the review
+    // vehicle itself and its vehicle states are the whole check. Every
+    // other bound Work answers the full producer-liveness clauses: a
+    // CLI-`adopt`ed convergence Work is write-capable, and the
+    // `cli_adopted` provenance its binding row carries (#599) must not
+    // exempt its unresolved writers or outstanding PushRef /
+    // UpdateChangeRequest intents. Only the queued review vehicle
+    // reads as dispatchable rather than producer-live.
+    let adopted = binding.provenance.is_adoption();
+    if work.provenance == WorkProvenance::Adopted {
         match &execution.state {
             ExecutionState::Queued | ExecutionState::Waiting | ExecutionState::Paused => {}
             s if s.is_terminal() => {}
@@ -1073,7 +1097,7 @@ fn gate(
             }
         }
     } else {
-        match producer_liveness(tx, &work.id, &execution)? {
+        match producer_liveness(tx, &work.id, &execution, adopted)? {
             Liveness::Dead => {}
             Liveness::Live { uncertain } => {
                 return Ok(Eval::Deferred {
@@ -1096,14 +1120,26 @@ enum Liveness {
 /// §2.3: a producer is live while the bound Execution holds a
 /// non-terminal non-settled state, an unresolved producing writer
 /// exists, or a head-moving intent is outstanding. `uncertain` marks
-/// the unknowable half of live — the D4 drop target.
+/// the unknowable half of live — the D4 drop target. `adopted`
+/// exempts one case from the bound-Execution clause: on a binding an
+/// adoption path wrote (`adopted` or `cli_adopted`) a `queued`
+/// Execution recorded with `next_role = Review` is the arm's own
+/// dispatch vehicle, not a producer. The exemption reaches no
+/// further — the writer and head-moving-intent clauses still apply to
+/// it, because a CLI-`adopt`ed Work (unlike the review-only D2 Work)
+/// can produce.
 fn producer_liveness(
     tx: &mut dyn TxView,
     work_id: &WorkId,
     execution: &Execution,
+    adopted: bool,
 ) -> Result<Liveness, StoreError> {
     let mut uncertain = false;
+    let review_vehicle = adopted
+        && execution.state == ExecutionState::Queued
+        && execution.next_role == Some(InvocationRole::Review);
     match execution.state {
+        _ if review_vehicle => {}
         ExecutionState::Queued
         | ExecutionState::Ready
         | ExecutionState::Running
@@ -1351,7 +1387,7 @@ fn resolve_bound_work(
             return Ok(Some((intent.work_id.clone(), None)));
         }
     }
-    for o in tx.all_observations()? {
+    for o in tx.observations_for_change(change)? {
         if let ObservationFact::ChangeHead { change: c, .. } = &o.fact
             && c.change_request == change.change_request
             && c.repository == change.repository
@@ -1527,7 +1563,7 @@ pub(crate) fn latest_observed_head(
     change: &ChangeRequestRef,
 ) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1604,9 +1640,43 @@ pub(crate) fn armed_review_outstanding(
             {
                 return Ok(true);
             }
-            Ok(tx
-                .invocation_for_request(request_id)?
-                .is_some_and(|i| i.state.is_unresolved_writer()))
+            let Some(invocation) = tx.invocation_for_request(request_id)? else {
+                return Ok(false);
+            };
+            if invocation.state.is_unresolved_writer() {
+                return Ok(true);
+            }
+            // The request resolved: coverage is still owed while the
+            // recorded vehicle carries a live `next_role = Review`
+            // continuation — the #320 failure parks (deterministic
+            // refusal, denied credential, exhausted transient budget)
+            // all resume through the same review mint, so the parked
+            // vehicle owns the head the way the `paused` vehicle
+            // below does. Without it the scan would re-arm a
+            // deterministically-refused review until the D7 bound. A
+            // vehicle resolved without a continuation (in-budget
+            // transient retry, still owed to the scan's re-arm) or a
+            // terminal one covers nothing.
+            let Some(execution_id) = &arm.armed_execution_id else {
+                return Ok(false);
+            };
+            // The top-level gate already proved a recorded vehicle is
+            // non-terminal; here only the continuation marker
+            // distinguishes a parked review from a discharged one.
+            let Some(execution) = tx.execution(execution_id)? else {
+                return Ok(false);
+            };
+            if execution.next_role != Some(InvocationRole::Review) {
+                return Ok(false);
+            }
+            if let (Some(work_id), Some(armed_seq)) = (&arm.bound_work_id, arm.armed_seq) {
+                for round in tx.rounds_for_work(work_id)? {
+                    if round.target.head == *head && round.seq > armed_seq {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
         }
         None => {
             // The `paused` vehicle records `next_role = Review` and

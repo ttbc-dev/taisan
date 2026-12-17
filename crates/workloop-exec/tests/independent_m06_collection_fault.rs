@@ -129,6 +129,8 @@ fn config() -> WorkloopConfig {
         budget: ExecutionBudget::default(),
         policy: WorkPolicy::default(),
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
     }
 }
 
@@ -305,6 +307,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),

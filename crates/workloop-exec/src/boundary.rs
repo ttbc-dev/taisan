@@ -223,23 +223,54 @@ impl RuntimeBoundary {
     /// `credential.*`, `provider_config.*`, or `egress.*` — the caller
     /// records it as a launch repair.
     pub fn ensure(&self) -> Result<BoundaryGrant, String> {
+        self.ensure_inner(true)
+    }
+
+    /// The same grant as [`Self::ensure`] minus the staged credential
+    /// file — a describe probe never mounts `/taisan/runtime-auth`, so
+    /// staging a per-grant copy would materialize the secret on disk
+    /// for no consumer (#580). The credential is still resolved: the
+    /// grant carries `credential_source` for source masking and the
+    /// provider contract still validates against the resolved bytes.
+    pub fn ensure_without_staging(&self) -> Result<BoundaryGrant, String> {
+        self.ensure_inner(false)
+    }
+
+    /// A staging-shaped path under `runtime_dir` that is never
+    /// written — signature reconstruction binds it so the rebuilt argv
+    /// carries the same `--ro-bind <staged> /taisan/runtime-auth`
+    /// token the real launch's argv does (`normalize_signature` folds
+    /// both sides' staging names to the canonical `runtime-auth.*`),
+    /// without materializing a credential file for a call that never
+    /// spawns (#580).
+    pub fn staging_placeholder(&self) -> PathBuf {
+        self.config.runtime_dir.join(self.staging_name(0))
+    }
+
+    fn ensure_inner(&self, stage_credential: bool) -> Result<BoundaryGrant, String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // A refused ensure still swept stale staging residue inside
         // `grant_locked`; a failed stage removes its own partial copy.
         // It never touches an earlier grant's file — that file may be
         // a pending launch's only credential surface — a live
         // neighbour's file, nor a path the configuration itself names.
-        self.grant_locked(&mut state)
+        self.grant_locked(&mut state, stage_credential)
     }
 
     /// The per-call grant path under the state mutex: sweep stale
     /// staging residue, resolve the credential reference fresh, validate
     /// the provider contract against the resolved bytes, start the
     /// CONNECT proxy once when hosts are configured, and stage the
-    /// credential under a unique per-grant name. Nothing is cached
-    /// across calls except the proxy itself and the set of files this
-    /// instance staged.
-    fn grant_locked(&self, state: &mut BoundaryState) -> Result<BoundaryGrant, String> {
+    /// credential under a unique per-grant name. `stage_credential`
+    /// skips that last write for a grant whose caller never mounts the
+    /// file — the resolved value then exists only in process memory,
+    /// never a new on-disk copy. Nothing is cached across calls except
+    /// the proxy itself and the set of files this instance staged.
+    fn grant_locked(
+        &self,
+        state: &mut BoundaryState,
+        stage_credential: bool,
+    ) -> Result<BoundaryGrant, String> {
         {
             let owned: Vec<&Path> = match state {
                 BoundaryState::Ready(ready) => {
@@ -265,9 +296,9 @@ impl RuntimeBoundary {
         let BoundaryState::Ready(ready) = state else {
             unreachable!("state resolved above")
         };
-        let credential_file = match &resolved {
-            None => None,
-            Some(resolved) => Some(self.stage_credential(ready, resolved)?),
+        let credential_file = match (&resolved, stage_credential) {
+            (Some(resolved), true) => Some(self.stage_credential(ready, resolved)?),
+            _ => None,
         };
         Ok(BoundaryGrant {
             credential_file,
@@ -897,6 +928,40 @@ mod tests {
         let err = failing.ensure().unwrap_err();
         assert!(err.contains("credential.unresolvable"), "{err}");
         assert!(!err.contains("tok-abc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A non-staging grant — the describe-probe shape — still resolves
+    /// the credential for source masking and provider-config
+    /// validation, but writes no `runtime-auth.*` file and reports
+    /// `credential_file: None`: nothing materializes the secret on
+    /// disk for a caller that never mounts it (#580).
+    #[test]
+    fn a_nonstaging_grant_resolves_but_writes_no_credential_file() {
+        let dir = tmp("nostage");
+        let token = dir.join("runtime.token");
+        std::fs::write(&token, "file-tok").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = config(&dir);
+        cfg.credential_ref = Some(format!("file:{}", token.display()));
+        let boundary = RuntimeBoundary::new(cfg);
+        let grant = boundary.ensure_without_staging().unwrap();
+        assert!(grant.credential_file.is_none());
+        assert_eq!(
+            grant.credential_source.as_deref(),
+            Some(token.canonicalize().unwrap().as_path()),
+            "the source still flows for masking"
+        );
+        assert!(
+            staged_entries(&dir).is_empty(),
+            "no staged credential may exist: {:?}",
+            staged_entries(&dir)
+        );
+        // A refused resolution still fails typed under the nonstaging
+        // path — resolve happens before the stage decision.
+        let _ = std::fs::remove_file(&token);
+        let err = boundary.ensure_without_staging().unwrap_err();
+        assert!(err.contains("credential.unresolvable"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -54,6 +54,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -108,8 +110,9 @@ fn bind_source_is_home_or_ancestor(source: &str, home: &Path) -> bool {
 }
 
 /// A contained probe launch through the real supervisor boundary
-/// path: the same grant → mount plan → outer argv → contained env the
-/// dispatch path produces.
+/// path: the grant → mount plan → outer argv → contained env the
+/// dispatch path produces — minus the session credential, which a
+/// describe probe never mounts (#580).
 fn contained_launch(
     dir: &Path,
     boundary: RuntimeBoundary,
@@ -247,11 +250,16 @@ fn a_refusal_leaves_no_staged_credential() {
 }
 
 /// The generated outer argv and environment for a fully-boundary
-/// launch: the staged credential, the contract document, and the
-/// proxy socket all bind read-only at their fixed sandbox paths; the
-/// inner argv is relay-wrapped; the environment exports the relay
-/// proxy URL on both spellings — and the credential *value* appears
-/// in neither.
+/// describe probe: the contract document and the proxy socket bind
+/// read-only at their fixed sandbox paths, the inner argv is
+/// relay-wrapped, and the environment exports the relay proxy URL on
+/// both spellings — but the staged runtime credential does not
+/// mount. A probe never joins the endpoint session, and its worker
+/// stderr is captured into a durable refusal record, so a mounted
+/// credential would ride that capture back out (#580); the launch
+/// path alone binds `/taisan/runtime-auth` (pinned by the
+/// supervisor's `contained_exec` unit tests). The credential *value*
+/// appears in neither argv nor env.
 #[test]
 fn generated_argv_matches_the_fixed_mount_surface() {
     let dir = tmp("surface");
@@ -277,7 +285,6 @@ fn generated_argv_matches_the_fixed_mount_surface() {
         .filter(|w| w[0] == "--bind" || w[0] == "--ro-bind")
         .collect();
     for dest in [
-        "/taisan/runtime-auth",
         "/taisan/provider-config",
         "/taisan/proxy.sock",
         "/taisan/gitconfig",
@@ -289,23 +296,23 @@ fn generated_argv_matches_the_fixed_mount_surface() {
             "{dest} must bind read-only:\n{joined}"
         );
     }
-    // The staged credential, contract document, and proxy socket each
-    // bind their own host source read-only at the fixed sandbox
-    // spelling — the source is paired with the flag and dest on the
-    // same bind, not merely present somewhere in argv.
+    // The describe probe never mounts the session credential: the
+    // fixed destination and any staged `runtime-auth` source spelling
+    // are both absent from the outer argv (#580).
+    assert!(
+        !joined.contains("runtime-auth"),
+        "a describe probe must not mount the credential:\n{joined}"
+    );
+    // The contract document and proxy socket each bind their own
+    // host source read-only at the fixed sandbox spelling — the
+    // source is paired with the flag and dest on the same bind, not
+    // merely present somewhere in argv.
     let bind_at = |dest: &str| {
         binds
             .iter()
             .find(|w| w[2] == dest)
             .unwrap_or_else(|| panic!("missing bind for {dest}:\n{joined}"))
     };
-    let auth = bind_at("/taisan/runtime-auth");
-    assert_eq!(auth[0], "--ro-bind");
-    assert!(
-        auth[1].starts_with(dir.join("runtime").to_str().unwrap())
-            && auth[1].contains("runtime-auth"),
-        "the staged credential source must be the staged file: {auth:?}"
-    );
     let provider = bind_at("/taisan/provider-config");
     assert_eq!(provider[0], "--ro-bind");
     assert_eq!(provider[1], bindings.to_str().unwrap());
