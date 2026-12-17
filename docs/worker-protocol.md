@@ -244,32 +244,37 @@ the custody sandbox carries no toolchain, so the declared
 `verification_argv` defers to the supervisor verification stage on
 either side rather than running inside the worker. Only under the
 marker does the custody contract apply. The shim
-then sweeps the workspace `artifact.json` manifest and whatever the
-runtime left behind into one produced commit, and rewrites the
+then sweeps whatever the runtime left behind into one produced
+commit — the one member never swept in is the reserved manifest
+slot, which the shim writes to the workspace but strips from the
+index, and rides the collection channel as `out/artifact.json`
+instead (#788): a produced commit destined for publication carries
+no orchestrator evidence. The shim rewrites the
 report's `claimed_head` and `continuation.workspace_commit` to that
 commit — the report's head claim names the commit collection
 promotes, so the claim check compares like-for-like, while the
 manifest's embedded `claimed_head` stays the runtime's own head.
 Beside `report.json` the shim writes `out/handoff.json`, the
 `taisan.remote.handoff/1` manifest naming the produced commit and the
-descriptor set the produced tree carries. An uncontained local launch
+descriptor set the collection carries — the `artifact.json`
+descriptor's bytes and digest bind the collected member. An
+uncontained local launch
 never sees the marker and keeps the workspace-manifest evidence path;
 a read-only grant sweeps no commit and writes no handoff manifest.
 
-Because the produced commit carries the manifest, a successor run's
-checkout holds the predecessor's bound manifest as tracked content.
+A chain staged before the manifest moved to the collection channel
+may still hold a predecessor's bound manifest as tracked content.
 Under the remote marker the shim treats a tracked `artifact.json`
 whose bytes parse as `taisan.worker.artifact/1` as superseded shim
-evidence — the new produced commit carries the current invocation's
-own bound manifest — while any other tracked bytes remain repository
-content it never rewrites (the local `Unfulfillable` collision
-applies unchanged). A produced commit whose only delta over the
-run's expected head is that manifest slot — its add or its
-supersede, still carrying the invocation's own bound manifest — is
-the remote `nothing_produced`, matching the local
-`produced == branch_start` verdict on an empty run; a slot write
-leaving any other bytes is real work the per-artifact verdicts
-judge.
+evidence — the workspace write supersedes it and the produced sweep
+drops the slot from the index — while any other tracked bytes remain
+repository content it never rewrites (the local `Unfulfillable`
+collision applies unchanged). A produced commit that never moved
+past the run's expected head is the remote `nothing_produced`,
+matching the local `produced == branch_start` verdict on an empty
+run; the legacy manifest-only delta — a commit-carried bound
+manifest add or supersede and nothing else — classifies the same
+way for collections produced under the old contract.
 
 The custody screen is the one refusal inside managed custody (#780):
 before the managed commit is written it checks the staged diff for

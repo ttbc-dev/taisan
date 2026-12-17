@@ -3909,6 +3909,7 @@ fn canonical_item_id(endpoint_id: &str) -> &str {
         "runtime.log" | "log" => "log",
         "handoff.json" | "handoff" => "handoff",
         "checkpoint.json" | "checkpoint" => "checkpoint",
+        "artifact.json" | "artifact" => "artifact",
         "objects.bundle" | "export-bundle" => "export-bundle",
         other => other,
     }

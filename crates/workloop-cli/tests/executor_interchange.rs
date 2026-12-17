@@ -2624,9 +2624,10 @@ fn a_produced_output_respects_the_sealed_output_bound() {
 /// the last byte-stable member admits everything before it and starves
 /// the next member at zero remaining; one byte under starves that
 /// member by one byte; and a bound with headroom admits the whole
-/// collection. `report.json`, `runtime.log`, and `handoff.json` are
-/// byte-stable across same-shape runs; `objects.bundle` drifts ±1
-/// because a fresh produced commit compresses differently — the exact
+/// collection. `report.json`, `runtime.log`, `handoff.json`, and the
+/// `artifact.json` manifest member are byte-stable across same-shape
+/// runs; `objects.bundle` drifts ±1 because a fresh produced commit
+/// compresses differently — the exact
 /// cutoffs are placed on the stable members only.
 #[test]
 fn the_output_bound_boundary_is_exact() {
@@ -2692,6 +2693,7 @@ fn the_output_bound_boundary_is_exact() {
                             "report.json",
                             "runtime.log",
                             "handoff.json",
+                            "artifact.json",
                             "objects.bundle"
                         ],
                         "producing member shape: {entries:?}"
@@ -2704,7 +2706,10 @@ fn the_output_bound_boundary_is_exact() {
                         .map(|e| e.bytes)
                         .expect("member present")
                 };
-                let stable = member("report.json") + member("runtime.log") + member("handoff.json");
+                let stable = member("report.json")
+                    + member("runtime.log")
+                    + member("handoff.json")
+                    + member("artifact.json");
                 let bound = bound_of(stable, member("objects.bundle"));
                 let (rig_b, seeded_b) = drive_run(tag, bound);
                 if seeded_b.request_id.len() == cal.request_id.len() {
@@ -2715,8 +2720,9 @@ fn the_output_bound_boundary_is_exact() {
         };
 
     // Bound == the stable members' exact extent: report + log +
-    // handoff admitted to the last byte, the bundle starves at zero
-    // remaining — the cutoff is exact regardless of bundle drift.
+    // handoff + the manifest member admitted to the last byte, the
+    // bundle starves at zero remaining — the cutoff is exact
+    // regardless of bundle drift.
     let (rig_edge, seeded_edge, _entries) = boundary("bound-edge-exact", &|stable, _bundle| stable);
     let row = collection_row(&rig_edge.store, &seeded_edge.request_id);
     assert_eq!(
@@ -2741,14 +2747,14 @@ fn the_output_bound_boundary_is_exact() {
     assert_eq!(
         (row.state, row.invalid_reason.as_deref()),
         (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
-        "one byte under the stable extent refuses at handoff"
+        "one byte under the stable extent refuses at the manifest member"
     );
     let marker = over_bound_marker(&ep, &seeded_under.request_id).expect("tombstone");
-    assert_eq!(marker["member"].as_str(), Some("handoff.json"));
+    assert_eq!(marker["member"].as_str(), Some("artifact.json"));
     assert_eq!(
         marker["member_bytes"].as_u64(),
         marker["remaining_bound_bytes"].as_u64().map(|r| r + 1),
-        "handoff starves by exactly one byte"
+        "the manifest member starves by exactly one byte"
     );
 
     // Bound with headroom over the whole collection: the run

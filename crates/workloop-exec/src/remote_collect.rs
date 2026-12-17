@@ -503,6 +503,7 @@ pub fn collect_remote(
                 && let (Some(handoff_raw), Some(bundle_raw)) =
                     (item_body("handoff")?, item_body("export-bundle")?)
             {
+                let artifact_raw = item_body("artifact")?;
                 match validate_produced(
                     store,
                     layout,
@@ -513,6 +514,7 @@ pub fn collect_remote(
                     &quarantine,
                     &handoff_raw,
                     &bundle_raw,
+                    artifact_raw.as_deref(),
                     &transfer_dir.join("scratch"),
                     &branch,
                 ) {
@@ -559,12 +561,14 @@ pub fn collect_remote(
     let mut handoff_bytes = None;
     let mut bundle_bytes = None;
     let mut checkpoint_bytes = None;
+    let mut artifact_bytes = None;
     if invalid_reason.is_none() {
         report_bytes = item_body("report")?;
         log_bytes = item_body("log")?;
         handoff_bytes = item_body("handoff")?;
         bundle_bytes = item_body("export-bundle")?;
         checkpoint_bytes = item_body("checkpoint")?;
+        artifact_bytes = item_body("artifact")?;
         if report_bytes.is_none() {
             invalid_reason = Some("collection_incomplete".into());
         }
@@ -590,6 +594,7 @@ pub fn collect_remote(
                     &quarantine,
                     &handoff_raw,
                     &bundle_raw,
+                    artifact_bytes.as_deref(),
                     &transfer_dir.join("scratch"),
                     &branch,
                 ) {
@@ -722,7 +727,9 @@ enum ProducedRefusal {
 
 /// The producing-role validation: parse `handoff.json`, import the
 /// produced closure through quarantine, verify base ancestry and the
-/// exact commit, and resolve every required artifact against the
+/// exact commit, and resolve every required artifact — the reserved
+/// manifest slot against the collection's `artifact` member
+/// (`out/artifact.json`, #788), every other path against the
 /// imported objects. `Invalid` is the closed `invalid_reason` —
 /// deterministic collection failure, never a transport retry.
 #[allow(clippy::too_many_arguments)]
@@ -736,6 +743,7 @@ fn validate_produced(
     quarantine: &str,
     handoff_raw: &[u8],
     bundle_raw: &[u8],
+    artifact_raw: Option<&[u8]>,
     scratch: &Path,
     branch: &str,
 ) -> Result<Vec<(RequiredArtifact, ArtifactFact)>, ProducedRefusal> {
@@ -817,14 +825,18 @@ fn validate_produced(
         return Err(invalid("nothing_produced"));
     }
 
-    // Per-artifact verification: size and content digest from the
-    // exact produced commit — the claim is checked, never trusted. On
-    // top of the digest rule the manifest slot binds its producer the
-    // same way the local `artifact_fact` does: a produced-commit blob
-    // is repository content by definition, so an `artifact.json` that
-    // is not this invocation's bound manifest is the structural
-    // `Unfulfillable` — it can never become `Present` for this
-    // collection.
+    // Per-artifact verification: size and content digest are checked
+    // against evidence bytes, never trusted. The reserved manifest
+    // slot resolves its bytes from the collection's `artifact` member
+    // — under the current custody contract the produced commit never
+    // carries it (#788) — while a collection without the member
+    // falls back to the produced-commit blob so a legacy produced
+    // tree still verifies. Every other required path resolves
+    // against the produced commit as before. On top of the digest
+    // rule the slot binds its producer the same way the local
+    // `artifact_fact` does: a non-bound manifest body is the
+    // structural `Unfulfillable` — it can never become `Present` for
+    // this collection.
     for required in &invocation.required_artifacts {
         // The slot test reads the same normalized porcelain name the
         // local path uses: `./artifact.json` is the slot, never a
@@ -833,70 +845,110 @@ fn validate_produced(
             == Some("artifact.json");
         let fact = match handoff.artifacts.iter().find(|d| d.path == required.path) {
             None => ArtifactFact::Missing,
-            Some(descriptor) => match blob_at(&layout.repository, &produced, &descriptor.path) {
-                Ok(Some(blob)) => {
-                    let digest = sha256_hex(ARTIFACT_DIGEST_TAG, &blob);
-                    let binding = crate::supervisor::manifest_binding(&blob, invocation);
-                    if blob.len() as u64 != descriptor.bytes {
-                        ArtifactFact::Corrupt {
-                            reason: Some("declared size disagrees with the produced blob".into()),
+            Some(descriptor) => {
+                let from_member = artifact_slot && artifact_raw.is_some();
+                let evidence = match artifact_raw.filter(|_| artifact_slot) {
+                    Some(raw) => Some(raw.to_vec()),
+                    None => match blob_at(&layout.repository, &produced, &descriptor.path) {
+                        Ok(blob) => blob,
+                        Err(e) => return Err(ProducedRefusal::Fault(e)),
+                    },
+                };
+                // When the channel carries the member, a produced tree
+                // still holding a manifest-shaped slot proves the
+                // producing worker violated the custody contract — a
+                // produced manifest is never committed again. An opaque
+                // blob at the path is repository content and does not
+                // decide the slot.
+                let produced_carries_manifest = from_member
+                    && match blob_at(&layout.repository, &produced, &descriptor.path) {
+                        Ok(Some(produced_blob)) => matches!(
+                            crate::supervisor::manifest_binding(&produced_blob, invocation),
+                            crate::supervisor::ManifestBinding::Bound
+                                | crate::supervisor::ManifestBinding::Foreign
+                        ),
+                        Ok(None) => false,
+                        Err(e) => return Err(ProducedRefusal::Fault(e)),
+                    };
+                if produced_carries_manifest {
+                    ArtifactFact::Unfulfillable {
+                        reason: format!(
+                            "produced {} still carries a manifest-shaped slot \
+                             alongside the out-channel member — a produced \
+                             manifest is never committed",
+                            required.path
+                        ),
+                    }
+                } else {
+                    match evidence {
+                        Some(blob) => {
+                            let digest = sha256_hex(ARTIFACT_DIGEST_TAG, &blob);
+                            let binding = crate::supervisor::manifest_binding(&blob, invocation);
+                            if blob.len() as u64 != descriptor.bytes {
+                                ArtifactFact::Corrupt {
+                                    reason: Some(
+                                        "declared size disagrees with the artifact body".into(),
+                                    ),
+                                }
+                            } else if digest != descriptor.claimed_sha256 {
+                                ArtifactFact::Corrupt {
+                                    reason: Some(
+                                        "claimed digest disagrees with the artifact body".into(),
+                                    ),
+                                }
+                            } else if blob.is_empty() {
+                                // An internally consistent empty body proves
+                                // no artifact bytes — the same rule the local
+                                // supervisor's `artifact_fact` applies before
+                                // digest evidence. A zero-byte required
+                                // artifact is `Missing`, never `Present`. An
+                                // inconsistent descriptor was already decided
+                                // `Corrupt` above, so this never downgrades a
+                                // rejected claim.
+                                ArtifactFact::Missing
+                            } else if artifact_slot
+                                && !matches!(binding, crate::supervisor::ManifestBinding::Bound)
+                            {
+                                // The slot's evidence body — the out-channel
+                                // member or a legacy produced blob — must be
+                                // this invocation's bound manifest: the same
+                                // structural `Unfulfillable` the local path
+                                // reports for a tracked non-bound
+                                // `artifact.json`.
+                                ArtifactFact::Unfulfillable {
+                                    reason: format!(
+                                        "the evidence for {} is not this invocation's \
+                                         bound taisan.worker.artifact/1 manifest, so \
+                                         it cannot become Present",
+                                        required.path
+                                    ),
+                                }
+                            } else if !artifact_slot
+                                && matches!(binding, crate::supervisor::ManifestBinding::Foreign)
+                            {
+                                // A manifest naming another producer is stale
+                                // evidence, never `Present` — the local rule
+                                // applied to every declared path.
+                                ArtifactFact::Missing
+                            } else if required
+                                .expected_digest
+                                .as_ref()
+                                .is_some_and(|expected| *expected != digest)
+                            {
+                                ArtifactFact::Corrupt {
+                                    reason: Some(
+                                        "payload digest does not match the declared expectation"
+                                            .into(),
+                                    ),
+                                }
+                            } else {
+                                ArtifactFact::Present { digest }
+                            }
                         }
-                    } else if digest != descriptor.claimed_sha256 {
-                        ArtifactFact::Corrupt {
-                            reason: Some("claimed digest disagrees with the produced blob".into()),
-                        }
-                    } else if blob.is_empty() {
-                        // An internally consistent empty blob proves no
-                        // artifact bytes — the same rule the local
-                        // supervisor's `artifact_fact` applies before
-                        // digest evidence. A zero-byte required
-                        // artifact is `Missing`, never `Present`. An
-                        // inconsistent descriptor was already decided
-                        // `Corrupt` above, so this never downgrades a
-                        // rejected claim.
-                        ArtifactFact::Missing
-                    } else if artifact_slot
-                        && !matches!(binding, crate::supervisor::ManifestBinding::Bound)
-                    {
-                        // The produced-commit blob is tracked content
-                        // the shim never rewrites — the same structural
-                        // `Unfulfillable` the local path reports for a
-                        // tracked non-bound `artifact.json`.
-                        ArtifactFact::Unfulfillable {
-                            reason: format!(
-                                "produced {} is not this invocation's bound \
-                                 taisan.worker.artifact/1 manifest; the worker \
-                                 shim never rewrites repository content, so it \
-                                 cannot become Present",
-                                required.path
-                            ),
-                        }
-                    } else if !artifact_slot
-                        && matches!(binding, crate::supervisor::ManifestBinding::Foreign)
-                    {
-                        // A manifest naming another producer is stale
-                        // evidence, never `Present` — the local rule
-                        // applied to every declared path.
-                        ArtifactFact::Missing
-                    } else if required
-                        .expected_digest
-                        .as_ref()
-                        .is_some_and(|expected| *expected != digest)
-                    {
-                        ArtifactFact::Corrupt {
-                            reason: Some(
-                                "payload digest does not match the declared expectation".into(),
-                            ),
-                        }
-                    } else {
-                        ArtifactFact::Present { digest }
+                        None => ArtifactFact::Missing,
                     }
                 }
-                Ok(None) => ArtifactFact::Missing,
-                Err(e) => {
-                    return Err(ProducedRefusal::Fault(e));
-                }
-            },
+            }
         };
         verdicts.push((required.clone(), fact));
     }

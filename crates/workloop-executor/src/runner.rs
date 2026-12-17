@@ -41,12 +41,14 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 /// The remote out-directory whitelist (contract §6): everything else
-/// in `out/` stays executor-local.
+/// in `out/` stays executor-local. `artifact.json` carries the bound
+/// manifest the produced commit no longer holds (#788).
 const OUT_WHITELIST: &[&str] = &[
     "report.json",
     "runtime.log",
     "checkpoint.json",
     "handoff.json",
+    "artifact.json",
 ];
 
 /// The produced-object closure item: one git bundle over
