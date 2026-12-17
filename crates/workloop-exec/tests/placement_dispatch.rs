@@ -1573,6 +1573,125 @@ fn a_drifting_pending_remote_request_parks_and_the_pass_continues() {
     );
 }
 
+/// #324: the endpoint pool is probed inside the admission transaction
+/// — the same ledger snapshot the global claim decides on. A
+/// remote-bound Execution queued behind a busy endpoint stays
+/// `queued`, records the `remote_slot_busy` deferral, and claims no
+/// global slot, so a saturated endpoint stalls only its own pool's
+/// work. Once the recorded writer settles, the same admission claims
+/// its slot and mints the request.
+#[test]
+fn a_busy_endpoint_defers_the_remote_admission_while_queued() {
+    let root = tmp_root("pool-defer");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let cfg = config(remote_coding_policy());
+    let (w1, e1, _rid1) = admit(&store, "pool-a", &cfg);
+    // The endpoint's single slot is occupied: a bound peer request
+    // whose recorded start is still unanswered — a possibly-live
+    // writer under `possibly_live`.
+    seed_peer_start(&store, &w1, &e1, "peer", None);
+
+    // A second remote-bound Execution submits but cannot admit: the
+    // endpoint probe defers it while `queued`, before any claim.
+    let (_w2, e2) = match handle_command(
+        &store,
+        &cfg,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "pool-b".into(),
+            body: CommandBody::Submit {
+                intent: "intent-pool-b".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+    {
+        CommandDecision::Accepted {
+            work_id, effect, ..
+        } => {
+            let eid = match effect {
+                CommandEffect::WorkCreated { execution_id } => execution_id,
+                other => panic!("unexpected effect {other:?}"),
+            };
+            (work_id.unwrap(), eid)
+        }
+        other => panic!("submit rejected: {other:?}"),
+    };
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &cfg, &e2, NOW))
+        .unwrap();
+    assert!(
+        admitted.is_none(),
+        "the busy endpoint defers the remote-bound admission"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e2))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Queued,
+        "the deferred Execution never left the queue"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e2 && d.reason == "remote_slot_busy"),
+        "the admission records the endpoint-pool deferral"
+    );
+    // The deferred admission claimed no global slot — a full endpoint
+    // pool stalls only its own work; other capacity stays claimable.
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert_eq!(
+        holders.len(),
+        1,
+        "only the already-running Execution holds a slot: {holders:?}"
+    );
+    assert_eq!(holders[0].0, e1);
+
+    // Once the recorded writer's reconcile cursor settles — the
+    // durable record proving the writer question closed — the same
+    // admission claims its slot.
+    let peer_request = format!("{}:inv:peer", e1.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: peer_request,
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                    settled: true,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &cfg, &e2, NOW))
+        .unwrap();
+    assert!(admitted.is_some(), "the freed endpoint admits the queue");
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        2,
+        "the admitted Execution claims the second slot"
+    );
+}
+
 /// A binding whose bound request never carried an endpoint — a
 /// `drive_remote` pass can never open a session for it — still reads
 /// as a same-endpoint candidate to the slot probe:

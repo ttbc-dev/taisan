@@ -72,7 +72,7 @@ use crate::handoff::{
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use crate::remote_reconcile::{
     CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport,
-    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, receipt_reason,
+    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, proof_binds, receipt_reason,
 };
 use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_path};
 
@@ -374,43 +374,6 @@ impl RunDetail {
     /// pre-#670 record.
     fn sealed_limits(&self) -> ExecutorLimits {
         self.limits.clone().unwrap_or_default()
-    }
-}
-
-/// Whether the run's endpoint request record may still hold the
-/// endpoint's single execution slot — the coordinator-side admission
-/// probe `remote_slot_busy` runs before any start mint. `started` and
-/// `stopping` map to a live record until a stop receipt bound to the
-/// run's incarnation proves the writer gone — the collect/record tail
-/// past that proof holds no slot. A `prepared` run that already spent
-/// a start op may sit `live_unknown` endpoint-side: the answer was
-/// lost but the endpoint's durable start intent could still have
-/// spawned the task. Later phases are proven past live. An
-/// undecodable or absent detail proves nothing about the ops the run
-/// spent — the answer fails closed rather than let a corrupt record
-/// admit a second start over a possibly-live verifier.
-pub(crate) fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
-    let detail = run
-        .detail
-        .as_deref()
-        .map(|raw| serde_json::from_str::<RunDetail>(raw).ok());
-    match run.phase.as_str() {
-        "started" | "stopping" => match detail {
-            Some(Some(detail)) => detail.stop_receipt.is_none(),
-            _ => true,
-        },
-        "prepared" => match detail {
-            Some(Some(detail)) => {
-                detail
-                    .op_counts
-                    .get(OperationKind::Start.as_str())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-            }
-            _ => true,
-        },
-        _ => false,
     }
 }
 
@@ -1445,17 +1408,6 @@ fn receipt_status(receipt: &ExecutorReceiptV1) -> String {
         .and_then(|s| s.as_str())
         .unwrap_or("unknown")
         .to_string()
-}
-
-/// Whether a `stopped` receipt's proof names the run's bound
-/// incarnation — the only release the verification reservation admits.
-fn proof_binds(receipt: &ExecutorReceiptV1, bound_incarnation_id: &str) -> bool {
-    receipt
-        .result
-        .get("proof")
-        .and_then(|p| p.get("incarnation_id"))
-        .and_then(|i| i.as_str())
-        == Some(bound_incarnation_id)
 }
 
 /// One bounded drive pass over a live run — advances phases until a
@@ -3238,7 +3190,7 @@ mod slot_hold_tests {
             ("refused", None, false),
         ] {
             assert_eq!(
-                run_holds_execution_slot(&run(phase, detail)),
+                workloop_core::capacity::run_holds_execution_slot(&run(phase, detail)),
                 want,
                 "phase={phase} detail={detail:?}"
             );

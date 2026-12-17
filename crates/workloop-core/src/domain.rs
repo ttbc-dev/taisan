@@ -251,6 +251,21 @@ impl ExecutionState {
     pub fn is_live(&self) -> bool {
         !self.is_terminal() && !matches!(self, Self::Stopping | Self::Uncertain)
     }
+
+    /// The capacity-accounting rule (docs/lifecycle.md §queue-admission,
+    /// docs/capacity-model-decision.md, #324): the single predicate naming
+    /// which states hold a global capacity slot — exactly the
+    /// writer-serving states. `queued` (provisioned but never admitted),
+    /// `paused` (quarantined for repair), and the terminal states
+    /// provably hold none; `stopping`/`uncertain` hold until a
+    /// writer-stop or fencing proof settles them — a status label alone
+    /// never releases.
+    pub fn holds_capacity(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::Running | Self::Waiting | Self::Uncertain | Self::Stopping
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3093,13 +3093,18 @@ fn update_execution(
             current_state: current,
         });
     }
-    // A terminal Execution holds no capacity slot: the release is bound to
-    // the durable terminal transition itself, not to whether the deciding
-    // path remembered to push `Effect::ReleaseSlot` — a path that skipped it
-    // (or a `paused`/`queued` Execution still holding a retained row) would
-    // otherwise leak the slot forever (#593). The release is a logged one:
-    // `release_slot` records it on `event_log` when a held row is freed.
-    if e.state.is_terminal() {
+    // A non-holding state carries no capacity slot: the release is bound
+    // to the durable transition itself, not to whether the deciding path
+    // remembered to push `Effect::ReleaseSlot` — a path that skipped it
+    // (or a `paused`/`queued` Execution still holding a retained row)
+    // would otherwise leak the slot forever. #593 bound the release to
+    // terminal transitions; #324 generalizes the same rule to every
+    // non-holding state — `paused` and `queued` provably hold none
+    // (`ExecutionState::holds_capacity` is the one accounting rule), so
+    // a transition into either frees a retained row the same commit.
+    // The release is a logged one: `release_slot` records it on
+    // `event_log` when a held row is freed.
+    if !e.state.holds_capacity() {
         release_slot(tx, &e.id)?;
     }
     Ok(())
@@ -3439,9 +3444,13 @@ impl ReadView for Tx<'_> {
     }
 
     fn slot_holders(&self) -> Result<Vec<(ExecutionId, EventSequence)>, StoreError> {
+        // LEFT JOIN: a held row whose `execution_id` names no Execution
+        // is the unaccountable-leak shape (#324) — it physically blocks
+        // claims, so the holder set must surface it (with `since` -1)
+        // rather than the inner join silently hiding it.
         self.query_all(
-            "SELECT s.execution_id, e.enqueued_seq FROM capacity_slots s \
-             JOIN executions e ON e.id = s.execution_id \
+            "SELECT s.execution_id, COALESCE(e.enqueued_seq, -1) FROM capacity_slots s \
+             LEFT JOIN executions e ON e.id = s.execution_id \
              WHERE s.execution_id IS NOT NULL",
             [],
             |row| Ok((ExecutionId(row.get::<_, String>(0)?), row.get::<_, i64>(1)?)),
