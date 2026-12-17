@@ -2370,6 +2370,18 @@ impl FixtureGithub {
         // never ingested as a substitute.
         let mut deduped = BTreeSet::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
+            // The same binding filter the production adapter runs
+            // before the deadline arm — a source declared by a Work
+            // bound to another installation is never serviceable, so
+            // a window crossing over it stamps no cut (#329 review).
+            if !crate::adapter::work_bound_to_config(
+                store,
+                config,
+                self.bound_host.as_ref(),
+                &work_id,
+            )? {
+                continue;
+            }
             let key = source.issue.to_string();
             if let Some(d) = deadline {
                 let tick_now = clock();
@@ -2500,7 +2512,41 @@ impl FixtureGithub {
             }
         }
         for (change_id, head) in &self.changes {
-            let Some((work_id, change)) = owners.get(change_id) else {
+            let Some((_, change)) = owners.get(change_id) else {
+                continue;
+            };
+            // The same eligibility the production adapter's
+            // changed-source loop applies before the deadline arm:
+            // the fixture services a change under the first bound
+            // Work that belongs to this installation and still has an
+            // active Execution — at the fixture's change-keyed
+            // granularity one serviceable member makes the change
+            // serviceable. A change with no serviceable member is
+            // skipped before the arm, so a window crossing over only
+            // unserviceable candidates stamps no cut and names no
+            // deferred remainder (#329 review).
+            if change.repository != config.host.repository {
+                continue;
+            }
+            let mut subject = None;
+            for member in members
+                .get(change_id)
+                .expect("every owned change carries its member list")
+            {
+                if !crate::adapter::work_bound_to_config(
+                    store,
+                    config,
+                    self.bound_host.as_ref(),
+                    member,
+                )? {
+                    continue;
+                }
+                if let Some(execution) = store.transact(|tx| tx.active_execution(member))? {
+                    subject = Some((member.clone(), execution.id));
+                    break;
+                }
+            }
+            let Some((work_id, execution_id)) = subject else {
                 continue;
             };
             if let Some(d) = deadline {
@@ -2516,23 +2562,17 @@ impl FixtureGithub {
             // in place of another live-head read (#578), deduped on the
             // same lifecycle ordering the production poll applies.
             if self.closed_changes.contains(change_id) {
-                if change_currently_closed(store, work_id, change)? {
+                if change_currently_closed(store, &work_id, change)? {
                     report.unchanged += 1;
                     continue;
                 }
-                let execution = store.transact(|tx| {
-                    Ok(tx
-                        .executions_for_work(work_id)?
-                        .into_iter()
-                        .max_by_key(|e| e.ordinal))
-                })?;
                 self.emit(
                     store,
                     config,
                     Observation {
                         delivery: None,
                         subject_work_id: Some(work_id.clone()),
-                        subject_execution_id: execution.map(|e| e.id),
+                        subject_execution_id: Some(execution_id),
                         fact: ObservationFact::ChangeClosed {
                             change: change.clone(),
                         },
@@ -2543,17 +2583,11 @@ impl FixtureGithub {
                 report.ingested += 1;
                 continue;
             }
-            let latest = latest_recorded_head(store, work_id, change)?;
+            let latest = latest_recorded_head(store, &work_id, change)?;
             if latest.as_deref() == Some(head.as_str()) {
                 report.unchanged += 1;
                 continue;
             }
-            let execution = store.transact(|tx| {
-                Ok(tx
-                    .executions_for_work(work_id)?
-                    .into_iter()
-                    .max_by_key(|e| e.ordinal))
-            })?;
             let head_revision = CommitRevision::new(change.repository.clone(), head.clone())
                 .map_err(|detail| StoreError::Internal { detail })?;
             self.emit(
@@ -2562,7 +2596,7 @@ impl FixtureGithub {
                 Observation {
                     delivery: None,
                     subject_work_id: Some(work_id.clone()),
-                    subject_execution_id: execution.map(|e| e.id),
+                    subject_execution_id: Some(execution_id),
                     fact: ObservationFact::ChangeHead {
                         change: change.clone(),
                         head: head_revision,
@@ -2608,9 +2642,32 @@ impl FixtureGithub {
         }
         let mut merge_services: Vec<MergeService> = Vec::new();
         for (change_id, (_, change)) in &owners {
-            let bound = members
+            // The same repo + binding filters the production merge
+            // leg applies to recorded pairs — terminal Works stay
+            // eligible here because a finished Work's change can
+            // still merge, but a change this installation's binding
+            // cannot serve never enters the service ordering and
+            // never arms the window (#329 review).
+            if change.repository != config.host.repository {
+                continue;
+            }
+            let mut bound = Vec::new();
+            for member in members
                 .get(change_id)
-                .expect("every owned change carries its member list");
+                .expect("every owned change carries its member list")
+            {
+                if crate::adapter::work_bound_to_config(
+                    store,
+                    config,
+                    self.bound_host.as_ref(),
+                    member,
+                )? {
+                    bound.push(member.clone());
+                }
+            }
+            if bound.is_empty() {
+                continue;
+            }
             let key = bound
                 .iter()
                 .map(|member| {
@@ -2624,7 +2681,7 @@ impl FixtureGithub {
             merge_services.push(MergeService {
                 key,
                 change: change.clone(),
-                members: bound.clone(),
+                members: bound,
                 merged: self.merged_changes.contains(change_id.as_str()),
             });
         }

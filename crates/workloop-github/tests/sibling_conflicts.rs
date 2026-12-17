@@ -1516,6 +1516,118 @@ fn a_serviceable_candidate_past_the_window_still_cuts() {
     );
 }
 
+/// The fixture mirrors the production adapter's filter-before-arm
+/// ordering (#329 review): a refresh walk whose only candidates are
+/// unserviceable — a change on a repository this installation does
+/// not serve, and a change bound to a Work configured for another
+/// repository — stamps no cut and names no deferred remainder when
+/// the window closes mid-walk. The same filters apply to the
+/// merge-detection candidates, so no `merge-check:` cut arms either.
+#[test]
+fn the_fixture_never_arms_the_window_over_an_unserviceable_tail() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut fixture = FixtureGithub::new();
+
+    // A change on a repository this installation does not serve.
+    let foreign_work = submit(&store, &config, "foreign-change");
+    let foreign = ChangeRequestRef {
+        repository: RepositoryRef::new(host(), RepositoryId::trusted("elsewhere")),
+        change_request: ChangeRequestId::trusted("cr-foreign"),
+        display_number: Some(1),
+    };
+    record_change(&store, &foreign_work, &foreign);
+    fixture.set_change_head(&foreign, "head-foreign", &actor());
+
+    // A change on the served repository whose only bound Work is
+    // configured for another repository — the binding filter, not the
+    // repository match, decides this one.
+    let mut other_config = config.clone();
+    other_config.host.repository = RepositoryRef::new(host(), RepositoryId::trusted("other-repo"));
+    let other_work = submit(&store, &other_config, "foreign-bound");
+    let misbound = change("cr-misbound");
+    record_change(&store, &other_work, &misbound);
+    fixture.set_change_head(&misbound, "head-misbound", &actor());
+
+    // The clock crosses the deadline during the walk: every candidate
+    // is unserviceable, so none of them may arm the window.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = fixture
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 2), None)
+        .unwrap();
+    assert!(
+        !report.deadline_cut,
+        "a tail the pass cannot service is not a window cut: {:?}",
+        report.deferred
+    );
+    assert!(
+        report.deferred.is_empty(),
+        "no serviceable item was deferred: {:?}",
+        report.deferred
+    );
+}
+
+/// The same filters gate the head poll itself: a Work whose Execution
+/// reached a terminal state owes no live-head read — merge detection
+/// still tracks the recorded pair (a terminal Work's change can still
+/// merge), but the poll services nothing and ingests nothing.
+#[test]
+fn the_fixture_owes_a_terminal_work_no_change_head_poll() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut fixture = FixtureGithub::new();
+    let work = submit(&store, &config, "terminal-work");
+    let change = change("cr-terminal");
+    record_change(&store, &work, &change);
+    finish_execution(&store, &work);
+    fixture.set_change_head(&change, "head-terminal", &actor());
+
+    let report = fixture
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.ingested, 0,
+        "a terminal Work owes no head poll: {report:?}"
+    );
+    assert_eq!(
+        report.merge_detections, 1,
+        "merge detection still services the recorded pair: {report:?}"
+    );
+}
+
+/// The fixture's deadline arm still governs real candidates: a
+/// serviceable change the window has already crossed defers under the
+/// pass's own cut, so the remainder is never silently dropped.
+#[test]
+fn the_fixture_still_cuts_on_a_serviceable_change_past_the_window() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let mut fixture = FixtureGithub::new();
+    let work = submit(&store, &config, "fixture-cut-eligible");
+    let change = change("cr-fixture-cut");
+    record_change(&store, &work, &change);
+    fixture.set_change_head(&change, "head-cut", &actor());
+
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = fixture
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 2), None)
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert!(
+        report.deferred.iter().any(|d| d == "cr-fixture-cut"),
+        "the unserviced change is named in the remainder: {:?}",
+        report.deferred
+    );
+}
+
 #[test]
 fn the_pass_deadline_defers_merge_detection() {
     let store = SqliteStore::in_memory(8).unwrap();

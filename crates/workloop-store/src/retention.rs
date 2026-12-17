@@ -1151,6 +1151,24 @@ impl SqliteStore {
                 }
                 continue;
             }
+            // The byte bound is an item bound like the body bound:
+            // where it and the window both govern the same remainder
+            // the bound takes precedence — the stop is attributed to
+            // the bound, never a window cut (#329 review).
+            if candidate.bytes <= params.max_bytes
+                && report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes
+            {
+                // Deterministic oldest-first: the bound stops the pass;
+                // later (smaller) bodies wait for the next pass rather
+                // than reordering around this one. This candidate fits
+                // a fresh pass, so the next pass continues with it.
+                bound_stopped = true;
+                report.eligible_remaining += candidates[index..]
+                    .iter()
+                    .filter(|c| c.state == "present")
+                    .count();
+                break;
+            }
             // The maintenance window is re-read between deletions,
             // never mid-delete: an exhausted window stops the pass
             // here and the durable remainder resumes oldest-first on
@@ -1165,32 +1183,22 @@ impl SqliteStore {
                 report.deadline_cut = true;
                 break;
             }
-            if report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes {
-                if candidate.bytes > params.max_bytes {
-                    // A body larger than the whole pass bound can
-                    // never fit any pass, so stopping here would
-                    // starve every later body forever (each pass would
-                    // trip on this same oldest candidate). Hold it
-                    // with its reason and keep the pass moving over
-                    // bodies that can fit; the operator's repair path
-                    // (raise the bound, or `retention cleanup` with an
-                    // override) reclaims it.
-                    report.held.push(HeldBody {
-                        body_id: candidate.body_id.clone(),
-                        reason: "exceeds_max_bytes".into(),
-                    });
-                    continue;
-                }
-                // Deterministic oldest-first: the bound stops the pass;
-                // later (smaller) bodies wait for the next pass rather
-                // than reordering around this one. This candidate fits
-                // a fresh pass, so the next pass continues with it.
-                bound_stopped = true;
-                report.eligible_remaining += candidates[index..]
-                    .iter()
-                    .filter(|c| c.state == "present")
-                    .count();
-                break;
+            if candidate.bytes > params.max_bytes {
+                // A body larger than the whole pass bound can never
+                // fit any pass, so stopping here would starve every
+                // later body forever (each pass would trip on this
+                // same oldest candidate). Hold it with its reason and
+                // keep the pass moving over bodies that can fit; the
+                // operator's repair path (raise the bound, or
+                // `retention cleanup` with an override) reclaims it.
+                // The hold stays behind the window arm: a passed
+                // deadline stops the pass rather than walking an
+                // oversized-only tail.
+                report.held.push(HeldBody {
+                    body_id: candidate.body_id.clone(),
+                    reason: "exceeds_max_bytes".into(),
+                });
+                continue;
             }
             let managed = match managed_path(&root_abs, &candidate.path) {
                 Ok(p) => p,

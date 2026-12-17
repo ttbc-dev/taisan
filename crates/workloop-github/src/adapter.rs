@@ -4586,7 +4586,7 @@ fn same_capability_set(a: &[CapabilityEntry], b: &[CapabilityEntry]) -> bool {
         })
 }
 
-fn work_bound_to_config(
+pub(crate) fn work_bound_to_config(
     store: &impl Store,
     config: &WorkloopConfig,
     bound_host: Option<&HostInstanceId>,

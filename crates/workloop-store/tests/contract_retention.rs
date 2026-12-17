@@ -1077,6 +1077,55 @@ fn a_bound_stopped_sweep_with_a_reclaiming_tail_does_not_advance_the_cadence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #329 review: where the byte bound and the window both govern the
+/// same remainder the item bound takes precedence — the same
+/// attribution rule the body bound already applies. A candidate that
+/// would trip both stops the pass as a bound stop: `deadline_cut`
+/// stays false, the untouched tail still counts, and the unfinished
+/// sweep keeps the cadence gate open.
+#[test]
+fn a_byte_bound_stop_past_the_window_is_not_a_deadline_cut() {
+    let dir = root("byte-bound-past-window");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let a = register(&store, &dir, "a", NOW - 300, Some(NOW - 10), false, 60);
+    let b = register(&store, &dir, "b", NOW - 200, Some(NOW - 10), false, 60);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    // The first candidate's deadline check lands inside the window;
+    // every later read is past it — the byte bound trips on `b` while
+    // the window is also closed, and the bound takes the attribution.
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(report.reclaimed.len(), 1);
+    assert!(
+        !report.deadline_cut,
+        "the byte bound, not the window, stopped the pass: {report:?}"
+    );
+    assert_eq!(
+        report.eligible_remaining, 1,
+        "the bound-held remainder still counts: {report:?}"
+    );
+    assert!(!a.exists());
+    assert!(b.exists());
+
+    // A bound stop is still an unfinished sweep: the cadence gate
+    // stays open and the remainder resumes inside the interval.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran, "{again:?}");
+    assert_eq!(again.reclaimed.len(), 1);
+    assert!(!b.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #329 review: a completed sweep that examined every candidate and
 /// held the oversized one IS complete — the hold is a disposition,
 /// not an unexamined remainder. The cadence stamp records the
