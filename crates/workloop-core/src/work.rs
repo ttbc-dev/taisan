@@ -10920,6 +10920,16 @@ fn terminal_report_outcome(
             && invocation_id == &invocation.id
         {
             return Ok(match classification {
+                // `commit_screen_refused` is orchestrator-retryable by
+                // contract (#780 / coding-worker #560): the custody
+                // screen refused the staged diff, so the produce is
+                // terminally empty and #577's bounded requeue — never
+                // this settle — owns the retry under the invocation and
+                // fix budgets. Returning `None` keeps the report the
+                // lane's own evidence question; a refused report over a
+                // produce that somehow landed artifacts keeps its
+                // ordinary reading either way.
+                ReportClassification::Failure { code } if code == "commit_screen_refused" => None,
                 ReportClassification::Failure { code } => Some(TerminalReport::Failure {
                     code: "worker_report_failure",
                     detail: format!("worker report classified failure ({code})"),
@@ -11076,6 +11086,12 @@ fn classify_review_failure(
             | "max_turns_reached"
             | "output_limit_reached"
             | "internal_error" => ReviewFailureClass::Transient,
+            // The managed-commit custody refusal is orchestrator-
+            // retryable by contract (#780): the worker never retries
+            // in-run, but a subsequent Invocation carrying the refusal
+            // evidence can fix forward — so it spends the same bounded
+            // account, never a deterministic park.
+            "commit_screen_refused" => ReviewFailureClass::Transient,
             // `provider_refused`, `invalid_request`, `unsupported_role`
             // — and any future code: a deterministic verdict parks
             // rather than retrying blind.
@@ -13841,6 +13857,17 @@ mod lifecycle_tests {
                     code: "internal_error".into(),
                 },
                 Some("internal_error"),
+                Some(FC::Transient),
+            ),
+            // The custody-screen refusal is orchestrator-retryable by
+            // contract (#780): a subsequent Invocation carrying the
+            // refusal evidence fixes forward, so it spends the bounded
+            // account like every other transient.
+            (
+                &RC::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                Some("commit_screen_refused"),
                 Some(FC::Transient),
             ),
             (
