@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `34` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `33`
+//! `PRAGMA user_version` is the format gate: `35` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `34`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -27,6 +27,11 @@ use workloop_core::arm::{
 };
 use workloop_core::command::{CommandDecision, CommandId, RejectionCode};
 use workloop_core::domain::*;
+use workloop_core::episode::{
+    Answerability, DiagnosisRequest, DiagnosisRequestState, EVIDENCE_TAG, EpisodeEvidence,
+    EpisodeSnapshot, EpisodeSnapshotItem, EvidenceTrust, HaltClass, HaltEpisode, HaltEpisodeState,
+    SNAPSHOT_TAG, SnapshotItemState,
+};
 use workloop_core::identity::{
     AdapterId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryId,
     RepositoryRef, StoreId, canonical_host_instance,
@@ -127,8 +132,15 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// upgrade transaction deletes those ledger rows and repairs their
 /// linked candidates to `capacity_deferred`. No table or column
 /// changes.
+/// `35` adds the halt-episode evidence surface (#392,
+/// docs/halt-recovery-policy.md): `halt_episodes`,
+/// `episode_snapshots`, `episode_snapshot_items`, `episode_evidence`,
+/// `diagnosis_requests`, and `diagnosis_invocations` — the durable
+/// capture records the bounded halt-recovery lane materializes;
+/// write-once content-addressed snapshot bodies whose reads
+/// re-verify their digest.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 34;
+pub(crate) const FORMAT_VERSION: i64 = 35;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -146,6 +158,11 @@ const EXPECTED_TABLES: &[&str] = &[
     "change_bindings",
     "commands",
     "deferrals",
+    "diagnosis_invocations",
+    "diagnosis_requests",
+    "episode_evidence",
+    "episode_snapshot_items",
+    "episode_snapshots",
     "event_log",
     "executions",
     "executor_bindings",
@@ -153,6 +170,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "executor_operations",
     "executor_reconcile",
     "finding_occurrences",
+    "halt_episodes",
     "host_action_intents",
     "id_counters",
     "intake_candidates",
@@ -308,6 +326,17 @@ const V33_ADDED_TABLES: &[&str] = &[];
 /// linked intake candidates (#326), all row-level work the name
 /// check cannot see.
 const V34_ADDED_TABLES: &[&str] = &[];
+/// The tables the v34 → v35 migration adds (the halt-episode
+/// evidence surface, #392). Installed by the same `SCHEMA` batch on
+/// upgrade.
+const V35_ADDED_TABLES: &[&str] = &[
+    "diagnosis_invocations",
+    "diagnosis_requests",
+    "episode_evidence",
+    "episode_snapshot_items",
+    "episode_snapshots",
+    "halt_episodes",
+];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -602,10 +631,10 @@ impl SqliteStore {
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
             // and v23 each add a column, not a table), and a
-            // v26–v33 file nothing at all (v27 and v28 reshape
-            // tables in place, v29 adds indexes, v30–v32 add
-            // columns, v33 reshapes a table in place, and v34 is a
-            // row-level cleanup — no table changes). A
+            // v26–v34 file nothing but v35's episode tables (v27 and
+            // v28 reshape tables in place, v29 adds indexes, v30–v32
+            // add columns, v33 reshapes a table in place, and v34 is
+            // a row-level cleanup — no table changes). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -637,6 +666,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -661,6 +691,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -684,6 +715,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -706,6 +738,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -727,6 +760,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -747,6 +781,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -766,6 +801,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -789,6 +825,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -812,6 +849,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -833,6 +871,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -851,6 +890,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -870,6 +910,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -885,6 +926,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -899,6 +941,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -912,6 +955,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -923,6 +967,7 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
@@ -942,6 +987,7 @@ impl SqliteStore {
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
@@ -961,13 +1007,14 @@ impl SqliteStore {
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28–v33 file is complete — v29 adds the
-                // observation-read indexes, v30–v32 add columns,
-                // v33 reshapes `change_bindings`, and v34 is a
-                // row-level cleanup — no new table.
+                // A v28–v34 file lacks only v35's episode tables —
+                // v29 adds the observation-read indexes, v30–v32 add
+                // columns, v33 reshapes `change_bindings`, and v34
+                // is a row-level cleanup — no new table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -977,6 +1024,7 @@ impl SqliteStore {
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             };
@@ -2526,6 +2574,93 @@ fn verify_env_from_row(row: &rusqlite::Row<'_>) -> Result<ArtifactVerifyEnv, rus
         requirement: row.get(1)?,
         environment_key: row.get(2)?,
         recorded_seq: row.get(3)?,
+    })
+}
+
+const HALT_EPISODE_COLS: &str = "episode_id, work_id, halt_class, subject_kind, \
+     subject_id, condition_digest, basis, failed_stage, \
+     latest_snapshot_digest, state, escalation, recorded_seq";
+
+fn halt_episode_from_row(row: &rusqlite::Row<'_>) -> Result<HaltEpisode, rusqlite::Error> {
+    Ok(HaltEpisode {
+        episode_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        halt_class: HaltClass::parse(&row.get::<_, String>(2)?)
+            .ok_or_else(|| conv("unknown halt_class"))?,
+        subject_kind: row.get(3)?,
+        subject_id: row.get(4)?,
+        condition_digest: row.get(5)?,
+        basis: row.get(6)?,
+        failed_stage: row.get(7)?,
+        latest_snapshot_digest: row.get(8)?,
+        state: HaltEpisodeState::parse(&row.get::<_, String>(9)?)
+            .ok_or_else(|| conv("unknown halt episode state"))?,
+        escalation: row.get(10)?,
+        recorded_seq: row.get(11)?,
+    })
+}
+
+const EPISODE_SNAPSHOT_COLS: &str = "snapshot_digest, episode_id, format_version, \
+     canonical_body, answerability, missing_evidence, recorded_seq";
+
+fn episode_snapshot_from_row(row: &rusqlite::Row<'_>) -> Result<EpisodeSnapshot, rusqlite::Error> {
+    Ok(EpisodeSnapshot {
+        snapshot_digest: row.get(0)?,
+        episode_id: row.get(1)?,
+        format_version: row.get(2)?,
+        canonical_body: row.get(3)?,
+        answerability: Answerability::parse(&row.get::<_, String>(4)?)
+            .ok_or_else(|| conv("unknown answerability"))?,
+        missing_evidence: row.get(5)?,
+        recorded_seq: row.get(6)?,
+    })
+}
+
+const EPISODE_ITEM_COLS: &str = "snapshot_digest, item_key, kind, binding, trust, \
+     state, item_digest, bytes, truncated, sanitized, detail, revisit";
+
+fn episode_item_from_row(row: &rusqlite::Row<'_>) -> Result<EpisodeSnapshotItem, rusqlite::Error> {
+    Ok(EpisodeSnapshotItem {
+        snapshot_digest: row.get(0)?,
+        item_key: row.get(1)?,
+        kind: row.get(2)?,
+        binding: row.get(3)?,
+        trust: EvidenceTrust::parse(&row.get::<_, String>(4)?)
+            .ok_or_else(|| conv("unknown evidence trust"))?,
+        state: SnapshotItemState::parse(&row.get::<_, String>(5)?)
+            .ok_or_else(|| conv("unknown snapshot item state"))?,
+        item_digest: row.get(6)?,
+        bytes: row.get(7)?,
+        truncated: row.get::<_, i64>(8)? != 0,
+        sanitized: row.get::<_, i64>(9)? != 0,
+        detail: row.get(10)?,
+        revisit: row.get(11)?,
+        // Not persisted — derived at the consumption site from the
+        // item kind and the episode's halt class.
+        required: false,
+    })
+}
+
+const EPISODE_EVIDENCE_COLS: &str = "item_digest, snapshot_digest, body, bytes";
+
+const DIAGNOSIS_REQUEST_COLS: &str = "request_id, work_id, episode_id, basis_digest, \
+     attempt_ordinal, adapter_binding_digest, deadline_unix_seconds, \
+     state, minted_seq";
+
+fn diagnosis_request_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<DiagnosisRequest, rusqlite::Error> {
+    Ok(DiagnosisRequest {
+        request_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        episode_id: row.get(2)?,
+        basis_digest: row.get(3)?,
+        attempt_ordinal: row.get::<_, i64>(4)? as u32,
+        adapter_binding_digest: row.get(5)?,
+        deadline_unix_seconds: row.get(6)?,
+        state: DiagnosisRequestState::parse(&row.get::<_, String>(7)?)
+            .ok_or_else(|| conv("unknown diagnosis request state"))?,
+        minted_seq: row.get(8)?,
     })
 }
 
@@ -4418,6 +4553,136 @@ impl ReadView for Tx<'_> {
                     seq: row.get(8)?,
                 })
             },
+        )
+    }
+
+    fn halt_episode(
+        &self,
+        work_id: &WorkId,
+        halt_class: &str,
+        condition_digest: &str,
+    ) -> Result<Option<HaltEpisode>, StoreError> {
+        self.query_opt(
+            &format!(
+                "SELECT {HALT_EPISODE_COLS} FROM halt_episodes \
+                 WHERE work_id=?1 AND halt_class=?2 AND condition_digest=?3"
+            ),
+            params![work_id.0, halt_class, condition_digest],
+            halt_episode_from_row,
+        )
+    }
+
+    fn halt_episodes_for_work(&self, work_id: &WorkId) -> Result<Vec<HaltEpisode>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {HALT_EPISODE_COLS} FROM halt_episodes \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            halt_episode_from_row,
+        )
+    }
+
+    fn episode_snapshot(
+        &self,
+        snapshot_digest: &str,
+    ) -> Result<Option<EpisodeSnapshot>, StoreError> {
+        let snapshot = self.query_opt(
+            &format!(
+                "SELECT {EPISODE_SNAPSHOT_COLS} FROM episode_snapshots \
+                 WHERE snapshot_digest=?1"
+            ),
+            params![snapshot_digest],
+            episode_snapshot_from_row,
+        )?;
+        match snapshot {
+            Some(s) if sha256_hex(SNAPSHOT_TAG, &s.canonical_body) != s.snapshot_digest => {
+                Err(StoreError::Internal {
+                    detail: format!(
+                        "corrupt episode_snapshot body: digest {} does not match content",
+                        s.snapshot_digest
+                    ),
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn episode_snapshot_items(
+        &self,
+        snapshot_digest: &str,
+    ) -> Result<Vec<EpisodeSnapshotItem>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {EPISODE_ITEM_COLS} FROM episode_snapshot_items \
+                 WHERE snapshot_digest=?1 ORDER BY item_key"
+            ),
+            params![snapshot_digest],
+            episode_item_from_row,
+        )
+    }
+
+    fn episode_evidence(&self, item_digest: &str) -> Result<Option<EpisodeEvidence>, StoreError> {
+        let row: Option<(String, String, Vec<u8>, i64)> = self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT {EPISODE_EVIDENCE_COLS} FROM episode_evidence \
+                     WHERE item_digest=?1"
+                ),
+                params![item_digest],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_err)?;
+        match row {
+            Some((digest, snapshot_digest, body, bytes)) => {
+                // Content-addressed: a body that fails its digest is
+                // corrupt — a refusal, never served as evidence.
+                if sha256_hex(EVIDENCE_TAG, &body) != digest {
+                    return Err(StoreError::Internal {
+                        detail: format!(
+                            "corrupt episode_evidence body: digest {digest} \
+                             does not match content"
+                        ),
+                    });
+                }
+                Ok(Some(EpisodeEvidence {
+                    item_digest: digest,
+                    snapshot_digest,
+                    body,
+                    bytes,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn diagnosis_requests_for_episode(
+        &self,
+        episode_id: &str,
+    ) -> Result<Vec<DiagnosisRequest>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {DIAGNOSIS_REQUEST_COLS} FROM diagnosis_requests \
+                 WHERE episode_id=?1 ORDER BY attempt_ordinal"
+            ),
+            params![episode_id],
+            diagnosis_request_from_row,
+        )
+    }
+
+    fn diagnosis_requests_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<DiagnosisRequest>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {DIAGNOSIS_REQUEST_COLS} FROM diagnosis_requests \
+                 WHERE work_id=?1 ORDER BY minted_seq"
+            ),
+            params![work_id.0],
+            diagnosis_request_from_row,
         )
     }
 
@@ -7126,6 +7391,159 @@ impl TxView for Tx<'_> {
                         ],
                     )?;
                 }
+            }
+            Effect::MaterializeHaltEpisode {
+                episode,
+                snapshot,
+                items,
+                bodies,
+            } => {
+                // The UNIQUE key is the replay/conflict surface: the
+                // same (work, class, condition) binding replays only
+                // when it names the same episode identity — a
+                // differing row under the same key conflicts rather
+                // than overwriting.
+                let existing = self.halt_episode(
+                    &episode.work_id,
+                    episode.halt_class.as_str(),
+                    &episode.condition_digest,
+                )?;
+                if let Some(existing) = existing {
+                    if existing.episode_id == episode.episode_id {
+                        // Absorbed replay — identical binding; the
+                        // recorded rows already carry the capture.
+                        return Ok(());
+                    }
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "halt_episodes binding ({}, {}, {}) already held by {}",
+                            episode.work_id.0,
+                            episode.halt_class.as_str(),
+                            episode.condition_digest,
+                            existing.episode_id
+                        ),
+                    });
+                }
+                self.exec(
+                    "INSERT INTO halt_episodes (episode_id, work_id, halt_class, \
+                     subject_kind, subject_id, condition_digest, basis, \
+                     failed_stage, latest_snapshot_digest, state, escalation, \
+                     recorded_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        episode.episode_id,
+                        episode.work_id.0,
+                        episode.halt_class.as_str(),
+                        episode.subject_kind,
+                        episode.subject_id,
+                        episode.condition_digest,
+                        episode.basis,
+                        episode.failed_stage,
+                        episode.latest_snapshot_digest,
+                        episode.state.as_str(),
+                        episode.escalation,
+                        episode.recorded_seq,
+                    ],
+                )?;
+                self.exec(
+                    "INSERT OR IGNORE INTO episode_snapshots (snapshot_digest, \
+                     episode_id, format_version, canonical_body, answerability, \
+                     missing_evidence, recorded_seq) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        snapshot.snapshot_digest,
+                        snapshot.episode_id,
+                        snapshot.format_version,
+                        snapshot.canonical_body,
+                        snapshot.answerability.as_str(),
+                        snapshot.missing_evidence,
+                        snapshot.recorded_seq,
+                    ],
+                )?;
+                for item in items {
+                    self.exec(
+                        "INSERT OR IGNORE INTO episode_snapshot_items \
+                         (snapshot_digest, item_key, kind, binding, trust, state, \
+                         item_digest, bytes, truncated, sanitized, detail, revisit) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                        params![
+                            item.snapshot_digest,
+                            item.item_key,
+                            item.kind,
+                            item.binding,
+                            item.trust.as_str(),
+                            item.state.as_str(),
+                            item.item_digest,
+                            item.bytes,
+                            item.truncated as i64,
+                            item.sanitized as i64,
+                            item.detail,
+                            item.revisit,
+                        ],
+                    )?;
+                }
+                for body in bodies {
+                    // Bodies are content-addressed across snapshots:
+                    // identical content dedups, and an item digest is
+                    // by construction the digest of its body.
+                    self.exec(
+                        "INSERT OR IGNORE INTO episode_evidence \
+                         (item_digest, snapshot_digest, body, bytes) \
+                         VALUES (?1,?2,?3,?4)",
+                        params![
+                            body.item_digest,
+                            body.snapshot_digest,
+                            body.body,
+                            body.bytes
+                        ],
+                    )?;
+                }
+            }
+            Effect::InsertDiagnosisRequest { request } => {
+                // Identical re-mint replays; a row under the same
+                // request_id or (episode_id, attempt_ordinal) with
+                // differing content conflicts rather than overwriting.
+                let recorded: Option<DiagnosisRequest> = self
+                    .tx
+                    .query_row(
+                        &format!(
+                            "SELECT {DIAGNOSIS_REQUEST_COLS} FROM diagnosis_requests \
+                             WHERE request_id=?1"
+                        ),
+                        params![request.request_id],
+                        diagnosis_request_from_row,
+                    )
+                    .optional()
+                    .map_err(map_err)?;
+                match recorded {
+                    Some(recorded) if recorded == *request => return Ok(()),
+                    Some(recorded) => {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "diagnosis_requests {} already recorded with \
+                                 different content",
+                                recorded.request_id
+                            ),
+                        });
+                    }
+                    None => {}
+                }
+                self.exec(
+                    "INSERT INTO diagnosis_requests (request_id, work_id, \
+                     episode_id, basis_digest, attempt_ordinal, \
+                     adapter_binding_digest, deadline_unix_seconds, state, \
+                     minted_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        request.request_id,
+                        request.work_id.0,
+                        request.episode_id,
+                        request.basis_digest,
+                        request.attempt_ordinal as i64,
+                        request.adapter_binding_digest,
+                        request.deadline_unix_seconds,
+                        request.state.as_str(),
+                        request.minted_seq,
+                    ],
+                )?;
             }
         }
         Ok(())

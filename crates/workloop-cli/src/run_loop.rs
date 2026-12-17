@@ -1430,7 +1430,12 @@ pub fn run_pass<H: HostDriver>(
 
     // Phase 7 — recovery scheduling (due intents, revalidated, bounded;
     // every intent fires under its own transaction — a per-Work
-    // conflict is recorded against that Work, never pass-fatal).
+    // conflict is recorded against that Work, never pass-fatal). The
+    // halt-episode capture of #392 rides the same phase as the
+    // bounded maintenance class the policy assigns it: at most
+    // `EPISODE_SERVICE_PER_TICK` materialization decisions per pass,
+    // each in its own transaction with the condition revalidated
+    // before commit.
     if let Some(phase_deadline) = gated!(6) {
         let store = pass.store;
         let result = consume_due_recovery_intents(
@@ -1440,20 +1445,50 @@ pub fn run_pass<H: HostDriver>(
             Some(phase_deadline),
             scope,
             RECOVERY_ITEMS_PER_TICK,
-        );
+        )
+        .and_then(|scan| {
+            workloop_core::episode::service_halt_episodes(
+                store,
+                pass.config,
+                &mut *clock,
+                Some(phase_deadline),
+                scope,
+                workloop_core::episode::EPISODE_SERVICE_PER_TICK,
+            )
+            .map(|episodes| (scan, episodes))
+        });
         push!(match result {
-            Ok(scan) => {
+            Ok((scan, episodes)) => {
                 let mut p = PhaseReport::completed(PHASES[6]);
-                p.processed = scan.consumed + scan.retired;
+                p.processed = scan.consumed + scan.retired + episodes.materialized;
                 p.deferred = scan.deferred;
+                if episodes.deferred > 0 {
+                    p.deferred.push(format!("episodes:{}", episodes.deferred));
+                }
                 p.held = scan
                     .held
                     .into_iter()
                     .map(|(id, reason)| format!("{id}:{reason}"))
+                    .chain(
+                        episodes
+                            .held
+                            .into_iter()
+                            .map(|(id, reason)| format!("{id}:{reason}")),
+                    )
                     .collect();
                 p.reason = Some(format!(
-                    "requeued={} failed_terminal={} retired={}",
-                    scan.requeued, scan.failed_terminal, scan.retired
+                    "requeued={} failed_terminal={} retired={} \
+                     episodes(detected={} materialized={} replayed={} cleared={} \
+                     escalated={} requests={})",
+                    scan.requeued,
+                    scan.failed_terminal,
+                    scan.retired,
+                    episodes.detections,
+                    episodes.materialized,
+                    episodes.replayed,
+                    episodes.cleared,
+                    episodes.escalated,
+                    episodes.requests_minted,
                 ));
                 p
             }
