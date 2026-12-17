@@ -322,6 +322,11 @@ pub struct CoverageScanReport {
     /// Pulls the bound or deadline left unserviced — stable
     /// `change_request` ids for the phase's deferred list.
     pub deferred: Vec<String>,
+    /// The servicing deadline itself stopped at least one pull —
+    /// the phase report names its window's cut from this flag, so an
+    /// item-bound or arm-outcome deferral never masquerades as a
+    /// window cut (#329).
+    pub deadline_cut: bool,
 }
 
 /// What the whole `review_coverage` phase decided — the union of the
@@ -343,6 +348,11 @@ pub struct CoverageReport {
     /// reason; their service position is untouched so a later pass
     /// retries them.
     pub held: Vec<String>,
+    /// The servicing deadline itself stopped at least one repository
+    /// or pull — the phase report names its window's cut from this
+    /// flag, so an item-bound or arm-outcome deferral never
+    /// masquerades as a window cut (#329).
+    pub deadline_cut: bool,
 }
 
 /// Order the configured repository scope least-recently-serviced
@@ -437,9 +447,14 @@ pub fn scan_repository_coverage(
     });
     for pull in candidates {
         let key = pull.change.change_request.as_str().to_string();
-        if report.scanned >= bounds.max_pulls_per_repository
-            || deadline.is_some_and(|d| clock() >= d)
-        {
+        // The item bound is checked before the clock read so a
+        // cap-stopped pass never spends a clock call on the deadline.
+        if report.scanned >= bounds.max_pulls_per_repository {
+            report.deferred.push(key);
+            continue;
+        }
+        if deadline.is_some_and(|d| clock() >= d) {
+            report.deadline_cut = true;
             report.deferred.push(key);
             continue;
         }

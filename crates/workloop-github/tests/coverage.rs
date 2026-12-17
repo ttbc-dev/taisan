@@ -270,6 +270,7 @@ fn the_adapter_scan_runs_ambient_under_the_pass_read_deadline() {
             &store,
             &config,
             &mut || NOW,
+            Some(NOW + 15),
             Some(NOW + 30),
             std::slice::from_ref(&repository),
             &bounds(),

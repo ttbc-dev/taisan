@@ -473,15 +473,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             return Ok(report);
         }
         let now = clock();
+        // The drain leg's own window bounds every remote call it
+        // makes — the same read-deadline mechanism the refresh and
+        // coverage passes install, so a leftover deadline from an
+        // earlier phase can never bound (or immediately refuse) the
+        // drain's reads and writes.
+        if let Some(d) = deadline {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            self.client
+                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
+        }
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
-            // the per-tick item budget and the tick deadline. Whichever
+            // the per-tick item budget and the leg deadline. Whichever
             // trips, the untouched remainder is reported, never dropped.
             if report.attempted >= max_items || deadline.is_some_and(|d| clock() >= d) {
                 let reason = if report.attempted >= max_items {
                     "max_items"
                 } else {
+                    report.deadline_cut = true;
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
@@ -584,6 +595,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     ) -> Result<ReconcileReport, StoreError> {
         let mut report = ReconcileReport::default();
         let now = clock();
+        // The reconcile leg's own slice bounds every remote read it
+        // makes: a read can never overrun the slice into the write
+        // drain's share of the class window, and the install clears
+        // whatever deadline an earlier phase left on the client.
+        if let Some(d) = deadline {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            self.client
+                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
+        }
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
         let outstanding = |i: &HostActionIntent| {
             matches!(
@@ -594,6 +614,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let mut examined = HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                if report.examined < max_items {
+                    report.deadline_cut = true;
+                }
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -1689,21 +1712,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// the enumeration is the only remote read and nothing writes to
     /// a pull. A repository the transport cannot enumerate is held
     /// for a later pass with the recorded reason.
+    ///
+    /// `deadline` bounds servicing — repositories visited, pulls
+    /// classified — while `read_deadline` bounds the enumeration's
+    /// remote call itself. The two are deliberately separate
+    /// (`docs/execution-loop.md`): the bounds cap servicing, never
+    /// the listing, so a maintenance servicing window can never hold
+    /// a slow-but-finite listing back pass after pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
         // Host-level reads are ambient work — the same rule
         // `refresh_sources` applies: no intent's bound credential
-        // leaks into the enumeration, and the pass's tick deadline
+        // leaks into the enumeration, and the pass's read deadline
         // bounds the one remote call the scan makes.
         self.client.set_credential(None);
-        if let Some(d) = deadline {
+        if let Some(d) = read_deadline {
             let now = clock();
             let remaining = d.saturating_sub(now).max(0) as u64;
             self.client

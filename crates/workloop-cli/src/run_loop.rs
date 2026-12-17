@@ -615,12 +615,16 @@ pub trait HostDriver {
     /// The §6 coverage pass (`docs/review-arming.md`): enumerate open
     /// change requests in each configured repository and let Core
     /// classify/arm/record coverage — read-only toward the host.
+    /// `deadline` bounds servicing while `read_deadline` bounds the
+    /// enumeration's remote call — the bounds cap servicing, never
+    /// the listing.
     fn reconcile_review_coverage_bounded(
         &mut self,
         store: &SqliteStore,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError>;
 }
@@ -669,6 +673,7 @@ impl HostDriver for FixtureGithub {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        _read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         FixtureGithub::reconcile_review_coverage(
@@ -727,6 +732,7 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         GitHubAdapter::reconcile_review_coverage(
@@ -735,6 +741,7 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
             config,
             clock,
             deadline,
+            read_deadline,
             &reconcile.repositories,
             &scan_bounds(reconcile),
         )
@@ -855,15 +862,26 @@ impl HostDriver for RunHost {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         match self {
-            Self::Fixture(host) => {
-                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
-            }
-            Self::Github(host) => {
-                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
-            }
+            Self::Fixture(host) => host.reconcile_review_coverage_bounded(
+                store,
+                config,
+                clock,
+                deadline,
+                read_deadline,
+                reconcile,
+            ),
+            Self::Github(host) => host.reconcile_review_coverage_bounded(
+                store,
+                config,
+                clock,
+                deadline,
+                read_deadline,
+                reconcile,
+            ),
         }
     }
 }
@@ -1122,11 +1140,17 @@ pub fn run_pass<H: HostDriver>(
                             p
                         }
                         Ok(reconcile) => {
+                            // The class window bounds servicing; the
+                            // enumeration's remote read stays under the
+                            // pass's own read deadline — the gate slot
+                            // — so a slow-but-finite listing is never
+                            // held back by the servicing bound.
                             let result = pass.host.reconcile_review_coverage_bounded(
                                 pass.store,
                                 pass.config,
                                 clock,
                                 Some(class_deadline),
+                                Some(phase_deadline),
                                 reconcile,
                             );
                             match result {
@@ -1135,7 +1159,7 @@ pub fn run_pass<H: HostDriver>(
                                     p.processed = r.scanned;
                                     p.deferred = r.deferred;
                                     p.held = r.held;
-                                    if !p.deferred.is_empty() {
+                                    if r.deadline_cut {
                                         p.reason = Some(format!(
                                             "cut={}",
                                             cut_label(class_deadline, phase_deadline, PHASES[1])
@@ -1388,13 +1412,29 @@ pub fn run_pass<H: HostDriver>(
                 deadline,
                 scope.is_some(),
             );
+            // The window's two legs each own a bounded share: the
+            // read-only reconcile pass ends by the first half of the
+            // class budget measured from the same gate read, and the
+            // write drain keeps the window's remainder. A reconcile
+            // backlog — or one slow reconcile read — can therefore
+            // never consume the drain's share, so outbox writes make
+            // bounded progress every pass. A scoped pass consults no
+            // budgets: both legs share the slot.
+            let reconcile_deadline = if scope.is_none() {
+                class_deadline.min(
+                    gate_now
+                        .saturating_add((pass.settings.maintenance.host_outbox_seconds / 2) as i64),
+                )
+            } else {
+                class_deadline
+            };
             let result = pass
                 .host
                 .reconcile_outbox_bounded(
                     pass.store,
                     pass.config,
                     clock,
-                    Some(class_deadline),
+                    Some(reconcile_deadline),
                     scope,
                     OUTBOX_ITEMS_PER_TICK,
                 )
@@ -1468,13 +1508,13 @@ pub fn run_pass<H: HostDriver>(
                         r.unsupported,
                         credential_blocked,
                         r.skipped.len(),
-                        if p.deferred.is_empty() {
-                            String::new()
-                        } else {
+                        if reconciled.deadline_cut || r.deadline_cut {
                             format!(
                                 " cut={}",
                                 cut_label(class_deadline, phase_deadline, PHASES[4])
                             )
+                        } else {
+                            String::new()
                         }
                     ));
                     p
@@ -1594,13 +1634,13 @@ pub fn run_pass<H: HostDriver>(
                     scan.requeued,
                     scan.failed_terminal,
                     scan.retired,
-                    if p.deferred.is_empty() {
-                        String::new()
-                    } else {
+                    if scan.deadline_cut {
                         format!(
                             " cut={}",
                             cut_label(class_deadline, phase_deadline, PHASES[6])
                         )
+                    } else {
+                        String::new()
                     }
                 ));
                 p
@@ -2593,6 +2633,73 @@ mod tests {
         // No phase deferred at a gate — nothing stands at a
         // starvation bound.
         assert!(report.stalls.is_empty(), "{report:?}");
+    }
+
+    /// A `cut=maintenance.*` label is honest attribution: a remainder
+    /// the repository item bound produced — with the class window
+    /// never reached — is still named for the next pass but carries
+    /// no maintenance-cut reason.
+    #[test]
+    fn an_item_bound_deferral_carries_no_maintenance_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut settings = settings();
+        settings.reconcile = Ok(ReconcileSettings {
+            repositories: (0..5)
+                .map(|i| {
+                    RepositoryRef::new(
+                        config().host.repository.host.clone(),
+                        RepositoryId::trusted(format!("repo-{i}")),
+                    )
+                })
+                .collect(),
+            max_repositories_per_tick: 4,
+            max_pulls_per_repository: 16,
+        });
+        let report = run(&store, &settings, None, &mut || NOW);
+        let coverage = &report.phases[1];
+        assert_eq!(coverage.status, "completed");
+        assert_eq!(
+            coverage.deferred.len(),
+            1,
+            "the fifth repository is named for the next pass: {coverage:?}"
+        );
+        assert_eq!(
+            coverage.reason, None,
+            "an item-bound remainder never masquerades as a window cut: {coverage:?}"
+        );
+    }
+
+    /// The same attribution holds for the outbox: a drain remainder
+    /// the eight-item bound produced is named for the next pass and
+    /// carries no maintenance-cut label — the class window never
+    /// stopped it.
+    #[test]
+    fn an_outbox_item_bound_remainder_carries_no_maintenance_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-outbox-item-bound");
+        for i in 0..9 {
+            insert_outbox_intent(
+                &store,
+                &w,
+                push_intent(&format!("work/branch-{i}"), "head-1"),
+                HostActionStatus::Pending,
+            );
+        }
+        let settings = settings();
+        let report = run(&store, &settings, None, &mut || NOW);
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.phase, "host_outbox");
+        assert_eq!(outbox.status, "completed");
+        assert_eq!(
+            outbox.deferred.len(),
+            1,
+            "the ninth intent defers to the next pass: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            !reason.contains("cut="),
+            "the item-bound remainder is not a window cut: {outbox:?}"
+        );
     }
 
     /// #329: an escalated slot is exempt from the class sub-budget —
@@ -6330,6 +6437,68 @@ mod tests {
             adapter.client_mut().deadlines.len(),
             1,
             "the adapter installs one absolute read deadline per refresh"
+        );
+    }
+
+    /// #329 regression: the coverage pass's servicing window bounds
+    /// repositories visited and pulls classified — never the
+    /// enumeration's remote read itself. A shrunken servicing window
+    /// still leaves the open-pull listing the pass's own read
+    /// deadline — the gate slot — so a slow-but-finite listing is
+    /// never refused by the servicing bound.
+    #[test]
+    fn the_coverage_listing_reads_under_the_gate_slot_not_the_class_window() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut settings = settings();
+        settings.maintenance.review_coverage_seconds = 5;
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            report.phases[1].status, "completed",
+            "the coverage pass completes: {:?}",
+            report.phases[1]
+        );
+        // Read deadlines land in phase order: the refresh, the
+        // coverage enumeration, the outbox reconcile leg, the drain.
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(
+            deadlines.len(),
+            4,
+            "one read deadline per bounded remote leg: {deadlines:?}"
+        );
+        let listing = deadlines[1].expect("the enumeration installs an absolute read deadline");
+        // The servicing window was five seconds; the listing's bound
+        // is the whole gate slot — far past the window's end.
+        assert!(
+            listing > std::time::Instant::now() + std::time::Duration::from_secs(30),
+            "the listing reads under the gate slot, never the servicing window: {listing:?}"
+        );
+    }
+
+    /// #329 regression: the outbox class window splits between its
+    /// two legs — the read-only reconcile pass ends by the window's
+    /// first half while the write drain keeps the remainder — so a
+    /// reconcile backlog (or one slow reconcile read) can never
+    /// consume the drain's share and starve outbox writes. Each leg's
+    /// remote calls read under its own leg deadline.
+    #[test]
+    fn the_outbox_window_splits_between_reconcile_and_the_drain() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            report.phases[4].status, "completed",
+            "the outbox phase completes: {:?}",
+            report.phases[4]
+        );
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 4, "{deadlines:?}");
+        let reconcile = deadlines[2].expect("the reconcile leg installs its own read deadline");
+        let drain = deadlines[3].expect("the drain installs its own read deadline");
+        assert!(
+            reconcile < drain,
+            "the reconcile leg ends by the window's first half; the drain keeps the remainder"
         );
     }
 

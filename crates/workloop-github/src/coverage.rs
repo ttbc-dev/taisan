@@ -54,6 +54,7 @@ pub fn reconcile_review_coverage(
             continue;
         }
         if deadline.is_some_and(|d| clock() >= d) {
+            report.deadline_cut = true;
             report.deferred.push(format!("repo:{repository}"));
             continue;
         }
@@ -75,6 +76,7 @@ pub fn reconcile_review_coverage(
         report.scanned += scan.scanned;
         report.armed += scan.armed;
         report.dropped_bound += scan.dropped_bound;
+        report.deadline_cut |= scan.deadline_cut;
         report.deferred.extend(scan.deferred);
     }
     Ok(report)

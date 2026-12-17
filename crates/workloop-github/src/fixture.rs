@@ -502,6 +502,11 @@ pub struct OutboxReport {
     /// Pending in-scope intents not attempted because the per-tick
     /// bound stopped the drain; they stay pending for the next pass.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped the drain — the phase report names
+    /// its window's cut from this flag, so a `max_items` or
+    /// `attempt_crashed` remainder never masquerades as a window cut
+    /// (#329).
+    pub deadline_cut: bool,
     /// Intents whose credential binding failed resolution or actor
     /// verification during the pass; each stays `pending` with its
     /// `credential.*` class recorded for the repair path.
@@ -552,6 +557,10 @@ pub struct ReconcileReport {
     /// Outstanding in-scope intents not examined because the bound
     /// stopped the pass.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped the pass — the phase report names
+    /// its window's cut from this flag, so a `max_items` remainder
+    /// never masquerades as a window cut (#329).
+    pub deadline_cut: bool,
     /// Intents whose recorded credential binding failed resolution or
     /// actor verification during the pass; each stays outstanding
     /// with its `credential.*` class recorded for the repair path.
@@ -1520,6 +1529,7 @@ impl FixtureGithub {
                 let reason = if report.attempted >= max_items {
                     "max_items"
                 } else {
+                    report.deadline_cut = true;
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
@@ -1655,6 +1665,9 @@ impl FixtureGithub {
         let mut examined = std::collections::HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                if report.examined < max_items {
+                    report.deadline_cut = true;
+                }
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
