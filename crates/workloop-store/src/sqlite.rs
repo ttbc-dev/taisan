@@ -3996,6 +3996,15 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn recent_events(&self, kind: &str, limit: usize) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT payload FROM event_log WHERE kind=?1 \
+             ORDER BY seq DESC LIMIT ?2",
+            params![kind, limit as i64],
+            |row| row.get(0),
+        )
+    }
+
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError> {
         self.query_all(
             "SELECT attention_id FROM attention_acks WHERE work_id=?1",

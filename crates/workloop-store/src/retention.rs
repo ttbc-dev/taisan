@@ -81,6 +81,10 @@ pub struct SweepReport {
     /// Eligible bodies left untouched because a pass bound stopped the
     /// sweep; the next pass continues with them.
     pub eligible_remaining: usize,
+    /// The caller's deadline stopped the pass between deletions: the
+    /// untouched tail resumes oldest-first on the next pass, the same
+    /// checkpoint a body- or byte-bound cut reports.
+    pub deadline_cut: bool,
 }
 
 impl SweepReport {
@@ -997,11 +1001,17 @@ impl SqliteStore {
     /// Reads happen in short transactions, deletions happen outside any
     /// store transaction, and each reclaim commits `reclaiming` →
     /// `reclaimed` so an interrupted pass resumes idempotently.
+    /// `deadline_unix_seconds` is the caller's maintenance window
+    /// (#329): the pass re-reads `clock` between candidates and stops
+    /// once it is crossed — never mid-delete — leaving the remainder
+    /// in `eligible_remaining` for the next pass.
     pub fn retention_sweep(
         &self,
         params: &SweepParams,
         root: &Path,
         now_unix_seconds: i64,
+        deadline_unix_seconds: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
     ) -> Result<SweepReport, StoreError> {
         if params.interval_seconds <= 0
             || params.max_bodies == 0
@@ -1125,6 +1135,19 @@ impl SqliteStore {
             detail: format!("retention root {}: {e}", root.display()),
         })?;
         for (index, candidate) in candidates.iter().enumerate() {
+            // The maintenance window is re-read between deletions,
+            // never mid-delete: an exhausted window stops the pass
+            // here and the durable remainder resumes oldest-first on
+            // the next pass — the same checkpoint the body and byte
+            // bounds report.
+            if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
+                report.eligible_remaining += candidates[index..]
+                    .iter()
+                    .filter(|c| c.state == "present")
+                    .count();
+                report.deadline_cut = true;
+                break;
+            }
             if attempted_bodies >= params.max_bodies {
                 if candidate.state == "present" {
                     report.eligible_remaining += 1;

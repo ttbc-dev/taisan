@@ -1202,6 +1202,15 @@ pub trait ReadView {
     /// intent was not attempted in the pass that last recorded it.
     fn outbox_holds(&self) -> Result<Vec<OutboxHold>, StoreError>;
 
+    /// The `limit` newest audit-log payloads for one kind, newest
+    /// first — the bounded tail a derivation reads to re-derive
+    /// per-pass state (e.g. `tick_report` stall markers, #329)
+    /// without scanning the whole log. Stores with no event log
+    /// return none.
+    fn recent_events(&self, _kind: &str, _limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Attention IDs already acknowledged for a Work.
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError>;
 
