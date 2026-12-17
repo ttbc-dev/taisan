@@ -369,6 +369,20 @@ enum Commands {
         #[arg(long)]
         run: String,
     },
+    /// Operator release of a parked or stalled intake run (#326):
+    /// reconciles its unresolved candidates against the command
+    /// ledger, closes the run `interrupted` with an `operator_release`
+    /// detail — or `completed` when every candidate reconciled, which
+    /// carries no detail code by the terminal field rule — and
+    /// releases the intake lease still naming the run's recorded
+    /// owner. Refused when the run is
+    /// unknown, already terminal, or owned by a provably-live
+    /// process — the explicit release path the recovery sweep cannot
+    /// take on unproven owner liveness.
+    IntakeRelease {
+        #[arg(long)]
+        run: String,
+    },
     WorkDetail {
         #[arg(long)]
         work: String,
@@ -697,7 +711,8 @@ fn command_writes(command: &Commands) -> bool {
         | Commands::ClaimResources { .. }
         | Commands::ReleaseResources { .. }
         | Commands::Propose { .. }
-        | Commands::Intake => true,
+        | Commands::Intake
+        | Commands::IntakeRelease { .. } => true,
         // Nested commands classify explicitly too: a new mutating
         // Retention variant must decide, not silently fall to the
         // read-only wait.
@@ -1272,7 +1287,7 @@ fn run(cli: Cli) -> i32 {
                 // the process boundary either.
                 let join_invocation = |driver: &mut Option<intake::IntakeDriver>| {
                     if let Some(driver) = driver.as_mut() {
-                        driver.finish();
+                        driver.finish(&store, now());
                     }
                 };
                 let payload = match serde_json::to_string(&report) {
@@ -1379,11 +1394,13 @@ fn run(cli: Cli) -> i32 {
                     }
                 }
             }
-            // No hidden child outlives the run: a still-running
-            // invocation is joined here, bounded by the configured
-            // adapter timeout.
+            // A still-running invocation waits out at most its
+            // declared bound here: a finished thread is joined, a
+            // past-bound one detaches rather than gating the exit
+            // path, and its durable leftovers reconcile on the next
+            // start's owner proof.
             if let Some(driver) = intake_driver.as_mut() {
-                driver.finish();
+                driver.finish(&store, now());
             }
             // A run that ends inside an open abort streak — a bounded
             // `--once`/`--ticks` run terminating mid-streak, or a
@@ -1479,7 +1496,11 @@ fn run(cli: Cli) -> i32 {
             let recorded_keys = |decided: &[serde_json::Value]| -> Vec<String> {
                 decided
                     .iter()
-                    .filter(|i| i["status"] != "capacity_deferred")
+                    // A recorded decision always carries its command
+                    // id; a transient refusal recorded nothing, so
+                    // its key is not a recorded decision and stays
+                    // out whatever status word the item used.
+                    .filter(|i| i["command_id"].is_string())
                     .filter_map(|i| i["replay_key"].as_str().map(str::to_string))
                     .collect()
             };
@@ -1575,18 +1596,23 @@ fn run(cli: Cli) -> i32 {
                         "work_id": work_id.as_ref().map(|w| w.0.clone()),
                     }),
                     CommandDecision::Rejected {
-                        reason: RejectionCode::CapacityExhausted,
+                        reason,
                         evidence,
+                        transient: true,
                         ..
                     } => serde_json::json!({
-                        // Transient capacity refusal: deferrable, not a
+                        // Transient refusal: deferrable, not a
                         // recorded rejection — no command_id exists and
                         // the replay key resolves to nothing until a
                         // later proposal is decided fresh.
                         "key": proposal.key,
                         "replay_key": req.idempotency_key,
-                        "status": "capacity_deferred",
-                        "reason_code": serde_json::to_value(RejectionCode::CapacityExhausted).ok(),
+                        "status": (if *reason == RejectionCode::CapacityExhausted {
+                            "capacity_deferred"
+                        } else {
+                            "deferred"
+                        }),
+                        "reason_code": serde_json::to_value(reason).ok(),
                         "evidence": evidence,
                     }),
                     CommandDecision::Rejected {
@@ -1847,6 +1873,66 @@ fn run(cli: Cli) -> i32 {
                     envelope::ErrorClass::Store,
                     &e.to_string(),
                 )),
+            }
+        }
+        Commands::IntakeRelease { run } => {
+            // The operator release path for a wedged single-flight
+            // marker (#326): the run row itself is the durable record —
+            // `operator_release` detail on an `interrupted` close, none
+            // on a `completed` one (the store's terminal field rule) —
+            // so the verb reports through the query envelope like
+            // `intake` does.
+            let identity = || {
+                envelope::query_identity("intake_release", &actor, cli.idempotency_key.as_deref())
+            };
+            match workloop_intake::release_intake_run(&store, &actor, &run, now()) {
+                Ok(report) => {
+                    let as_of = store
+                        .transact_deferred(|tx| tx.last_seq())
+                        .unwrap_or_default();
+                    let (outcome, final_state) = match &report.outcome {
+                        workloop_intake::RecoveryOutcome::Recovered { final_state } => {
+                            ("released", Some(format!("{final_state:?}").to_lowercase()))
+                        }
+                        workloop_intake::RecoveryOutcome::Incomplete => ("incomplete", None),
+                        _ => ("none", None),
+                    };
+                    let value = serde_json::json!({
+                        "run_id": report.active_run,
+                        "outcome": outcome,
+                        "final_state": final_state,
+                        "candidates_reconciled": report.candidates_reconciled,
+                    });
+                    emit(envelope::query_envelope(
+                        &workloop_core::projection::QueryResult::Found {
+                            value,
+                            as_of,
+                            sources: vec![],
+                        },
+                        identity(),
+                        None,
+                    ))
+                }
+                Err(e) => {
+                    let code = match &e {
+                        workloop_intake::IntakeReleaseError::UnknownRun { .. } => "unknown_run",
+                        workloop_intake::IntakeReleaseError::NotActive { .. } => "run_not_active",
+                        workloop_intake::IntakeReleaseError::OwnerAlive { .. } => "owner_alive",
+                        workloop_intake::IntakeReleaseError::OwnerUnknown { .. } => "owner_unknown",
+                        workloop_intake::IntakeReleaseError::Store(_) => {
+                            return emit(envelope::error_envelope(
+                                Some(identity()),
+                                envelope::ErrorClass::Store,
+                                &e.to_string(),
+                            ));
+                        }
+                    };
+                    emit(envelope::rejected_envelope(
+                        Some(identity()),
+                        code,
+                        &e.to_string(),
+                    ))
+                }
             }
         }
         Commands::WorkDetail { work } => {

@@ -11278,7 +11278,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -11343,7 +11343,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11395,7 +11395,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11488,7 +11488,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -11586,7 +11586,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -11695,7 +11695,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -11755,7 +11755,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 33, "the upgrade lands on the current format");
+    assert_eq!(version, 34, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -11837,7 +11837,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -12217,6 +12217,291 @@ fn claimed_source_issue_rejects_the_overlap() {
         )
         .unwrap(),
     );
+}
+
+/// Regression (#326): an `issue_claims` row is a re-checkable marker,
+/// never a permanent veto — a row whose owner holds no non-terminal
+/// Execution is the residue a lost release write left behind: the
+/// gate releases it in-transaction and never trusts it to refuse.
+#[test]
+fn a_stale_claim_is_released_not_trusted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-stale-owner", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    // The stale shape: the Execution is terminal but the claim row
+    // its settle path should have released still names it — the
+    // residue a crash between those writes leaves behind.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(owner.clone()),
+        "the residue row still names the dead owner"
+    );
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-fresh", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&second);
+    assert_ne!(new_owner, owner);
+    // The gate released the residue and re-claimed under the live
+    // Work — the row now names the new owner, not the dead one.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(new_owner)
+    );
+}
+
+/// Regression (#326): a live claim still excludes — and the refusal
+/// names the holder's current Execution state, so a triage-parked
+/// claimant is told apart from live contention.
+#[test]
+fn a_live_refusal_names_the_holders_execution_state() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-holder", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    let (_, holder_exec) = accepted_with_execution(&first);
+    // Parked the way triage leaves a Work — non-terminal, so its
+    // marker stays live.
+    force_state(&store, &holder_exec, ExecutionState::Paused);
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-parked-overlap", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&second), RejectionCode::Ineligible);
+    match &second {
+        CommandDecision::Rejected { evidence, .. } => assert!(
+            evidence.iter().any(|e| e.contains("(execution paused)")),
+            "the refusal must name the holder's live state: {evidence:?}"
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): a claim-conflict refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the marker freed is decided fresh,
+/// not replayed as a stale rejection.
+#[test]
+fn a_claim_refusal_is_rechecked_never_replayed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck-owner", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &actor(),
+                "k-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a claim-conflict refusal must never persist for replay"
+    );
+    // The marker frees the way residue does: the owner's Execution
+    // went terminal and the release write never reached the row.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    // The identical resubmission is re-decided — admitted, the stale
+    // residue released in-transaction, never replayed as refused.
+    let retried = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&retried);
+    assert_ne!(new_owner, owner);
+}
+
+/// Regression (#326): a grouped submission resolves every member's
+/// marker — one live claim refuses the whole group and the refusal
+/// names each claimed member with its holder; a group whose claimed
+/// members are all stale residue is admitted.
+#[test]
+fn a_grouped_submit_names_every_live_claim() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (owner_a, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-a", vec![source(41)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let (owner_b, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-b", vec![source(42)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group", vec![source(41), source(42), source(43)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    match &refused {
+        CommandDecision::Rejected { evidence, .. } => {
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-41") && e.contains(&owner_a.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-42") && e.contains(&owner_b.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): the grouped gate re-checks each member's marker
+/// the same way — a group whose only claimed member is stale residue
+/// is admitted and the residue released.
+#[test]
+fn a_group_with_only_stale_claims_is_admitted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (_, owner_exec) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-stale", vec![source(51)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    let group = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group-fresh", vec![source(51), source(52)]),
+        NOW,
+    )
+    .unwrap();
+    accepted(&group);
+}
+
+/// Regression (#326): retry re-checks the Work's claim rows too — a
+/// failed Execution whose release write never reached its claim row
+/// leaves residue that must be released in-transaction, never wedged
+/// on by the successor's `InsertIssueClaims`.
+#[test]
+fn retry_rechecks_and_releases_stale_self_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-retry-claim", vec![source(61)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    // The stale shape: E1's claim release never reached the row —
+    // `issue_key` is the primary key, so an un-released residue would
+    // wedge the successor's re-claim on a constraint.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id.clone()),
+        "the residue row still names this Work"
+    );
+    let d = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &req(
+            "k-retry",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    // The residue was released and re-claimed under the same Work —
+    // the row is still held, by the still-live owner.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id)
+    );
+    assert_ne!(e2, e1);
 }
 
 /// Regression (upgrade): claims and immutable membership rows
@@ -16052,12 +16337,188 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 34, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
+}
+
+/// #326 upgrade path: a live-marker conflict `ineligible` refusal
+/// persisted before `CommandDecision::Rejected.transient` existed is
+/// a parked exclusion marker — it would replay verbatim forever even
+/// after the claim or binding released. The v34 upgrade deletes that
+/// ledger row (linked candidates repair to `capacity_deferred`) so
+/// the same replay identity re-decides fresh, while a fact-based
+/// `ineligible` keeps its durable record.
+#[test]
+fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
+    let root = temp_root("cutover-v34-parked");
+    let db = root.join("store.db");
+    let request = submit("k-parked");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // The row exactly as pre-change code persisted it: a rejected
+        // `ineligible` decision with no `transient` member and the
+        // claim-conflict evidence string, keyed to this request's
+        // replay identity so a resubmission would replay it.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                request.origin.0,
+                "human",
+                "op",
+                request.idempotency_key,
+                payload_digest(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                canonical_payload(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                "cmd-parked",
+                "{\"status\":\"rejected\",\"command_id\":\"cmd-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_owner\",\"current_version\":null,\"evidence\":[\"issue i_7 already claimed by w_owner\"],\"committed_at\":4}",
+                4,
+            ],
+        )
+        .unwrap();
+        // The same pre-change persistence shape for an adopt's live
+        // change-binding conflict — a parked marker that must release
+        // alongside the claim-conflict row.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-adopt-parked', 'd', X'00', 'cmd-adopt-parked', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-adopt-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_bound\",\"current_version\":null,\"evidence\":[\"change request cr_9 already bound to w_bound\"],\"committed_at\":5}', 5)",
+            [],
+        )
+        .unwrap();
+        // A fact-based `ineligible` refusal is durable by contract and
+        // must survive the cleanup.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-fact', 'd', X'00', 'cmd-fact', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-fact\",\"reason\":\"ineligible\",\"current_work_id\":\"w_x\",\"current_version\":null,\"evidence\":[\"retry requires a confirmed failed Execution\"],\"committed_at\":6}', 6)",
+            [],
+        )
+        .unwrap();
+        // A run row and the two link-bearing candidate statuses
+        // pointing at the parked decision.
+        conn.execute_batch(
+            "INSERT INTO intake_runs (run_id, trigger, selector_id, \
+             selector_version, policy_revision, state, request_payload, \
+             request_digest, owner_pid, owner_started_at, owner_nonce, \
+             created_unix_seconds, recorded_seq) \
+             VALUES ('r-parked', 'manual', 'sel', 1, 0, 'interrupted', X'00', 'd', \
+             1, 't', 'n', 0, 0); \
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) VALUES \
+             ('r-parked', 0, 'pk-1', 'proposal/sel:pk-1', X'00', 'd', \
+             'rejected', 'ineligible', 'cmd-parked', NULL, 4, 0), \
+             ('r-parked', 1, 'pk-2', 'proposal/sel:pk-2', X'00', 'd', \
+             'replayed', 'ineligible', 'cmd-parked', NULL, 4, 0); \
+             PRAGMA user_version=33;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 34, "the upgrade lands on the current format");
+        let parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "the parked claim-conflict refusal is released");
+        let adopt_parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-adopt-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            adopt_parked, 0,
+            "the parked binding-conflict refusal is released"
+        );
+        let fact: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-fact'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 1, "a fact-based ineligible keeps its durable record");
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, command_id, work_id, committed_seq \
+                 FROM intake_candidates ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap();
+        let mut repaired = 0;
+        for row in rows {
+            let (status, command_id, work_id, committed_seq) = row.unwrap();
+            assert_eq!(status, "capacity_deferred");
+            assert!(
+                command_id.is_none() && work_id.is_none() && committed_seq.is_none(),
+                "a released decision's candidate carries no decision links"
+            );
+            repaired += 1;
+        }
+        assert_eq!(repaired, 2);
+    }
+    // The same replay identity re-decides fresh — the parked refusal
+    // is gone — and the new decision replays durably from now on.
+    let decision = handle_command(&store, &config(), &request, NOW).unwrap();
+    accepted(&decision);
+    let replayed = handle_command(&store, &config(), &request, NOW).unwrap();
+    match (&decision, &replayed) {
+        (
+            CommandDecision::Accepted {
+                command_id: first, ..
+            },
+            CommandDecision::Accepted {
+                command_id: second, ..
+            },
+        ) => assert_eq!(
+            first, second,
+            "the fresh decision replays under the same key"
+        ),
+        _ => panic!("expected accepted decisions, got {decision:?} then {replayed:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #577: a produce that settles `invalid:nothing_produced` can never

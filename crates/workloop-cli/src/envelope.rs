@@ -186,12 +186,13 @@ fn decision_envelope(req: &CommandRequest, decision: &CommandDecision) -> (Envel
             reason,
             current_work_id,
             evidence,
+            transient,
             ..
         } => {
-            // A capacity refusal persisted no decision: its allocated
+            // A transient refusal persisted no decision: its allocated
             // command id names no ledger row, so the envelope must not
             // present it as a recorded command identity.
-            if *reason != RejectionCode::CapacityExhausted {
+            if !*transient && *reason != RejectionCode::CapacityExhausted {
                 command.id = Some(command_id.0.clone());
             }
             let mut e = base("rejected");

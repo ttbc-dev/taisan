@@ -608,6 +608,7 @@ fn capacity_refusal_frame_names_no_recorded_command_id() {
         current_version: None,
         evidence: vec![],
         committed_at: 0,
+        transient: false,
     };
     let frame = render::decision_frame(&durable);
     assert!(frame.contains("rejected cmd-recorded"), "frame: {frame}");

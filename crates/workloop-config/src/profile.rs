@@ -556,9 +556,10 @@ fn default_selector_version() -> u32 {
 }
 
 /// The selector protocol's selection-deadline bound: the request's
-/// `deadline_unix_ms` may be at most 300,000 ms after construction, so
-/// a configured timeout above 300 seconds could never be honored.
-const MAX_INTAKE_TIMEOUT_SECONDS: i64 = 300;
+/// `deadline_unix_ms` may be at most `MAX_DEADLINE_AHEAD_MS` ms after
+/// construction, so a configured timeout above that many seconds
+/// could never be honored.
+const MAX_INTAKE_TIMEOUT_SECONDS: i64 = workloop_selector::protocol::MAX_DEADLINE_AHEAD_MS / 1_000;
 /// The protocol's argv bounds (docs/selector-protocol.md).
 const MAX_ARGV_ITEMS: usize = 64;
 const MAX_ARGV_ITEM_BYTES: usize = 4096;

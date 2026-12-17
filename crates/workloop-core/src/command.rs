@@ -370,6 +370,14 @@ pub enum CommandDecision {
         current_version: Option<WorkVersion>,
         evidence: Vec<String>,
         committed_at: EventSequence,
+        /// A refusal of a re-checkable condition, not a decision about
+        /// facts (#326): the recorded marker it was based on may be
+        /// superseded later, so the rejection is never persisted for
+        /// replay — an identical resubmission re-decides against
+        /// then-current state. Defaults `false` for decisions stored
+        /// before the field existed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transient: bool,
     },
 }
 

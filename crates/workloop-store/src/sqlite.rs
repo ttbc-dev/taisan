@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `33` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `32`
+//! `PRAGMA user_version` is the format gate: `34` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `33`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -25,7 +25,7 @@ use std::time::Duration;
 use workloop_core::arm::{
     ArmDecision, ArmHold, ArmState, BindingProvenance, ChangeBinding, ReviewArm,
 };
-use workloop_core::command::{CommandDecision, CommandId};
+use workloop_core::command::{CommandDecision, CommandId, RejectionCode};
 use workloop_core::domain::*;
 use workloop_core::identity::{
     AdapterId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryId,
@@ -120,8 +120,15 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (#599): the CLI `adopt` acceptance commit's re-bind names its own
 /// write path instead of sharing `adopted` with the review-arm gate's
 /// D2 adoption.
+/// `34` releases parked live-marker conflict refusals (#326):
+/// `ineligible` rejections of an issue claim or a live change
+/// binding recorded before `CommandDecision::Rejected.transient`
+/// existed would replay a superseded exclusion marker forever — the
+/// upgrade transaction deletes those ledger rows and repairs their
+/// linked candidates to `capacity_deferred`. No table or column
+/// changes.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 33;
+pub(crate) const FORMAT_VERSION: i64 = 34;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -295,6 +302,12 @@ const V32_ADDED_TABLES: &[&str] = &[];
 /// renaming the table aside before `SCHEMA` recreates it and copying
 /// the rows back, the same reshape `review_coverage` took at v27.
 const V33_ADDED_TABLES: &[&str] = &[];
+/// The v33 → v34 migration adds no tables — it deletes parked
+/// live-marker `ineligible` refusals (issue claim or change binding)
+/// persisted before the `transient` flag existed and repairs their
+/// linked intake candidates (#326), all row-level work the name
+/// check cannot see.
+const V34_ADDED_TABLES: &[&str] = &[];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -588,8 +601,11 @@ impl SqliteStore {
             // ledger, v22's verification record, v23's
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
-            // and v23 each add a column, not a table; v27 and v28
-            // add no table either). A
+            // and v23 each add a column, not a table), and a
+            // v26–v33 file nothing at all (v27 and v28 reshape
+            // tables in place, v29 adds indexes, v30–v32 add
+            // columns, v33 reshapes a table in place, and v34 is a
+            // row-level cleanup — no table changes). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -912,8 +928,9 @@ impl SqliteStore {
             } else if version < 27 {
                 // A v26 file is complete — v27 reshapes
                 // `review_coverage` in place, no new table (v28
-                // reshapes, v29 indexes, v30 adds a column — no new
-                // table either).
+                // reshapes, v29 indexes, v30–v32 add columns, v33
+                // reshapes, v34 is a row-level cleanup — no new table
+                // either).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -924,14 +941,16 @@ impl SqliteStore {
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
                 // A v27 file is complete — v28 reshapes
                 // `verification_results` and `verification_runs` in
                 // place and alters `adopted_artifacts`, no new table;
-                // v29 adds indexes, v30–v32 add columns, no new
-                // table.
+                // v29 adds indexes, v30–v32 add columns, v33 reshapes
+                // `change_bindings`, v34 is a row-level cleanup — no
+                // new table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -941,13 +960,14 @@ impl SqliteStore {
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v28–v32 file is complete — v29 adds the
+                // A v28–v33 file is complete — v29 adds the
                 // observation-read indexes, v30–v32 add columns,
-                // and v33 reshapes `change_bindings` — no new
-                // table.
+                // v33 reshapes `change_bindings`, and v34 is a
+                // row-level cleanup — no new table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -956,6 +976,7 @@ impl SqliteStore {
                             && !V31_ADDED_TABLES.contains(t)
                             && !V32_ADDED_TABLES.contains(t)
                             && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             };
@@ -1600,6 +1621,63 @@ impl SqliteStore {
                      base, target_revision, provenance, recorded_seq \
                      FROM change_bindings_v32; \
                      DROP TABLE change_bindings_v32",
+                )
+                .map_err(internal)?;
+            }
+            // v33 → v34 (#326): release parked live-marker conflict
+            // refusals. Before `CommandDecision::Rejected.transient`
+            // existed, a live issue-claim or live change-binding
+            // `ineligible` rejection was persisted like any durable
+            // decision and would replay the superseded exclusion
+            // marker verbatim forever — the same stale marker
+            // `live_issue_claim` or the adopt binding check releases
+            // at the admission gates, parked in the command ledger.
+            // The produced evidence strings are the discriminator
+            // from fact-based `ineligible` rejections, which keep
+            // their durable record. Each linked candidate repairs to
+            // `capacity_deferred` — the honest status for a refusal
+            // that was never a decision about the proposal's facts —
+            // before its ledger row deletes (the row's `command_id`
+            // is a foreign key target, so the link drops first).
+            let mut parked_commands: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT command_id, decision FROM commands")
+                    .map_err(internal)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(internal)?;
+                for row in rows {
+                    let (command_id, blob) = row.map_err(internal)?;
+                    if let Ok(CommandDecision::Rejected {
+                        reason: RejectionCode::Ineligible,
+                        transient: false,
+                        evidence,
+                        ..
+                    }) = serde_json::from_str::<CommandDecision>(&blob)
+                        && evidence.iter().any(|e| {
+                            (e.starts_with("issue ")
+                                && (e.contains(" already claimed by ")
+                                    || e.contains(" now owned by ")))
+                                || (e.starts_with("change request ")
+                                    && e.contains(" already bound to "))
+                        })
+                    {
+                        parked_commands.push(command_id);
+                    }
+                }
+            }
+            for command_id in &parked_commands {
+                tx.execute(
+                    "UPDATE intake_candidates SET status='capacity_deferred', \
+                     command_id=NULL, work_id=NULL, committed_seq=NULL \
+                     WHERE command_id=?1",
+                    params![command_id],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "DELETE FROM commands WHERE command_id=?1",
+                    params![command_id],
                 )
                 .map_err(internal)?;
             }

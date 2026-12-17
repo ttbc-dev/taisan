@@ -1,6 +1,6 @@
--- workloop v33 store: current-state tables enforcing structural
+-- workloop v34 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 33` marks the format; a stamped older file with
+-- `PRAGMA user_version = 34` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -61,7 +61,11 @@
 -- anchoring the no-progress clock at the latest dispatch commit (#748);
 -- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
 -- the CLI `adopt` acceptance commit's re-bind names its own write path
--- instead of sharing `adopted` with the review-arm gate's D2 adoption.
+-- instead of sharing `adopted` with the review-arm gate's D2 adoption;
+-- v34 releases parked live-marker `ineligible` refusals (issue claim
+-- or change binding) persisted before the `transient` flag existed —
+-- the ledger rows delete and their linked intake candidates repair to
+-- `capacity_deferred` (#326).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,

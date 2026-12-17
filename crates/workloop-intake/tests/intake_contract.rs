@@ -768,6 +768,64 @@ fn ordinary_rejection_is_recorded_and_later_candidates_continue() {
     assert!(report.candidates[1].work_id.is_some());
 }
 
+/// A claim that lands between preflight and admission refuses
+/// `ineligible` without a saved decision (#326): nothing exists for
+/// a `rejected` candidate to link, so it records the deferrable
+/// status carrying the refusal code — and only that candidate is
+/// refused; the remainder still decides on its own.
+#[test]
+fn a_transient_claim_refusal_defers_the_candidate_and_continues() {
+    let dir = tmp_root("claimref");
+    let store = SqliteStore::in_memory(4).unwrap();
+
+    let proposals = vec![
+        proposal("issue-1", "racing claim work"),
+        proposal("issue-2", "clean work"),
+    ];
+    let launched = dir.join("launched.marker");
+    let release = dir.join("release.marker");
+    let script = gated_adapter_script(&dir, &success_template(&proposals), &launched, &release);
+    let mut f = fixture(dir.clone(), script);
+    f.store = store;
+
+    let report = std::thread::scope(|s| {
+        let intake = s.spawn(|| run(&f, Duration::from_secs(30)));
+        // The selector holds the exchange open; the manual submit
+        // takes issue-1's claim after preflight read the owned set —
+        // admission then re-decides against the live claim.
+        wait_for(&launched, "selector launch");
+        manual_submit(&f.store, &f.config, "race-winner", vec![issue("issue-1")]);
+        std::fs::write(&release, "").unwrap();
+        intake.join().unwrap()
+    });
+
+    assert_eq!(report.state, IntakeRunState::Completed);
+    assert_eq!(report.candidates.len(), 2);
+    assert_eq!(
+        report.candidates[0].status,
+        IntakeCandidateStatus::CapacityDeferred
+    );
+    assert_eq!(
+        report.candidates[0].status_reason.as_deref(),
+        Some("ineligible")
+    );
+    // The transient refusal saved no decision under the replay key.
+    assert!(
+        f.store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("selector".into()),
+                &f.actor,
+                &admission::replay_key(&proposals[0]),
+            ))
+            .unwrap()
+            .is_none(),
+        "a transient refusal saves no decision"
+    );
+    // The refusal halted nothing: the unclaimed candidate admitted.
+    assert_eq!(report.candidates[1].status, IntakeCandidateStatus::Accepted);
+    assert!(report.candidates[1].work_id.is_some());
+}
+
 #[test]
 fn rejected_decisions_replay_on_a_second_run() {
     let dir = tmp_root("replay");

@@ -1120,6 +1120,63 @@ fn an_adopt_against_a_live_bound_lane_work_is_ineligible() {
     );
 }
 
+/// Regression (#326): a live-binding adopt refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the bound Work settles is decided
+/// fresh, not replayed as a stale rejection.
+#[test]
+fn an_adopt_binding_refusal_is_rechecked_never_replayed() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _) = adopt(&store, "adopt-holder", &head);
+    let refused = adopt_decision(&store, "adopt-recheck", &head);
+    assert!(
+        matches!(
+            &refused,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == w1
+        ),
+        "a live bound Work refuses the adoption: {refused:?}"
+    );
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                "adopt-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a live-binding adopt refusal must never persist for replay"
+    );
+    // The bound Work settles and the identical resubmission re-decides
+    // — admitted, re-binding the row inside its commit.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let retried = adopt_decision(&store, "adopt-recheck", &head);
+    let CommandDecision::Accepted {
+        work_id: Some(w2), ..
+    } = &retried
+    else {
+        panic!("the freed binding admits the resubmission fresh: {retried:?}")
+    };
+    assert_ne!(*w2, w1);
+    assert_eq!(bound_row(&store).work_id, *w2);
+}
+
 /// A CLI-`adopt`ed Work is write-capable (#382): the `cli_adopted`
 /// provenance its binding row carries (#599) must not exempt it from
 /// the producer-liveness clauses — an outstanding head-moving intent
@@ -2364,7 +2421,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 33, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 34, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2453,7 +2510,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 33,
+            version, 34,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2531,7 +2588,7 @@ fn a_v32_store_widens_the_binding_provenance_check() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 33, "the v32 upgrade lands on the current format");
+    assert_eq!(version, 34, "the v32 upgrade lands on the current format");
     let migrated = store
         .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
         .unwrap()
