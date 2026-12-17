@@ -194,6 +194,18 @@ fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
         .collect()
 }
 
+/// The `claim_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution took a slot row.
+fn claim_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ClaimSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -4448,7 +4460,10 @@ fn a_transition_into_a_nonholding_state_releases_the_held_row() {
 /// the same commit, so a `queued`/`paused` record suppressed or
 /// discharged into `waiting` physically holds the slot the accounting
 /// rule counts it under. A holder never takes a second row, and a
-/// saturated pool claims nothing — the transition still commits.
+/// saturated pool claims nothing — the transition still commits. Each
+/// bound claim is a *logged* claim: `event_log` holds an
+/// `Effect::ClaimSlot` record per row actually taken, so the audit log
+/// cannot diverge from the live table.
 #[test]
 fn a_transition_into_a_holding_state_claims_a_free_row() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -4462,26 +4477,41 @@ fn a_transition_into_a_holding_state_claims_a_free_row() {
 
     // `waiting` holds one slot: a never-admitted `queued` record parked
     // on the settle lane claims a free row, and the row is released and
-    // re-claimed across the `waiting → paused → waiting` span.
+    // re-claimed across the `waiting → paused → waiting` span. Each
+    // actual claim leaves its own `claim_slot` record — never a phantom
+    // record for a no-op transition.
     force_state(&store, &e1, ExecutionState::Waiting);
     assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    assert_eq!(claim_records(&store, &e1).len(), 1, "the claim is logged");
     force_state(&store, &e1, ExecutionState::Paused);
     assert_eq!(held(&store), 0, "entering paused freed the row");
     force_state(&store, &e1, ExecutionState::Waiting);
     assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+    assert_eq!(
+        claim_records(&store, &e1).len(),
+        2,
+        "each actual claim is logged once"
+    );
 
-    // A holder never takes a second row across holding-state moves.
+    // A holder never takes a second row across holding-state moves —
+    // and never mints a claim record for the no-op.
     force_state(&store, &e1, ExecutionState::Uncertain);
     assert_eq!(held(&store), 1, "still exactly one row");
+    assert_eq!(claim_records(&store, &e1).len(), 2, "no phantom record");
 
     // A saturated pool claims nothing: the suppression/discharge
     // transition is correctness-mandatory and still commits — `used`
-    // already reads the limit there.
+    // already reads the limit there, and no claim record is minted.
     force_state(&store, &e2, ExecutionState::Waiting);
     assert_eq!(held(&store), 2);
+    assert_eq!(claim_records(&store, &e2).len(), 1);
     force_state(&store, &e3, ExecutionState::Waiting);
     assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
     assert_eq!(held(&store), 2, "a full pool commits without a row");
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "a saturated pool mints no record"
+    );
 }
 
 /// #324: a terminal-blocked record whose writer is unproven keeps its

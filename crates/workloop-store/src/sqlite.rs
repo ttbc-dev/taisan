@@ -3113,6 +3113,8 @@ fn update_execution(
     // claims nothing: the transition is correctness-mandatory and cannot
     // be refused, and `used` already reads the limit there — the
     // resident re-claims on a later update or competes at re-admission.
+    // The claim is logged the same way: `claim_free_slot` records it on
+    // `event_log` when a row is taken.
     if !e.state.holds_capacity() {
         release_slot(tx, &e.id)?;
     } else {
@@ -3156,8 +3158,12 @@ fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreErro
 /// its single row (the `NOT EXISTS` guard — `Effect::ClaimSlot` stays
 /// the explicit, error-on-full claim), and a saturated pool claims
 /// nothing: the row can only exist below the configured limit.
+/// The claim is a logged one — an `Effect::ClaimSlot` record lands on
+/// `event_log` exactly when a row is taken, so the audit log never
+/// diverges from the live table (the log records the mutation, not the
+/// attempt, same as the release side).
 fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreError> {
-    tx.exec(
+    let n = tx.exec(
         "UPDATE capacity_slots SET execution_id=?1 \
          WHERE slot_id = (SELECT slot_id FROM capacity_slots \
                           WHERE execution_id IS NULL AND slot_id < ?2 \
@@ -3165,6 +3171,17 @@ fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreE
          AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1)",
         params![execution_id.0, i64::from(tx.slot_limit()?)],
     )?;
+    if n > 0 {
+        tx.exec(
+            "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
+            params![
+                "effect",
+                json(&Effect::ClaimSlot {
+                    execution_id: execution_id.clone(),
+                })?,
+            ],
+        )?;
+    }
     Ok(())
 }
 

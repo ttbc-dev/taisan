@@ -45,12 +45,15 @@ pub enum Effect {
     /// transition, not a silent write (#593, generalized by #324) — and an
     /// update landing the execution in a holding state with no held row
     /// claims a free one in the same commit, when a row below the
-    /// configured limit exists (#324 review).
+    /// configured limit exists; both bound mutations are logged (#324
+    /// review).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,
     },
-    /// Reserve one of the fixed capacity slot rows.
+    /// Reserve one of the fixed capacity slot rows. The transition-bound
+    /// claim also records this effect on `event_log` when it actually
+    /// takes a row, so the audit log accounts for every mutation.
     ClaimSlot {
         execution_id: ExecutionId,
     },
