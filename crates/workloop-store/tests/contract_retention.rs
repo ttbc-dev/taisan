@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use workloop_store::retention::{CatalogBody, SweepParams};
+use workloop_store::retention::{CatalogBody, CategorySettings, SweepParams};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -24,6 +24,7 @@ fn params() -> SweepParams {
         max_bytes: 1 << 30,
         delete_error_limit: 3,
         protected: Vec::new(),
+        settings: CategorySettings::new(),
     }
 }
 

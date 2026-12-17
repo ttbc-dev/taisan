@@ -681,11 +681,25 @@ pub fn anomaly_census(
         }
     }
     // Sealed non-empty rounds with no covering judgment — the
-    // `unjudged_rounds` record-class count (#330).
-    let unjudged_round_count = judgment_items
-        .iter()
-        .filter(|i| matches!(i, JudgmentWaitItem::UnjudgedRound { .. }))
-        .count();
+    // `unjudged_rounds` record-class count (#330). A Work whose round
+    // table could not be read can hide unjudged rounds, so the class
+    // reports the read failure instead of a partial count — the same
+    // "a class whose read fails reports `error`" rule every other
+    // class follows.
+    let unreadable_round_tables = scans.iter().filter(|s| s.rounds.is_none()).count();
+    let unjudged_round_count = if unreadable_round_tables == 0 {
+        Ok(judgment_items
+            .iter()
+            .filter(|i| matches!(i, JudgmentWaitItem::UnjudgedRound { .. }))
+            .count())
+    } else {
+        Err(StoreError::Internal {
+            detail: format!(
+                "review_rounds unreadable for {unreadable_round_tables} work(s); \
+                 the unjudged count is unprovable"
+            ),
+        })
+    };
     let judgment_waits = section(
         true,
         None,
@@ -957,7 +971,7 @@ pub fn anomaly_census(
     let record_class_items: Vec<RecordClassItem> = crate::ownership::RECORD_CLASSES
         .iter()
         .map(|class| {
-            let (count, error) = match record_class_count(tx, class, unjudged_round_count) {
+            let (count, error) = match record_class_count(tx, class, &unjudged_round_count) {
                 Ok(n) => (Some(n), None),
                 Err(e) => (None, Some(e.to_string())),
             };
@@ -989,11 +1003,11 @@ pub fn anomaly_census(
 /// The non-terminal row count for one record class — the shape the
 /// class's inventory entry names, read across the whole store.
 /// `unjudged_round_count` carries the per-Work scan's already-computed
-/// value for `unjudged_rounds`.
+/// value for `unjudged_rounds`, including its read failure.
 fn record_class_count(
     tx: &dyn ReadView,
     class: &crate::ownership::RecordClass,
-    unjudged_round_count: usize,
+    unjudged_round_count: &Result<usize, StoreError>,
 ) -> Result<usize, StoreError> {
     match class.name {
         "works_source_gate" => Ok(tx
@@ -1023,7 +1037,22 @@ fn record_class_count(
                 )
             })
             .count()),
-        "stop_intents" => Ok(tx.stop_intents()?.len()),
+        "stop_intents" => {
+            // Recorded intents still awaiting their stop proof: an
+            // intent whose invocation already resolved is discharged
+            // bookkeeping — the tombstone set the supervision pass
+            // re-proves is the unresolved-invocation join.
+            let unresolved: std::collections::HashSet<crate::domain::InvocationId> = tx
+                .unresolved_invocations()?
+                .iter()
+                .map(|i| i.id.clone())
+                .collect();
+            Ok(tx
+                .stop_intents()?
+                .iter()
+                .filter(|i| unresolved.contains(&i.invocation_id))
+                .count())
+        }
         "artifact_handoffs" => Ok(tx.incomplete_handoffs()?.len()),
         "adopted_artifacts" => Ok(tx
             .adopted_artifacts()?
@@ -1053,7 +1082,11 @@ fn record_class_count(
             .filter(|op| op.receipt_body.is_none())
             .count()),
         "executor_collections" => Ok(tx.incomplete_executor_collections()?.len()),
-        "executor_reconcile_cursors" => Ok(tx.executor_reconciles()?.len()),
+        "executor_reconcile_cursors" => Ok(tx
+            .executor_reconciles()?
+            .iter()
+            .filter(|c| !c.settled)
+            .count()),
         "verification_runs" => Ok(tx.live_verification_runs()?.len()),
         "reclaim_plans" => {
             let backlog = tx.reclaim_backlog()?;
@@ -1089,7 +1122,7 @@ fn record_class_count(
             })
             .count()),
         "issue_claims" => Ok(tx.issue_claims()?.len()),
-        "unjudged_rounds" => Ok(unjudged_round_count),
+        "unjudged_rounds" => unjudged_round_count.clone(),
         _ => Ok(0),
     }
 }

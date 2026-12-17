@@ -1322,7 +1322,7 @@ fn the_reconciler_census_counts_every_record_store() {
         .transact(|tx| {
             // Sequence stamps for the durable rows below, allocated up
             // front so no `alloc_seq` call nests inside `apply`.
-            let mut seqs = (0..10)
+            let mut seqs = (0..11)
                 .map(|_| tx.alloc_seq().unwrap())
                 .collect::<Vec<_>>()
                 .into_iter();
@@ -1355,6 +1355,29 @@ fn the_reconciler_census_counts_every_record_store() {
             tx.apply(&Effect::InsertStopIntent {
                 intent: StopIntent {
                     invocation_id: invocation_id.clone(),
+                    identities: vec![],
+                    recorded_seq: seqs.next().unwrap(),
+                },
+            })?;
+            // A resolved invocation's stop intent: the stop proof
+            // already landed, so the row is discharged bookkeeping —
+            // the class count must still read only the pending one.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-done".into()),
+                    request_id: format!("{}:inv:8", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-done".into()),
                     identities: vec![],
                     recorded_seq: seqs.next().unwrap(),
                 },
@@ -1524,6 +1547,40 @@ fn the_reconciler_census_counts_every_record_store() {
             .expect("collection seals");
             tx.apply(&Effect::UpsertExecutorCollection {
                 collection,
+                expected_seq: 0,
+            })?;
+            // A settled reconcile cursor is terminal bookkeeping —
+            // retained in the table, never counted among the
+            // retrying-or-fenced rows. Its request row is consumed so
+            // the pending-request count is undisturbed.
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: "req-settled".into(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: "req-settled".into(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding("req-settled"),
+            })?;
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: "req-settled".into(),
+                    consecutive_faults: 2,
+                    fenced_class: None,
+                    next_attempt_unix_ms: NOW * 1000,
+                    updated_seq: 0,
+                    settled: true,
+                },
                 expected_seq: 0,
             })?;
             tx.apply(&Effect::UpsertExecutorReconcile {
@@ -1860,4 +1917,61 @@ fn unbound_exports_are_counted() {
             .len(),
         2
     );
+}
+
+/// INV-004 (round-2 finding): a Work whose review_rounds row is
+/// undecodable fails the whole `rounds_for_work` read, so the
+/// unjudged count cannot be proven — the class reports `error`
+/// instead of a numeric count that silently omits the unreadable
+/// Work. Other classes still count; per-class failure isolation is
+/// the census's contract.
+#[test]
+fn an_unreadable_round_table_surfaces_as_a_class_error() {
+    let unique = format!(
+        "taisan-census-unjudged-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit(&store, "ur");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // A round row whose `target` payload is not JSON: the typed
+        // read of the whole round table for this work fails.
+        conn.execute(
+            "INSERT INTO review_rounds (id, work_id, target, source, \
+             completeness, set_digest, generation, seq) VALUES \
+             ('round-bad', ?1, 'not-json', 'reviewer', 'complete', 'd', 1, 999997)",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "review_rounds"
+        )),
+        "the unreadable round table is reported: {c:?}"
+    );
+    let class = class_count(&c, "unjudged_rounds");
+    assert!(class.count.is_none(), "{class:?}");
+    assert!(
+        class.error.is_some(),
+        "the failed read reports as a class error, never a count: {class:?}"
+    );
+    // Other classes still report their counts — one class's read
+    // failure never masks the rest of the inventory.
+    assert!(class_count(&c, "works_source_gate").count.is_some());
+    assert!(class_count(&c, "review_arms").count.is_some());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
 }

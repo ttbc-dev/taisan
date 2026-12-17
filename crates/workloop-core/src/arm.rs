@@ -1139,13 +1139,13 @@ fn change_terminal(tx: &mut dyn TxView, change: &ChangeRequestRef) -> Result<boo
     for (index, o) in tx.observations_for_change(change)?.iter().enumerate() {
         match &o.fact {
             ObservationFact::ChangeHead { change: c, .. } if c == change => {
-                live = Some((o.observed_unix_seconds, index));
+                live = live.max(Some((o.observed_unix_seconds, index)));
             }
             ObservationFact::ChangeMerged { change: c, .. }
             | ObservationFact::ChangeClosed { change: c }
                 if c == change =>
             {
-                terminal = Some((o.observed_unix_seconds, index));
+                terminal = terminal.max(Some((o.observed_unix_seconds, index)));
             }
             _ => {}
         }

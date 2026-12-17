@@ -2214,6 +2214,7 @@ fn run(cli: Cli) -> i32 {
                         &protected,
                         retention.delete_error_limit,
                         now(),
+                        None,
                     ) {
                         Ok(Some(execution)) => {
                             let mut value =

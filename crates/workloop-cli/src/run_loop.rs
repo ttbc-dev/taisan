@@ -46,7 +46,7 @@ use workloop_github::adapter::GitHubAdapter;
 use workloop_github::api::IssueSnapshotRead;
 use workloop_github::fixture::{FixtureGithub, OutboxReport, ReconcileReport, SourceRefreshReport};
 use workloop_github::gh_cli::GhCliApi;
-use workloop_store::retention::{CategoryLimits, SweepParams, SweepReport};
+use workloop_store::retention::{CategoryLimits, CategorySettings, SweepParams, SweepReport};
 use workloop_store::sqlite::SqliteStore;
 
 /// The approved phase order; a pass always reports all nine entries.
@@ -1494,6 +1494,7 @@ pub fn run_pass<H: HostDriver>(
                         max_bytes: r.max_bytes,
                         delete_error_limit: r.delete_error_limit,
                         protected: pass.settings.protected_paths.clone(),
+                        settings: CategorySettings::new(),
                     };
                     let result = pass.store.retention_sweep(&params, pass.state_root, now);
                     push!(match result {

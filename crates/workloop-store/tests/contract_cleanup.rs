@@ -265,7 +265,7 @@ fn execute_reclaims_planned_bodies_and_records_plan_and_execution() {
         .unwrap();
     let plan_id = plan.plan_id.clone();
     let execution = store
-        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW)
+        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW, None)
         .unwrap()
         .expect("an open plan exists");
 
@@ -342,7 +342,7 @@ fn interrupted_phase_two_resumes_and_skips_reclaimed_bodies() {
 
     // The rerun skips the already-reclaimed body and completes the plan.
     let execution = store
-        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW)
+        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW, None)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -393,7 +393,7 @@ fn missing_and_already_reclaimed_bodies_are_unavailable_not_errors() {
     std::fs::remove_file(fixture.root.join("bodies/body-b")).unwrap();
 
     let execution = store
-        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW)
+        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW, None)
         .unwrap()
         .unwrap();
 
@@ -455,7 +455,7 @@ fn protected_over_limit_body_is_retained_and_admission_proceeds() {
         .unwrap();
     assert!(plan.entries.is_empty(), "pinned bodies are never planned");
     let execution = store
-        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW)
+        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW, None)
         .unwrap()
         .unwrap();
     assert!(execution.reclaimed.is_empty());
@@ -753,7 +753,7 @@ fn resumed_plan_keeps_the_phase_one_skipped_and_held_lists() {
     assert_eq!(r2.held.len(), 1);
 
     let execution = store
-        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW)
+        .reclaim_plan_execute(&settings(Some(100), None), &fixture.root, &[], 3, NOW, None)
         .unwrap()
         .unwrap();
     assert!(execution.completed);
@@ -1189,7 +1189,8 @@ fn the_timed_sweep_closes_out_an_open_plan() {
     store.set_body_pin("body-c", "gate:hold", true).unwrap();
 
     // The timed sweep reconciles the open plan through the same
-    // resumable execute path.
+    // resumable execute path, under the caller-supplied settings the
+    // plan was created with.
     let report = store
         .retention_sweep(
             &SweepParams {
@@ -1198,6 +1199,7 @@ fn the_timed_sweep_closes_out_an_open_plan() {
                 max_bytes: 1 << 30,
                 delete_error_limit: 3,
                 protected: vec![protected.clone()],
+                settings: settings(Some(100), None),
             },
             &fixture.root,
             NOW,
@@ -1238,4 +1240,170 @@ fn the_timed_sweep_closes_out_an_open_plan() {
     assert!(fixture.root.join("bodies/body-c").exists());
     assert!(protected.exists());
     assert!(!fixture.root.join(&rel_e).exists());
+}
+
+/// INV-005 (round-2 finding): the sweep's plan phase spends the same
+/// declared pass budget Phase B did — pending plan entries that do
+/// not fit the pass's remaining `max_bodies`/`max_bytes` stay pending
+/// for the next pass instead of one pass reclaiming past its bound.
+#[test]
+fn the_timed_sweep_bounds_plan_execution_to_the_pass_budget() {
+    let fixture = Fixture::new("sweep-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    for name in ["body-a", "body-b", "body-c"] {
+        let rel = fixture.write_body(name, 16);
+        register(&store, name, NOW - 10_000, 16, PinState::None, &rel);
+    }
+    let plan = store
+        .reclaim_plan_create(
+            &settings(Some(100), None),
+            &bounds(),
+            &fixture.root,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    let plan_id = plan.plan_id.clone();
+    assert_eq!(plan.entries.len(), 3);
+
+    let sweep = |at: i64, max_bodies: usize, max_bytes: u64| {
+        store
+            .retention_sweep(
+                &SweepParams {
+                    interval_seconds: 10,
+                    max_bodies,
+                    max_bytes,
+                    delete_error_limit: 3,
+                    protected: Vec::new(),
+                    settings: settings(Some(100), None),
+                },
+                &fixture.root,
+                at,
+            )
+            .unwrap()
+    };
+    let resolved = || {
+        store
+            .reclaim_plan(&plan_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| e.outcome.is_some())
+            .count()
+    };
+
+    // A body bound of 1: the pass executes exactly one plan entry.
+    let first = sweep(NOW, 1, 1 << 30);
+    let exec = first
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan_id)
+        .expect("the sweep ran the open plan");
+    assert_eq!(
+        exec.reclaimed.len(),
+        1,
+        "one pass spends at most its bound: {exec:?}"
+    );
+    assert!(!exec.completed);
+    assert_eq!(resolved(), 1);
+    assert!(!fixture.root.join("bodies/body-a").exists());
+    assert!(fixture.root.join("bodies/body-b").exists());
+
+    // A byte bound that fits one more 16-byte entry but not two.
+    let second = sweep(NOW + 11, 256, 20);
+    let exec = second
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan_id)
+        .expect("the sweep ran the open plan");
+    assert_eq!(exec.reclaimed.len(), 1, "{exec:?}");
+    assert!(!exec.completed);
+    assert_eq!(resolved(), 2);
+    assert!(fixture.root.join("bodies/body-c").exists());
+
+    // The final pass drains the plan.
+    let third = sweep(NOW + 22, 256, 1 << 30);
+    let exec = third
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan_id)
+        .expect("the sweep ran the open plan");
+    assert!(exec.completed, "{exec:?}");
+    assert_eq!(resolved(), 3);
+    assert_eq!(
+        store.reclaim_plan(&plan_id).unwrap().unwrap().status,
+        "completed"
+    );
+}
+
+/// INV-006 (round-2 finding): a plan entry whose category the
+/// supplied sweep settings cannot resolve records an honest `held`
+/// outcome naming the refusal — never `unavailable`/`already_reclaimed`
+/// for a row that is still `present`, and never an aborted pass.
+#[test]
+fn the_timed_sweep_records_unresolvable_limits_as_a_hold() {
+    let fixture = Fixture::new("sweep-unknown-cat");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let rel = fixture.write_body("body-x", 16);
+    store
+        .register_retained_body(&RetainedBody {
+            body_id: "body-x".into(),
+            category: "mystery".into(),
+            size_bytes: 16,
+            created_at: NOW - 10_000,
+            pin_state: PinState::None,
+            path: rel.clone(),
+        })
+        .unwrap();
+    // The plan was created under a custom category the operator's
+    // settings named; the sweep runs under settings that cannot
+    // resolve it — an eligibility refusal, not a lost race.
+    let custom: CategorySettings =
+        BTreeMap::from([("mystery".to_string(), CategoryLimits::new(Some(100), None))]);
+    let plan = store
+        .reclaim_plan_create(&custom, &bounds(), &fixture.root, &[], NOW)
+        .unwrap();
+    assert_eq!(plan.entries.len(), 1);
+
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 256,
+                max_bytes: 1 << 30,
+                delete_error_limit: 3,
+                protected: Vec::new(),
+                settings: CategorySettings::new(),
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    let execution = report
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan.plan_id)
+        .expect("the sweep ran the open plan");
+    assert!(
+        execution
+            .held
+            .iter()
+            .any(|h| { h.body_id == "body-x" && h.reason.starts_with("unresolvable_limits") }),
+        "the eligibility refusal records an honest hold: {execution:?}"
+    );
+    let recorded = store.reclaim_plan(&plan.plan_id).unwrap().unwrap();
+    let entry = &recorded.entries[0];
+    assert_eq!(entry.outcome.as_deref(), Some("held"));
+    assert!(
+        entry
+            .outcome_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unresolvable_limits")),
+        "{entry:?}"
+    );
+    // The body is still there — never deleted, never lied about.
+    let (state, _, _) = store.body_state("body-x").unwrap().unwrap();
+    assert_eq!(state, "present");
+    assert!(fixture.root.join(&rel).exists());
 }

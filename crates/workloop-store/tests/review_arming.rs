@@ -7111,3 +7111,133 @@ fn a_pending_arm_retires_when_its_change_goes_terminal() {
     assert_eq!(latest.state, ArmState::Skipped);
     assert_eq!(latest.closed_reason.as_deref(), Some("change_terminal"));
 }
+
+/// INV-001 (round-2 finding): the terminal check evaluates the newest
+/// lifecycle evidence by `(observed_unix_seconds, insertion index)` —
+/// insertion order is arrival order, never evidence order. A webhook
+/// delivery stamps `observed_unix_seconds` from the event's emit time
+/// (`delivery.emitted_at.min(now)`), so a delayed redelivery lands an
+/// old stamp at a fresh index. Here the newest live-head read (+40)
+/// is recorded first, a delayed stale head read (+10) lands after it,
+/// and the merge (+30) is newer than the stale read but older than
+/// the true latest head: the change is still live and the arm must
+/// arm, never retire `change_terminal`.
+#[test]
+fn a_delayed_stale_head_read_never_retires_a_live_change() {
+    let store = store();
+    let (work, execution) = submit(&store, "stale-live");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    // Recorded first — the true newest live-head read.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("live-2"),
+        },
+        NOW + 40,
+    );
+    // Recorded second but stamped earlier — a delayed delivery.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("live-1"),
+        },
+        NOW + 10,
+    );
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeMerged {
+            change: change(),
+            head: rev("merged"),
+            base: rev("merged-base"),
+            target_branch: "main".into(),
+        },
+        NOW + 30,
+    );
+
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(
+        report.armed, 1,
+        "the newest live-head read outranks the merge — the arm must arm"
+    );
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Armed);
+    assert!(
+        arm.closed_reason.is_none(),
+        "a stale read never retires a live change: {arm:?}"
+    );
+}
+
+/// INV-001 (round-2 finding), the symmetric direction: a delayed
+/// duplicate of the terminal fact lands at a fresh index with an
+/// older stamp. Last-inserted picks the stale duplicate as "the
+/// terminal evidence" and a live-head read stamped in between then
+/// outranks it — the genuinely merged change never retires. The max
+/// rule keeps the real newest terminal (+40) ahead of the head read
+/// (+30), so the arm retires `change_terminal`.
+#[test]
+fn a_delayed_terminal_duplicate_never_blocks_retirement() {
+    let store = store();
+    let (work, execution) = submit(&store, "stale-term");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "bbb"), NOW).unwrap();
+    // The true terminal evidence — newest stamp, recorded first.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeMerged {
+            change: change(),
+            head: rev("merged"),
+            base: rev("merged-base"),
+            target_branch: "main".into(),
+        },
+        NOW + 40,
+    );
+    // A delayed duplicate of the same merge, stamped earlier.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeMerged {
+            change: change(),
+            head: rev("merged"),
+            base: rev("merged-base"),
+            target_branch: "main".into(),
+        },
+        NOW + 10,
+    );
+    // A live-head read stamped between the two terminal stamps.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("late-read"),
+        },
+        NOW + 30,
+    );
+
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "the newest evidence is terminal");
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+}
