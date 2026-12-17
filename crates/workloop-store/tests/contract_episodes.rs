@@ -1024,7 +1024,9 @@ fn credential_spans_redacted_across_token_boundaries() {
          \"token\": \"{sk}\" password:col0nseek {{\"token\":\"jsonv4l\"}} ; \
          access_token=acc3ssval refresh_token:r3freshval client_secret=cl13ntsec ; \
          api-key=apk3yval private_key=pr1v8key https://{ghp_user}@example.invalid/y ; \
-         https://example.invalid/?token=query1eak foo=bar&token=amp3rsand"
+         https://example.invalid/?token=query1eak foo=bar&token=amp3rsand ; \
+         password = hunt er22 ; password = hunt er55\n\
+         kept-tail-visible {{\"password\":\"hunt er33\"}}"
     );
     let (work_id, eid) = submit_intent(&store, "byp", &intent);
     pause(&store, &eid, "repair: needs human");
@@ -1052,6 +1054,9 @@ fn credential_spans_redacted_across_token_boundaries() {
         ghp_user,
         "query1eak",
         "amp3rsand",
+        "er22",
+        "er33",
+        "er55",
     ] {
         for item in &items {
             if let Some(digest) = &item.item_digest {
@@ -1068,6 +1073,20 @@ fn credential_spans_redacted_across_token_boundaries() {
             }
         }
     }
+
+    // An unquoted whitespace-spanned value redacts only to its line's
+    // end — the next line's prose survives.
+    let spec_body = store
+        .transact(|tx| {
+            tx.episode_evidence(spec.item_digest.as_deref().unwrap(), &spec.snapshot_digest)
+        })
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&spec_body.body);
+    assert!(
+        text.contains("kept-tail-visible"),
+        "text past a line-bounded redaction survives: {text}"
+    );
 }
 
 #[test]
@@ -1308,6 +1327,34 @@ fn paused_executions_classify_by_reason_through_the_census_arm() {
         Some("a required human decision is outstanding")
     );
 
+    // A `repair:`-prefixed reason with a recorded operator-decision
+    // prerequisite is the pair work.rs writes for launch/dispatch
+    // refusals — the durable prerequisite classifies approval_spec,
+    // the reason prefix does not drop it to provider_error.
+    let (work_d, ed) = submit(&store, "cl4");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&ed)?.unwrap();
+            e.state = ExecutionState::Paused;
+            e.pause_reason = Some("repair: launch refused before spawn".into());
+            e.paused_since_unix_seconds = Some(NOW);
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let det_d = detections(&store, Some(&work_d))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(det_d.halt_class, HaltClass::ApprovalSpec, "{det_d:?}");
+    assert_eq!(
+        det_d.escalation_hint.as_deref(),
+        Some("a required human decision is outstanding")
+    );
+
     // An unexplained pause classifies missing_info.
     let (work_c, ec) = submit(&store, "cl3");
     store
@@ -1329,7 +1376,7 @@ fn paused_executions_classify_by_reason_through_the_census_arm() {
 
     // The class lands on the minted episode.
     let report = service(&store, EPISODE_SERVICE_PER_TICK);
-    assert_eq!(report.materialized, 3, "{report:?}");
+    assert_eq!(report.materialized, 4, "{report:?}");
     let ep = episodes_for(&store, &work_a)
         .into_iter()
         .find(|e| e.halt_class == HaltClass::ProviderError)
@@ -1918,4 +1965,98 @@ fn an_orphaned_finding_clears_when_a_covering_judgment_commits() {
         .unwrap();
     assert_eq!(outcome, MaterializeOutcome::Cleared, "{outcome:?}");
     assert!(episodes_for(&store, &work_id).is_empty());
+}
+
+#[test]
+fn an_unreadable_revalidation_read_keeps_the_condition() {
+    // File-backed store so a second connection can plant the
+    // undecodable rows the typed API never writes.
+    let unique = format!(
+        "taisan-episode-reval-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+
+    // A paused-judgment detection taken while the execution row is
+    // readable, then the row goes undecodable — a read error in
+    // revalidation is not proof of clearance: the condition keeps
+    // and the episode mints with the gap recorded as evidence.
+    let (work_a, ea) = paused_work(&store, "ur1");
+    let det_a = detections(&store, Some(&work_a))
+        .into_iter()
+        .find(|d| d.detector == "judgment_waits")
+        .expect("the unacknowledged paused_judgment wait detects");
+    // An orphaned-finding detection taken, then its round's judgment
+    // read goes undecodable — same rule.
+    let (work_b, _eb) = halted_work(&store, "ur2");
+    let round_b = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_b)?.pop().unwrap().id))
+        .unwrap();
+    let det_b = detections(&store, Some(&work_b))
+        .into_iter()
+        .find(|d| d.detector == "orphaned_findings")
+        .expect("the uncovered round's finding detects as orphaned");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE executions SET pause_reason = X'FFFE' WHERE id = ?1",
+            rusqlite::params![ea.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO round_judgments \
+             (id, work_id, round_id, set_digest, decisions, actor_id, seq) \
+             VALUES ('j-bad', ?1, ?2, 'd', X'FFFE', 'a', 1)",
+            rusqlite::params![work_b.0, round_b],
+        )
+        .unwrap();
+    }
+    for det in [det_a, det_b] {
+        let outcome = store
+            .transact(|tx| materialize_episode(tx, &det, NOW, true))
+            .unwrap();
+        assert!(
+            matches!(outcome, MaterializeOutcome::Materialized { .. }),
+            "a revalidation read error keeps the condition: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn the_basis_item_records_its_sanitize_flags() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "bf1");
+    // A secret-shaped pause reason lands in the basis via
+    // `failed_stage` — the item records the redaction it ran.
+    pause(&store, &eid, "repair: password = hunt er77");
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+    let ep = &episodes_for(&store, &work_id)[0];
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+    let basis = items
+        .iter()
+        .find(|i| i.item_key == "basis")
+        .expect("the basis item is always emitted");
+    assert!(basis.sanitized, "{basis:?}");
+    assert!(!basis.truncated, "{basis:?}");
+    let body = store
+        .transact(|tx| {
+            tx.episode_evidence(
+                basis.item_digest.as_deref().unwrap(),
+                &basis.snapshot_digest,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&body.body).contains("er77"),
+        "the sanitized basis never carries the secret"
+    );
 }

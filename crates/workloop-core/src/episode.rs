@@ -927,6 +927,15 @@ fn classify_paused(
     pause_reason: Option<&str>,
     repair_prerequisites: &[RepairPrerequisite],
 ) -> HaltClass {
+    // The recorded prerequisite is stronger evidence than the reason
+    // string: refusals that pause for an operator decision write
+    // `repair:`-prefixed reasons ("repair: launch refused before
+    // spawn", "repair: dispatch refused …") — classifying by the
+    // prefix alone would route a human-gated halt to ProviderError
+    // and mint a diagnosis request instead of escalating.
+    if repair_prerequisites.contains(&RepairPrerequisite::OperatorDecision) {
+        return HaltClass::ApprovalSpec;
+    }
     let reason = pause_reason.unwrap_or("");
     if reason.starts_with("repair:") {
         return HaltClass::ProviderError;
@@ -936,9 +945,6 @@ fn classify_paused(
         || reason.contains("transport")
     {
         return HaltClass::ResourceAuth;
-    }
-    if repair_prerequisites.contains(&RepairPrerequisite::OperatorDecision) {
-        return HaltClass::ApprovalSpec;
     }
     HaltClass::MissingInfo
 }
@@ -1003,52 +1009,8 @@ fn condition_holds(tx: &dyn ReadView, det: &HaltDetection) -> Result<bool, Store
         Revalidate::PausedJudgmentUnacked {
             execution_id,
             paused_since_unix_seconds,
-        } => match tx.execution(execution_id)? {
-            Some(e)
-                if e.state == ExecutionState::Paused
-                    && e.paused_since_unix_seconds == *paused_since_unix_seconds =>
-            {
-                // The wait is unacknowledged only while no
-                // `paused_judgment` ack names this generation — the
-                // same predicate the census leg emits on.
-                Ok(!tx
-                    .attention_acks(&det.work_id)?
-                    .iter()
-                    .any(|a| census::ack_matches(a, &det.work_id, "paused_judgment", &e)))
-            }
-            _ => Ok(false),
-        },
-        Revalidate::OrphanedFinding { round_id } => {
-            // The census emits an orphan only while the round is
-            // uncovered — no judgment binds its exact set_digest —
-            // AND no writer for the Work is unresolved. Revalidation
-            // re-checks both: a covering judgment or a writer that
-            // becomes unresolved between detection and commit
-            // suppresses the condition.
-            let Some(round) = tx
-                .rounds_for_work(&det.work_id)?
-                .into_iter()
-                .find(|r| r.id == *round_id)
-            else {
-                return Ok(false);
-            };
-            if tx
-                .judgment_for_round(round_id)?
-                .is_some_and(|j| j.set_digest == round.set_digest)
-            {
-                return Ok(false);
-            }
-            for e in tx.executions_for_work(&det.work_id)? {
-                if tx
-                    .invocations_for_execution(&e.id)?
-                    .iter()
-                    .any(|i| i.state.is_unresolved_writer())
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        } => paused_wait_still_unacked(tx, det, execution_id, *paused_since_unix_seconds),
+        Revalidate::OrphanedFinding { round_id } => orphan_still_stranded(tx, det, round_id),
         Revalidate::DeferralHeld { execution_id } => tx
             .deferrals()
             .map(|d| d.iter().any(|d| d.execution_id == *execution_id)),
@@ -1070,6 +1032,66 @@ fn condition_holds(tx: &dyn ReadView, det: &HaltDetection) -> Result<bool, Store
         }
     };
     Ok(holds.unwrap_or(true))
+}
+
+/// `PausedJudgmentUnacked` revalidation: the wait is unacknowledged
+/// only while the Execution stays Paused at the same `paused_since`
+/// generation AND no `paused_judgment` ack names that generation —
+/// the same predicate the census leg emits on. Read errors surface
+/// as `Err` so the caller's keep-on-error rule holds the condition.
+fn paused_wait_still_unacked(
+    tx: &dyn ReadView,
+    det: &HaltDetection,
+    execution_id: &ExecutionId,
+    paused_since_unix_seconds: Option<i64>,
+) -> Result<bool, StoreError> {
+    let Some(e) = tx.execution(execution_id)? else {
+        return Ok(false);
+    };
+    if e.state != ExecutionState::Paused || e.paused_since_unix_seconds != paused_since_unix_seconds
+    {
+        return Ok(false);
+    }
+    Ok(!tx
+        .attention_acks(&det.work_id)?
+        .iter()
+        .any(|a| census::ack_matches(a, &det.work_id, "paused_judgment", &e)))
+}
+
+/// `OrphanedFinding` revalidation: the census emits an orphan only
+/// while the round is uncovered — no judgment binds its exact
+/// `set_digest` — AND no writer for the Work is unresolved. A
+/// covering judgment or a writer that becomes unresolved between
+/// detection and commit suppresses the condition; read errors keep
+/// it via the caller's `Err` handling.
+fn orphan_still_stranded(
+    tx: &dyn ReadView,
+    det: &HaltDetection,
+    round_id: &str,
+) -> Result<bool, StoreError> {
+    let Some(round) = tx
+        .rounds_for_work(&det.work_id)?
+        .into_iter()
+        .find(|r| r.id == *round_id)
+    else {
+        return Ok(false);
+    };
+    if tx
+        .judgment_for_round(round_id)?
+        .is_some_and(|j| j.set_digest == round.set_digest)
+    {
+        return Ok(false);
+    }
+    for e in tx.executions_for_work(&det.work_id)? {
+        if tx
+            .invocations_for_execution(&e.id)?
+            .iter()
+            .any(|i| i.state.is_unresolved_writer())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The single-record read a `RecordUnreadable` revalidation retries:
@@ -1227,6 +1249,37 @@ fn credential_shaped(token: &str) -> bool {
     false
 }
 
+/// Whether a redacted value opens a quote that never closes inside
+/// the same token: `Some(q)` while the span keeps running to the
+/// closing quote `q`. An in-token value is otherwise complete —
+/// whitespace already bounds it.
+fn quoted_tail(value: &str) -> Option<Option<char>> {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(q @ ('"' | '\'')) if !chars.any(|c| c == q) => Some(Some(q)),
+        _ => None,
+    }
+}
+
+/// Whether a credential value that arrived as its own whitespace
+/// token keeps running: an unclosed quote runs to its close, an
+/// unquoted value runs to the end of the line (the following tokens
+/// are indistinguishable from continuation of the secret); a closed
+/// quoted value is complete and stops the tail.
+fn value_tail(token: &str) -> Option<Option<char>> {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(q @ ('"' | '\'')) => {
+            if chars.any(|c| c == q) {
+                None
+            } else {
+                Some(Some(q))
+            }
+        }
+        _ => Some(None),
+    }
+}
+
 /// Sanitize one free-text field: credential-shaped spans redact to
 /// `<redacted>`, `key=value`/`key:` secrets redact their value, and
 /// the result is cut at `MAX_TEXT_BYTES` on a UTF-8 boundary. An
@@ -1240,10 +1293,37 @@ fn sanitize_text(raw: &str) -> SanitizedText {
     // A bare secret-key word (`password` in `password = s3cret`)
     // whose `=` separator may arrive as its own token.
     let mut pending_key = false;
+    // A credential value that spans whitespace keeps redacting: an
+    // unclosed quote runs to its closing quote, an unquoted
+    // free-standing value runs to the end of its line — the next
+    // token is indistinguishable from a continuation of the secret.
+    let mut redact_tail: Option<Option<char>> = None;
     for piece in raw.split_inclusive(char::is_whitespace) {
         let trimmed = piece.trim_end();
         let trailing = &piece[trimmed.len()..];
         if trimmed.is_empty() {
+            out.push_str(trailing);
+            continue;
+        }
+        if let Some(tail) = redact_tail {
+            sanitized = true;
+            match tail {
+                Some(q) => {
+                    if let Some(i) = trimmed.find(q) {
+                        out.push_str("<redacted>");
+                        out.push_str(&trimmed[i..]);
+                        redact_tail = None;
+                    } else {
+                        out.push_str("<redacted>");
+                    }
+                }
+                None => {
+                    out.push_str("<redacted>");
+                    if trailing.contains('\n') {
+                        redact_tail = None;
+                    }
+                }
+            }
             out.push_str(trailing);
             continue;
         }
@@ -1254,6 +1334,9 @@ fn sanitize_text(raw: &str) -> SanitizedText {
             // `Authorization: Bearer <x>` — the scheme keyword is not
             // the credential; the token after it still is.
             redact_next = scheme_keyword(trimmed);
+            if !redact_next {
+                redact_tail = value_tail(trimmed);
+            }
         } else if pending_key && trimmed.starts_with(['=', ':']) {
             // `key = value` / `key : value`: the spaced form of
             // `key=`/`key:`.
@@ -1265,6 +1348,7 @@ fn sanitize_text(raw: &str) -> SanitizedText {
             } else {
                 out.push(trimmed.chars().next().unwrap());
                 out.push_str("<redacted>");
+                redact_tail = quoted_tail(&trimmed[1..]);
             }
         } else {
             pending_key = false;
@@ -1297,6 +1381,7 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                             redact_next = true;
                         } else {
                             out.push_str("<redacted>");
+                            redact_tail = quoted_tail(value);
                         }
                         handled = true;
                         break;
@@ -1304,6 +1389,7 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                         out.push_str(&trimmed[..=sep]);
                         out.push_str("<redacted>");
                         sanitized = true;
+                        redact_tail = quoted_tail(value);
                         handled = true;
                         break;
                     }
@@ -1325,6 +1411,7 @@ fn sanitize_text(raw: &str) -> SanitizedText {
             } else if credential_shaped(trimmed) {
                 out.push_str("<redacted>");
                 sanitized = true;
+                redact_tail = quoted_tail(trimmed);
             } else {
                 out.push_str(trimmed);
             }
@@ -2375,7 +2462,7 @@ pub fn materialize_episode(
     // The basis document is sanitized before it is digested: what the
     // digest covers is exactly what is stored.
     let mut basis = gather_basis(tx, det, &work)?;
-    let _ = sanitize_value(&mut basis);
+    let (basis_sanitized, basis_truncated) = sanitize_value(&mut basis);
     let failed_stage = basis
         .get("failed_stage")
         .and_then(|v| v.as_str())
@@ -2443,8 +2530,8 @@ pub fn materialize_episode(
             state: SnapshotItemState::Captured,
             item_digest: Some(basis_digest.clone()),
             bytes: basis_body.len() as i64,
-            truncated: false,
-            sanitized: false,
+            truncated: basis_truncated,
+            sanitized: basis_sanitized,
             detail: None,
             revisit: None,
             required: true,
