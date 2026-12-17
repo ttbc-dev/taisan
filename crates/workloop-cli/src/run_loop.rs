@@ -93,6 +93,16 @@ fn starvation_bound(index: usize) -> u32 {
     }
 }
 
+/// Whether the phase consults the deadline gate (`TickSchedule::gate`)
+/// before running. The timed sweep and the Attention derivation are
+/// never gated — the sweep is protective enforcement (#733) and the
+/// derivation is a read-only recomputation — so their `deferrals`
+/// slots are never consumed or reset by the gate, and nothing derived
+/// from deferral streaks (the stall markers) may name them.
+fn gated_phase(index: usize) -> bool {
+    !matches!(PHASES[index], "timed_sweep" | "attention_derivation")
+}
+
 /// Owner-approved per-pass bound on Attention derivation (#721): an
 /// unscoped pass derives at most this many Works, rotating over the
 /// store's `works()` order so the per-Work derivation cost is bounded
@@ -1062,7 +1072,12 @@ pub fn run_pass<H: HostDriver>(
                 let mut p = PhaseReport::completed(PHASES[0]);
                 p.processed = r.unchanged + r.ingested;
                 p.deferred = r.deferred;
-                if !p.deferred.is_empty() {
+                // A cut label names only work a window actually
+                // stopped: the deferred list also carries items the
+                // per-pass merge/recheck bounds set aside (#329
+                // review) — those deferrals are honest remainder,
+                // never a window cut.
+                if r.deadline_cut {
                     p.reason = Some(if refresh_deadline == class_deadline {
                         format!(
                             "cut={}",
@@ -1822,7 +1837,13 @@ pub fn run_pass<H: HostDriver>(
     let stalls: Vec<String> = PHASES
         .iter()
         .enumerate()
-        .filter(|(index, _)| pass.schedule.deferrals[*index] >= starvation_bound(*index))
+        .filter(|(index, _)| {
+            // Only a phase the gate can actually defer can stall: a
+            // non-gated index's deferral slot is write-only state —
+            // `resumed` may restore it at-bound, but the phase behind
+            // it can never report a gate deferral (#329 review).
+            gated_phase(*index) && pass.schedule.deferrals[*index] >= starvation_bound(*index)
+        })
         .map(|(_, name)| name.to_string())
         .collect();
     TickReport {
@@ -6726,6 +6747,56 @@ mod tests {
         assert!(
             !report.deadline_cut,
             "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// A bounded leg's read deadline never leaks into a later
+    /// unbounded call on the same sticky client: the install is
+    /// unconditional, so an unbounded call clears the slot instead of
+    /// inheriting a previous leg's bound (#329 review).
+    #[test]
+    fn an_unbounded_call_clears_a_stale_read_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        adapter
+            .reconcile_outbox_bounded(&store, &cfg, &mut || NOW, Some(NOW + 30), None, 8)
+            .unwrap();
+        adapter
+            .reconcile_outbox_bounded(&store, &cfg, &mut || NOW, None, None, 8)
+            .unwrap();
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 2, "{deadlines:?}");
+        assert!(
+            deadlines[0].is_some(),
+            "the bounded call installed its deadline"
+        );
+        assert!(
+            deadlines[1].is_none(),
+            "the unbounded call cleared the slot: {deadlines:?}"
+        );
+    }
+
+    /// Stall markers name only gated phases: a `deferrals` slot
+    /// restored at-bound for a non-gated index (the timed sweep, the
+    /// Attention derivation) is inert state — that phase can never
+    /// report a gate deferral, so it can never stall (#329 review).
+    #[test]
+    fn a_non_gated_index_is_never_named_stalled() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let mut schedule = TickSchedule::default();
+        schedule.deferrals[5] = STARVATION_BOUND;
+        schedule.deferrals[8] = STARVATION_BOUND;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || NOW);
+        assert!(
+            !report
+                .stalls
+                .iter()
+                .any(|s| s == "timed_sweep" || s == "attention_derivation"),
+            "non-gated phases are never named stalled: {:?}",
+            report.stalls
         );
     }
 

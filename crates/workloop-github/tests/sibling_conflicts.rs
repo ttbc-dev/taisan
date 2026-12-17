@@ -1177,6 +1177,16 @@ fn merge_detection_reads_are_bounded_per_pass() {
     assert_eq!(third.merge_detections, MAX_MERGE_CHECKS_PER_PASS);
     assert_eq!(adapter.client().pull_reads(), 3 * MAX_MERGE_CHECKS_PER_PASS);
 
+    // Honest attribution (#329 review): the remainder was set aside by
+    // the per-pass item bound, never by the read window — a deadline
+    // that never tripped stamps no cut flag, so the phase cannot label
+    // this `cut=maintenance.source_refresh`.
+    assert!(
+        !first.deadline_cut,
+        "an item-bound remainder is not a window cut: {:?}",
+        first.deferred
+    );
+
     // A scoped pass detects only the scoped Work's pair: one read,
     // its service record re-stamped, nothing recorded for the other
     // Works.

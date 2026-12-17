@@ -475,14 +475,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let now = clock();
         // The drain leg's own window bounds every remote call it
         // makes — the same read-deadline mechanism the refresh and
-        // coverage passes install, so a leftover deadline from an
-        // earlier phase can never bound (or immediately refuse) the
-        // drain's reads and writes.
-        if let Some(d) = deadline {
+        // coverage passes install. The install is unconditional on
+        // the sticky client: an unbounded call clears the slot, so a
+        // leftover deadline from an earlier phase can never bound (or
+        // immediately refuse) the drain's reads and writes.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
@@ -603,13 +603,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let now = clock();
         // The reconcile leg's own slice bounds every remote read it
         // makes: a read can never overrun the slice into the write
-        // drain's share of the class window, and the install clears
-        // whatever deadline an earlier phase left on the client.
-        if let Some(d) = deadline {
+        // drain's share of the class window. The install is
+        // unconditional on the sticky client — an unbounded call
+        // clears the slot — so a leftover deadline from an earlier
+        // phase can never bound this leg's reads.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
         let outstanding = |i: &HostActionIntent| {
             matches!(
@@ -1746,12 +1747,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // leaks into the enumeration, and the pass's read deadline
         // bounds the one remote call the scan makes.
         self.client.set_credential(None);
-        if let Some(d) = read_deadline {
-            let now = clock();
+        // The install is unconditional on the sticky client: an
+        // unbounded enumeration clears the slot instead of inheriting
+        // a previous leg's deadline.
+        let now = clock();
+        self.client.set_read_deadline(read_deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         crate::coverage::reconcile_review_coverage(
             store,
             config,
@@ -1792,11 +1795,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
-        if let Some(d) = deadline {
+        // The install is unconditional on the sticky client: an
+        // unbounded refresh clears the slot instead of inheriting a
+        // previous leg's deadline.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // Every pass issues the capability report it can honestly
         // emit. The unscoped pass owns the host's complete
         // declaration; a scoped (`run --work`) pass issues a bounded
@@ -1814,6 +1819,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             if let Some(d) = deadline
                 && clock() >= d
             {
+                report.deadline_cut = true;
                 report.deferred.push(key);
                 continue;
             }
@@ -1891,6 +1897,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             if let Some(d) = deadline
                 && clock() >= d
             {
+                report.deadline_cut = true;
                 report.deferred.push(key);
                 continue;
             }
@@ -2119,6 +2126,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
                     if deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
@@ -2291,6 +2299,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 continue;
             }
             if deadline.is_some_and(|d| clock() >= d) {
+                report.deadline_cut = true;
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
@@ -2481,6 +2490,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     break;
                 }
                 if deadline.is_some_and(|d| clock() >= d) {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change}"));
                     break;
                 }

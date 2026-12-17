@@ -977,3 +977,37 @@ fn a_deadline_cut_stops_between_candidates_and_the_next_pass_resumes() {
     assert!(!b3.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A bound-stopped sweep is not a completed sweep (#329 review):
+/// `retention_last_sweep_at` records completion only, so a
+/// deadline-cut remainder keeps the cadence gate open and resumes on
+/// the next pass — inside the interval, not after it.
+#[test]
+fn a_deadline_cut_sweep_does_not_advance_the_cadence() {
+    let dir = root("cut-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let b1 = register(&store, &dir, "c1", NOW - 300, Some(NOW - 10), false, 8);
+    let b2 = register(&store, &dir, "c2", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert_eq!(report.eligible_remaining, 1, "{report:?}");
+
+    // Two seconds later — inside the 10 s interval — the remainder
+    // resumes instead of cadence-deferring.
+    let again = store
+        .retention_sweep(&params(), &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran, "a cut sweep keeps the gate open: {again:?}");
+    assert_eq!(again.reclaimed.len(), 1);
+    assert_eq!(again.eligible_remaining, 0);
+    assert!(!b1.exists());
+    assert!(!b2.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

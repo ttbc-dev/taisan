@@ -485,6 +485,12 @@ pub struct SourceRefreshReport {
     /// retention stamps on the bodies this report's snapshots produce,
     /// so downstream work never needs a second clock call.
     pub now_unix_seconds: i64,
+    /// The read window actually stopped at least one item — a deferral
+    /// an item bound (`MAX_MERGE_CHECKS_PER_PASS`,
+    /// `MAX_MERGE_RECHECKS_PER_PASS`, `MAX_CONFLICT_RECHECKS_PER_PASS`)
+    /// produced pushes the same `deferred` list but stops no window,
+    /// so it never sets this flag.
+    pub deadline_cut: bool,
 }
 
 /// What one host-outbox pass attempted, with the untouched remainder.
@@ -2365,6 +2371,7 @@ impl FixtureGithub {
             if let Some(d) = deadline {
                 let tick_now = clock();
                 if tick_now >= d {
+                    report.deadline_cut = true;
                     report.deferred.push(key);
                     continue;
                 }
@@ -2496,6 +2503,7 @@ impl FixtureGithub {
             if let Some(d) = deadline {
                 let tick_now = clock();
                 if tick_now >= d {
+                    report.deadline_cut = true;
                     report.deferred.push(change_id.clone());
                     continue;
                 }
@@ -2634,6 +2642,7 @@ impl FixtureGithub {
                 if let Some(d) = deadline
                     && clock() >= d
                 {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
@@ -2807,6 +2816,7 @@ impl FixtureGithub {
             if let Some(d) = deadline
                 && clock() >= d
             {
+                report.deadline_cut = true;
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
@@ -2960,6 +2970,7 @@ impl FixtureGithub {
                 if let Some(d) = deadline
                     && clock() >= d
                 {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change_id}"));
                     break;
                 }

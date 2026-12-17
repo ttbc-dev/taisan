@@ -1135,6 +1135,16 @@ impl SqliteStore {
             detail: format!("retention root {}: {e}", root.display()),
         })?;
         for (index, candidate) in candidates.iter().enumerate() {
+            // The body bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // body-bound remainder — a clock crossing while counting
+            // them is never a window cut (#329 review).
+            if attempted_bodies >= params.max_bodies {
+                if candidate.state == "present" {
+                    report.eligible_remaining += 1;
+                }
+                continue;
+            }
             // The maintenance window is re-read between deletions,
             // never mid-delete: an exhausted window stops the pass
             // here and the durable remainder resumes oldest-first on
@@ -1147,12 +1157,6 @@ impl SqliteStore {
                     .count();
                 report.deadline_cut = true;
                 break;
-            }
-            if attempted_bodies >= params.max_bodies {
-                if candidate.state == "present" {
-                    report.eligible_remaining += 1;
-                }
-                continue;
             }
             if report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes {
                 if candidate.bytes > params.max_bytes {
@@ -1301,8 +1305,14 @@ impl SqliteStore {
         }
 
         // Phase C: stamp the completed pass so the cadence gate counts
-        // from completion, not from pass start.
-        self.stamp_last_sweep(now_unix_seconds)?;
+        // from completion, not from pass start. A bound-stopped pass —
+        // deadline, body, or byte bound — is not a completed sweep:
+        // stamping it would cadence-defer the untouched remainder for
+        // a full interval, so the remainder keeps the gate open and
+        // resumes on the next pass (#329 review).
+        if report.eligible_remaining == 0 {
+            self.stamp_last_sweep(now_unix_seconds)?;
+        }
         Ok(report)
     }
 
