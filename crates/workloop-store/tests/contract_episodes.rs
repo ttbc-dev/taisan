@@ -687,6 +687,33 @@ fn a_conflicting_binding_under_the_same_key_is_refused() {
         "{result:?}"
     );
 
+    // The episode_id is derived from the key, so keeping it while
+    // changing the binding content is the same conflicting-evidence
+    // surface — it conflicts, it is not absorbed as a replay.
+    let mut same_id = ep.clone();
+    same_id.basis = "{\"tampered\":true}".into();
+    same_id.subject_id = Some("other-subject".into());
+    let result = store.transact(|tx| {
+        tx.apply(&Effect::MaterializeHaltEpisode {
+            episode: same_id,
+            snapshot: EpisodeSnapshot {
+                snapshot_digest: "snap-same-id".into(),
+                episode_id: ep.episode_id.clone(),
+                format_version: 1,
+                canonical_body: b"{}".to_vec(),
+                answerability: Answerability::Answerable,
+                missing_evidence: None,
+                recorded_seq: 0,
+            },
+            items: vec![],
+            bodies: vec![],
+        })
+    });
+    assert!(
+        matches!(result, Err(StoreError::ConstraintConflict { .. })),
+        "same-key different content must conflict, not absorb: {result:?}"
+    );
+
     // An identical re-apply replays: the same binding under the same
     // key is absorbed, not duplicated.
     let identical = ep.clone();
@@ -965,7 +992,8 @@ fn credential_spans_redacted_across_token_boundaries() {
          openai={sk} password = hunter2s3cret Authorization: Basic {basic} ; \
          \"token\": \"{sk}\" password:col0nseek {{\"token\":\"jsonv4l\"}} ; \
          access_token=acc3ssval refresh_token:r3freshval client_secret=cl13ntsec ; \
-         api-key=apk3yval private_key=pr1v8key https://{ghp_user}@example.invalid/y"
+         api-key=apk3yval private_key=pr1v8key https://{ghp_user}@example.invalid/y ; \
+         https://example.invalid/?token=query1eak foo=bar&token=amp3rsand"
     );
     let (work_id, eid) = submit_intent(&store, "byp", &intent);
     pause(&store, &eid, "repair: needs human");
@@ -991,6 +1019,8 @@ fn credential_spans_redacted_across_token_boundaries() {
         "apk3yval",
         "pr1v8key",
         ghp_user,
+        "query1eak",
+        "amp3rsand",
     ] {
         for item in &items {
             if let Some(digest) = &item.item_digest {
@@ -1488,6 +1518,55 @@ fn unreadable_evidence_reads_record_markers_not_empty_content() {
     assert!(
         doc["rounds"][0]["judgment"]["read_error"].is_string(),
         "{doc}"
+    );
+
+    // Work A's subject is a round, so `rounds` is REQUIRED evidence:
+    // the embedded marker flags the capture truncated, the snapshot
+    // records it as missing evidence, and no diagnosis mints on
+    // partial reads. Non-required marker items flag truncated too.
+    assert!(rounds.truncated, "{rounds:?}");
+    assert!(
+        items_a
+            .iter()
+            .find(|i| i.item_key == "process_status")
+            .unwrap()
+            .truncated
+    );
+    assert!(
+        items_a
+            .iter()
+            .find(|i| i.item_key == "invocations")
+            .unwrap()
+            .truncated
+    );
+    let snapshot_a = store
+        .transact(|tx| {
+            Ok(tx
+                .episode_snapshot(ep_a.latest_snapshot_digest.as_deref().unwrap())?
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        snapshot_a.answerability,
+        Answerability::Unanswerable,
+        "{snapshot_a:?}"
+    );
+    let missing: serde_json::Value =
+        serde_json::from_str(snapshot_a.missing_evidence.as_deref().unwrap()).unwrap();
+    assert!(
+        missing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["item_key"] == "rounds"),
+        "{missing}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.diagnosis_requests_for_episode(&ep_a.episode_id))
+            .unwrap()
+            .is_empty(),
+        "an unanswerable snapshot mints no diagnosis request"
     );
 
     // Work B's writer-effect halt makes effect_status required: the

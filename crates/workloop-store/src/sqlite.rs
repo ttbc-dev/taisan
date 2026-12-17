@@ -7407,16 +7407,19 @@ impl TxView for Tx<'_> {
             } => {
                 // The UNIQUE key is the replay/conflict surface: the
                 // same (work, class, condition) binding replays only
-                // when it names the same episode identity — a
-                // differing row under the same key conflicts rather
-                // than overwriting.
+                // when the whole recorded row is identical — and
+                // `episode_id` derives from that key, so key or id
+                // equality alone cannot tell a replay from a
+                // conflict. A differing row under the same key is a
+                // ConstraintConflict, never an overwrite (the
+                // DiagnosisRequest `recorded == request` precedent).
                 let existing = self.halt_episode(
                     &episode.work_id,
                     episode.halt_class.as_str(),
                     &episode.condition_digest,
                 )?;
                 if let Some(existing) = existing {
-                    if existing.episode_id == episode.episode_id {
+                    if existing == *episode {
                         // Absorbed replay — identical binding; the
                         // recorded rows already carry the capture.
                         return Ok(());

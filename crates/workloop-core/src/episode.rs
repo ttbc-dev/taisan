@@ -1211,34 +1211,50 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                 out.push_str(trimmed);
                 redact_next = true;
                 sanitized = true;
-            } else if let Some(sep) = trimmed.find(['=', ':']) {
+            } else if trimmed.contains(['=', ':']) {
                 // `key=value` / `key:value` — the separator may sit
                 // mid-token (`password:hunter2`) or behind structural
-                // punctuation (`{"token":"s3cret"}`). An empty value
-                // means the credential is the next token; a scheme
-                // keyword pushes it one token further.
-                let key = key_at(trimmed, sep);
-                let value = &trimmed[sep + 1..];
-                if secret_key(key) {
-                    out.push_str(&trimmed[..=sep]);
-                    sanitized = true;
-                    if value.is_empty() {
-                        redact_next = true;
-                    } else if scheme_keyword(value) {
-                        out.push_str(value);
-                        redact_next = true;
-                    } else {
+                // punctuation (`{"token":"s3cret"}`), and every
+                // separator is a candidate boundary: a URL scheme's
+                // ':' or an earlier non-secret `foo=` does not shield
+                // a later `token=`. An empty value means the
+                // credential is the next token; a scheme keyword
+                // pushes it one token further.
+                let mut handled = false;
+                let mut pos = 0;
+                while let Some(rel) = trimmed[pos..].find(['=', ':']) {
+                    let sep = pos + rel;
+                    let key = key_at(trimmed, sep);
+                    let value = &trimmed[sep + 1..];
+                    if secret_key(key) {
+                        out.push_str(&trimmed[..=sep]);
+                        sanitized = true;
+                        if value.is_empty() {
+                            redact_next = true;
+                        } else if scheme_keyword(value) {
+                            out.push_str(value);
+                            redact_next = true;
+                        } else {
+                            out.push_str("<redacted>");
+                        }
+                        handled = true;
+                        break;
+                    } else if credential_shaped(value) {
+                        out.push_str(&trimmed[..=sep]);
                         out.push_str("<redacted>");
+                        sanitized = true;
+                        handled = true;
+                        break;
                     }
-                } else if credential_shaped(value) {
-                    out.push_str(&trimmed[..=sep]);
-                    out.push_str("<redacted>");
-                    sanitized = true;
-                } else if credential_shaped(trimmed) {
-                    out.push_str("<redacted>");
-                    sanitized = true;
-                } else {
-                    out.push_str(trimmed);
+                    pos = sep + 1;
+                }
+                if !handled {
+                    if credential_shaped(trimmed) {
+                        out.push_str("<redacted>");
+                        sanitized = true;
+                    } else {
+                        out.push_str(trimmed);
+                    }
                 }
             } else if secret_key(key_at(trimmed, trimmed.len())) {
                 // A bare secret-key word — the `=`/`:` may arrive as
@@ -1654,7 +1670,9 @@ fn gather_items(
 
     // head — the durably bound head/base pair (possibly null). A
     // failed head/base read gaps the item; a failed binding read
-    // records a marker field — neither degrades to silent null.
+    // records a marker field and flags the capture incomplete —
+    // neither degrades to silent null.
+    let mut head_read_failed = false;
     let head_content = match recorded_head_base(tx, work) {
         Ok((head, base)) => {
             let admission_anchor = work.change_binding.as_ref().map(|b| {
@@ -1678,7 +1696,10 @@ fn gather_items(
                         })
                     })
                     .unwrap_or(Value::Null),
-                Err(e) => json!({ "read_error": e.to_string() }),
+                Err(e) => {
+                    head_read_failed = true;
+                    json!({ "read_error": e.to_string() })
+                }
             };
             ItemContent::Value(json!({
                 "head": head,
@@ -1699,7 +1720,7 @@ fn gather_items(
         trust: EvidenceTrust::Derived,
         required: false,
         content: head_content,
-        truncated: false,
+        truncated: head_read_failed,
     });
 
     // invocations — the writer set for the subject/active execution.
@@ -1707,6 +1728,7 @@ fn gather_items(
         Some(e) => match tx.invocations_for_execution(&e.id) {
             Ok(invocations) => {
                 let total = invocations.len();
+                let mut truncated = total > MAX_LIST_ITEMS;
                 let mut doc = Vec::new();
                 for inv in invocations.iter().take(MAX_LIST_ITEMS) {
                     let request = match tx.request(&inv.request_id) {
@@ -1717,7 +1739,10 @@ fn gather_items(
                                 "resume_note": r.resume_note,
                             })
                         }),
-                        Err(e) => Some(json!({ "read_error": e.to_string() })),
+                        Err(e) => {
+                            truncated = true;
+                            Some(json!({ "read_error": e.to_string() }))
+                        }
                     };
                     doc.push(json!({
                         "invocation_id": inv.id.0,
@@ -1734,7 +1759,7 @@ fn gather_items(
                         "execution_id": e.id.0,
                         "invocations": doc,
                     })),
-                    total > MAX_LIST_ITEMS,
+                    truncated,
                 )
             }
             Err(e) => (
@@ -1779,7 +1804,10 @@ fn gather_items(
                             "decision_count": j.decisions.len(),
                         })
                     }),
-                    Err(e) => Some(json!({ "read_error": e.to_string() })),
+                    Err(e) => {
+                        truncated = true;
+                        Some(json!({ "read_error": e.to_string() }))
+                    }
                 };
                 let occurrences = tx.occurrences(&round.id);
                 match occurrences {
@@ -1974,6 +2002,7 @@ fn gather_items(
 
     // process_status — verified writer state: unresolved invocations,
     // recorded identities, outstanding stop intents.
+    let mut process_read_failed = false;
     let process_content = match &execution {
         Some(e) => match tx.invocations_for_execution(&e.id) {
             Ok(invocations) => {
@@ -1984,7 +2013,10 @@ fn gather_items(
                             Ok(s) => json!(s.is_some()),
                             // An unreadable stop-intent record is
                             // marked, never reported as "no stop".
-                            Err(e) => json!({ "read_error": e.to_string() }),
+                            Err(e) => {
+                                process_read_failed = true;
+                                json!({ "read_error": e.to_string() })
+                            }
                         };
                         unresolved.push(json!({
                             "invocation_id": inv.id.0,
@@ -2017,7 +2049,7 @@ fn gather_items(
         trust: EvidenceTrust::Operator,
         required: writer_halt,
         content: process_content,
-        truncated: false,
+        truncated: process_read_failed,
     });
 
     // effect_status — host effects: pending intents, recorded holds,
@@ -2081,10 +2113,15 @@ fn gather_items(
             ItemContent::Value(doc)
         }
     };
-    let effect_truncated = outbox_read
-        .as_ref()
-        .map(|v| v.iter().filter(|a| a.work_id == work.id).count() > MAX_LIST_ITEMS)
-        .unwrap_or(false);
+    // A failed read embeds a marker only on the non-required path —
+    // a required failure gaps the item above. The marker means the
+    // captured document is incomplete, so the item flags truncated.
+    let effect_read_marked = !writer_halt && (outbox_read.is_err() || holds_read.is_err());
+    let effect_truncated = effect_read_marked
+        || outbox_read
+            .as_ref()
+            .map(|v| v.iter().filter(|a| a.work_id == work.id).count() > MAX_LIST_ITEMS)
+            .unwrap_or(false);
     items.push(ItemDraft {
         item_key: "effect_status",
         kind: "effect_status",
@@ -2181,6 +2218,10 @@ fn gather_items(
         }
         ItemContent::Value(doc)
     };
+    // Marker-embedding happens only on the non-required path; an
+    // embedded read_error marker means an incomplete capture, so the
+    // item flags truncated the same way a bounded tail does.
+    let resource_read_marked = !resource_halt && resource_read_failed;
     items.push(ItemDraft {
         item_key: "resource",
         kind: "resource",
@@ -2188,7 +2229,7 @@ fn gather_items(
         trust: EvidenceTrust::Derived,
         required: resource_halt,
         content: resource_content,
-        truncated: false,
+        truncated: resource_read_marked,
     });
 
     // observations — the bounded durable log tail for the Work.
@@ -2450,14 +2491,14 @@ pub fn materialize_episode(
             }
         }
         // A required item that landed `captured` only under forced
-        // truncation is still an answerability gap — the manifest
-        // says what was cut, and the snapshot cannot claim it holds
-        // the complete evidence.
+        // truncation or with an unreadable-record marker is still an
+        // answerability gap — the manifest says what was cut, and the
+        // snapshot cannot claim it holds the complete evidence.
         if draft.required && item.state == SnapshotItemState::Captured && item.truncated {
             missing.push(json!({
                 "item_key": item.item_key,
                 "state": "truncated",
-                "detail": "required evidence captured under forced truncation",
+                "detail": "required evidence captured incomplete — bounded tail or unreadable record",
                 "revisit": revisit_for(draft.kind),
             }));
         }
