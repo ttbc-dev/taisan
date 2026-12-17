@@ -3597,6 +3597,64 @@ mod tests {
         let _ = report;
     }
 
+    /// #329 review: the cursor is the resume anchor even when every
+    /// Work fits inside one window — a mid-scan deadline cut commits
+    /// `next_cursor`, and the next unscoped pass opens at it instead
+    /// of re-deriving the leading Works while the deferred tail
+    /// waits.
+    #[test]
+    fn the_attention_scan_resumes_from_its_cursor_when_everything_fits() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = 4; // below ATTENTION_WORKS_PER_TICK — the fits case
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-att-fit-{n}")).0);
+        }
+        // A two-second attention budget plus a clock that advances one
+        // second per read derives exactly one Work per pass — the
+        // mid-scan cut's resume anchor is the committed cursor.
+        let mut settings = settings();
+        settings.maintenance.attention_derivation_seconds = 2;
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let ticks = std::cell::Cell::new(0i64);
+        let mut clock = move || {
+            let t = ticks.get() + 1;
+            ticks.set(t);
+            NOW + t
+        };
+        let first = run_scripted(&store, &settings, &mut schedule, &mut host, &mut clock);
+        assert_eq!(first.phases[8].status, "completed");
+        assert_eq!(
+            first.phases[8].deferred,
+            works[1..]
+                .iter()
+                .map(|w| w.0.clone())
+                .collect::<Vec<String>>(),
+            "the first pass derives only the leading Work: {:?}",
+            first.phases[8]
+        );
+        let second = run_scripted(&store, &settings, &mut schedule, &mut host, &mut clock);
+        assert_eq!(second.phases[8].status, "completed");
+        assert_eq!(
+            second.phases[8].deferred.first(),
+            Some(&works[2].0),
+            "the second pass resumes at the cursor — the previously \
+             deferred head is derived first: {:?}",
+            second.phases[8]
+        );
+    }
+
     /// #721's evidence criterion at loaded-store scale: ~130 works and
     /// every pass blown past the deadline. Across ten consecutive
     /// passes no gated phase defers more than `STARVATION_BOUND`

@@ -2368,12 +2368,20 @@ impl FixtureGithub {
         // closed source and an unreadable one both hold dispatch. Only
         // declared sources are ever read — broader remote activity is
         // never ingested as a substitute.
+        // The declared sources and owned change head polls form ONE
+        // worklist ordered least-recently-serviced — the same durable
+        // per-candidate cursor the production adapter stamps on each
+        // Work's usage row (#329 review): the shared class window is
+        // consumed in service order across both item kinds and the
+        // deferred tail leads the next pass instead of the leading set
+        // re-reading every pass.
         let mut deduped = BTreeSet::new();
+        let mut candidates: Vec<RefreshCandidate> = Vec::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
-            // The same binding filter the production adapter runs
-            // before the deadline arm — a source declared by a Work
-            // bound to another installation is never serviceable, so
-            // a window crossing over it stamps no cut (#329 review).
+            // The same binding filter the production adapter applies:
+            // a source declared by a Work bound to another
+            // installation is never serviceable, so a window crossing
+            // over it stamps no cut (#329 review).
             if !crate::adapter::work_bound_to_config(
                 store,
                 config,
@@ -2382,72 +2390,17 @@ impl FixtureGithub {
             )? {
                 continue;
             }
-            let key = source.issue.to_string();
-            if let Some(d) = deadline {
-                let tick_now = clock();
-                if tick_now >= d {
-                    report.deadline_cut = true;
-                    report.deferred.push(key);
-                    continue;
-                }
-            }
-            let read = self.issues.get(&key);
-            let (revision, digest, state) = match read {
-                Some(read) => (
-                    read.source_revision.clone(),
-                    read.content_digest.clone(),
-                    read.state.clone(),
-                ),
-                None => (String::new(), String::new(), IssueState::Unavailable),
-            };
-            // Every completed authoritative read is carried out for
-            // retention — even when the recorded observation is
-            // unchanged — so the composition root can (re)retain the
-            // immutable snapshot body a bound request resolves.
-            if let Some(read) = read {
-                report.snapshots.push(crate::api::IssueSnapshotRead {
-                    issue: source.issue.clone(),
-                    source_revision: read.source_revision.clone(),
-                    content_digest: read.content_digest.clone(),
-                    title: read.title.clone(),
-                    body: read.body.clone(),
-                });
-            }
-            let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
-            if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
-                // The read itself still happened: the recorded gate
-                // re-derives on it after the pass (below). No new fact
-                // is ingested — the reread stays a no-op for the log.
-                deduped.insert(work_id);
-                report.unchanged += 1;
-                continue;
-            }
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id),
-                    subject_execution_id: Some(execution_id),
-                    fact: ObservationFact::Issue {
-                        issue: source.issue,
-                        source_revision: revision,
-                        content_digest: digest,
-                        state,
-                    },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
-            report.ingested += 1;
+            let cursor_key = refresh_source_key(&source.issue);
+            let position = refresh_service_position(store, &work_id, &cursor_key)?;
+            candidates.push(RefreshCandidate {
+                position,
+                work_id,
+                execution_id,
+                deferred_key: source.issue.to_string(),
+                cursor_key,
+                item: RefreshItem::Source(source),
+            });
         }
-        // A deduped read still re-evaluates the recorded gate: a gate
-        // recorded under an older basis re-derives on it rather than
-        // holding a stale classification until the remote moves again
-        // (#703) — one transaction for the whole pass. An ingest error
-        // above aborts the pass before this runs; the stale gate fails
-        // closed (held, never released) and the next pass re-derives it.
-        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts. `members` keeps every Work
@@ -2511,18 +2464,17 @@ impl FixtureGithub {
                 bound.push(work_id);
             }
         }
-        for (change_id, head) in &self.changes {
+        for change_id in self.changes.keys() {
             let Some((_, change)) = owners.get(change_id) else {
                 continue;
             };
-            // The same eligibility the production adapter's
-            // changed-source loop applies before the deadline arm:
+            // The same eligibility the production adapter applies:
             // the fixture services a change under the first bound
             // Work that belongs to this installation and still has an
             // active Execution — at the fixture's change-keyed
             // granularity one serviceable member makes the change
-            // serviceable. A change with no serviceable member is
-            // skipped before the arm, so a window crossing over only
+            // serviceable. A change with no serviceable member never
+            // enters the worklist, so a window crossing over only
             // unserviceable candidates stamps no cut and names no
             // deferred remainder (#329 review).
             if change.repository != config.host.repository {
@@ -2549,64 +2501,158 @@ impl FixtureGithub {
             let Some((work_id, execution_id)) = subject else {
                 continue;
             };
+            let cursor_key = refresh_change_key(change);
+            let position = refresh_service_position(store, &work_id, &cursor_key)?;
+            candidates.push(RefreshCandidate {
+                position,
+                deferred_key: change_id.clone(),
+                cursor_key,
+                work_id,
+                execution_id,
+                item: RefreshItem::Change(change.clone()),
+            });
+        }
+        candidates.sort_by_key(|candidate| candidate.position);
+        for candidate in candidates {
+            // The deadline is re-read per item, like every other pass
+            // item loop: a pass that started inside budget can still
+            // cross it mid-scan, and the unvisited tail waits for the
+            // next pass — durable by cursor, never dropped.
             if let Some(d) = deadline {
                 let tick_now = clock();
                 if tick_now >= d {
                     report.deadline_cut = true;
-                    report.deferred.push(change_id.clone());
+                    report.deferred.push(candidate.deferred_key);
                     continue;
                 }
             }
-            // A closed-without-merge change is dead history for the
-            // lane: the close observation retires the bound open stage
-            // in place of another live-head read (#578), deduped on the
-            // same lifecycle ordering the production poll applies.
-            if self.closed_changes.contains(change_id) {
-                if change_currently_closed(store, &work_id, change)? {
-                    report.unchanged += 1;
-                    continue;
+            match candidate.item {
+                RefreshItem::Source(source) => {
+                    let key = source.issue.to_string();
+                    let read = self.issues.get(&key);
+                    let (revision, digest, state) = match read {
+                        Some(read) => (
+                            read.source_revision.clone(),
+                            read.content_digest.clone(),
+                            read.state.clone(),
+                        ),
+                        None => (String::new(), String::new(), IssueState::Unavailable),
+                    };
+                    // Every completed authoritative read is carried out
+                    // for retention — even when the recorded
+                    // observation is unchanged — so the composition
+                    // root can (re)retain the immutable snapshot body a
+                    // bound request resolves.
+                    if let Some(read) = read {
+                        report.snapshots.push(crate::api::IssueSnapshotRead {
+                            issue: source.issue.clone(),
+                            source_revision: read.source_revision.clone(),
+                            content_digest: read.content_digest.clone(),
+                            title: read.title.clone(),
+                            body: read.body.clone(),
+                        });
+                    }
+                    let latest = latest_recorded_issue(store, &candidate.work_id, &source.issue)?;
+                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                        // The read itself still happened: the recorded
+                        // gate re-derives on it after the pass (below).
+                        // No new fact is ingested — the reread stays a
+                        // no-op for the log.
+                        deduped.insert(candidate.work_id.clone());
+                        report.unchanged += 1;
+                    } else {
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(candidate.work_id.clone()),
+                                subject_execution_id: Some(candidate.execution_id.clone()),
+                                fact: ObservationFact::Issue {
+                                    issue: source.issue,
+                                    source_revision: revision,
+                                    content_digest: digest,
+                                    state,
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                        report.ingested += 1;
+                    }
                 }
-                self.emit(
-                    store,
-                    config,
-                    Observation {
-                        delivery: None,
-                        subject_work_id: Some(work_id.clone()),
-                        subject_execution_id: Some(execution_id),
-                        fact: ObservationFact::ChangeClosed {
-                            change: change.clone(),
-                        },
-                        observed_unix_seconds: now,
-                    },
-                    now,
-                )?;
-                report.ingested += 1;
-                continue;
+                RefreshItem::Change(change) => {
+                    let change_id = change.change_request.as_str();
+                    // A closed-without-merge change is dead history for
+                    // the lane: the close observation retires the
+                    // bound open stage in place of another live-head
+                    // read (#578), deduped on the same lifecycle
+                    // ordering the production poll applies.
+                    if self.closed_changes.contains(change_id) {
+                        if change_currently_closed(store, &candidate.work_id, &change)? {
+                            report.unchanged += 1;
+                        } else {
+                            self.emit(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: None,
+                                    subject_work_id: Some(candidate.work_id.clone()),
+                                    subject_execution_id: Some(candidate.execution_id.clone()),
+                                    fact: ObservationFact::ChangeClosed {
+                                        change: change.clone(),
+                                    },
+                                    observed_unix_seconds: now,
+                                },
+                                now,
+                            )?;
+                            report.ingested += 1;
+                        }
+                    } else {
+                        let head = self
+                            .changes
+                            .get(change_id)
+                            .expect("a change candidate exists only for a remote change");
+                        let latest = latest_recorded_head(store, &candidate.work_id, &change)?;
+                        if latest.as_deref() == Some(head.as_str()) {
+                            report.unchanged += 1;
+                        } else {
+                            let head_revision =
+                                CommitRevision::new(change.repository.clone(), head.clone())
+                                    .map_err(|detail| StoreError::Internal { detail })?;
+                            self.emit(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: None,
+                                    subject_work_id: Some(candidate.work_id.clone()),
+                                    subject_execution_id: Some(candidate.execution_id.clone()),
+                                    fact: ObservationFact::ChangeHead {
+                                        change: change.clone(),
+                                        head: head_revision,
+                                    },
+                                    observed_unix_seconds: now,
+                                },
+                                now,
+                            )?;
+                            report.ingested += 1;
+                        }
+                    }
+                }
             }
-            let latest = latest_recorded_head(store, &work_id, change)?;
-            if latest.as_deref() == Some(head.as_str()) {
-                report.unchanged += 1;
-                continue;
-            }
-            let head_revision = CommitRevision::new(change.repository.clone(), head.clone())
-                .map_err(|detail| StoreError::Internal { detail })?;
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id.clone()),
-                    subject_execution_id: Some(execution_id),
-                    fact: ObservationFact::ChangeHead {
-                        change: change.clone(),
-                        head: head_revision,
-                    },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
-            report.ingested += 1;
+            // A consumed window slot stamps the candidate's durable
+            // position before the next item is considered — the
+            // record is what the next pass's ordering reads, so a
+            // restart re-enters at the same cursor.
+            record_refresh_service(store, &candidate.work_id, &candidate.cursor_key, now)?;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // A recorded managed merge re-checks the remaining open managed
         // changes on the same target. Every historical merge on one
         // branch re-reads the same fresh base and the same open
@@ -4174,6 +4220,89 @@ pub(crate) fn latest_recorded_merge_check(
     Ok(store
         .transact(|tx| tx.work_usage(work_id))?
         .and_then(|usage| usage.merge_check_position(change)))
+}
+
+/// One refresh candidate in the pass's unified worklist — a declared
+/// source read or an attributed change head poll — carrying the
+/// least-recently-serviced position it sorts by plus the keys the
+/// report and the durable cursor use (#329 review). The production
+/// adapter builds one entry per eligible `(Work, item)` pair; the
+/// fixture builds one per declared source and one per owned remote
+/// change under its first serviceable member.
+pub(crate) struct RefreshCandidate {
+    /// The `(observed, serviced_seq)` position — `(i64::MIN, 0)` while
+    /// the candidate has never been serviced, so it leads the
+    /// ordering.
+    pub position: (i64, i64),
+    /// The Work whose usage row the service stamps.
+    pub work_id: WorkId,
+    /// The active Execution the service's observations bind to.
+    pub execution_id: ExecutionId,
+    /// What the service reads.
+    pub item: RefreshItem,
+    /// The report's `deferred` entry when the window cuts before this
+    /// candidate.
+    pub deferred_key: String,
+    /// The stable cursor key stamped on service: `src:{issue}` for a
+    /// source read, `chg:{change}` for a change head poll.
+    pub cursor_key: String,
+}
+
+/// What one refresh candidate services.
+pub(crate) enum RefreshItem {
+    /// A declared spec source — one authoritative issue read.
+    Source(SourceSnapshot),
+    /// An attributed change — one head poll.
+    Change(ChangeRequestRef),
+}
+
+/// The cursor key a declared source read stamps under — `src:` so a
+/// change poll can never collide with the issue's service record on
+/// the same Work's row.
+pub(crate) fn refresh_source_key(issue: &IssueRef) -> String {
+    format!("src:{issue}")
+}
+
+/// The cursor key an attributed change head poll stamps under.
+pub(crate) fn refresh_change_key(change: &ChangeRequestRef) -> String {
+    format!("chg:{change}")
+}
+
+/// The candidate's "last serviced" position on the Work's usage row —
+/// `(i64::MIN, 0)` while it has never been serviced, so it leads the
+/// least-recently-serviced ordering.
+pub(crate) fn refresh_service_position(
+    store: &impl Store,
+    work_id: &WorkId,
+    candidate: &str,
+) -> Result<(i64, i64), StoreError> {
+    Ok(store
+        .transact(|tx| tx.work_usage(work_id))?
+        .and_then(|usage| usage.refresh_position(candidate))
+        .unwrap_or((i64::MIN, 0)))
+}
+
+/// The durable ordering record every issued refresh service leaves
+/// behind — the same machinery `record_merge_check_service` provides
+/// the merge legs: the pass stamps the candidate's cursor on the
+/// Work's usage row, one bounded record overwritten in place, never
+/// an observation row per service. The `refresh-service` counter
+/// position breaks the same-second tie the way `merge-check` does, so
+/// the rotation keeps moving once every candidate is serviced.
+pub(crate) fn record_refresh_service(
+    store: &impl Store,
+    work_id: &WorkId,
+    candidate: &str,
+    observed_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    store.transact(|tx| {
+        if let Some(mut usage) = tx.work_usage(work_id)? {
+            let seq = tx.next_counter("refresh-service")?;
+            usage.record_refresh_service(candidate, observed_unix_seconds, seq);
+            tx.write_refresh_services(work_id, &usage.refresh_services)?;
+        }
+        Ok(())
+    })
 }
 
 /// The latest recorded `Mergeability` verdict for one exact

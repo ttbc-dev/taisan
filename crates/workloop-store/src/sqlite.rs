@@ -120,8 +120,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (#599): the CLI `adopt` acceptance commit's re-bind names its own
 /// write path instead of sharing `adopted` with the review-arm gate's
 /// D2 adoption.
+/// `34` adds `work_usage.refresh_services`, the bounded per-candidate
+/// refresh service cursor (#329).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 33;
+pub(crate) const FORMAT_VERSION: i64 = 34;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1186,6 +1188,18 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_merge_check_services {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN merge_check_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_refresh_services: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='refresh_services')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_refresh_services {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN refresh_services TEXT")
                     .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
@@ -2902,6 +2916,14 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // NULL on rows migrated from a pre-cursor store — the
+        // candidate then sorts least-recently-serviced until its first
+        // service lands.
+        refresh_services: row
+            .get::<_, Option<String>>(12)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -2909,7 +2931,8 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     equivalent_failure_streak, equivalent_signature, automatic_seconds_used, \
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
-    human_wait_seconds_total, last_progress_basis, merge_check_services";
+    human_wait_seconds_total, last_progress_basis, merge_check_services, \
+    refresh_services";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -4779,6 +4802,18 @@ impl TxView for Tx<'_> {
         Ok(())
     }
 
+    fn write_refresh_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[RefreshService],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET refresh_services=?2 WHERE work_id=?1",
+            params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
     fn write_review_repository_service(
         &mut self,
         repository: &RepositoryRef,
@@ -4907,8 +4942,8 @@ impl TxView for Tx<'_> {
                      first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
-                     merge_check_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                     merge_check_services, refresh_services) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -4922,6 +4957,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
+                        json(&usage.refresh_services)?,
                     ],
                 )?;
             }
@@ -6144,7 +6180,7 @@ impl TxView for Tx<'_> {
                      last_dispatch_unix_seconds=?8, \
                      last_progress_unix_seconds=?9, \
                      human_wait_seconds_total=?10, last_progress_basis=?11, \
-                     merge_check_services=?12 \
+                     merge_check_services=?12, refresh_services=?13 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -6159,6 +6195,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
+                        json(&usage.refresh_services)?,
                     ],
                 )?;
             }

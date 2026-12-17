@@ -85,11 +85,12 @@ enum ProbeCredential {
     Unresolvable,
 }
 use crate::fixture::{
-    AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
-    SourceRefreshReport, change_currently_closed, clear_outbox_hold, declared_sources,
-    hold_deferred_outbox, latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
-    latest_recorded_merge_check, latest_recorded_mergeability, record_outbox_hold,
-    recorded_change_pairs,
+    AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, RefreshCandidate, RefreshItem,
+    SkippedIntent, SourceRefreshReport, change_currently_closed, clear_outbox_hold,
+    declared_sources, hold_deferred_outbox, latest_recorded_head, latest_recorded_issue,
+    latest_recorded_merge, latest_recorded_merge_check, latest_recorded_mergeability,
+    record_outbox_hold, record_refresh_service, recorded_change_pairs, refresh_change_key,
+    refresh_service_position, refresh_source_key,
 };
 
 /// One delivered GitHub webhook: the transport GUID GitHub assigned,
@@ -1813,96 +1814,36 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Work's lane and a scoped-only installation recovers a
         // poisoned ledger without an unscoped pass (#454).
         self.report_capabilities(store, config, now, scope)?;
+        // The declared sources and attributed change pairs form ONE
+        // worklist ordered least-recently-serviced — the durable
+        // per-candidate cursor on each Work's usage row is the same
+        // machinery the merge legs already rotate by (#329 review,
+        // docs/execution-loop.md §29): the shared class window is
+        // consumed in service order across both item kinds, every
+        // completed service stamps its position in place, and the
+        // deferred tail leads the next pass instead of the leading
+        // set re-reading every pass. The eligibility filters run
+        // while the list is built — a window that crosses over only
+        // candidates the pass would skip anyway stops no serviceable
+        // work, so it stamps no cut and names no deferred remainder.
         let mut deduped = BTreeSet::new();
+        let mut candidates: Vec<RefreshCandidate> = Vec::new();
         for (work_id, execution_id, source) in declared_sources(store, scope)? {
             if !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)? {
                 continue;
             }
-            let key = source.issue.to_string();
-            if let Some(d) = deadline
-                && clock() >= d
-            {
-                report.deadline_cut = true;
-                report.deferred.push(key);
-                continue;
-            }
-            // The transport serves exactly one host instance: a
-            // declared source on any other host can never be read
-            // through it, so it records `unavailable` — the source
-            // gate holds — rather than reading a same-slug issue on
-            // the served host and binding the foreign identity to the
-            // wrong remote's state.
-            let served = canonical_host_instance(source.issue.repository.host.as_str())
-                == canonical_host_instance(config.host.repository.host.as_str());
-            let remote = if !served {
-                None
-            } else {
-                self.client.read_issue(&source.issue).ok()
-            };
-            let (revision, digest, state) = match &remote {
-                Some(remote) => (
-                    remote.source_revision.clone(),
-                    remote.content_digest.clone(),
-                    remote.state.clone(),
-                ),
-                None => (String::new(), String::new(), IssueState::Unavailable),
-            };
-            // Every completed authoritative read is carried out for
-            // retention — even when the recorded observation is
-            // unchanged — so the composition root can (re)retain the
-            // immutable snapshot body a bound request resolves.
-            if let Some(remote) = &remote {
-                report.snapshots.push(crate::api::IssueSnapshotRead {
-                    issue: source.issue.clone(),
-                    source_revision: remote.source_revision.clone(),
-                    content_digest: remote.content_digest.clone(),
-                    title: remote.title.clone(),
-                    body: remote.body.clone(),
-                });
-            }
-            let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
-            if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
-                // The read itself still happened: the recorded gate
-                // re-derives on it after the pass (below). No new fact
-                // is ingested — the reread stays a no-op for the log.
-                deduped.insert(work_id);
-                report.unchanged += 1;
-                continue;
-            }
-            self.ingest(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id),
-                    subject_execution_id: Some(execution_id),
-                    fact: ObservationFact::Issue {
-                        issue: source.issue,
-                        source_revision: revision,
-                        content_digest: digest,
-                        state,
-                    },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
-            report.ingested += 1;
+            let cursor_key = refresh_source_key(&source.issue);
+            let position = refresh_service_position(store, &work_id, &cursor_key)?;
+            candidates.push(RefreshCandidate {
+                position,
+                work_id,
+                execution_id,
+                deferred_key: source.issue.to_string(),
+                cursor_key,
+                item: RefreshItem::Source(source),
+            });
         }
-        // A deduped read still re-evaluates the recorded gate: a gate
-        // recorded under an older basis re-derives on it rather than
-        // holding a stale classification until the remote moves again
-        // (#703) — one transaction for the whole pass. An ingest error
-        // above aborts the pass before this runs; the stale gate fails
-        // closed (held, never released) and the next pass re-derives it.
-        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         for (work_id, change) in attributed_change_pairs(store, scope)? {
-            let key = format!("{}:{change}", work_id.0);
-            // The eligibility filters run before the deadline arm — a
-            // window that crosses while only candidates the pass would
-            // skip anyway remain has stopped no serviceable work, so
-            // it stamps no cut and names no deferred remainder (#329
-            // review; the declared-sources loop above already orders
-            // its binding check this way).
             if change.repository != config.host.repository
                 || !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)?
             {
@@ -1917,28 +1858,126 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             else {
                 continue;
             };
+            let cursor_key = refresh_change_key(&change);
+            let position = refresh_service_position(store, &work_id, &cursor_key)?;
+            candidates.push(RefreshCandidate {
+                position,
+                deferred_key: format!("{}:{change}", work_id.0),
+                cursor_key,
+                work_id,
+                execution_id,
+                item: RefreshItem::Change(change),
+            });
+        }
+        candidates.sort_by_key(|candidate| candidate.position);
+        for candidate in candidates {
+            // The deadline is re-read per item, like every other pass
+            // item loop: a pass that started inside budget can still
+            // cross it mid-scan, and the unvisited tail waits for the
+            // next pass — durable by cursor, never dropped.
             if let Some(d) = deadline
                 && clock() >= d
             {
                 report.deadline_cut = true;
-                report.deferred.push(key);
+                report.deferred.push(candidate.deferred_key);
                 continue;
             }
-            let before = self.poll_records;
-            self.refresh_change_for_work(
-                store,
-                config,
-                &change,
-                &work_id,
-                &Some(execution_id),
-                now,
-            )?;
-            if self.poll_records != before {
-                report.ingested += 1;
-            } else {
-                report.unchanged += 1;
+            match candidate.item {
+                RefreshItem::Source(source) => {
+                    // The transport serves exactly one host instance: a
+                    // declared source on any other host can never be
+                    // read through it, so it records `unavailable` —
+                    // the source gate holds — rather than reading a
+                    // same-slug issue on the served host and binding
+                    // the foreign identity to the wrong remote's state.
+                    let served = canonical_host_instance(source.issue.repository.host.as_str())
+                        == canonical_host_instance(config.host.repository.host.as_str());
+                    let remote = if !served {
+                        None
+                    } else {
+                        self.client.read_issue(&source.issue).ok()
+                    };
+                    let (revision, digest, state) = match &remote {
+                        Some(remote) => (
+                            remote.source_revision.clone(),
+                            remote.content_digest.clone(),
+                            remote.state.clone(),
+                        ),
+                        None => (String::new(), String::new(), IssueState::Unavailable),
+                    };
+                    // Every completed authoritative read is carried out
+                    // for retention — even when the recorded
+                    // observation is unchanged — so the composition
+                    // root can (re)retain the immutable snapshot body a
+                    // bound request resolves.
+                    if let Some(remote) = &remote {
+                        report.snapshots.push(crate::api::IssueSnapshotRead {
+                            issue: source.issue.clone(),
+                            source_revision: remote.source_revision.clone(),
+                            content_digest: remote.content_digest.clone(),
+                            title: remote.title.clone(),
+                            body: remote.body.clone(),
+                        });
+                    }
+                    let latest = latest_recorded_issue(store, &candidate.work_id, &source.issue)?;
+                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                        // The read itself still happened: the recorded
+                        // gate re-derives on it after the pass (below).
+                        // No new fact is ingested — the reread stays a
+                        // no-op for the log.
+                        deduped.insert(candidate.work_id.clone());
+                        report.unchanged += 1;
+                    } else {
+                        self.ingest(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(candidate.work_id.clone()),
+                                subject_execution_id: Some(candidate.execution_id.clone()),
+                                fact: ObservationFact::Issue {
+                                    issue: source.issue,
+                                    source_revision: revision,
+                                    content_digest: digest,
+                                    state,
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                        report.ingested += 1;
+                    }
+                }
+                RefreshItem::Change(change) => {
+                    let before = self.poll_records;
+                    self.refresh_change_for_work(
+                        store,
+                        config,
+                        &change,
+                        &candidate.work_id,
+                        &Some(candidate.execution_id.clone()),
+                        now,
+                    )?;
+                    if self.poll_records != before {
+                        report.ingested += 1;
+                    } else {
+                        report.unchanged += 1;
+                    }
+                }
             }
+            // A consumed window slot stamps the candidate's durable
+            // position before the next item is considered — the
+            // record is what the next pass's ordering reads, so a
+            // restart re-enters at the same cursor.
+            record_refresh_service(store, &candidate.work_id, &candidate.cursor_key, now)?;
         }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         self.recheck_after_recorded_merges(
             store,
             config,

@@ -580,6 +580,35 @@ pub struct WorkUsage {
     /// entry simply sorts least-recently-serviced.
     #[serde(default)]
     pub merge_check_services: Vec<MergeCheckService>,
+    /// The "last serviced" record for each refresh candidate on the
+    /// Work — a declared source read or an attributed change head poll
+    /// — one entry per candidate, updated in place on every service.
+    /// The refresh pass orders its worklist by it so the deferred tail
+    /// resumes under the next window instead of the leading set
+    /// re-reading every pass — the same machinery
+    /// `merge_check_services` provides the merge legs. `None`-empty on
+    /// rows written before the record existed — a candidate with no
+    /// entry simply sorts least-recently-serviced.
+    #[serde(default)]
+    pub refresh_services: Vec<RefreshService>,
+}
+
+/// The durable "last serviced" record for one refresh candidate on a
+/// Work — a declared source read (`src:{issue}`) or an attributed
+/// change head poll (`chg:{change}`) — when the refresh pass last
+/// serviced it and the sequence position it consumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshService {
+    /// The serviced candidate's stable key on this Work's row:
+    /// `src:` plus the issue, or `chg:` plus the change.
+    pub candidate: String,
+    /// Wall clock of the servicing pass — the coarse half of the
+    /// least-recently-serviced key.
+    pub observed_unix_seconds: i64,
+    /// The sequence position the service consumed — the fine half of
+    /// the key, so services inside one second still order instead of
+    /// freezing on a constant leading set.
+    pub serviced_seq: EventSequence,
 }
 
 /// The durable "last serviced" record for one change on a Work: when
@@ -644,6 +673,42 @@ impl WorkUsage {
         }
     }
 
+    /// The candidate's least-recently-serviced key
+    /// `(observed, serviced_seq)`, or `None` when the candidate has
+    /// never been serviced. `None` sorts before every recorded
+    /// service.
+    pub fn refresh_position(&self, candidate: &str) -> Option<(i64, EventSequence)> {
+        self.refresh_services
+            .iter()
+            .find(|s| s.candidate == candidate)
+            .map(|s| (s.observed_unix_seconds, s.serviced_seq))
+    }
+
+    /// Record one refresh service for the candidate, replacing any
+    /// earlier record — the record is a position, not history.
+    pub fn record_refresh_service(
+        &mut self,
+        candidate: &str,
+        observed_unix_seconds: i64,
+        serviced_seq: EventSequence,
+    ) {
+        match self
+            .refresh_services
+            .iter_mut()
+            .find(|s| s.candidate == candidate)
+        {
+            Some(service) => {
+                service.observed_unix_seconds = observed_unix_seconds;
+                service.serviced_seq = serviced_seq;
+            }
+            None => self.refresh_services.push(RefreshService {
+                candidate: candidate.into(),
+                observed_unix_seconds,
+                serviced_seq,
+            }),
+        }
+    }
+
     pub fn new(work_id: &WorkId) -> Self {
         Self {
             work_id: work_id.clone(),
@@ -658,6 +723,7 @@ impl WorkUsage {
             last_progress_basis: None,
             human_wait_seconds_total: 0,
             merge_check_services: Vec::new(),
+            refresh_services: Vec::new(),
         }
     }
 }

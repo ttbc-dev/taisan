@@ -1459,6 +1459,19 @@ pub trait TxView: ReadView {
         work_id: &WorkId,
         services: &[MergeCheckService],
     ) -> Result<(), StoreError>;
+    /// Overwrites only the refresh service cursors on the Work's usage
+    /// row — an in-place position update, deliberately not an audited
+    /// [`Effect`]: one bounded cell per Work instead of one event row
+    /// per candidate per pass. The default store without the column
+    /// records nothing — candidates then sort never-serviced, the
+    /// status-quo order.
+    fn write_refresh_services(
+        &mut self,
+        _work_id: &WorkId,
+        _services: &[RefreshService],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
     /// [`Self::write_merge_check_services`]: one bounded cell per

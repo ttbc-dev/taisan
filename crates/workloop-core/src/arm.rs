@@ -667,16 +667,20 @@ pub fn service_review_arms(
             if !scope.is_none_or(|w| arm.bound_work_id.as_ref() == Some(w)) {
                 continue;
             }
-            // The deadline is re-read per item, like every other pass
-            // item loop: a pass that started inside budget can still
-            // cross it mid-scan, and the unvisited tail waits for the
-            // next pass.
+            // The eligibility filter runs before the deadline arm —
+            // like every other pass item loop (#329 review): an arm
+            // the pass would skip anyway is never stopped serviceable
+            // work, so a window crossing over only non-due arms
+            // stamps no cut.
+            if !due_for_eval(&arm, config, now_unix_seconds) {
+                continue;
+            }
+            // The deadline is re-read per item: a pass that started
+            // inside budget can still cross it mid-scan, and the
+            // unvisited tail waits for the next pass.
             if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
                 report.deferred_scan = true;
                 break;
-            }
-            if !due_for_eval(&arm, config, now_unix_seconds) {
-                continue;
             }
             report.scanned += 1;
             let mut arm = arm;

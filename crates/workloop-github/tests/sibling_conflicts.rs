@@ -258,6 +258,17 @@ fn unmerged_works(
         .collect()
 }
 
+/// How many `ChangeHead` observations the Work carries for one change —
+/// the durable evidence the pair's head poll actually ran.
+fn head_facts(store: &SqliteStore, work: &WorkId, change: &ChangeRequestRef) -> usize {
+    store
+        .transact(|tx| tx.observations_for_work(work))
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(&o.fact, ObservationFact::ChangeHead { change: c, .. } if c == change))
+        .count()
+}
+
 /// How many `ChangeMerged` observations the Work carries — the merge
 /// evidence each bound Work must hold for its own lane, not a shared
 /// record another Work's lane read once.
@@ -1625,6 +1636,150 @@ fn the_fixture_still_cuts_on_a_serviceable_change_past_the_window() {
         report.deferred.iter().any(|d| d == "cr-fixture-cut"),
         "the unserviced change is named in the remainder: {:?}",
         report.deferred
+    );
+}
+
+/// #329 review: the refresh worklist rotates least-recently-serviced —
+/// a window that defers a backlog tail resumes it under the next
+/// window instead of re-walking the leading items every pass
+/// (docs/execution-loop.md §29).
+#[test]
+fn the_refresh_remainder_resumes_under_the_next_window() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "base");
+    let mut pairs = Vec::new();
+    for index in 0..4 {
+        let work = submit(&store, &config, &format!("refresh-resume-{index}"));
+        api.seed_branch(
+            &repo(),
+            &format!("work/refresh-resume-{index}"),
+            &format!("head-{index}"),
+        );
+        let pull = api
+            .open_pull(
+                &repo(),
+                &format!("work/refresh-resume-{index}"),
+                "main",
+                &format!("resume-{index}"),
+                "",
+            )
+            .unwrap();
+        let change = change(&pull.id);
+        record_change(&store, &work, &change);
+        pairs.push((work, change));
+    }
+    let mut adapter = GitHubAdapter::new(api);
+
+    // Pass 1: the window covers the pass start plus the head of the
+    // worklist — the rest of the backlog defers.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let first = adapter
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 3), None)
+        .unwrap();
+    assert!(first.deadline_cut, "{first:?}");
+    // The pass-1 deferred head is the first refresh item the window
+    // left over — merge-leg `merge-check:` entries trail it.
+    let deferred_head = first
+        .deferred
+        .iter()
+        .find(|d| !d.starts_with("merge-check:"))
+        .expect("a refresh candidate deferred: {first:?}");
+    let (work, change) = pairs
+        .iter()
+        .find(|(w, _)| deferred_head.starts_with(&format!("{}:", w.0)))
+        .expect("the deferred entry names a work's pair");
+    assert_eq!(
+        head_facts(&store, work, change),
+        0,
+        "the window cut before the deferred head polled"
+    );
+
+    // Pass 2 under the same tight window: the deferred tail services
+    // FIRST — the leading candidate does not re-read while the tail
+    // waits.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let second = adapter
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 3), None)
+        .unwrap();
+    assert!(second.deadline_cut, "{second:?}");
+    // The pass-1 deferred head's pair now holds its head evidence.
+    assert_eq!(
+        head_facts(&store, work, change),
+        1,
+        "the deferred tail resumes first: {:?} -> {:?}",
+        first.deferred,
+        second.deferred
+    );
+}
+
+/// The fixture's refresh walk carries the same least-recently-serviced
+/// cursor the production adapter stamps: a deferred tail leads the
+/// next pass, so a fake-backed pass honors the same §29 resume.
+#[test]
+fn the_fixture_refresh_remainder_resumes_under_the_next_window() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut fixture = FixtureGithub::new();
+    let mut pairs = Vec::new();
+    for index in 0..4 {
+        let work = submit(&store, &config, &format!("fixture-resume-{index}"));
+        let change = change(&format!("cr-resume-{index}"));
+        record_change(&store, &work, &change);
+        fixture.set_change_head(&change, &format!("head-{index}"), &actor());
+        pairs.push((work, change));
+    }
+
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let first = fixture
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 3), None)
+        .unwrap();
+    assert!(first.deadline_cut, "{first:?}");
+    // The pass-1 deferred head is the first refresh item the window
+    // left over — merge-leg `merge-check:` entries trail it.
+    let deferred_head = first
+        .deferred
+        .iter()
+        .find(|d| !d.starts_with("merge-check:"))
+        .expect("a refresh candidate deferred: {first:?}");
+    let (work, change) = pairs
+        .iter()
+        .find(|(_, c)| c.change_request.as_str() == deferred_head.as_str())
+        .expect("the deferred entry names a change");
+    assert_eq!(
+        head_facts(&store, work, change),
+        0,
+        "the window cut before the deferred head polled"
+    );
+
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let second = fixture
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 3), None)
+        .unwrap();
+    assert!(second.deadline_cut, "{second:?}");
+    assert_eq!(
+        head_facts(&store, work, change),
+        1,
+        "the deferred tail resumes first: {:?} -> {:?}",
+        first.deferred,
+        second.deferred
     );
 }
 

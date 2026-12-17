@@ -1086,17 +1086,23 @@ pub fn attention_bounded(
     // The bounded window: a scoped scan services only the named Work;
     // an unscoped scan takes `max_works` starting at the rotation
     // cursor (`start` is the service-order position the window opens
-    // at — 0 when the whole set fits or the scan is scoped).
-    let (scanned, start) = if work_id.is_some() || works_total <= max_works {
+    // at — 0 only when the scan is scoped or the ledger is empty).
+    let (scanned, start) = if work_id.is_some() || works_total == 0 {
         (works.clone(), 0usize)
     } else {
+        // The cursor is the resume anchor even when the whole set fits
+        // the window: a mid-scan deadline cut commits `next_cursor`,
+        // and the next pass must open at it rather than re-deriving
+        // the leading Works while the deferred tail waits (#329
+        // review). Taking `min(max_works, works_total)` makes the
+        // fits case a full rotation in cursor order.
         let start = cursor % works_total;
         (
             works
                 .iter()
                 .cycle()
                 .skip(start)
-                .take(max_works)
+                .take(max_works.min(works_total))
                 .cloned()
                 .collect::<Vec<WorkId>>(),
             start,

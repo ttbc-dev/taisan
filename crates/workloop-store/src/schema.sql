@@ -1,6 +1,6 @@
--- workloop v33 store: current-state tables enforcing structural
+-- workloop v34 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 33` marks the format; a stamped older file with
+-- `PRAGMA user_version = 34` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -62,6 +62,10 @@
 -- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
 -- the CLI `adopt` acceptance commit's re-bind names its own write path
 -- instead of sharing `adopted` with the review-arm gate's D2 adoption.
+-- v34 adds work_usage.refresh_services, the bounded per-candidate
+-- service cursor the refresh pass orders its least-recently-serviced
+-- worklist by (#329) — the same in-place position record
+-- merge_check_services provides the merge legs.
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -144,7 +148,8 @@ CREATE TABLE IF NOT EXISTS work_usage (
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
     last_progress_basis TEXT,
-    merge_check_services TEXT
+    merge_check_services TEXT,
+    refresh_services TEXT
 );
 
 CREATE TABLE IF NOT EXISTS executions (

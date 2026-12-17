@@ -1003,10 +1003,13 @@ fn source_reads_are_scoped_and_deadline_bounded() {
         .refresh_sources(&store, &config(), &mut || NOW, Some(NOW), None)
         .unwrap();
     assert_eq!(late.ingested, 0);
+    // The remainder is named in service order — least-recently-
+    // serviced first: the scoped pass's read stamps issue-9's cursor,
+    // so the never-serviced issue-10 leads the next window.
     assert_eq!(
         late.deferred,
-        vec![issue(9).to_string(), issue(10).to_string()],
-        "both unread sources wait for the next pass, in order"
+        vec![issue(10).to_string(), issue(9).to_string()],
+        "both unread sources wait for the next pass, in service order"
     );
 }
 
