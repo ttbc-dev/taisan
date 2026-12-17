@@ -196,7 +196,7 @@ Planned proof: the skill surface exposes retry/resume/cancel/acknowledge only th
 
 ## R51
 
-Scheduler tick interval-deadline bounds — re-modelled onto the loop: a pass is deadline-bounded and defers remaining items to the next pass rather than running unbounded.
+Scheduler tick interval-deadline bounds — re-modelled onto the loop: a pass is deadline-bounded and defers remaining items to the next pass rather than running unbounded. The phase-6 timed sweep is exempt (#733): it is protective enforcement, so deferring it could postpone stop/budget/limits decisions indefinitely — the sweep always examines the whole nonterminal Execution set, whose size is the live set rather than history.
 
 Clause: [loop model](execution-loop.md#loop-model) tick deadline. Suite: LP-04.
 
@@ -524,7 +524,7 @@ Planned proof: a second failure episode mints a new attempt budget keyed to the 
 
 ## R143
 
-Deferred dispatches and never-lost escalation — pass overflow defers whole items to the next pass; crashed phases surface as needs-human; an escalation record is never lost.
+Deferred dispatches and never-lost escalation — pass overflow defers whole items to the next pass; crashed phases surface as needs-human; an escalation record is never lost. The protective timed sweep's items are enforcement rather than dispatches and are never deadline-deferred (#733).
 
 Clause: [loop model](execution-loop.md#loop-model) tick deadline; [phases](execution-loop.md#tick-phases-in-order) 8. Suite: LP-04, LP-22.
 

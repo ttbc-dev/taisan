@@ -207,8 +207,16 @@ to receipt durability: it is transient slot backpressure, not the operation's
 verdict, so neither side stores it — the operation stays recorded-but-
 unanswered, the request stays `prepared` with its staged credential, and a
 replay of the identical command re-runs admission (a `prepared` record proves
-the start effect never ran, since start intent commits before spawn). The
-coordinator retains operation IDs and receipts for as long as the
+the start effect never ran, since start intent commits before spawn). A
+coordinator row sealed before this rule may still hold the busy answer, and a
+resend of such a command strips the stored receipt durably before the wire
+send, so the operation reads unanswered through the re-admission window. But a
+row replayed by a build predating the strip can already carry the stale shape
+— a spawn committed before its `started` answer was lost, masked by the old
+refusal — so a stored busy receipt is never read as proof: occupancy and
+settlement wait for a fresh sealed verdict, which the owning dispatch or the
+reconcile sweep's resend produces. The coordinator retains operation IDs and
+receipts for as long as the
 Invocation or an unresolved recovery decision can refer to them. The executor
 retains operation receipts and acknowledgement tombstones as durable metadata
 for the lifetime of their installation records. It retains WIP and body data
@@ -288,6 +296,16 @@ incarnation changed, the result is `unknown`. A later responder incarnation
 may replay a durable stop proof or completed collection receipt from the
 bound incarnation. It may not create a new start or infer process exit from
 reboot.
+
+A `stopped` proof's `manner` names how the terminal state was proven:
+`signaled`, `exit`, or `never_started`. The last applies when durable stop
+intent lands on a `prepared` record — start intent commits before spawn
+(identity before effect), so such a record can never have produced a
+process; the proof carries no leader or snapshot identities, binds the
+record's incarnation like every `stopped` answer, and advances the record
+to `stopped`. Both `request_stop` and `observe` return it for that shape,
+so a coordinator driving residue to its verdict closes the reservation the
+`prepared` record held (#756).
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
@@ -594,7 +612,13 @@ and verified handoff ref before it sends `acknowledge`. For report-only roles,
 the coordinator durably stores the validated report and required logs before
 it acknowledges the collection. The executor retains the workspace, out
 directory, staged bodies, and receipts until an `acknowledge` operation
-matches the coordinator's durable collection ID and digest. A lost
+matches the coordinator's durable collection ID and digest — or until the
+collection record's own `collected_at` plus the endpoint's bounded
+retention has passed on the endpoint's clock, where the deadline sweep
+reclaims the staged bodies without an acknowledgement tombstone (#667):
+the request record stays `collected`, and a late `acknowledge` still
+digests against the durable collection identity, commits its tombstone,
+and answers `acknowledged`. A lost
 acknowledgement response does not require another collection. The executor
 keeps a small acknowledgement tombstone and replays the same receipt after
 body cleanup. If the endpoint restarts, it accepts a first acknowledgement

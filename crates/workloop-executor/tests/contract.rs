@@ -149,6 +149,9 @@ fn fixture(name: &str) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -173,6 +176,9 @@ fn egress_fixture(name: &str, hosts: &[&str]) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -521,8 +527,10 @@ fn durable_stop_intent_refuses_a_late_start() {
     let receipt = prepare(&fx.service, "op-prepare", deadline);
     assert_eq!(receipt.result["status"], "prepared");
 
-    // A stop on a never-started request leaves durable intent; the
-    // process inspection itself is honestly unknown.
+    // A stop on a never-started request is terminal proof, not an
+    // unknown: `prepared` plus the durable intent the stop itself
+    // committed can never produce a writer, so the answer is the
+    // bound `stopped` proof that closes the residue (#756).
     let receipt = issue(
         &fx.service,
         "op-stop",
@@ -530,10 +538,47 @@ fn durable_stop_intent_refuses_a_late_start() {
         json!({}),
     )
     .expect("stop");
-    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"],
+        fx.service.incarnation()
+    );
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
 
     let receipt = start(&fx.service, "op-start", deadline);
     assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// The never-started proof is durable evidence: a later `observe`
+/// replays it verbatim under the bound incarnation — the
+/// coordinator's terminal-adoption path reads it like any `stopped`
+/// receipt (#756).
+#[test]
+fn an_observe_replays_the_never_started_proof() {
+    let fx = fixture("stop-intent-observe");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"],
+        fx.service.incarnation()
+    );
     assert_eq!(fx.port.spawn_calls(), 0);
 }
 
@@ -714,6 +759,9 @@ fn reconnect_recovers_durable_state_without_reissue() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         Arc::new(ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service"));
@@ -795,6 +843,9 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service");
@@ -851,6 +902,9 @@ fn durable_stop_proof_survives_incarnation_change() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service");
@@ -1514,6 +1568,9 @@ fn fixture_with_state_bound(name: &str, bound: u64) -> Fixture {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
@@ -1791,6 +1848,9 @@ fn an_overbound_bundle_refusal_tombstones_the_claimed_commits() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -2244,6 +2304,114 @@ fn acknowledge_reclaims_the_worker_scratch_tree() {
 }
 
 // ---------------------------------------------------------------------
+// #667 — `collected`-record retention: past `collected_at` plus the
+// retention bound the deadline sweep reclaims the staged bodies
+// without fabricating an acknowledgement tombstone, and a late
+// `acknowledge` still lands; inside the bound the staged set is
+// untouched.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_collected_record_past_retention_reclaims_bodies_and_late_acknowledge_lands() {
+    let fx = fixture("collected-retention");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (receipt, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+    let collection_id = receipt.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = receipt.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(request_dir.join("out").is_dir());
+
+    // Age the durable collection past the retention bound — the
+    // sweep's clock is the endpoint's own.
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+
+    // Any command runs the sweep first: retention reclaims the
+    // staged bodies, commits no tombstone, and the record stays
+    // `collected`.
+    let _ = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(
+        !request_dir.join("out").exists(),
+        "staged bodies reclaimed by the retention sweep"
+    );
+    assert!(request_dir.join("collection.json").exists());
+    assert!(request_dir.join("binding.json").exists());
+    assert!(
+        !request_dir.join("ack.json").exists(),
+        "the sweep never fabricates an acknowledgement tombstone"
+    );
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "collected"
+    );
+
+    // A second sweep is idempotent — the partially-reclaimed dir
+    // re-runs cleanly.
+    let _ = issue(
+        &fx.service,
+        "op-observe-3",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+
+    // A late acknowledge still digests against the durable
+    // collection identity, commits its tombstone, and answers
+    // `acknowledged`.
+    let receipt = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("ack");
+    assert_eq!(receipt.result["status"], "acknowledged");
+    assert!(request_dir.join("ack.json").exists());
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "acknowledged"
+    );
+}
+
+#[test]
+fn a_collected_record_inside_retention_keeps_bodies() {
+    let fx = fixture("collected-retention-fresh");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (receipt, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(receipt.result["status"], "collected");
+    assert!(request_dir.join("out").is_dir());
+
+    // Inside the bound the sweep leaves the staged set intact and
+    // the record `collected`.
+    let _ = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(request_dir.join("out").is_dir());
+    assert!(!request_dir.join("ack.json").exists());
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "collected"
+    );
+}
+
+// ---------------------------------------------------------------------
 // Session authentication
 // ---------------------------------------------------------------------
 
@@ -2279,6 +2447,9 @@ fn credential_delivery_stages_and_binds() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         Arc::new(ExecutorService::boot_with_port(config.clone(), Arc::new(port)).expect("service"));
@@ -2501,6 +2672,9 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service boots");
@@ -3306,6 +3480,9 @@ fn a_git_workspace_rebuilds_at_the_pinned_head_from_the_bundle() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -3426,6 +3603,9 @@ fn a_reused_torn_start_workspace_reapplies_staged_overlays() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
         .expect("service");
@@ -3954,6 +4134,9 @@ fn verify_fixture(
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: DECLARATION.as_bytes().to_vec(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     let service =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");

@@ -86,6 +86,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -537,6 +539,151 @@ fn retry_requires_confirmed_failure() {
     assert_eq!(e2.ordinal, 1);
 }
 
+/// Seed the Work's usage row so `first_dispatch` sits `used` automatic
+/// seconds before `NOW` — the durable record `automatic_seconds_used`
+/// reads.
+fn spend_automatic_seconds(store: &SqliteStore, work_id: &WorkId, used: u64) {
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - used as i64);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .expect("usage row seeds");
+}
+
+fn retry_cmd(
+    key: &str,
+    work_id: &WorkId,
+    version: WorkVersion,
+    eid: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: version,
+            expected_execution_id: eid.clone(),
+        },
+    )
+}
+
+#[test]
+fn retry_refuses_once_the_automatic_time_ceiling_is_consumed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("at1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    let used = limit + 100;
+    spend_automatic_seconds(&store, &work_id, used);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("at2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the refusal names the consumed figure and the limit: {evidence}"
+    );
+    assert!(
+        evidence.contains("extend-budget") && evidence.contains("new Work"),
+        "the refusal names the repair path: {evidence}"
+    );
+    // No dead-letter Execution is minted and no version is burned.
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .unwrap()
+            .version,
+        work.version
+    );
+}
+
+#[test]
+fn retry_refuses_at_the_exact_automatic_time_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    // `used == limit`: zero automatic seconds remain, so the refusal is
+    // "meets or exceeds", stricter than the dispatch seam's `>`.
+    spend_automatic_seconds(&store, &work_id, limit);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ab2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the boundary mints no successor"
+    );
+}
+
+#[test]
+fn retry_accepted_after_the_automatic_time_limit_is_extended() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ax1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    spend_automatic_seconds(&store, &work_id, limit + 100);
+
+    // The recorded extension widens the stored policy bound — what an
+    // extend-budget decision writes. The gate reads the current policy
+    // row, not a cached one.
+    store
+        .transact(|tx| {
+            let mut work_row = tx.work(&work_id)?.expect("work exists");
+            let expected = work_row.version;
+            work_row.policy.automatic_time_limit_seconds += 1_000;
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ax2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let e2 = read_execution(&store, &e2);
+    assert_eq!(e2.state, ExecutionState::Queued);
+    assert_eq!(e2.ordinal, 1);
+}
+
 #[test]
 fn stale_work_version_is_rejected() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -548,6 +695,9 @@ fn stale_work_version_is_rejected() {
         &req(
             "v2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id,
                 expected_work_version: 99,
                 execution_id: e1,
@@ -571,6 +721,9 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -589,6 +742,9 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p3",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -785,6 +941,7 @@ fn dispatch_conflict_defers_that_item_and_later_items_still_admit() {
     // InsertRequest trips the uniqueness constraint — the shape of a
     // lost request-ID race with another process.
     let seeded = InvocationRequest {
+        resume_note: None,
         placement: None,
         request_id: format!("{}:inv:0", e1.0),
         work_id: w1,
@@ -1081,6 +1238,9 @@ fn resume_readmission_keeps_reservations_sequence_and_budget_anchor() {
         &req(
             "m2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1.clone(),
@@ -1211,6 +1371,9 @@ fn resume_replays_and_readmits_once() {
     let resume = req(
         "rp2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1589,6 +1752,9 @@ fn resume_fails_when_invocation_budget_exhausted() {
     let resume = req(
         "rb2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1676,6 +1842,9 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume = req(
         "rbo2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1736,6 +1905,9 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume_after = req(
         "rbo3",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -1820,6 +1992,9 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
     let resume = req(
         "rbd2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -2467,6 +2642,7 @@ fn admission_rolls_back_on_request_persistence_failure() {
         &store,
         &[Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: format!("{}:inv:0", e1.0),
                 work_id: work_id.clone(),
@@ -2545,6 +2721,9 @@ fn cancel_resumed_queued_execution_releases_retained_reservations() {
             &req(
                 "cr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -2770,6 +2949,7 @@ fn adopt(key: &str, head: char, change_id: &str) -> CommandRequest {
             constraints: vec![],
             verification_argv: vec![],
             verification_writable_paths: vec![],
+            invariant_set: None,
             binding: Box::new(AdoptBinding {
                 change: ChangeRequestRef {
                     repository: repo(),
@@ -3970,6 +4150,50 @@ fn a_cancelled_paused_execution_releases_its_capacity_slot() {
     );
 }
 
+/// #710: cancelling while `paused` deliberately does NOT fold the open
+/// pause span — the terminal row keeps `paused_since` recorded and
+/// `paused_seconds_total` untouched, mirroring `human_wait_seconds_total`
+/// (which is likewise not charged on cancel). A cancelled row is never
+/// swept, so the open marker can never leak into a later active-time
+/// check.
+#[test]
+fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "cpn", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "cpn2",
+                CommandBody::Cancel {
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            ),
+            NOW + 3600,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Cancelled);
+    assert_eq!(
+        e.paused_since_unix_seconds,
+        Some(NOW),
+        "the open span marker is retained on the terminal row"
+    );
+    assert_eq!(
+        e.paused_seconds_total, 0,
+        "cancel does not fold the pause span"
+    );
+    // A terminal row is never re-evaluated: sweeping past the wall
+    // deadline leaves it cancelled, not failed.
+    let report = sweep(&store, &config(), NOW + 10 * 3600).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+}
+
 /// #593: the release is bound to the durable terminal transition itself —
 /// a settle path that writes `failed`/`cancelled`/`succeeded` without ever
 /// pushing `Effect::ReleaseSlot` still frees the row in the same commit,
@@ -4255,6 +4479,9 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
                     execution_id: e1.clone(),
@@ -4293,6 +4520,9 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
                     execution_id: e2.clone(),
@@ -4533,6 +4763,9 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
                     execution_id: e1.clone(),
@@ -4564,6 +4797,9 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
                     execution_id: e2.clone(),
@@ -4742,6 +4978,14 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendBudget {
+                expected_work_version,
+                ..
+            }
+            | CommandBody::ExtendFixBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
@@ -4830,6 +5074,9 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(req(
             "mx-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id,
                 expected_work_version: 1,
                 execution_id: e1,
@@ -4922,7 +5169,28 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(release_request("mx-release-judgment", &work_id, 3, "h1"));
         cases.push(("release_judgment", store, original, mutant));
     }
-    assert_eq!(cases.len(), 9, "one case per CommandBody kind");
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_budget("mx-extend", &work_id, 1, 3600, "reason"));
+        cases.push(("extend_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-fix-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_fix_budget("mx-extend-fix", &work_id, 1, 2, "reason"));
+        cases.push(("extend_fix_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
+        cases.push(("adopt", store, original, mutant));
+    }
+    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -5630,6 +5898,9 @@ fn cancel_queued_releases_the_resumed_executions_reservations() {
             &req(
                 "n5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -5781,6 +6052,9 @@ fn resumed_execution_reuses_its_own_reservations() {
             &req(
                 "rr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id,
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -5827,6 +6101,9 @@ fn invocation_budget_exhaustion_is_a_committed_failure() {
             &req(
                 "b2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
                     work_id,
                     expected_work_version: 1,
                     execution_id: e1.clone(),
@@ -6225,6 +6502,9 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
         &req(
             "lr-role-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6318,6 +6598,9 @@ fn dispatch_refused_refunds_the_judged_role() {
         &req(
             "dr-fix-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6414,6 +6697,9 @@ fn dispatch_refused_refunds_the_review_round_ledger() {
         &req(
             "dr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w,
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6518,6 +6804,9 @@ fn launch_refused_refunds_the_review_round_ledger() {
         &req(
             "lr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: e.work_id.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6584,6 +6873,9 @@ fn a_stale_launch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "lr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -6658,6 +6950,9 @@ fn a_stale_dispatch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "dr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),
@@ -7404,7 +7699,13 @@ fn sweep_bounds_precede_completion_reassessment() {
 
 /// Admit a submitted Execution at `NOW` (anchoring its runtime budget)
 /// and park it `paused` with its slot released and reservations held.
-fn admit_then_pause(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+/// `paused_since` records when the pause began — `None` leaves a row
+/// carrying no pause accounting.
+fn admit_then_pause(
+    store: &SqliteStore,
+    key: &str,
+    paused_since: Option<i64>,
+) -> (WorkId, ExecutionId) {
     let (work_id, e1) =
         accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
     store
@@ -7414,6 +7715,17 @@ fn admit_then_pause(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
         })
         .unwrap();
     force_state(store, &e1, ExecutionState::Paused);
+    if let Some(since) = paused_since {
+        let mut e = read_execution(store, &e1);
+        e.paused_since_unix_seconds = Some(since);
+        apply_effects(
+            store,
+            &[Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Paused,
+            }],
+        );
+    }
     apply_effects(
         store,
         &[Effect::ReleaseSlot {
@@ -7423,14 +7735,18 @@ fn admit_then_pause(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
     (work_id, e1)
 }
 
-/// #581: the runtime deadline is absolute, so a `paused` Execution
-/// past `started + runtime_limit_seconds` settles `failed` with the
-/// runtime-budget code instead of parking; up to the deadline the
-/// sweep leaves it alone.
+/// #710: the runtime bound measures *active* time — a pause that began
+/// only after the active clock was already spent cannot rescue the
+/// Execution: the sweep still settles `runtime_budget_exhausted`; up to
+/// the deadline it leaves the row alone.
 #[test]
 fn sweep_fails_a_paused_execution_past_its_runtime_deadline() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr1");
+    let (work_id, e1) = admit_then_pause(
+        &store,
+        "pr1",
+        Some(NOW + config().budget.runtime_limit_seconds as i64 + 1),
+    );
     assert_eq!(read_execution(&store, &e1).started_unix_seconds, Some(NOW));
     let held = store.transact(|tx| tx.reservations()).unwrap().len();
     assert!(held > 0, "the pause retains the reservation");
@@ -7465,12 +7781,12 @@ fn sweep_fails_a_paused_execution_past_its_runtime_deadline() {
     );
 }
 
-/// #581: a within-budget `paused` Execution survives the sweep and
-/// `resume` requeues it exactly as before.
+/// A within-budget `paused` Execution survives the sweep and `resume`
+/// requeues it exactly as before.
 #[test]
 fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr2");
+    let (work_id, e1) = admit_then_pause(&store, "pr2", Some(NOW));
     let before = serde_json::to_value(read_execution(&store, &e1)).unwrap();
 
     let report = sweep(&store, &config(), NOW + 3600).unwrap();
@@ -7483,6 +7799,9 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     let resume = req(
         "pr2-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7495,17 +7814,22 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     assert_eq!(e.started_unix_seconds, Some(NOW), "the anchor is kept");
 }
 
-/// The deadline binds every way out of `paused`, not only the sweep: a
-/// `resume` arriving past it settles `failed` instead of requeueing.
+/// #710: the deadline binds *active* time on every way out of `paused`,
+/// not only the sweep — an Execution parked `paused` well past the old
+/// absolute deadline requeues on `resume`, and the completed pause span
+/// folds durably into `paused_seconds_total` (#710).
 #[test]
-fn resume_fails_a_paused_execution_past_its_runtime_deadline() {
+fn resume_requeues_a_paused_execution_past_the_old_wall_deadline() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr4");
+    let (work_id, e1) = admit_then_pause(&store, "pr4", Some(NOW));
     let past = NOW + config().budget.runtime_limit_seconds as i64 + 1;
 
     let resume = req(
         "pr4-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
             execution_id: e1.clone(),
@@ -7514,30 +7838,26 @@ fn resume_fails_a_paused_execution_past_its_runtime_deadline() {
     let d = handle_command(&store, &config(), &resume, past).unwrap();
     assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
     let e = read_execution(&store, &e1);
-    assert_eq!(e.state, ExecutionState::Failed);
-    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_since_unix_seconds, None);
+    assert_eq!(
+        e.paused_seconds_total,
+        config().budget.runtime_limit_seconds + 1,
+        "the whole parked span folds into the durable total"
+    );
+    assert_eq!(e.started_unix_seconds, Some(NOW), "the anchor is kept");
     assert!(
-        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
-        "the terminal settlement releases the reservation"
+        !store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "a requeue retains the write-resource reservation"
     );
 }
 
-/// A scheduled requeue firing past the deadline settles the same way.
+/// A scheduled requeue firing past the old wall deadline requeues the
+/// same way: the parked span never consumed the active bound (#710).
 #[test]
-fn recovery_requeue_fails_a_paused_execution_past_its_runtime_deadline() {
+fn recovery_requeue_requeues_a_paused_execution_past_the_old_wall_deadline() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr5");
-    // Record the pause instant so the wait is charged as human-decision
-    // time and the Work-wide time ceiling stays out of the way.
-    let mut paused = read_execution(&store, &e1);
-    paused.paused_since_unix_seconds = Some(NOW);
-    apply_effects(
-        &store,
-        &[Effect::UpdateExecution {
-            execution: paused,
-            expected_state: ExecutionState::Paused,
-        }],
-    );
+    let (work_id, e1) = admit_then_pause(&store, "pr5", Some(NOW));
     apply_effects(
         &store,
         &[Effect::InsertRecoveryIntent {
@@ -7562,33 +7882,48 @@ fn recovery_requeue_fails_a_paused_execution_past_its_runtime_deadline() {
         NOW + config().budget.runtime_limit_seconds as i64 + 1,
     );
     let e = read_execution(&store, &e1);
-    assert_eq!(e.state, ExecutionState::Failed);
-    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
-    assert!(store.transact(|tx| tx.reservations()).unwrap().is_empty());
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_since_unix_seconds, None);
+    assert_eq!(
+        e.paused_seconds_total,
+        config().budget.runtime_limit_seconds + 1
+    );
+    assert!(
+        !store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "a requeue retains the write-resource reservation"
+    );
 }
 
-/// An Execution resumed inside its budget can cross the deadline while
-/// `queued`; admission then refuses the dispatch and records the failure
-/// rather than launching a writer the sweep would have to stop.
+/// A resumed Execution's active clock continues where the pause left
+/// it: the parked span is excluded, and admission still refuses the
+/// dispatch once *active* time crosses the deadline rather than
+/// launching a writer the sweep would have to stop (#710).
 #[test]
 fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr6");
-    let deadline = NOW + config().budget.runtime_limit_seconds as i64;
+    let (work_id, e1) = admit_then_pause(&store, "pr6", Some(NOW));
     let resume = req(
         "pr6-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
             work_id,
             expected_work_version: 1,
             execution_id: e1.clone(),
         },
     );
-    accepted(&handle_command(&store, &config(), &resume, deadline).unwrap());
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    accepted(&handle_command(&store, &config(), &resume, NOW + 10).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_seconds_total, 10, "the short pause is charged");
 
+    // Active time at admission: (limit + 11) elapsed - 10 paused = limit
+    // + 1 — over the bound.
+    let over = NOW + config().budget.runtime_limit_seconds as i64 + 11;
     store
         .transact(|tx| {
-            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, deadline + 1)?.is_none());
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, over)?.is_none());
             Ok(())
         })
         .unwrap();
@@ -7597,13 +7932,669 @@ fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
 }
 
-/// #581: an outstanding host write defers the paused runtime settle
-/// the same way it defers every other terminal outcome, and the next
-/// sweep after reconciliation records the failure.
+/// #704: `resume --note` records the bounded operator instruction on
+/// the Execution; the next Coding mint moves it onto the durable
+/// request row and clears the Execution in the same commit — one-shot.
+#[test]
+fn a_resume_note_is_recorded_and_consumed_by_the_next_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn1", Some(NOW));
+    let resume = req(
+        "rn1-resume",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: Some("fix only the TS2554 errors".into()),
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("fix only the TS2554 errors"),
+        "the accepted resume records the note on the Execution"
+    );
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 2, "the first mint plus the resumed mint");
+    assert_eq!(
+        requests[1].resume_note.as_deref(),
+        Some("fix only the TS2554 errors"),
+        "the resumed mint's request row carries the note"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note,
+        None,
+        "the mint consumes the Execution's note in the same commit"
+    );
+}
+
+/// #704: a resume without `--note` records `None` — a pending note can
+/// never survive a later note-less resume, and nothing re-emits.
+#[test]
+fn a_note_less_resume_clears_a_pending_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn2", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn2-resume-note",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: Some("first instruction".into()),
+                    work_id: work_id.clone(),
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note.as_deref(),
+        Some("first instruction")
+    );
+
+    // Pause again and resume without a note: the second resume writes
+    // `None` — no stale note can reach the mint.
+    force_state(&store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn2-resume-bare",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id,
+                    expected_work_version: 2,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        read_execution(&store, &e1).resume_note,
+        None,
+        "the note-less resume clears the pending note"
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.len(), 2, "the first mint plus the resumed mint");
+    assert_eq!(
+        requests[1].resume_note, None,
+        "the next mint carries no stale note"
+    );
+}
+
+/// #704: a launch proven never to have spawned hands the consumed note
+/// back — the refund rolls back the mint's consume in the same commit
+/// that re-arms the role, so the pending instruction survives on the
+/// paused Execution instead of dying on a request no worker ever saw.
+#[test]
+fn launch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn5", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn5-resume-note",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: Some("rebase onto main first".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+    assert_eq!(read_execution(&store, &e1).resume_note, None);
+
+    let mut inv = recorded_invocation(&e1, "inv-rn5");
+    inv.request_id = refused_rid.clone();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: inv.clone(),
+        }],
+    );
+    abandon_invocation(&store, &inv);
+    launch_refused(&store, &e1, &inv.id);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "a launch that never spawned restores the pending instruction"
+    );
+    let request = store
+        .transact(|tx| tx.request(&refused_rid))
+        .unwrap()
+        .expect("the refused request row remains for audit");
+    assert_eq!(
+        request.resume_note.as_deref(),
+        Some("rebase onto main first"),
+        "the refused request keeps its copy for audit"
+    );
+}
+
+/// #704: the same restore for a dispatch refused before any launch —
+/// the minted request never materialized a body, so its consumed note
+/// comes back onto the Execution.
+#[test]
+fn dispatch_refused_restores_the_consumed_resume_note() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn6", Some(NOW));
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn6-resume-note",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: Some("keep the public API unchanged".into()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:1", e1.0);
+
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.resume_note.as_deref(),
+        Some("keep the public API unchanged"),
+        "a refused dispatch restores the pending instruction"
+    );
+}
+
+/// #704: an over-bound note is a typed `invalid_request` refusal whose
+/// evidence names a length and a digest, never the operator's text;
+/// nothing moves.
+#[test]
+fn an_over_bound_resume_note_is_a_typed_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn3", Some(NOW));
+    let note = "x".repeat(MAX_RESUME_NOTE_BYTES + 1);
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "rn3-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: Some(note.clone()),
+                work_id,
+                expected_work_version: 1,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::InvalidRequest);
+            let joined = evidence.join(" ");
+            assert!(
+                joined.contains(&(MAX_RESUME_NOTE_BYTES + 1).to_string()),
+                "the refusal names the offending length: {joined}"
+            );
+            assert!(joined.contains("sha256:"), "the refusal names a digest");
+            assert!(
+                !joined.contains(&note[..64]),
+                "the refusal never echoes the note text"
+            );
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "nothing moved");
+    assert_eq!(e.resume_note, None);
+}
+
+/// #704: exactly `MAX_RESUME_NOTE_BYTES` is inside the bound — the
+/// byte boundary is inclusive on the UTF-8 length.
+#[test]
+fn a_resume_note_at_the_byte_bound_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "rn4", Some(NOW));
+    let note = "x".repeat(MAX_RESUME_NOTE_BYTES);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "rn4-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: Some(note.clone()),
+                    work_id,
+                    expected_work_version: 1,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).resume_note, Some(note));
+}
+
+/// #710: an Execution parked `paused` past the old absolute deadline —
+/// the observed overnight `paused_judgment` — stays live: the open
+/// pause span is human-decision waiting and never consumes the bound.
+#[test]
+fn sweep_leaves_an_overnight_paused_execution_alive_past_the_old_wall_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = admit_then_pause(&store, "pr7", Some(NOW));
+
+    let report = sweep(
+        &store,
+        &config(),
+        NOW + config().budget.runtime_limit_seconds as i64 + 1,
+    )
+    .unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert!(e.terminal_code.is_none() && e.outcome.is_none());
+    assert!(
+        !store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "a live pause retains the write-resource reservation"
+    );
+}
+
+/// #710: the pause exclusion is durable — closing and reopening the
+/// store mid-pause preserves `paused_since`, so the sweep still leaves
+/// the Execution live past the old wall deadline, and the resume then
+/// folds the whole span into the durable total.
+#[test]
+fn restart_mid_pause_preserves_the_paused_subtraction() {
+    let root = std::env::temp_dir().join(format!("workloop-paused-runtime-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+
+    let (work_id, e1) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        admit_then_pause(&store, "pr8", Some(NOW))
+    }; // The first store drops here — a restart.
+
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(e.paused_since_unix_seconds, Some(NOW));
+
+    let report = sweep(
+        &store,
+        &config(),
+        NOW + config().budget.runtime_limit_seconds as i64 + 1,
+    )
+    .unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    let resume = req(
+        "pr8-resume",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    let past = NOW + config().budget.runtime_limit_seconds as i64 + 2;
+    accepted(&handle_command(&store, &config(), &resume, past).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.paused_seconds_total,
+        config().budget.runtime_limit_seconds + 2,
+        "the parked span folded durably across the restart"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #710: the exclusion is evidence-driven — a `paused` row carrying no
+/// `paused_since` (a legacy or inconsistent record) subtracts nothing,
+/// so the wall-clock bound still applies and it is never silently
+/// parked forever.
+#[test]
+fn sweep_fails_a_paused_execution_with_no_recorded_pause_span() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = admit_then_pause(&store, "pr10", None);
+
+    let report = sweep(
+        &store,
+        &config(),
+        NOW + config().budget.runtime_limit_seconds as i64 + 1,
+    )
+    .unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
+/// #710: repeated pause/resume cycles accumulate — each completed span
+/// folds into `paused_seconds_total` exactly once, and the bound
+/// subtracts all of them.
+#[test]
+fn pause_resume_cycles_accumulate_paused_seconds_total() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr9", Some(NOW));
+
+    // First span: [NOW, NOW + 10).
+    let resume = req(
+        "pr9-resume-1",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW + 10).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.paused_seconds_total, 10);
+    assert_eq!(e.paused_since_unix_seconds, None);
+
+    // Second span: [NOW + 20, NOW + 40).
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution");
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW + 20);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let resume = req(
+        "pr9-resume-2",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id,
+            expected_work_version: 2,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW + 40).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.paused_seconds_total, 30, "10 + 20 across two spans");
+
+    // The bound subtracts the accumulated total: elapsed limit + 30 is
+    // exactly limit active — live; +31 is limit + 1 active — over.
+    let limit = config().budget.runtime_limit_seconds as i64;
+    assert!(!e.over_runtime(NOW + limit + 30));
+    assert!(e.over_runtime(NOW + limit + 31));
+}
+
+/// #710: pause spans closed *before* the first-dispatch anchor are
+/// queue-side waits — they charge `human_wait_seconds_total` but never
+/// the active-time bound. A `queued` repair pause or a successor created
+/// `paused` parks with `started` unset; on resume the span still folds
+/// durably, and the first admission's anchor discards it — the bound is
+/// `started + runtime_limit`, never `started + limit + <parked span>`.
+#[test]
+fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ppa"), NOW).unwrap());
+    // A queued repair pause / a paused successor: the row parks before
+    // `started` ever anchors.
+    let mut e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.started_unix_seconds, None);
+    e.state = ExecutionState::Paused;
+    e.paused_since_unix_seconds = Some(NOW);
+    apply_effects(
+        &store,
+        &[
+            Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            },
+            Effect::ReleaseSlot {
+                execution_id: e1.clone(),
+            },
+        ],
+    );
+
+    // Parked far past the runtime limit, then resumed — the open span
+    // still folds into the durable total and into human wait…
+    let limit = config().budget.runtime_limit_seconds;
+    let resume_at = NOW + 4 * limit as i64;
+    let resume = req(
+        "ppa-resume",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work_id.clone(),
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, resume_at).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_seconds_total, 4 * limit, "the parked span folds");
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage")
+            .human_wait_seconds_total,
+        4 * limit,
+        "the pre-dispatch wait is still charged as human wait"
+    );
+
+    // …but the first-dispatch anchor starts the exclusion ledger empty:
+    // the bound is `started + limit`, not `started + limit + parked`.
+    let dispatch_at = resume_at + 5;
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, dispatch_at)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.started_unix_seconds, Some(dispatch_at));
+    assert_eq!(
+        e.paused_seconds_total, 0,
+        "pre-anchor pause time never extends the active bound"
+    );
+    assert_eq!(
+        e.runtime_deadline_unix_seconds(dispatch_at),
+        Some(dispatch_at + limit as i64)
+    );
+    assert!(!e.over_runtime(dispatch_at + limit as i64));
+    assert!(e.over_runtime(dispatch_at + limit as i64 + 1));
+}
+
+/// #710: the settle seams read the same boundary the dispatch surface
+/// refuses on. A `paused` Execution whose active clock reached the
+/// limit *exactly* has its derived deadline pinned to every `now` by
+/// the sliding open span — `now > deadline` can never fire — while
+/// `build_request_body` must refuse `deadline <= now` with zero
+/// `max_runtime_seconds`. Requeueing it therefore mints a doomed
+/// request and the refusal re-parks the row: resume → admit → refuse
+/// → pause forever. `resume` settles `runtime_budget_exhausted`
+/// instead; the strict sweep bound still leaves the row parked — the
+/// active clock reached but did not cross the bound.
+#[test]
+fn resume_fails_a_paused_execution_at_exactly_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // Paused at the instant active time reaches the limit:
+    // `paused_since - started == runtime_limit`.
+    let (work_id, e1) = admit_then_pause(
+        &store,
+        "pr11",
+        Some(NOW + config().budget.runtime_limit_seconds as i64),
+    );
+
+    let at_boundary = NOW + config().budget.runtime_limit_seconds as i64;
+    let report = sweep(&store, &config(), at_boundary + 30).unwrap();
+    assert_eq!(
+        report.terminal_failures, 0,
+        "the strict sweep bound leaves the boundary row parked: {report:?}"
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    let resume = req(
+        "pr11-resume",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    let d = handle_command(&store, &config(), &resume, at_boundary + 30).unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "a bound with nothing left to grant is spent, not requeueable"
+    );
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
+/// #710: admission applies the same boundary the request builder
+/// refuses — a `queued` Execution whose derived deadline equals `now`
+/// has no dispatchable instant left, so admitting it only guarantees a
+/// refusal-pause. It settles `runtime_budget_exhausted` instead.
+#[test]
+fn admission_fails_an_execution_at_exactly_its_runtime_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "pr12", Some(NOW));
+    let resume = req(
+        "pr12-resume",
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id,
+            expected_work_version: 1,
+            execution_id: e1.clone(),
+        },
+    );
+    accepted(&handle_command(&store, &config(), &resume, NOW + 10).unwrap());
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.paused_seconds_total, 10, "the short pause is charged");
+
+    // Active time at admission: (limit + 10) elapsed - 10 paused =
+    // limit exactly — the deadline instant itself.
+    let at = NOW + config().budget.runtime_limit_seconds as i64 + 10;
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, at)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+
+/// An outstanding host write defers the paused runtime settle the same
+/// way it defers every other terminal outcome, and the next sweep after
+/// reconciliation records the failure. The pause began after the active
+/// clock was spent — a spent bound is never revived by parking (#710).
 #[test]
 fn sweep_defers_the_paused_runtime_failure_while_a_host_write_is_outstanding() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) = admit_then_pause(&store, "pr3");
+    let (work_id, e1) = admit_then_pause(
+        &store,
+        "pr3",
+        Some(NOW + config().budget.runtime_limit_seconds as i64 + 1),
+    );
     apply_effects(
         &store,
         &[Effect::InsertHostActionIntent {
@@ -8037,6 +9028,7 @@ fn bind_check_request_body_on(
             // wrote it at mint and consumed it at spawn.
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request.request_id.clone(),
                     work_id: w.clone(),
@@ -8649,9 +9641,13 @@ fn record_check_report(
                 subject_work_id: None,
                 subject_execution_id: Some(eid.clone()),
                 fact: ObservationFact::WorkerReport {
+                    violated_ids: vec![],
+                    inconclusive_ids: vec![],
                     invocation_id: InvocationId(check_invocation_id.into()),
                     request_id: request_id.into(),
                     classification,
+                    reason_code: None,
+                    detail: None,
                     report: None,
                     log: None,
                 },
@@ -8679,9 +9675,13 @@ fn emit_check_report(
             subject_work_id: Some(w.clone()),
             subject_execution_id: Some(eid.clone()),
             fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
                 invocation_id: InvocationId(check_invocation_id.into()),
                 request_id: request_id.into(),
                 classification,
+                reason_code: None,
+                detail: None,
                 report: None,
                 log: None,
             },
@@ -9228,7 +10228,9 @@ fn the_unavailable_retry_account_is_policy_configured() {
     let mut cfg = config();
     cfg.policy.unavailable_retries = 1;
     // `check_wedge` under the tightened policy: the configured bound is
-    // stamped into the Work's frozen `WorkPolicy` at acceptance.
+    // stamped into the Work's `WorkPolicy` at acceptance — every field
+    // frozen but the `extend-budget`-widenable
+    // `automatic_time_limit_seconds` (#709).
     let (w, e1) =
         accepted_with_execution(&handle_command(&store, &cfg, &submit("uacfg"), NOW).unwrap());
     seed_completion_evidence_minus_assessment(&store, &w, &e1, "uacfg");
@@ -10283,7 +11285,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -10348,7 +11350,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10400,7 +11402,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -10493,7 +11495,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -10561,6 +11563,52 @@ fn a_v27_store_admits_adopted_verification_subjects() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Regression (#710): a store stamped at v28 predates the pause
+/// accounting — opening it adds `executions.paused_seconds_total`
+/// inside the idempotent upgrade transaction, defaulting every
+/// existing row to zero (the conservative side: the bound then
+/// measures the full wall clock for executions that predate the
+/// field).
+#[test]
+fn a_v28_store_gains_the_paused_seconds_total_column() {
+    let root = temp_root("upgrade-v28-paused");
+    let db = root.join("store.db");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    // Reshape into a faithful v28 file: the pause column is absent.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE executions DROP COLUMN paused_seconds_total; \
+             PRAGMA user_version=28;",
+        )
+        .unwrap();
+    }
+    {
+        let _store = SqliteStore::open(&db, 1).expect("a v28 store upgrades in place");
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 33, "the upgrade lands on the current format");
+        let has_column: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                 WHERE name='paused_seconds_total')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_column, "the v30 migration adds the pause column");
+    }
+    // Re-opening after the upgrade is a no-op, not a second migration.
+    let _ = SqliteStore::open(&db, 1).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (#379, #506): a v16 store lacks both the v17
 /// `invocation_requests.placement_binding` and the v19
 /// `artifact_handoffs.verification_placement` columns; opening it adds
@@ -10581,6 +11629,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
             .transact(|tx| {
                 tx.apply(&Effect::InsertRequest {
                     request: InvocationRequest {
+                        resume_note: None,
                         request_id: format!("{}:inv:0", execution_id.0),
                         work_id: work_id.clone(),
                         execution_id: execution_id.clone(),
@@ -10653,7 +11702,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -10713,8 +11762,101 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 28, "the upgrade lands on the current format");
+    assert_eq!(version, 33, "the upgrade lands on the current format");
     drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
+/// and `invocation_requests.resume_note` columns; opening it adds both
+/// inside the idempotent upgrade transaction, stamped rows survive and
+/// read back as pre-note rows (`resume_note: None`), and a second open
+/// is a no-op because the migration is idempotent.
+#[test]
+fn a_v28_store_gains_the_resume_note_columns() {
+    let root = temp_root("upgrade-v28-resume-note");
+    let db = root.join("store.db");
+    let (execution_id, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, execution_id) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("k-upgrade-v28"), NOW).unwrap(),
+        );
+        let request_id = format!("{}:inv:0", execution_id.0);
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertRequest {
+                    request: InvocationRequest {
+                        resume_note: None,
+                        request_id: request_id.clone(),
+                        work_id,
+                        execution_id: execution_id.clone(),
+                        role: InvocationRole::Coding,
+                        spec_revision: 1,
+                        payload: serde_json::json!({}),
+                        adapter_binding: None,
+                        placement: None,
+                    },
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        (execution_id, request_id)
+    };
+    // Reshape into a faithful v28 file: both v31 columns absent, stamp 28.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE executions DROP COLUMN resume_note; \
+             ALTER TABLE invocation_requests DROP COLUMN resume_note; \
+             PRAGMA user_version=28;",
+        )
+        .unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has, "the reshaped file is a real v28 table");
+        }
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v28 store upgrades in place");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for table in ["executions", "invocation_requests"] {
+            let has: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') \
+                         WHERE name='resume_note')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has, "the v28->v31 migration adds {table}.resume_note");
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 33, "the upgrade lands on the current format");
+    }
+    // The pre-note rows read back unbound — the added columns are NULL on
+    // rows written before they existed.
+    assert!(read_execution(&store, &execution_id).resume_note.is_none());
+    let request = store
+        .transact(|tx| tx.request(&request_id))
+        .unwrap()
+        .expect("the v28 request row survives the upgrade");
+    assert!(request.resume_note.is_none());
+    drop(store);
+    // Re-opening after the upgrade is a no-op, not a second migration.
+    let _ = SqliteStore::open(&db, 1).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -12824,6 +13966,7 @@ fn a_v2_finish_before_the_handoff_row_records_no_push_intent() {
         &[
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: invocation.request_id.clone(),
                     work_id: w.clone(),
@@ -13803,6 +14946,129 @@ fn a_denied_stage_effect_is_terminal_not_a_transport_retry() {
             .contains("denied or the actor was ineligible"),
         "the verdict's own classification surfaces: {:?}",
         e.pause_reason
+    );
+}
+
+/// Regression (#320): the advisory side-effect downgrade binds the
+/// review lanes only. The same `post_comment` action recorded under
+/// the publication role is a required write — `comment_create` covers
+/// ordinary comments the accepted profile requires — so its denied
+/// verdict pauses the lane under `effect_authorization_denied` rather
+/// than degrading to a warning, while a review-lane `post_comment`
+/// records `review_side_effect_warning` and never pauses.
+#[test]
+fn a_denied_comment_pauses_under_publication_and_warns_under_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cm1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let comment = || HostAction::PostComment {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        },
+        expected_head: rev("head-1"),
+        marker: "workloop".into(),
+        body: "note".into(),
+    };
+    let intent = |action_id: &str, role: ActorRole| HostActionIntent {
+        action_id: action_id.into(),
+        work_id: w.clone(),
+        host: host(),
+        repository: repo(),
+        role,
+        actor: publisher(),
+        action: comment(),
+        payload_digest: format!("digest-{action_id}"),
+        status: HostActionStatus::Pending,
+        authenticated_actor: None,
+        effects: vec![],
+        created_seq: 0,
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: intent("act-review-comment", ActorRole::Review),
+            },
+            Effect::InsertHostActionIntent {
+                intent: intent("act-pub-comment", ActorRole::Publication),
+            },
+        ],
+    );
+    let emit = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let classifications = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok(tx
+                    .recovery_decisions(&w)?
+                    .into_iter()
+                    .map(|d| (d.classification, d.signature))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+    };
+
+    // The review lane's failed comment is advisory: a durable warning,
+    // no pause, no transport charge.
+    emit(ObservationFact::HostActionResult {
+        action_id: "act-review-comment".into(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "denied".into(),
+        },
+        effects: vec![],
+    });
+    let decisions = classifications(&store);
+    assert!(
+        decisions
+            .iter()
+            .any(|(c, s)| c == "review_side_effect_warning"
+                && s.as_deref() == Some("act-review-comment")),
+        "the review-lane failure records a warning: {decisions:?}"
+    );
+    let e = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "an advisory failure never pauses the lane"
+    );
+
+    // The publication lane's identical action is a required write: the
+    // denied verdict pauses with the stage-effect classification.
+    emit(ObservationFact::HostActionResult {
+        action_id: "act-pub-comment".into(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "denied".into(),
+        },
+        effects: vec![],
+    });
+    let e = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Pause));
+    let decisions = classifications(&store);
+    assert!(
+        !decisions
+            .iter()
+            .any(|(c, s)| c == "review_side_effect_warning"
+                && s.as_deref() == Some("act-pub-comment")),
+        "a required write never degrades to the advisory warning: {decisions:?}"
     );
 }
 
@@ -15034,7 +16300,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 28, "the upgrade lands on the current format");
+        assert_eq!(version, 33, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -15195,6 +16461,7 @@ fn an_invalid_nothing_produced_collection_requeues_the_producing_role() {
         &[
             Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: fix.request_id.clone(),
                     work_id: _w.clone(),
@@ -15968,4 +17235,1251 @@ fn a_held_reservation_pins_the_publish_ref_until_first_push() {
         publish_ref(&store, &w_burned),
         "dead push history disqualifies the held ref — the mint moves on"
     );
+}
+
+// ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
+
+fn extend_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    seconds: u64,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_seconds: seconds,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn retry_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            expected_execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Seed usage so the work-wide ceiling reads as exceeded by `over`
+/// seconds at NOW — the fixture equivalent of elapsed automatic time.
+/// Returns the Work's recorded `automatic_time_limit_seconds`.
+fn exhaust_automatic_time(store: &SqliteStore, work_id: &WorkId, over: i64) -> u64 {
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - over);
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    limit
+}
+
+/// #709: the recorded extension is the operator answer that makes an
+/// exhausted Work's retry runnable — the successor clears the same
+/// work-wide gate the exhausted ceiling tripped.
+#[test]
+fn an_extended_automatic_time_limit_lets_the_retried_execution_dispatch() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xb1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+
+    // The recorded ceiling settles the queued Execution terminal.
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xb2",
+            &work_id,
+            work_version(&store, &work_id),
+            3600,
+            "operator reviewed the halt; the fix needs more lane time",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let (_, e2) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config(),
+            &retry_execution("xb3", &work_id, work_version(&store, &work_id), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The minted successor is not instantly re-failed: the sweep leaves
+    // it queued under the widened bound and the admission seam admits it.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e2).state,
+        ExecutionState::Queued,
+        "the extension must hold at the sweep's ceiling check"
+    );
+    let admitted = store
+        .transact(|tx| dispatch_once(tx, &config(), NOW))
+        .unwrap();
+    assert!(
+        admitted.contains(&e2),
+        "the retried Execution is dispatchable: {admitted:?}"
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Ready);
+}
+
+/// #709/#741: without a recorded extension the ceiling stays answerable —
+/// `retry` on the exhausted Work is refused `ineligible` at decision
+/// time rather than minting a successor that instantly re-fails.
+#[test]
+fn an_unextended_automatic_time_limit_refuses_the_retry() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xu1"), NOW).unwrap());
+    exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // The unchanged ceiling refuses the retry at decision time — no
+    // dead-letter successor is minted and no version is burned.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("xu2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains("automatic-time ceiling consumed"),
+        "the refusal names the consumed ceiling: {evidence}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the refusal mints no successor Execution"
+    );
+}
+
+/// #709: the extension decision names actor, old and new limits, and
+/// rationale — recorded under the Work's recovery ledger — while the
+/// consumed usage counters stay byte-identical.
+#[test]
+fn extend_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xr1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xr2", &work_id, 1, 3600, "fix needs more lane time"),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_id: accepted_work,
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(accepted_work, &Some(work_id.clone()));
+            assert_eq!(*work_version, Some(2));
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 3600);
+
+    // Consumed automatic time is cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = decisions
+        .iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(row.execution_id.is_none());
+    assert!(
+        row.detail.contains(&format!("{limit} -> {}", limit + 3600)),
+        "old and new limits named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "the actor is named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("fix needs more lane time"),
+        "the rationale is recorded: {}",
+        row.detail
+    );
+    assert_eq!(
+        row.usage_after, usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xp1"), NOW).unwrap());
+    let request = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    if let CommandBody::ExtendBudget {
+        additional_seconds, ..
+    } = &mut other.body
+    {
+        *additional_seconds = 7200;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #709: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, and a missing
+/// rationale are recorded refusals, never silent writes.
+#[test]
+fn extend_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xe1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_budget("xe-unknown", &WorkId("w-missing".into()), 1, 3600, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-stale", &work_id, 99, 3600, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_budget("xe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-over", &work_id, 1, u64::MAX - limit + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-empty", &work_id, 1, 3600, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-blank", &work_id, 1, 3600, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget(
+                "xe-big",
+                &work_id,
+                1,
+                3600,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: the command is not gated on exhaustion — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xf1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xf2", &work_id, 1, 600, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 600);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+/// #709: an extension that does not lift the recorded ceiling above the
+/// automatic seconds already consumed cannot deliver the command's
+/// outcome — the retried successor would instantly re-fail the unchanged
+/// gate — so it is a recorded `invalid_request` naming the consumed
+/// figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xh1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    // Elapsed since first dispatch minus zero recorded human waiting.
+    let used = limit + 100;
+
+    // Strictly below consumed: refused, and the refusal names the
+    // consumed figure in-band.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh2",
+            &work_id,
+            work_version(&store, &work_id),
+            50,
+            "not enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Exactly at consumed: the widened bound leaves the next retry with
+    // no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh3",
+            &work_id,
+            work_version(&store, &work_id),
+            100,
+            "brings the limit exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous limit.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh4",
+            &work_id,
+            work_version(&store, &work_id),
+            200,
+            "enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #709: the sufficiency check reads consumed automatic time the way
+/// the ceiling gates will once the Work's still-open pause closes —
+/// the unclosed span is human-decision waiting, never automatic usage.
+/// While a Work is paused, an extension clearing the pause-excluding
+/// figure is accepted, a still-insufficient one is refused naming that
+/// same figure, and the recorded usage row is untouched.
+#[test]
+fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "xj1", Some(NOW - 2000));
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    let limit = exhaust_automatic_time(&store, &work_id, 3600);
+    // Elapsed since first dispatch is `limit + 3600`; the open pause
+    // covers the last 2000s of it, so the figure the gates will read
+    // once the pause folds is `limit + 1600`.
+    let used = limit + 1600;
+
+    // A widening that lands between the real consumed figure and the
+    // pause-inflated one is refused — naming the real figure.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj2",
+            &work_id,
+            work_version(&store, &work_id),
+            1000,
+            "does not clear the real consumed figure",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the pause-excluding figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Clearing the real figure is accepted — the open pause is not
+    // automatic usage.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj3",
+            &work_id,
+            work_version(&store, &work_id),
+            2000,
+            "clears the consumed ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    // The charge was read-side only: the recorded usage row — and the
+    // snapshot riding the ledger — keeps the un-inflated stored values.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "the open pause is not folded early"
+    );
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert_eq!(
+        row.usage_after,
+        serde_json::to_value(&usage).unwrap(),
+        "the ledger snapshot carries the recorded row, not the derivation"
+    );
+}
+
+/// #709: the rationale lands verbatim on the durable ledger, so it is
+/// byte-bounded like the resume note — an over-bound text is a typed
+/// `invalid_request` refusal whose evidence names a length and a
+/// digest, never the operator's text; nothing moves.
+#[test]
+fn an_over_bound_rationale_is_a_typed_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj4"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let rationale = "x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xj5", &work_id, 1, 3600, &rationale),
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::InvalidRequest);
+            let joined = evidence.join(" ");
+            assert!(
+                joined.contains(&(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1).to_string()),
+                "the refusal names the offending length: {joined}"
+            );
+            assert!(joined.contains("sha256:"), "the refusal names a digest");
+            assert!(
+                !joined.contains(&rationale[..64]),
+                "the refusal never echoes the rationale text"
+            );
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: exactly `MAX_EXTEND_BUDGET_RATIONALE_BYTES` is inside the
+/// bound — the byte boundary is inclusive on the UTF-8 length.
+#[test]
+fn a_rationale_at_the_byte_bound_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj6"), NOW).unwrap());
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj7",
+            &work_id,
+            1,
+            3600,
+            &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES),
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #709: an extension that carries the recorded ceiling to or past the
+/// i64 deadline domain saturates the derived supervision deadline — the
+/// widened bound reads as "far future", never a wrapped instant or a
+/// panicking add.
+#[test]
+fn an_extension_past_i64_saturates_the_supervision_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xg1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // Exactly i64::MAX: `first + limit` overflows the i64 domain.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg2",
+            &work_id,
+            work_version(&store, &work_id),
+            i64::MAX as u64 - limit,
+            "effectively unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+
+    // Beyond i64::MAX: the cast itself would wrap negative.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg3",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "still unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+}
+
+// ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
+
+fn extend_fix_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    invocations: u32,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendFixBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_invocations: invocations,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn resume_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Drive a queued Execution into the `fix_budget_exhausted` pause the
+/// dispatch gate records: the Work-wide fix account reads spent and the
+/// resolved role is `Fix`.
+fn pause_on_fix_budget(store: &SqliteStore, work_id: &WorkId, execution_id: &ExecutionId) {
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.fix_invocations_used = bound;
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    let mut execution = read_execution(store, execution_id);
+    let from = execution.state.clone();
+    execution.next_role = Some(InvocationRole::Fix);
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution,
+            expected_state: from,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), execution_id, NOW)?.is_none(),
+                "the spent fix bound pauses the dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(store, execution_id);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the pause records its decision"
+    );
+}
+
+/// #769: the pause was unanswerable — `resume` re-evaluates the
+/// unchanged bound at the dispatch boundary and re-pauses.
+#[test]
+fn a_fix_budget_exhausted_pause_re_pauses_on_a_bare_resume() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fb1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fb2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The next dispatch pass re-reads the unchanged bound and re-pauses
+    // — the resume alone cannot satisfy the OperatorDecision.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+}
+
+/// #769 AC: pause → raise → resume → fix minted. The recorded
+/// extension is the operator answer that lets the resumed Execution
+/// clear the same gate the spent bound tripped.
+#[test]
+fn an_extended_fix_budget_lets_the_resumed_execution_mint_a_fix() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fr1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fr2",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "reviewed the halt; the converge needs two more fixes",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "fix_invocation_limit_extended",
+                    "previous_invocations": bound,
+                    "new_invocations": bound + 2,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let ledger = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = ledger
+        .iter()
+        .find(|d| d.classification == "fix_budget_extension")
+        .expect("the bound raise is recorded on the recovery ledger");
+    assert!(
+        row.detail.contains(&format!("{bound} -> {}", bound + 2)),
+        "old and new bounds named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "actor named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("reviewed the halt"),
+        "rationale recorded: {}",
+        row.detail
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fr3", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The raised bound clears the same dispatch gate: the resumed
+    // Execution mints its Fix instead of re-pausing.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "the widened bound admits the fix dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.fix_invocations_used,
+        bound + 1,
+        "the minted fix charges the account under the widened bound"
+    );
+}
+
+/// #769: the extension decision names actor, old and new bounds, and
+/// rationale on the recovery ledger — while consumed
+/// `fix_invocations_used` stays byte-identical.
+#[test]
+fn extend_fix_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fd1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .unwrap_or_else(|| WorkUsage::new(&work_id)),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fd2", &work_id, 1, 2, "converge needs more fixes"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.max_fix_invocations, bound + 2);
+
+    // Consumed fix invocations are cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .find(|d| d.classification == "fix_budget_extension")
+            .expect("the operator decision is recorded")
+            .usage_after,
+        usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_fix_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fp1"), NOW).unwrap());
+    let request = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    if let CommandBody::ExtendFixBudget {
+        additional_invocations,
+        ..
+    } = &mut other.body
+    {
+        *additional_invocations = 4;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #769: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, a missing rationale,
+/// and a widening that cannot clear the consumed account are recorded
+/// refusals, never silent writes.
+#[test]
+fn extend_fix_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fe1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_fix_budget("fe-unknown", &WorkId("w-missing".into()), 1, 2, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-stale", &work_id, 99, 2, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_fix_budget("fe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-over", &work_id, 1, u32::MAX - bound + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-empty", &work_id, 1, 2, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-blank", &work_id, 1, 2, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget(
+                "fe-big",
+                &work_id,
+                1,
+                2,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.max_fix_invocations, bound,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #769: an extension that does not lift the recorded bound above the
+/// fix invocations already consumed cannot deliver the command's
+/// outcome — the resumed Execution would instantly re-pause on the
+/// unchanged gate — so it is a recorded `invalid_request` naming the
+/// consumed figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_fix_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    // The pause charges `used` to exactly `bound`, so any positive
+    // delta clears it; the boundary only bites when the consumed
+    // account already exceeds the recorded bound — the shape a
+    // repaired store row (the w-145 surgery class) can leave. Seed it.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.fix_invocations_used = bound + 1;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let used = bound + 1;
+
+    // Exactly at consumed: the widened bound leaves the next dispatch
+    // with no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs2",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "brings the bound exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("fix_invocations_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "fix_budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous bound.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs4",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "enough to clear the bound",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #769: the command is not gated on the pause — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fx1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fx2", &work_id, 1, 1, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.max_fix_invocations, bound + 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
 }

@@ -64,7 +64,7 @@ type CheckResult = "pending" | "passed" | "failed" | "unknown";
 type RejectionCode = "invalid_request" | "unauthorized" | "stale_work_version"
 	| "stale_head" | "ineligible" | "ownership_uncertain"
 	| "capacity_exhausted" | "source_unavailable" | "idempotency_conflict"
-	| "resource_conflict" | "unsupported_capability";
+	| "resource_conflict" | "unsupported_capability" | "configuration_invalid";
 
 type Actor = { kind: "human" | "automation"; external_id: string };
 type CommandMeta = { actor: Actor; origin: string; idempotency_key: string };
@@ -82,7 +82,11 @@ type CommandEffect =
 	| { kind: "execution_created"; execution_id: ExecutionId }
 	| { kind: "resources_claimed"; expires_at?: string }
 	| { kind: "resources_released" }
-	| { kind: "state_changed" };
+	| { kind: "state_changed" }
+	| { kind: "automatic_time_limit_extended"; previous_seconds: number;
+	    new_seconds: number }
+	| { kind: "fix_invocation_limit_extended"; previous_invocations: number;
+	    new_invocations: number };
 
 type CommandRequest = CommandMeta & (
 	| { kind: "submit"; intent: string; issue_refs: IssueRef[];
@@ -92,6 +96,8 @@ type CommandRequest = CommandMeta & (
 	| (ExistingWork & (
 		| { kind: "retry"; expected_execution_id: ExecutionId }
 		| { kind: "resume"; execution_id: ExecutionId }
+		| { kind: "extend_budget"; additional_seconds: number; rationale: string }
+		| { kind: "extend_fix_budget"; additional_invocations: number; rationale: string }
 		| { kind: "cancel"; execution_id?: ExecutionId }
 		| { kind: "acknowledge"; attention_id: string }
 		| { kind: "judge_findings"; expected_head: CommitRevision; decisions: FindingDecision[] }

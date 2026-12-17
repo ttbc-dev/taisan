@@ -338,13 +338,20 @@ fn attention_views(
         .observations_for_work(work_id)?
         .into_iter()
         .filter(|observation| {
-            // A merge-detection check is ordering bookkeeping — evidence
-            // of the read itself, minted fresh every pass — so it must
-            // not count as new Work evidence: its per-pass record would
-            // mint a new occurrence id and resurface an acknowledged
-            // Attention on every pass.
+            // Per-pass bookkeeping — evidence of the read itself, not
+            // new Work evidence — must not count: its per-pass record
+            // would mint a new occurrence id and resurface an
+            // acknowledged Attention on every pass. A merge-detection
+            // check is ordering bookkeeping minted fresh every pass; a
+            // scoped capability report is stamped with its Work only to
+            // bound the `capability_held` re-drive (#454), and its real
+            // consequences (minted intents, stage effects) carry their
+            // own evidence facts.
             observation.subject_execution_id.is_none()
-                && !matches!(observation.fact, ObservationFact::MergeCheck { .. })
+                && !matches!(
+                    observation.fact,
+                    ObservationFact::MergeCheck { .. } | ObservationFact::CapabilityReport { .. }
+                )
         })
         .count();
     let occurrence = format!(
@@ -1549,10 +1556,11 @@ pub enum WriterState {
 pub struct SupervisionRecord {
     pub execution_id: ExecutionId,
     /// The earliest bound supervision must act on, as a wall-clock
-    /// instant: the Execution's runtime deadline once dispatched, and
-    /// the Work-wide automatic-time deadline once the chain has a first
-    /// dispatch (shifted by recorded human-decision waiting, which the
-    /// ceiling excludes). `None` while neither bound is anchored.
+    /// instant: the Execution's active-runtime deadline once dispatched
+    /// (shifted by durably excluded pause spans, evaluated at `now`),
+    /// and the Work-wide automatic-time deadline once the chain has a
+    /// first dispatch (shifted by recorded human-decision waiting, which
+    /// the ceiling excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1569,13 +1577,18 @@ pub struct SupervisionRecord {
 pub fn supervision(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
+    now_unix_seconds: i64,
 ) -> Result<Option<SupervisionRecord>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
-    let mut deadline = execution
-        .started_unix_seconds
-        .map(|s| s + execution.budget.runtime_limit_seconds as i64);
+    // `runtime_deadline_unix_seconds` already saturates its recorded
+    // per-Execution u64 terms at the i64 instant domain; the Work-wide
+    // ceiling below — `automatic_time_limit_seconds`, the bound
+    // `extend-budget` widens (#709) — is clamped the same way: a bound
+    // past i64::MAX reads as "far future", never a wrapped or panicking
+    // deadline.
+    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
@@ -1584,8 +1597,8 @@ pub fn supervision(
         // First dispatch + the limit + excluded human waiting = the
         // wall-clock instant the automatic-time ceiling fires.
         let work_deadline = first
-            + work.policy.automatic_time_limit_seconds as i64
-            + usage.human_wait_seconds_total as i64;
+            .saturating_add(bounded_seconds(work.policy.automatic_time_limit_seconds))
+            .saturating_add(bounded_seconds(usage.human_wait_seconds_total));
         deadline = Some(deadline.map_or(work_deadline, |d| d.min(work_deadline)));
     }
     let holder = ReservationHolder::Execution {
@@ -1610,6 +1623,12 @@ pub fn supervision(
         capacity_slot,
         writer_state: writer_state_of(tx, &execution)?,
     }))
+}
+
+/// A recorded u64 seconds bound clamped into the i64 wall-clock domain
+/// the deadline arithmetic works in.
+fn bounded_seconds(seconds: u64) -> i64 {
+    seconds.min(i64::MAX as u64) as i64
 }
 
 /// The writer liveness the record reports. An unresolved writer reads
@@ -1683,7 +1702,7 @@ pub fn current_read(
     subject: &ReadSubject,
 ) -> Result<Option<RecordedRead>, StoreError> {
     let mut current: Option<RecordedRead> = None;
-    for o in tx.all_observations()? {
+    for o in tx.observations_of_kind("host_read")? {
         let ObservationFact::HostRead {
             subject: s,
             revision,

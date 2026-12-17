@@ -100,8 +100,22 @@ pub enum StopReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     /// The probe exited inside the bound; `success` is the exit status
-    /// and `stdout` its captured output.
-    Exited { stdout: Vec<u8>, success: bool },
+    /// and `stdout` its captured output. `exit_code` is the proven
+    /// normal-exit status — `None` on a signal death or an unproven
+    /// status, which is never invented. `stderr` is the bounded
+    /// diagnostic capture the port retained (a fixed prefix, drained
+    /// to EOF past the cap so a chatty probe can neither grow memory
+    /// nor block on a full pipe); it is diagnostic detail only and
+    /// never part of the declared payload. `stderr_truncated` marks a
+    /// clipped or otherwise incomplete capture — an incomplete
+    /// capture is never reported as a clean empty one.
+    Exited {
+        stdout: Vec<u8>,
+        success: bool,
+        exit_code: Option<i32>,
+        stderr: Vec<u8>,
+        stderr_truncated: bool,
+    },
     /// The bound elapsed: the probe's process group and leader were
     /// signalled to stop and the leader was reaped. No partial output
     /// is trusted.

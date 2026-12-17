@@ -15,7 +15,10 @@
 //! and Attention derivation always run because they decide protective,
 //! read-only outcomes rather than starting work. A phase-level
 //! infrastructure failure aborts the pass: remaining phases report
-//! `pass_aborted` and the failure surfaces once. A SIGINT/SIGTERM
+//! `pass_aborted` and the failure surfaces once — then the driver
+//! continues on the next interval, and only
+//! `MAX_CONSECUTIVE_ABORTED_PASSES` consecutive aborted passes exit
+//! loud (#601). A SIGINT/SIGTERM
 //! shutdown signal finishes the current phase boundary and exits —
 //! the remaining phases report `shutdown` and the next run re-enters
 //! through phase order; workers are never touched by the signal.
@@ -71,6 +74,23 @@ pub const RECOVERY_ITEMS_PER_TICK: usize = 16;
 /// earlier phase's workload outgrows the tick.
 pub const STARVATION_BOUND: u32 = 3;
 
+/// host_outbox's own bound (#744): produced work can never land while
+/// its intents wait in the outbox, so the phase must never report
+/// `tick.deadline` for two consecutive passes with items outstanding —
+/// it escalates after a single deferral, not the general bound.
+pub const OUTBOX_STARVATION_BOUND: u32 = 1;
+
+/// The consecutive `tick.deadline` deferrals a gated phase tolerates
+/// before its guaranteed slot: the host outbox escalates after one
+/// (#744), every other gated phase keeps [`STARVATION_BOUND`].
+fn starvation_bound(index: usize) -> u32 {
+    if PHASES[index] == "host_outbox" {
+        OUTBOX_STARVATION_BOUND
+    } else {
+        STARVATION_BOUND
+    }
+}
+
 /// Owner-approved per-pass bound on Attention derivation (#721): an
 /// unscoped pass derives at most this many Works, rotating over the
 /// store's `works()` order so the per-Work derivation cost is bounded
@@ -97,6 +117,99 @@ pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
 /// documented bound, while over-restoring costs one bounded
 /// escalated slot — the safe direction for an anti-starvation bound.
 pub const RESUME_REPORT_SCAN_BOUND: usize = 128;
+
+/// Consecutive aborted passes the driver tolerates before failing
+/// loud (#601). A phase-level infrastructure failure aborts only the
+/// tick in which it occurs — a transient coordinator-side fault
+/// (mirror staleness, a one-off store error) self-heals on the next
+/// interval — so one abort must never kill supervision of every
+/// execution. A streak this long cannot self-heal: a persistently
+/// broken installation still exits instead of spinning forever.
+pub const MAX_CONSECUTIVE_ABORTED_PASSES: u32 = 5;
+
+/// The run's consecutive-abort streak (#601), carried by the loop
+/// across passes. Every pass records its outcome: a pass aborted by
+/// a phase-level failure extends the streak, a pass that ran at
+/// least one phase without a `failed` report closes it, and a pass
+/// that ran no phase at all — every entry skipped before its slot on
+/// a shutdown boundary — proves nothing about the installation, so
+/// it neither extends nor closes the streak. The driver exits with
+/// the last abort reason only once the streak reaches
+/// [`MAX_CONSECUTIVE_ABORTED_PASSES`]; a run that ends inside an
+/// open streak (bounded `--once`/`--ticks`, or shutdown) reports
+/// that reason rather than a clean terminal envelope, so a failed
+/// pass still surfaces once via the loop's own output and exit
+/// status.
+#[derive(Debug, Default)]
+pub struct AbortStreak {
+    consecutive: u32,
+    pending_reason: Option<String>,
+}
+
+impl AbortStreak {
+    /// Record one pass's outcome, returning the abort reason the
+    /// driver must exit with once the streak reaches
+    /// [`MAX_CONSECUTIVE_ABORTED_PASSES`]. Below the bound the
+    /// aborted pass degrades to its own tick — `None` keeps the loop.
+    /// Only a pass that completed at least one phase closes the
+    /// streak: an aborted-free report whose phases were all skipped
+    /// before their slots (a shutdown landing at the boundary) ran no
+    /// work, so it is no evidence the installation healed.
+    pub fn record(&mut self, report: &TickReport) -> Option<String> {
+        match report.abort_reason() {
+            Some(reason) => {
+                self.consecutive += 1;
+                self.pending_reason = Some(reason.clone());
+                (self.consecutive >= MAX_CONSECUTIVE_ABORTED_PASSES).then_some(reason)
+            }
+            None => {
+                if report.phases.iter().any(|p| p.status == "completed") {
+                    self.consecutive = 0;
+                    self.pending_reason = None;
+                }
+                None
+            }
+        }
+    }
+
+    /// The abort reason a run ending now still owes its terminal
+    /// envelope — `Some` while a streak is open, `None` once a clean
+    /// pass has resolved it.
+    pub fn pending_reason(&self) -> Option<&str> {
+        self.pending_reason.as_deref()
+    }
+
+    /// Whether the pass boundary may evaluate intake scheduling. A
+    /// pass that aborted launches no selector — a selector built on a
+    /// faulted pass builds on the same failure — and a streak still
+    /// open suppresses scheduling until a pass that ran at least one
+    /// phase closes it: a boundary pass whose every phase skipped
+    /// before its slot ran no work and is no evidence of health. The
+    /// idle-gap tick gates on `pending_reason` alone — it has no
+    /// fresh report to consult — so an open streak suppresses
+    /// scheduling at both sites.
+    pub fn may_schedule_intake(&self, report: &TickReport) -> bool {
+        !report.aborted && self.pending_reason.is_none()
+    }
+
+    /// The reason a degraded-pass diagnostic may print for this pass,
+    /// if any. Only the pass that itself aborted owns a degraded line:
+    /// `pending_reason` stays set across a later pass that ran no work
+    /// inside the open streak — every phase skipped before its slot on
+    /// a shutdown boundary — and attributing the earlier abort's reason
+    /// to that pass would report a failure it did not have. The notice
+    /// also claims the loop continues, so a run that ends on this pass
+    /// (a bounded `--once`/`--ticks` last pass or one already under
+    /// shutdown) prints no `; continuing` — the pending reason it still
+    /// owes is reported by the terminal error envelope instead.
+    pub fn degraded_notice(&self, report: &TickReport, run_continues: bool) -> Option<&str> {
+        if report.aborted && run_continues {
+            self.pending_reason()
+        } else {
+            None
+        }
+    }
+}
 
 /// Per-run scheduling state the driver carries across passes (#721):
 /// the consecutive `tick.deadline` deferral streak of each phase and
@@ -153,7 +266,7 @@ impl TickSchedule {
                 match phase.status.as_str() {
                     "deferred" => {
                         schedule.deferrals[index] += 1;
-                        if schedule.deferrals[index] >= STARVATION_BOUND {
+                        if schedule.deferrals[index] >= starvation_bound(index) {
                             // The bound is all the gate reads: a
                             // longer streak escalates the same way.
                             streak_open[index] = false;
@@ -188,7 +301,8 @@ impl TickSchedule {
             // a phase did not strictly need.
             for (index, open) in streak_open.iter().enumerate() {
                 if *open {
-                    schedule.deferrals[index] = schedule.deferrals[index].max(STARVATION_BOUND);
+                    schedule.deferrals[index] =
+                        schedule.deferrals[index].max(starvation_bound(index));
                 }
             }
         }
@@ -198,7 +312,7 @@ impl TickSchedule {
     /// The deadline a gated phase runs under this pass, or `None` when
     /// the pass defers it. Inside the tick deadline the phase runs
     /// under `deadline` and its streak clears. Past the deadline the
-    /// phase defers while its streak is under [`STARVATION_BOUND`];
+    /// phase defers while its streak is under [`starvation_bound`];
     /// once the streak reaches the bound the phase is guaranteed the
     /// slot and runs under a fresh bounded slice of one tick measured
     /// from now — its per-item deadline checks then drain up to the
@@ -211,7 +325,7 @@ impl TickSchedule {
         if now < deadline {
             self.deferrals[index] = 0;
             Some(deadline)
-        } else if self.deferrals[index] >= STARVATION_BOUND {
+        } else if self.deferrals[index] >= starvation_bound(index) {
             self.deferrals[index] = 0;
             Some(now + tick_seconds)
         } else {
@@ -1702,6 +1816,8 @@ mod tests {
             lanes: LanePolicy::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2036,56 +2152,132 @@ mod tests {
         "completed",
     ];
 
-    /// #721: a phase deferred `STARVATION_BOUND` passes in a row is
+    /// #721: a phase deferred its bound's worth of passes in a row is
     /// guaranteed the next slot — the gate escalates it to a fresh
     /// bounded slice instead of deferring forever, and the streak then
-    /// restarts so a still-overloaded pass defers again.
+    /// restarts so a still-overloaded pass defers again. #744 tightens
+    /// the bound for `host_outbox` alone: produced work can never land
+    /// while its intents wait, so it escalates after a single
+    /// deferral rather than the general `STARVATION_BOUND`.
     #[test]
-    fn starved_gated_phases_escalate_after_the_bound() {
+    fn starved_gated_phases_escalate_after_their_bounds() {
         let store = SqliteStore::in_memory(2).unwrap();
         let settings = settings();
         let mut schedule = TickSchedule::default();
         let mut host = FixtureGithub::new();
         let calls = std::cell::Cell::new(0u32);
-        for pass_index in 0..STARVATION_BOUND {
-            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
-            assert_eq!(
-                statuses(&report),
-                DEFERRED_PASS,
-                "pass {pass_index} defers every gated phase: {:?}",
-                report.phases
-            );
-        }
-        // The bound is reached: every gated phase escalates and runs —
-        // the publication and recovery phases can never starve longer
-        // than `STARVATION_BOUND` consecutive passes.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "the first blown pass defers every gated phase: {:?}",
+            report.phases
+        );
+        // host_outbox tolerates exactly one deferral: the next pass
+        // escalates it while every other gated phase's streak is
+        // still under the general bound.
+        let mut outbox_escalated = DEFERRED_PASS;
+        outbox_escalated[4] = "completed";
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            outbox_escalated,
+            "host_outbox escalates after a single deferral: {:?}",
+            report.phases
+        );
+        // Its streak restarts: the next blown pass defers it again —
+        // the guarantee is a bounded deferral, not a lifted deadline.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            statuses(&report),
+            DEFERRED_PASS,
+            "host_outbox's streak restarts after escalation: {:?}",
+            report.phases
+        );
+        // The general bound is reached: every remaining gated phase
+        // escalates and runs — and host_outbox, one deferral deep
+        // again, escalates on the same pass.
         let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         assert!(
             report.phases.iter().all(|p| p.status != "deferred"),
             "the escalated pass runs every gated phase: {:?}",
             report.phases
         );
-        for index in [4, 6, 7] {
-            assert_eq!(
-                report.phases[index].status, "completed",
-                "the starved phase {} ran: {:?}",
-                PHASES[index], report.phases
-            );
-        }
         assert!(
             report.deadline_exceeded,
             "an escalated pass still reports the overrun honestly: {:?}",
             report.phases
         );
-        // Escalation resets the streak: the next blown pass defers
-        // again — the guarantee is a bounded deferral, not a lifted
-        // deadline.
         let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         assert_eq!(
             statuses(&report),
             DEFERRED_PASS,
-            "the streak restarts after escalation: {:?}",
+            "the streaks restart after escalation: {:?}",
             report.phases
+        );
+    }
+
+    /// #744's load-scale evidence: with an outstanding intent every
+    /// pass and the deadline blown at the first gate, `host_outbox`
+    /// never reports `deferred`/`tick.deadline` twice in a row — the
+    /// alternating escalate/defer pattern drains the backlog a bounded
+    /// slice at a time.
+    #[test]
+    fn host_outbox_never_defers_two_consecutive_passes_with_outstanding_items() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit(&store, "k-outbox-streak");
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut streak = 0u32;
+        let mut seeded = 0u32;
+        let mut applied = 0usize;
+        for pass in 0..8 {
+            // Keep at least one intent outstanding: the criterion binds
+            // only while the outbox owes the pass real work.
+            let outstanding = store
+                .transact(|tx| tx.action_intents())
+                .unwrap()
+                .iter()
+                .any(|i| matches!(i.status, HostActionStatus::Pending));
+            if !outstanding {
+                seeded += 1;
+                insert_outbox_intent(
+                    &store,
+                    &w,
+                    push_intent(&format!("work/streak-{seeded}"), "head-1"),
+                    HostActionStatus::Pending,
+                );
+            }
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            let outbox = &report.phases[4];
+            assert_eq!(outbox.phase, "host_outbox");
+            if outbox.status == "deferred" {
+                streak += 1;
+                assert_eq!(
+                    outbox.reason.as_deref(),
+                    Some("tick.deadline"),
+                    "the deferral is the deadline, not another reason: {outbox:?}"
+                );
+                assert!(
+                    streak < 2,
+                    "host_outbox deferred {streak} passes in a row with outstanding items at pass {pass}: {:?}",
+                    report.phases
+                );
+            } else {
+                streak = 0;
+            }
+            applied = store
+                .transact(|tx| tx.action_intents())
+                .unwrap()
+                .iter()
+                .filter(|i| i.status == HostActionStatus::Applied)
+                .count();
+        }
+        assert!(
+            applied >= 2,
+            "the escalated slots drained work between deferrals: {applied} applied"
         );
     }
 
@@ -2107,7 +2299,7 @@ mod tests {
         let mut schedule = TickSchedule::default();
         let mut host = FixtureGithub::new();
         let calls = std::cell::Cell::new(0u32);
-        for _ in 0..STARVATION_BOUND {
+        for _ in 0..OUTBOX_STARVATION_BOUND {
             run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
         }
         assert_eq!(
@@ -2468,8 +2660,8 @@ mod tests {
         }
         for index in [0, 1, 2, 3, 4, 6, 7] {
             assert!(
-                worst[index] <= STARVATION_BOUND,
-                "{} deferred {} passes in a row, beyond the bound",
+                worst[index] <= starvation_bound(index),
+                "{} deferred {} passes in a row, beyond its bound",
                 PHASES[index],
                 worst[index]
             );
@@ -2565,24 +2757,35 @@ mod tests {
             report.phases
         );
         // A shorter trailing streak resumes mid-count: two deferred
-        // reports seed a streak of two, and the next blown pass is
-        // the bound's third — the pass after escalates.
+        // reports seed a streak of two — the next blown pass is the
+        // general bound's third while host_outbox, already at its
+        // own bound of one, escalates immediately.
         let store2 = SqliteStore::in_memory(2).unwrap();
         for _ in 0..STARVATION_BOUND - 1 {
             append_report(&store2, &DEFERRED_PASS, "pass_aborted", &[], None);
         }
         let mut resumed = TickSchedule::resumed(&store2).unwrap();
         let calls = std::cell::Cell::new(0u32);
+        let mut outbox_escalated = DEFERRED_PASS;
+        outbox_escalated[4] = "completed";
         let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
         assert_eq!(
             statuses(&report),
-            DEFERRED_PASS,
-            "the seeded streak still needs one more deferral: {:?}",
+            outbox_escalated,
+            "host_outbox's restored streak is already at its bound: {:?}",
             report.phases
         );
+        // The general phases now reach their bound and escalate;
+        // host_outbox's reset streak defers once again.
+        let mut general_escalated = DEFERRED_PASS;
+        for status in general_escalated.iter_mut() {
+            *status = "completed";
+        }
+        general_escalated[4] = "deferred";
         let report = run_blown_pass(&store2, &settings, &mut resumed, &mut host, &calls);
-        assert!(
-            report.phases.iter().all(|p| p.status != "deferred"),
+        assert_eq!(
+            statuses(&report),
+            general_escalated,
             "the resumed streak reaches the bound: {:?}",
             report.phases
         );
@@ -2659,7 +2862,8 @@ mod tests {
         let resumed = TickSchedule::resumed(&store3).unwrap();
         for index in [0, 1, 2, 3, 4, 6, 7] {
             assert_eq!(
-                resumed.deferrals[index], STARVATION_BOUND,
+                resumed.deferrals[index],
+                starvation_bound(index),
                 "{}'s unresolved streak restores as at-bound",
                 PHASES[index]
             );
@@ -3028,7 +3232,7 @@ mod tests {
         );
         // The supervision record exposes the deadline that fired.
         let record = store
-            .transact(|tx| projection::supervision(tx, &e))
+            .transact(|tx| projection::supervision(tx, &e, NOW))
             .unwrap()
             .unwrap();
         assert!(
@@ -3588,6 +3792,282 @@ mod tests {
         assert_eq!(
             report.abort_reason().as_deref(),
             Some("tick aborted in phase retention_sweep")
+        );
+    }
+
+    /// #601: one aborted pass degrades — the streak records the
+    /// reason but does not exit the driver, and the next clean pass
+    /// closes the streak. The reports are real `run_pass` output:
+    /// the retention-bounds fault fails the sweep phase, the default
+    /// settings pass completes all nine.
+    #[test]
+    fn a_single_aborted_pass_degrades_and_the_loop_continues() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        let mut streak = AbortStreak::default();
+        let first = run(&store, &aborted_settings, None, &mut || NOW);
+        assert!(first.aborted);
+        assert_eq!(
+            streak.record(&first),
+            None,
+            "below the bound an aborted pass degrades to its own tick"
+        );
+        assert_eq!(
+            streak.pending_reason(),
+            Some("tick aborted in phase retention_sweep"),
+            "an open streak still owes its reason to a run that ends on it"
+        );
+
+        let next = run(&store, &settings(), None, &mut || NOW);
+        assert!(!next.aborted);
+        assert_eq!(
+            statuses(&next),
+            vec!["completed"; PHASES.len()],
+            "the next tick re-enters the full phase order"
+        );
+        assert_eq!(streak.record(&next), None);
+        assert_eq!(streak.pending_reason(), None);
+    }
+
+    /// #601: a consecutive run of aborted passes reaching the named
+    /// bound exits loud with the last abort reason — a persistently
+    /// broken installation fails instead of spinning forever.
+    #[test]
+    fn consecutive_aborted_passes_exit_at_the_bound() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        let mut streak = AbortStreak::default();
+        for _ in 1..MAX_CONSECUTIVE_ABORTED_PASSES {
+            let report = run(&store, &aborted_settings, None, &mut || NOW);
+            assert_eq!(
+                streak.record(&report),
+                None,
+                "below the bound every aborted pass degrades and continues"
+            );
+        }
+        let report = run(&store, &aborted_settings, None, &mut || NOW);
+        assert_eq!(
+            streak.record(&report).as_deref(),
+            Some("tick aborted in phase retention_sweep"),
+            "the bound exits with the last abort reason"
+        );
+    }
+
+    /// #601: only *consecutive* aborts reach the bound — a pass that
+    /// ran at least one phase without a `failed` report closes the
+    /// streak, so a transient burst separated by working ticks never
+    /// accumulates to an exit. A shutdown-ended pass whose every
+    /// phase was skipped before its slot ran no work: it is neither
+    /// an abort nor evidence of health, so the streak stays open.
+    #[test]
+    fn a_non_aborted_pass_resets_the_consecutive_abort_streak() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        let mut streak = AbortStreak::default();
+        for _ in 1..MAX_CONSECUTIVE_ABORTED_PASSES {
+            let report = run(&store, &aborted_settings, None, &mut || NOW);
+            assert_eq!(streak.record(&report), None);
+        }
+        // One clean pass closes the streak entirely.
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert_eq!(streak.pending_reason(), None);
+
+        // Reopen the streak, then land a shutdown-ended pass: all nine
+        // phases skipped before their slots — no phase ran, so the
+        // report is no evidence the installation healed and the open
+        // streak must survive it.
+        let report = run(&store, &aborted_settings, None, &mut || NOW);
+        assert_eq!(streak.record(&report), None);
+        let shutdown = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: false,
+            phases: PHASES
+                .iter()
+                .map(|name| PhaseReport::skipped(name, "shutdown"))
+                .collect(),
+        };
+        assert_eq!(streak.record(&shutdown), None);
+        assert_eq!(
+            streak.pending_reason(),
+            Some("tick aborted in phase retention_sweep"),
+            "a pass that ran no phase leaves the streak open"
+        );
+        // The next working pass still closes it.
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert_eq!(streak.pending_reason(), None);
+
+        // The fresh streak counts from zero — reaching the bound again
+        // needs the full run of consecutive aborts.
+        for _ in 1..MAX_CONSECUTIVE_ABORTED_PASSES {
+            let report = run(&store, &aborted_settings, None, &mut || NOW);
+            assert_eq!(
+                streak.record(&report),
+                None,
+                "the reset streak counts consecutive aborts only"
+            );
+        }
+        let report = run(&store, &aborted_settings, None, &mut || NOW);
+        assert_eq!(
+            streak.record(&report).as_deref(),
+            Some("tick aborted in phase retention_sweep")
+        );
+    }
+
+    /// #601: an open abort streak suppresses intake scheduling at the
+    /// pass boundary exactly as inside the idle gap. A pass that ran
+    /// no phase — every entry `shutdown`-skipped before its slot — is
+    /// no evidence of health: it must not re-open scheduling while
+    /// the streak's reason is still pending. Only a pass that
+    /// completed at least one phase closes the streak and re-opens
+    /// scheduling.
+    #[test]
+    fn an_open_abort_streak_suppresses_pass_boundary_intake() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        // No streak yet: a clean pass may evaluate scheduling.
+        let mut streak = AbortStreak::default();
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert!(streak.may_schedule_intake(&clean));
+
+        // An aborted pass opens the streak and suppresses scheduling.
+        let aborted = run(&store, &aborted_settings, None, &mut || NOW);
+        assert!(aborted.aborted);
+        assert_eq!(streak.record(&aborted), None);
+        assert!(
+            !streak.may_schedule_intake(&aborted),
+            "a faulted pass launches no selector"
+        );
+
+        // A shutdown-boundary pass ran no work: the streak stays open
+        // and scheduling stays suppressed — the same suppression the
+        // idle gap applies.
+        let shutdown = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: false,
+            phases: PHASES
+                .iter()
+                .map(|name| PhaseReport::skipped(name, "shutdown"))
+                .collect(),
+        };
+        assert_eq!(streak.record(&shutdown), None);
+        assert!(
+            !streak.may_schedule_intake(&shutdown),
+            "a zero-phase pass inside an open streak launches no intake"
+        );
+
+        // The next clean pass closes the streak and re-opens
+        // scheduling.
+        let clean = run(&store, &settings(), None, &mut || NOW);
+        assert_eq!(streak.record(&clean), None);
+        assert!(streak.may_schedule_intake(&clean));
+    }
+
+    /// #601 review: the degraded-pass diagnostic names only the pass
+    /// that itself aborted while the loop continues. A streak left
+    /// open by an earlier abort must not stamp a later pass that ran
+    /// no work — every phase `shutdown`-skipped before its slot —
+    /// with a reason it did not earn, and a run that ends on the
+    /// pass reports the pending reason in its terminal envelope
+    /// rather than printing a `; continuing` it will not do.
+    #[test]
+    fn the_degraded_notice_names_only_an_aborted_pass_the_loop_survives() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut aborted_settings = settings();
+        aborted_settings.retention.max_bodies = 0;
+
+        let mut streak = AbortStreak::default();
+        let aborted = run(&store, &aborted_settings, None, &mut || NOW);
+        assert_eq!(streak.record(&aborted), None);
+        assert_eq!(
+            streak.degraded_notice(&aborted, true),
+            Some("tick aborted in phase retention_sweep"),
+            "the pass that aborted reports its own degradation"
+        );
+        // `run_continues = false` folds both run-ending causes the
+        // call site computes — a bounded run's last pass and a pass
+        // already under shutdown — into the same None: either way the
+        // terminal envelope reports the pending reason.
+        assert_eq!(
+            streak.degraded_notice(&aborted, false),
+            None,
+            "a run ending on this pass reports the reason terminally"
+        );
+
+        // A second consecutive abort replaces the pending reason: the
+        // notice names THIS pass's abort, never a stale earlier one.
+        let second = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: true,
+            phases: PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| match i {
+                    0 => PhaseReport::completed(name),
+                    1 => PhaseReport::failed(name, "synthetic"),
+                    _ => PhaseReport::skipped(name, "pass_aborted"),
+                })
+                .collect(),
+        };
+        assert_eq!(streak.record(&second), None);
+        assert_eq!(
+            streak.degraded_notice(&second, true),
+            Some("tick aborted in phase review_coverage"),
+            "a later abort notices its own reason, not the first pass's"
+        );
+
+        // A later pass that ran no work inside the open streak has no
+        // abort reason of its own: it prints no degraded line while
+        // the streak still owes the earlier reason to the terminal
+        // envelope.
+        let shutdown = TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: false,
+            aborted: false,
+            phases: PHASES
+                .iter()
+                .map(|name| PhaseReport::skipped(name, "shutdown"))
+                .collect(),
+        };
+        assert_eq!(streak.record(&shutdown), None);
+        assert_eq!(
+            streak.degraded_notice(&shutdown, true),
+            None,
+            "a zero-phase pass inside an open streak owns no degraded line"
+        );
+        assert_eq!(
+            streak.pending_reason(),
+            Some("tick aborted in phase review_coverage"),
+            "the open streak still owes its reason to a run that ends on it"
         );
     }
 
@@ -6847,6 +7327,7 @@ mod tests {
             constraints: vec![],
             verification_argv: vec![],
             verification_writable_paths: vec![],
+            invariant_set: None,
             binding: Box::new(AdoptBinding {
                 change: change_ref(change_id),
                 source_branch: "feat-adopted".into(),
@@ -6995,15 +7476,23 @@ mod tests {
             "source branch observed: {branches:?}"
         );
 
-        // The seeded Review admitted under the ordinary counters.
+        // The refresh's review-state poll answered with an empty
+        // stream and an empty findings surface, sealing a `complete`
+        // round on the adopted head before dispatch — durable coverage
+        // the seeded `next_role = Review` must not re-mint (#773): the
+        // resolved Review suppresses against the sealed round, and the
+        // convergence's next mint is the pre-publication invariant
+        // check, charged under the ordinary counters.
         let exec = execution(&store, &execution_id);
         assert_eq!(exec.state, ExecutionState::Ready);
-        assert_eq!(exec.review_rounds_used, 1);
+        assert_eq!(
+            exec.review_rounds_used, 0,
+            "a covered head mints no redundant review"
+        );
         assert_eq!(exec.invocations_used, 1);
         let requests = store.transact(|tx| tx.pending_requests()).unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].role, InvocationRole::Review);
-        // The change already exists: publication never re-opens it.
+        assert_eq!(requests[0].role, InvocationRole::InvariantCheck);
         let intents = store.transact(|tx| tx.action_intents()).unwrap();
         assert!(
             !intents

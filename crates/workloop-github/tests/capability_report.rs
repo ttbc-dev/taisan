@@ -7,11 +7,14 @@
 //! durable rows; a changed one becomes the latest evidence Core's
 //! publish gate reads.
 
+use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
-use workloop_core::work::{HostTemplate, WorkloopConfig};
+use workloop_core::work::{
+    HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
+};
 use workloop_github::adapter::GitHubAdapter;
 use workloop_store::sqlite::SqliteStore;
 
@@ -61,6 +64,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -341,6 +346,685 @@ fn a_foreign_probe_credential_reports_unknown_authorization() {
             "a foreign credential's permissions are never granted: {e:?}"
         );
     }
+}
+
+fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
+    let decision = handle_command(
+        store,
+        config,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: format!("intent-{key}"),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = decision
+    else {
+        panic!("submit {key}: {decision:?}")
+    };
+    (work, execution_id)
+}
+
+/// Drive the Execution to `waiting` with every publish precondition
+/// satisfied — the producing Invocation `Done` with its required
+/// artifact `Present`, the invariant lane's check `Done` with a proven
+/// `Exited{0}` — so the capability gate alone still holds the mint.
+fn park_on_capability_gate(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work: &WorkId,
+    execution_id: &ExecutionId,
+) {
+    let coding = InvocationId(format!("{}:coding", execution_id.0));
+    let check = InvocationId(format!("{}:check", execution_id.0));
+    store
+        .transact(|tx| {
+            admit_queued(tx, config, execution_id, NOW)?;
+            for invocation in [
+                Invocation {
+                    request_id: format!("{}:inv:coding", execution_id.0),
+                    id: coding.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: Some(ProcessIdentity {
+                        pid: 1,
+                        started_at: "test-start".into(),
+                        pgid: Some(1),
+                    }),
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "commit.json".into(),
+                        path: "commit.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+                Invocation {
+                    request_id: format!("{}:inv:check", execution_id.0),
+                    id: check.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: Some(ProcessIdentity {
+                        pid: 2,
+                        started_at: "test-start".into(),
+                        pgid: Some(2),
+                    }),
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            ] {
+                tx.apply(&Effect::InsertInvocation { invocation })?;
+            }
+            for fact in [
+                ObservationFact::Artifact {
+                    invocation_id: coding.clone(),
+                    required_artifact: "commit.json".into(),
+                    state: ArtifactFact::Present {
+                        digest: "produced-digest".into(),
+                    },
+                },
+                ObservationFact::ProcessState {
+                    invocation_id: check,
+                    process_identity: "checker".into(),
+                    state: ProcessStateFact::Exited,
+                    exit_code: Some(0),
+                },
+            ] {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: Some(work.clone()),
+                        subject_execution_id: Some(execution_id.clone()),
+                        fact,
+                        observed_unix_seconds: NOW,
+                    },
+                })?;
+            }
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Ready,
+            })
+        })
+        .unwrap();
+    // The writer's proven exit settles the Execution `waiting`; the
+    // publish gate evaluates at once and — while the ledger holds no
+    // authorized capability — mints nothing.
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: coding,
+                process_identity: "writer".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// The poisoned ledger run-5 recorded: a report whose every entry is
+/// `unknown` — evidence a weaker-credential pass deposited over the
+/// previously authorized rows.
+fn poison_ledger(store: &SqliteStore, config: &WorkloopConfig) {
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Unknown,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn intents(store: &SqliteStore) -> Vec<HostActionIntent> {
+    store.transact(|tx| tx.action_intents()).unwrap()
+}
+
+/// #454: a scoped (`run --work`) pass issues a bounded
+/// `CapabilityReport` — the poisoned-ledger → `push_ref` never minted
+/// chain now recovers without an unscoped pass. The report refreshes
+/// only the scoped Work's required set — entries outside it carry the
+/// previous values — and its subject bounds the `capability_held`
+/// re-drive, so an equally-parked Work outside the scope stays parked.
+#[test]
+fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The weaker-credential report (run-5's obs 41) poisons the
+    // ledger: every entry `unknown`, so both waiters are held.
+    poison_ledger(&store, &config);
+    assert!(intents(&store).is_empty(), "no capability is authorized");
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w1))
+        .unwrap();
+
+    // The scoped pass issued a second report bounded to w1's scope.
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records a report");
+    let latest = reports.last().unwrap();
+    for capability in [
+        HostCapability::PushRef,
+        HostCapability::ChangeRequestCreate,
+        HostCapability::RepositoryRead,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Authorized,
+            "the scoped Work's required capability takes the probed grant: {capability:?}"
+        );
+    }
+    for capability in [
+        HostCapability::CommentWrite,
+        HostCapability::IssueRead,
+        HostCapability::BranchRead,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Unknown,
+            "outside the scope's granted set the report cannot widen: {capability:?}"
+        );
+    }
+    // The bounded re-drive released the scoped Work's publish chain
+    // only: w1's `push_ref` intent is minted, w2 stays parked.
+    let minted = intents(&store);
+    assert_eq!(minted.len(), 1, "only the scoped Work's intent mints");
+    assert_eq!(minted[0].work_id, w1);
+    assert!(matches!(minted[0].action, HostAction::PushRef { .. }));
+
+    // w2's own scoped pass merges to a report byte-identical to the
+    // latest (same required set, same carried entries): dedupe
+    // suppresses the durable row but must still re-drive the scoped
+    // lane — the sweep is the only event that releases a parked
+    // publish chain, so without it w2 stays parked behind an
+    // authorized ledger forever.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an identical merged report records no durable row"
+    );
+    let after = intents(&store);
+    assert_eq!(
+        after.len(),
+        2,
+        "the deduped scoped pass still releases its own waiter"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|i| i.work_id == w2 && matches!(i.action, HostAction::PushRef { .. })),
+        "w2's publish chain unblocks on its own scoped pass: {after:?}"
+    );
+}
+
+/// A deduped unscoped pass still runs the host-wide `capability_held`
+/// re-drive: the sweep is the only event that releases a parked
+/// publish chain, so suppressing it for an unchanged report would
+/// leave a Work parked behind an authorized ledger forever — e.g.
+/// when a scoped pass for another Work authorized the capability
+/// while its bounded re-drive skipped this lane.
+#[test]
+fn a_deduped_unscoped_pass_still_redrives_host_wide_waiters() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The recorded report denies the required write capability while
+    // every other row stands authorized — both waiters are held, and a
+    // scoped pass's merged report will differ from it only on the
+    // in-scope rows.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(intents(&store).is_empty(), "the denied row holds the gate");
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    // w2's scoped pass authorizes its required set; the re-drive is
+    // bounded to w2's lane, so w1 stays parked.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "the bounded sweep released w2 only"
+    );
+
+    // The unscoped pass's merged report is byte-identical to the
+    // bounded one: dedupe suppresses the durable row, but the
+    // host-wide re-drive the suppressed observation would have run is
+    // still owed — it is the only event that releases w1's parked
+    // publish chain.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, None)
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an identical merged report records no durable row"
+    );
+    let after = intents(&store);
+    assert!(
+        after
+            .iter()
+            .any(|i| i.work_id == w1 && matches!(i.action, HostAction::PushRef { .. })),
+        "the deduped unscoped pass still releases the parked waiter: {after:?}"
+    );
+}
+
+/// A scoped pass whose probe cannot prove the bound credential is a
+/// no-op over an existing report: it records nothing and triggers no
+/// re-drive, so a parked publish is never released on a carried grant
+/// the pass could not confirm. A later pass that does prove the
+/// credential still re-drives on the dedupe.
+#[test]
+fn a_failed_scoped_probe_releases_no_parked_waiter() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let (w1, e1) = submit(&store, &config, "k-1");
+    let (w2, e2) = submit(&store, &config, "k-2");
+    park_on_capability_gate(&store, &config, &w1, &e1);
+    park_on_capability_gate(&store, &config, &w2, &e2);
+    // The recorded report denies the required write capability while
+    // every other row stands authorized — both waiters are held.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    // w2's scoped pass confirms the grant and releases w2's lane;
+    // w1 stays parked behind the now-authorized ledger.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w2))
+        .unwrap();
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "the bounded sweep released w2 only"
+    );
+
+    // w1's own pass proves nothing — the ambient identity cannot
+    // attest the bound actor (a rotated or revoked credential is the
+    // natural cause). The pass is a no-op: recording the carried rows
+    // or re-driving on them would release w1 on a grant this pass
+    // could not confirm.
+    adapter.client_mut().clear_viewer();
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 2, None, Some(&w1))
+        .unwrap();
+    assert_eq!(
+        capability_reports(&store).len(),
+        2,
+        "an unproven pass records no report"
+    );
+    assert_eq!(
+        intents(&store).len(),
+        1,
+        "an unproven pass releases nothing: {:?}",
+        intents(&store)
+    );
+
+    // Once the probe can attest again, the deduped pass still owes w1
+    // the re-drive — the grant is freshly confirmed.
+    adapter.client_mut().set_viewer("pub-agent");
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 3, None, Some(&w1))
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 2);
+    assert!(
+        intents(&store)
+            .iter()
+            .any(|i| i.work_id == w1 && matches!(i.action, HostAction::PushRef { .. })),
+        "a proving pass releases the parked waiter: {:?}",
+        intents(&store)
+    );
+}
+
+/// A scoped pass whose probe cannot prove the bound credential
+/// refreshes nothing: every entry carries the previous report's value,
+/// so the merged report is byte-identical to it and costs no durable
+/// row — a weaker-credential pass can neither widen authorization nor
+/// poison entries a stronger report recorded.
+#[test]
+fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 1);
+
+    // The ambient identity can no longer attest the bound actor: the
+    // scoped probe proves nothing and every entry carries forward.
+    adapter.client_mut().clear_viewer();
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        1,
+        "the bounded report repeats the latest — no durable row"
+    );
+    assert_eq!(
+        entry(&reports[0], HostCapability::PushRef).authorization,
+        CapabilityState::Authorized
+    );
+}
+
+/// A scoped pass whose probe cannot prove the bound credential
+/// writes back exactly what it read — `support` included, for the
+/// in-scope rows too: a row a previous generation recorded as
+/// `denied` support under an `authorized` grant (a mixed-producer
+/// ledger) stays verbatim, so the failed probe can neither promote
+/// the carried grant to `usable` nor mint the parked publish intent.
+#[test]
+fn a_failed_scoped_probe_carries_in_scope_rows_verbatim() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, execution) = submit(&store, &config, "k-1");
+    park_on_capability_gate(&store, &config, &work, &execution);
+    // A previous-generation report denied support for the Work's
+    // required capability while the grant stood authorized — the
+    // mixed-producer row a stronger report may leave behind.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: config
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Supported
+                        },
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(intents(&store).is_empty(), "the denied row holds the gate");
+
+    // The ambient identity cannot attest the bound actor: the scoped
+    // probe proves nothing.
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1, "a verbatim carry records no durable row");
+    let push_ref = entry(&reports[0], HostCapability::PushRef);
+    assert_eq!(
+        (push_ref.support, push_ref.authorization),
+        (CapabilityState::Denied, CapabilityState::Authorized),
+        "the in-scope row repeats verbatim — support included"
+    );
+    assert!(
+        intents(&store).is_empty(),
+        "a failed probe mints no intents: {:?}",
+        intents(&store)
+    );
+}
+
+/// A scoped pass on an empty ledger whose probe cannot prove the
+/// bound credential has no previous rows to carry: the synthesized
+/// entries record the adapter's declared support with `unknown`
+/// authorization — unconfirmed is never a guessed grant, and nothing
+/// becomes usable off a failed probe.
+#[test]
+fn a_failed_scoped_probe_with_no_previous_report_records_unknown() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (work, execution) = submit(&store, &config, "k-1");
+    park_on_capability_gate(&store, &config, &work, &execution);
+
+    // The ambient identity cannot attest the bound actor: the scoped
+    // probe proves nothing.
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1, "the first bounded report is recorded");
+    for e in &reports[0] {
+        assert_eq!(
+            e.authorization,
+            CapabilityState::Unknown,
+            "a failed probe grants nothing: {e:?}"
+        );
+        assert!(!e.usable());
+    }
+    assert!(intents(&store).is_empty());
+}
+
+/// A scope naming no Work this transport serves emits no report at
+/// all — the bounded report has nothing to bind its probe to.
+#[test]
+fn a_scope_naming_no_servable_work_emits_no_report() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || NOW,
+            None,
+            Some(&WorkId("w-missing".into())),
+        )
+        .unwrap();
+    assert!(capability_reports(&store).is_empty());
+}
+
+/// A scope whose frozen publication binding no longer matches the
+/// configured one emits no report: the bounded report is host-global
+/// evidence about this installation's publish path, and a Work
+/// accepted before a credential rotation must not flip host-wide
+/// state for Works on the current binding.
+#[test]
+fn a_rotated_publication_binding_emits_no_report() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = config();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    // Credential rotation after acceptance: the config's publication
+    // slot moved, while the Work's binding froze the old one.
+    config.host.actors[0].credential_ref = CredentialRef::trusted("env:ROTATED");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, Some(&work))
+        .unwrap();
+    assert!(
+        capability_reports(&store).is_empty(),
+        "a stale-generation binding speaks for no report"
+    );
+    // The current binding still reports on an unscoped pass — only
+    // the mismatched scope is refused.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(capability_reports(&store).len(), 1);
+}
+
+/// A scoped report repeats out-of-scope rows verbatim — `support`
+/// included: a carried `authorized` can never become usable through
+/// a support bit a bounded pass recomputed without owning or probing
+/// the capability.
+#[test]
+fn a_scoped_report_repeats_out_of_scope_rows_verbatim() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    // A previous declaration recorded `denied` support under an
+    // authorized grant — e.g. a declared capability the adapter had
+    // not yet shipped an operation for.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::CommentWrite,
+                    support: CapabilityState::Denied,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let (work, _execution) = submit(&store, &config, "k-1");
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records its report");
+    let comment_write = entry(reports.last().unwrap(), HostCapability::CommentWrite);
+    assert_eq!(
+        (comment_write.support, comment_write.authorization),
+        (CapabilityState::Denied, CapabilityState::Authorized),
+        "the bounded report repeats the row verbatim — the adapter's \
+         support bit cannot promote a carried grant"
+    );
+    assert!(!comment_write.usable());
 }
 
 /// The `default` slot is the shared ambient login: its permission

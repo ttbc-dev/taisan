@@ -87,8 +87,18 @@ use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_p
 /// bounded escalation window the Invocation dispatch declares.
 const VERIFY_STOP_GRACE_MS: u64 = 5_000;
 /// Margin beyond the per-command timeouts the run deadline carries —
-/// staging, workspace construction, and collection time.
+/// workspace construction and collection time; staging time is
+/// priced separately from the staged byte count (#738).
 const VERIFY_RUN_MARGIN_SECONDS: i64 = 120;
+/// The acknowledge leg's wall-clock bound, anchored on the run's
+/// sealed `deadline_unix_seconds` (#667): inside the window a
+/// `collected` run replays the acknowledge each pass; past it the run
+/// settles `lost` — a permanently undeliverable acknowledgement can
+/// neither leak mint ordinals nor pin the endpoint's staged
+/// collection (the endpoint's own retention bound releases it
+/// independently). Well inside the endpoint's retention so the
+/// ordinary wedge resolves coordinator-side first.
+pub const VERIFY_ACKNOWLEDGE_BOUND_SECONDS: i64 = 3_600;
 /// The staged `verification.json` collection item id.
 const VERIFICATION_JSON_ITEM: &str = "verification.json";
 /// A sanity bound on transfer legs one pass issues — far past any
@@ -96,6 +106,143 @@ const VERIFICATION_JSON_ITEM: &str = "verification.json";
 /// chunk size), so reaching it means a misbehaving peer's answers
 /// never advanced the journaled position.
 const MAX_TRANSFER_LEGS_PER_PASS: usize = 4096;
+/// Legs the staging bound prices beyond the declared chunk legs —
+/// the declare and finalize legs plus slack for faulted-leg
+/// re-sends the endpoint's journaled position already makes
+/// idempotent (#738).
+const VERIFY_PREPARE_SLACK_LEGS: u64 = 4;
+
+/// Where one attempt's run budgets come from (#738): a fresh mint
+/// prices the staging bound against the staged bytes and adds the
+/// verify window; a resumed `bound` run rebuilds under the deadline
+/// it sealed, so the re-derived launch config stays byte-identical.
+enum DeadlineSource {
+    /// A fresh mint: `verify_seconds` is the per-command bounds
+    /// summed with the run margin — the verify-phase window the
+    /// staging bound never borrows from. `wire_deadline` caps both
+    /// budgets when the request body carries one.
+    Mint {
+        now_unix_seconds: i64,
+        wire_deadline: Option<i64>,
+        verify_seconds: i64,
+    },
+    /// A resumed `bound` run — the sealed row deadline stands in for
+    /// both members; the staging member is ignored in that phase.
+    Sealed(i64),
+}
+
+/// The bounds one attempt's staged material mints (#738).
+struct AttemptBudgets {
+    /// The run's absolute deadline — the value the row and the
+    /// sealed launch config carry: staging plus the verify window.
+    deadline_unix_seconds: i64,
+    /// The coordinator-side staging bound persisted in the run
+    /// detail — the `bound` phase refuses against it so a
+    /// persistently faulting endpoint can hold the transfer no
+    /// longer than the staged bytes' own window.
+    prepare_deadline_unix_seconds: i64,
+}
+
+impl DeadlineSource {
+    /// Resolve the attempt's budgets over the staged item sizes.
+    fn resolve(&self, item_bytes: &[u64], limits: &ExecutorLimits) -> AttemptBudgets {
+        match self {
+            DeadlineSource::Mint {
+                now_unix_seconds,
+                wire_deadline,
+                verify_seconds,
+            } => {
+                let staging = staging_budget_seconds(item_bytes, limits);
+                let cap = wire_deadline.unwrap_or(i64::MAX);
+                AttemptBudgets {
+                    deadline_unix_seconds: now_unix_seconds
+                        .saturating_add(staging)
+                        .saturating_add(*verify_seconds)
+                        .min(cap),
+                    prepare_deadline_unix_seconds: now_unix_seconds
+                        .saturating_add(staging)
+                        .min(cap),
+                }
+            }
+            DeadlineSource::Sealed(deadline) => AttemptBudgets {
+                deadline_unix_seconds: *deadline,
+                prepare_deadline_unix_seconds: *deadline,
+            },
+        }
+    }
+}
+
+/// The transfer legs one attempt's staging window prices — whole
+/// chunk legs per staged item plus the declare/finalize legs and
+/// resend slack. The same count caps the Prepare operations an
+/// attempt may mint: the spend is the bound's own unit, so the
+/// attempt can never stage more than the window priced (#738). The
+/// companion per-pass cap `staging_window_legs` stops a resumed pass
+/// starting just before the bound from spending the window a second
+/// time on the wall clock.
+fn staging_leg_budget(item_bytes: &[u64]) -> u64 {
+    let chunk_legs: u64 = item_bytes
+        .iter()
+        .map(|bytes| {
+            bytes
+                .div_ceil(crate::remote_driver::PREPARE_CHUNK_BYTES)
+                .max(1)
+        })
+        .sum();
+    chunk_legs + 2 + VERIFY_PREPARE_SLACK_LEGS
+}
+
+/// The attempt's priced Prepare-leg spend is exhausted — its ordinal
+/// ledger already minted at least the leg count the staging window
+/// priced for these staged bytes, whatever wire shape the legs took
+/// (#738). A pre-split row mints under no priced bound — its legs
+/// answer to the sealed run deadline alone.
+fn staging_budget_spent(detail: &RunDetail, item_bytes: &[u64]) -> bool {
+    detail.prepare_deadline_unix_seconds.is_some()
+        && detail
+            .op_counts
+            .get(OperationKind::Prepare.as_str())
+            .copied()
+            .unwrap_or(0)
+            >= staging_leg_budget(item_bytes)
+}
+
+/// The coordinator-side staging bound in seconds — the priced leg
+/// count times the sealed per-operation bound (#738). Pricing the
+/// transfer itself — instead of folding staging into the verify
+/// window — is what keeps a large source bundle's staging honest
+/// about the wall clock it spends.
+fn staging_budget_seconds(item_bytes: &[u64], limits: &ExecutorLimits) -> i64 {
+    let per_leg_seconds = limits.operation_timeout_ms.div_ceil(1000).max(1);
+    staging_leg_budget(item_bytes)
+        .saturating_mul(per_leg_seconds)
+        .min(i64::MAX as u64) as i64
+}
+
+/// The legs a pass may still mint inside the staging bound — the
+/// remaining window read in the bound's own unit: each minted leg is
+/// one bounded round-trip (≤ the sealed per-operation timeout), so a
+/// leg minted when fewer than `per_leg` seconds remain could hold
+/// `bound` past the priced window by its own worst-case spend (#738
+/// review). Counting attempts — not wall time — keeps the cap honest
+/// under the pass's frozen `now`. A pre-split row's sealed run
+/// deadline stands in for the bound, the same as the phase guard.
+fn staging_window_legs(
+    detail: &RunDetail,
+    run: &VerificationRunRecord,
+    now_unix_seconds: i64,
+) -> u64 {
+    let bound = detail
+        .prepare_deadline_unix_seconds
+        .unwrap_or(run.deadline_unix_seconds);
+    let per_leg_seconds = detail
+        .sealed_limits()
+        .operation_timeout_ms
+        .div_ceil(1000)
+        .max(1)
+        .min(i64::MAX as u64) as i64;
+    ((bound - now_unix_seconds) / per_leg_seconds).max(0) as u64
+}
 
 /// The wired remote-verification drive carried on the handoff layout:
 /// present exactly when the placement policy pins verification remote
@@ -196,6 +343,24 @@ struct RunDetail {
     /// digests lands `lost` — never a silently repaired seal.
     #[serde(default)]
     limits: Option<ExecutorLimits>,
+    /// The coordinator-side staging bound the `bound` phase refuses
+    /// against (#738): staging time is priced from the staged byte
+    /// count at mint and never borrows from the verify window the
+    /// row deadline covers. `None` is a record minted
+    /// before the split — those runs refuse at the sealed row
+    /// deadline exactly as they did when minted, so the anti-wedge
+    /// bound holds either way.
+    #[serde(default)]
+    prepare_deadline_unix_seconds: Option<i64>,
+    /// The refusal landed before the remote run ever started — a
+    /// `bound`/`prepared` deadline miss with no start operation
+    /// spent: coordinator-side slowness, transient and retry-
+    /// eligible, never consuming `MAX_VERIFY_ATTEMPTS` (#726). A
+    /// record minted before the flag carries the same knowledge in
+    /// its note plus an unspent `op_counts.start` — the record
+    /// predicate reads both shapes.
+    #[serde(default)]
+    refused_before_remote_start: bool,
 }
 
 impl RunDetail {
@@ -268,10 +433,10 @@ struct RunMaterial {
 }
 
 /// The material build's two outcomes: the sealed staging inputs, or a
-/// deterministic refusal — a task the validator declines (a spent
-/// bound zeroes the per-command timeout) or a bundle over the
-/// inline-item bound re-derives identically on every attempt, so the
-/// refusal mints terminal rather than faulting the pass.
+/// deterministic refusal — a resolved bound the request's own budget
+/// cannot satisfy, a task the validator declines, or a bundle over
+/// the inline-item bound re-derives identically on every attempt, so
+/// the refusal mints terminal rather than faulting the pass.
 enum Material {
     Ready(RunMaterial),
     Refused {
@@ -388,7 +553,16 @@ pub fn drive(
     if live.is_none() && unsettled.is_empty() {
         return Ok(());
     }
-    if live.is_none() && attempts.len() >= MAX_VERIFY_ATTEMPTS {
+    // Attempt accounting counts only runs the remote may have
+    // executed: a refusal before the remote run ever started is
+    // transient coordinator-side slowness and frees the bound (#726).
+    // The full row count still feeds `mint_run`'s identity ordinal
+    // below — verification ids stay unique across freed rows.
+    let spent_attempts = attempts
+        .iter()
+        .filter(|r| !r.refused_before_remote_start())
+        .count();
+    if live.is_none() && spent_attempts >= MAX_VERIFY_ATTEMPTS {
         return Ok(());
     }
     // A recorded deterministic refusal is durable knowledge under
@@ -479,14 +653,16 @@ pub fn drive(
         Ok(t) => t,
         Err(RemoteDispatchError::Unavailable { detail })
         | Err(RemoteDispatchError::Fault(detail))
-        | Err(RemoteDispatchError::Busy { detail }) => {
+        | Err(RemoteDispatchError::Busy { detail })
+        | Err(RemoteDispatchError::IncarnationDrift { detail }) => {
             // A session that cannot be established is a typed
             // transient deferral: the marker row names the reason,
             // the gate keeps the requirement pending on the next
             // pass's concrete retry — never an opaque pass-fault
-            // (#602 Stage C, M05). `Busy` cannot arise from session
-            // establishment, but it too is a transient busy status —
-            // the deferral marker is its only safe outcome.
+            // (#602 Stage C, M05). `Busy` and `IncarnationDrift` cannot
+            // arise from session establishment, but they too are
+            // transient statuses — the deferral marker is their only
+            // safe outcome.
             return record_deferral(
                 store,
                 subject,
@@ -520,7 +696,7 @@ pub fn drive(
                 recorded,
                 "remote run lost: bound endpoint incarnation no longer answers",
             )?;
-            if attempts.len() >= MAX_VERIFY_ATTEMPTS {
+            if spent_attempts >= MAX_VERIFY_ATTEMPTS {
                 return Ok(());
             }
             match mint_run(
@@ -599,6 +775,11 @@ pub fn drive(
 struct AttemptMaterial {
     verification_id: String,
     deadline: i64,
+    /// The coordinator-side staging bound minted with the run — the
+    /// `bound` phase refuses against it; `prepared` answers to the
+    /// run deadline so slot backpressure never spends the staged
+    /// window (#738).
+    prepare_deadline: i64,
     material: Material,
 }
 
@@ -623,16 +804,15 @@ fn attempt_material(
     let (timeout, output_cap) =
         handoff::verification_bounds(store, subject.artifact_id(), now_unix_seconds)?;
     let (wire_deadline, repository) = request_anchor(store, subject)?;
-    // The run's absolute deadline: the wire request's own deadline
-    // when the body carries one, else the per-command bounds summed
-    // with the staging margin — each attempt binds its own budget
-    // fresh, never refunding a spent one.
-    let needed = timeout.as_secs() as i64 * argv_set.len() as i64 + VERIFY_RUN_MARGIN_SECONDS;
-    let deadline = match wire_deadline {
-        Some(wire) => wire.min(now_unix_seconds + needed),
-        None => now_unix_seconds + needed,
-    };
-    let material = build_material(
+    // The verify-phase window: the wire request's own deadline caps
+    // the run's absolute deadline when the body carries one, else the
+    // per-command bounds summed with the run margin. Staging time is
+    // priced separately inside `build_material` from the staged byte
+    // count (#738) — each attempt binds its own budget fresh, never
+    // refunding a spent one.
+    let verify_seconds =
+        timeout.as_secs() as i64 * argv_set.len() as i64 + VERIFY_RUN_MARGIN_SECONDS;
+    let built = build_material(
         remote,
         layout,
         subject,
@@ -642,7 +822,11 @@ fn attempt_material(
         &verification_id,
         repository,
         (timeout, output_cap),
-        deadline,
+        &DeadlineSource::Mint {
+            now_unix_seconds,
+            wire_deadline,
+            verify_seconds,
+        },
         &remote.limits,
     )?;
     // The #672 grant rides the material so the deterministic-refusal
@@ -650,7 +834,7 @@ fn attempt_material(
     // writable-path capability never receives the launch — the
     // refusal is durable knowledge, not a retryable fault, and a
     // gained capability re-drives under a fresh identity.
-    let material = match material {
+    let material = match built.material {
         Material::Ready(m)
             if !spec.verification_writable_paths.is_empty()
                 && !capabilities
@@ -670,7 +854,8 @@ fn attempt_material(
     };
     Ok(AttemptMaterial {
         verification_id,
-        deadline,
+        deadline: built.deadline_unix_seconds,
+        prepare_deadline: built.prepare_deadline_unix_seconds,
         material,
     })
 }
@@ -731,6 +916,10 @@ fn mint_run(
         // A material refusal derives identically on every attempt —
         // the refusal is durable knowledge, not a retryable fault.
         deterministic_refusal: refusal.is_some(),
+        // The staging bound the `bound` phase refuses against —
+        // minted from the staged bytes, sealed on the row for every
+        // resumed pass (#738).
+        prepare_deadline_unix_seconds: Some(attempt_inputs.prepare_deadline),
         ..RunDetail::default()
     };
     let mut run = VerificationRunRecord {
@@ -782,6 +971,17 @@ fn mint_run(
     }
 }
 
+/// The staged material plus the budgets it resolved (#738): the mint
+/// path seals the absolute deadline on the row and into the launch
+/// config, and the staging bound into the run detail; a resumed
+/// `bound` run rebuilds the material under its sealed deadline and
+/// ignores the budgets.
+struct MaterialBuild {
+    material: Material,
+    deadline_unix_seconds: i64,
+    prepare_deadline_unix_seconds: i64,
+}
+
 /// The task + launch config + staged items one attempt mints —
 /// deterministic for one (verification identity, subject, spec,
 /// bounds, deadline) tuple so a resumed `bound` run rebuilds the
@@ -797,9 +997,9 @@ fn build_material(
     verification_id: &str,
     repository: HandoffRepository,
     bounds: (Duration, u64),
-    deadline_unix_seconds: i64,
+    deadline: &DeadlineSource,
     limits: &ExecutorLimits,
-) -> Result<Material, HandoffError> {
+) -> Result<MaterialBuild, HandoffError> {
     let egress_hosts = declared_egress(spec);
     let task = VerifyTaskV1 {
         format_version: workloop_core::executor::VERIFY_TASK_V1_FORMAT.into(),
@@ -820,7 +1020,7 @@ fn build_material(
         },
     };
 
-    let launch_config = json!({
+    let mut launch_config = json!({
         "profile_id": remote.profile_id,
         // The verify workspace is endpoint-built from the staged
         // object closure — the verifier needs a writable tree for
@@ -829,7 +1029,6 @@ fn build_material(
         "workspace_grant": "writable",
         "workspace_git": true,
         "work_id": subject.work_id().0.as_str(),
-        "deadline_unix_seconds": deadline_unix_seconds,
         "stop_grace_ms": VERIFY_STOP_GRACE_MS,
         "limits": {
             "max_input_bytes": limits.max_input_bytes,
@@ -849,19 +1048,47 @@ fn build_material(
         "runtime_auth_mount": false,
     });
 
-    // A task the validator declines is a deterministic refusal — a
-    // spent request deadline zeroes the per-command bound, and any
+    // A deterministic refusal still seals a consistent deadline pair
+    // — the budgets price the staged bytes where they exist, and the
+    // launch config digests over the resolved absolute deadline.
+    let refused = |task: VerifyTaskV1, mut launch_config: Value, reason: String, staged: &[u64]| {
+        let budgets = deadline.resolve(staged, limits);
+        launch_config["deadline_unix_seconds"] = json!(budgets.deadline_unix_seconds);
+        MaterialBuild {
+            material: Material::Refused {
+                task,
+                launch_config,
+                reason,
+            },
+            deadline_unix_seconds: budgets.deadline_unix_seconds,
+            prepare_deadline_unix_seconds: budgets.prepare_deadline_unix_seconds,
+        }
+    };
+
+    // A bound the request's own budget cannot satisfy is not a
+    // wire-shape violation — `verify_task.invalid` names a malformed
+    // body a peer could forge, but a zero resolved bound here is the
+    // request's spent deadline clamping the per-command timeout to
+    // zero (#743). Classify it before the validator sees the task:
+    // `verify_task.unsatisfiable`, naming the bound and the input
+    // that zeroed it.
+    if let Some(reason) = unsatisfiable_bounds_reason(&task, deadline) {
+        return Ok(refused(task, launch_config, reason, &[]));
+    }
+
+    // A task the validator declines is a deterministic refusal — any
     // declaration outside the wire bounds (an over-long element or
     // identity, an over-sized argv or command set, a malformed egress
-    // host) lands here too. The refusal mints terminal instead of
+    // host) lands here. The refusal mints terminal instead of
     // faulting the pass: no retry repairs a bound that can only
     // shrink further.
     if let Err(e) = task.validate() {
-        return Ok(Material::Refused {
+        return Ok(refused(
             task,
             launch_config,
-            reason: format!("verify task refused: {e}"),
-        });
+            format!("verify task refused: {e}"),
+            &[],
+        ));
     }
 
     // A shape-valid task can still exceed the canonical wire bound —
@@ -871,15 +1098,16 @@ fn build_material(
     let task_bytes = task
         .to_canonical_bytes()
         .map_err(|e| HandoffError::Transport(format!("verify task: {e}")))?;
-    if task_bytes.len() as u64 > MAX_VERIFY_TASK_BYTES {
-        return Ok(Material::Refused {
+    let task_len = task_bytes.len() as u64;
+    if task_len > MAX_VERIFY_TASK_BYTES {
+        return Ok(refused(
             task,
             launch_config,
-            reason: format!(
-                "verify task {} bytes exceeds the {MAX_VERIFY_TASK_BYTES}-byte canonical bound",
-                task_bytes.len()
+            format!(
+                "verify task {task_len} bytes exceeds the {MAX_VERIFY_TASK_BYTES}-byte canonical bound"
             ),
-        });
+            &[],
+        ));
     }
 
     // The produced object closure: one bundle pinning the artifact
@@ -891,17 +1119,17 @@ fn build_material(
     // than reading unbounded bytes.
     let bundle_path = stage_source_bundle(layout, subject, produced, verification_id)?;
     let bundle_bytes = std::fs::metadata(&bundle_path)?.len();
-    let total = task_bytes.len() as u64 + bundle_bytes;
+    let total = task_len + bundle_bytes;
     if total > limits.max_input_bytes {
-        return Ok(Material::Refused {
+        return Ok(refused(
             task,
             launch_config,
-            reason: format!(
-                "staged input {total} bytes (task {} + bundle {bundle_bytes}) exceeds the declared input bound {}",
-                task_bytes.len(),
+            format!(
+                "staged input {total} bytes (task {task_len} + bundle {bundle_bytes}) exceeds the declared input bound {}",
                 limits.max_input_bytes
             ),
-        });
+            &[task_len, bundle_bytes],
+        ));
     }
     let bundle = std::fs::read(&bundle_path)?;
     let items = vec![
@@ -916,11 +1144,55 @@ fn build_material(
             body: bundle,
         },
     ];
-    Ok(Material::Ready(RunMaterial {
-        task,
-        launch_config,
-        items,
-    }))
+    // The budgets resolve over the bytes the transfer legs carry —
+    // the staging bound prices the chunked shape even when the
+    // staged items would fit the inline frame (#738).
+    let budgets = deadline.resolve(&[task_len, bundle_bytes], limits);
+    launch_config["deadline_unix_seconds"] = json!(budgets.deadline_unix_seconds);
+    Ok(MaterialBuild {
+        material: Material::Ready(RunMaterial {
+            task,
+            launch_config,
+            items,
+        }),
+        deadline_unix_seconds: budgets.deadline_unix_seconds,
+        prepare_deadline_unix_seconds: budgets.prepare_deadline_unix_seconds,
+    })
+}
+
+/// The honest classification a zero resolved bound earns (#743): the
+/// wire validator's `verify_task.invalid` names a shape violation in
+/// a staged body, but a bound the coordinator's own inputs resolved
+/// to zero means the request's budget left nothing — a spent wire
+/// deadline clamps the per-command timeout to zero
+/// (`handoff::verification_bounds`). The refusal is
+/// `verify_task.unsatisfiable` and names the offending bound plus
+/// the input that zeroed it, so the terminated evidence
+/// distinguishes a spent bound from a malformed task.
+fn unsatisfiable_bounds_reason(task: &VerifyTaskV1, deadline: &DeadlineSource) -> Option<String> {
+    let name = if task.bounds.per_command_timeout_ms == 0 {
+        "per_command_timeout_ms"
+    } else if task.bounds.output_cap_bytes == 0 {
+        "output_cap_bytes"
+    } else {
+        return None;
+    };
+    let cause = match deadline {
+        DeadlineSource::Mint {
+            wire_deadline: Some(wire_deadline),
+            now_unix_seconds,
+            ..
+        } if name == "per_command_timeout_ms" && *wire_deadline <= *now_unix_seconds => {
+            format!(
+                " — the request deadline {wire_deadline} is already elapsed \
+                 at mint (now {now_unix_seconds})"
+            )
+        }
+        _ => String::new(),
+    };
+    Some(format!(
+        "verify task refused: verify_task.unsatisfiable: {name} resolved to 0{cause}"
+    ))
 }
 
 /// The normalized egress host set the task declares — lowercased and
@@ -1208,11 +1480,31 @@ fn drive_run(
     // mint per pass keeps a long verifier's polling bounded.
     for _ in 0..16 {
         match run.phase.as_str() {
-            // A run whose deadline elapsed before the remote run ever
-            // started refuses outright — a persistently faulting
-            // endpoint can hold `bound`/`prepared` no longer than the
-            // authorized window.
-            "bound" | "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
+            // A run whose staging bound elapsed before the remote run
+            // ever started refuses outright — a persistently faulting
+            // endpoint can hold `bound` no longer than the transfer
+            // window the staged bytes priced (#738). This check runs
+            // once per pass; the per-leg `staging_window_legs` cap in
+            // the transfer path keeps a pass starting just inside the
+            // window from minting spend that outlives it. A run minted
+            // before the split carries no staging bound: the sealed
+            // row deadline stands in for it, so the anti-wedge rule
+            // holds either way.
+            "bound"
+                if now_unix_seconds
+                    >= detail
+                        .prepare_deadline_unix_seconds
+                        .unwrap_or(run.deadline_unix_seconds) =>
+            {
+                let note = if detail.prepare_deadline_unix_seconds.is_some() {
+                    "verification staging deadline elapsed before the remote run started"
+                } else {
+                    "verification deadline elapsed before the remote run started"
+                };
+                // A `bound` run never minted a start — the remote run
+                // provably never began, so the refusal is transient
+                // and frees the attempt bound (#726).
+                detail.refused_before_remote_start = true;
                 return terminal_refused(
                     store,
                     remote,
@@ -1221,7 +1513,40 @@ fn drive_run(
                     subject,
                     &spec.verification_argv,
                     recorded,
-                    "verification deadline elapsed before the remote run started",
+                    note,
+                );
+            }
+            // Once the transfer lands, `prepared` waits on the
+            // endpoint's execution slot under the run deadline alone —
+            // slot backpressure must not spend the staging-priced
+            // window, which can sit inside the verify window a live
+            // peer is entitled to hold. The refusal is transient only
+            // while no start operation was ever spent: a minted start
+            // ordinal means the endpoint may already hold the run, so
+            // that refusal drops the never-started claim and keeps
+            // the attempt (#726).
+            "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
+                let never_started = detail
+                    .op_counts
+                    .get(OperationKind::Start.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 0;
+                let note = if never_started {
+                    detail.refused_before_remote_start = true;
+                    "verification deadline elapsed before the remote run started"
+                } else {
+                    "verification deadline elapsed"
+                };
+                return terminal_refused(
+                    store,
+                    remote,
+                    run,
+                    &mut detail,
+                    subject,
+                    &spec.verification_argv,
+                    recorded,
+                    note,
                 );
             }
             "bound" => {
@@ -1240,9 +1565,10 @@ fn drive_run(
                     &run.verification_id,
                     repository,
                     (Duration::from_millis(detail.timeout_ms), detail.output_cap),
-                    run.deadline_unix_seconds,
+                    &DeadlineSource::Sealed(run.deadline_unix_seconds),
                     &detail.sealed_limits(),
-                )?;
+                )?
+                .material;
                 let material = match material {
                     Material::Ready(m) => m,
                     Material::Refused { reason, .. } => {
@@ -1371,6 +1697,36 @@ fn drive_run(
                         PrepareLeg::Pending => return Ok(()),
                     }
                     continue;
+                }
+                // The inline Prepare spends the same priced legs the
+                // chunked legs do — one op per pass still cannot
+                // outspend the leg count the window priced (#738
+                // review).
+                if staging_budget_spent(
+                    &detail,
+                    &material
+                        .items
+                        .iter()
+                        .map(|i| i.body.len() as u64)
+                        .collect::<Vec<u64>>(),
+                ) {
+                    return terminal_refused(
+                        store,
+                        remote,
+                        run,
+                        &mut detail,
+                        subject,
+                        &spec.verification_argv,
+                        recorded,
+                        "verification staging spent its priced transfer legs",
+                    );
+                }
+                // One inline Prepare is one bounded leg of the same
+                // staging spend — a leg that cannot finish inside the
+                // priced window does not mint; the pass defers and the
+                // bound guard issues the refusal (#738 review).
+                if staging_window_legs(&detail, run, now_unix_seconds) < 1 {
+                    return Ok(());
                 }
                 let Some(receipt) = mint_and_issue(
                     store,
@@ -1533,10 +1889,11 @@ fn drive_run(
                 }
                 // Stop proof held — the collect tail (bare probe or
                 // §6 pull) is budgeted inside the run's deadline:
-                // VERIFY_RUN_MARGIN_SECONDS prices staging and
-                // collection into it, so a spent deadline with the
-                // body still outstanding refuses rather than waiting
-                // on sessions that may never arrive.
+                // VERIFY_RUN_MARGIN_SECONDS prices collection into
+                // it (staging carries its own bound), so a spent
+                // deadline with the body still outstanding refuses
+                // rather than waiting on sessions that may never
+                // arrive.
                 if now_unix_seconds >= run.deadline_unix_seconds {
                     return terminal_refused(
                         store,
@@ -1709,6 +2066,36 @@ fn drive_run(
                     &spec.verification_argv,
                     recorded,
                 )?;
+                // The acknowledge leg is bounded by the run's sealed
+                // deadline plus the acknowledge margin (#667): an
+                // answer that can never land — `acknowledgement_conflict`,
+                // a permanently unreachable endpoint, a lost incarnation —
+                // must not re-mint one operation per sweep forever. Past
+                // the bound the run settles `lost`: recorded evidence
+                // rows stand, every still-unsettled requirement gets the
+                // bounded terminated-unproven marker, and the endpoint's
+                // own retention sweep releases the staged set on its own
+                // clock without a tombstone — a late acknowledge still
+                // lands.
+                if now_unix_seconds
+                    >= run
+                        .deadline_unix_seconds
+                        .saturating_add(VERIFY_ACKNOWLEDGE_BOUND_SECONDS)
+                {
+                    run.phase = "lost".into();
+                    detail.note =
+                        Some("acknowledgement could not be delivered within the bound".into());
+                    persist_run(store, run, &detail)?;
+                    return record_terminal_inconclusive(
+                        store,
+                        remote,
+                        subject,
+                        &spec.verification_argv,
+                        &produced,
+                        recorded,
+                        "remote run lost: the collection acknowledge could not be delivered within the bound",
+                    );
+                }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["collection_id"] = json!(detail.collection_id);
                 payload["collection_digest"] = json!(run.collection_digest);
@@ -1839,10 +2226,45 @@ fn drive_prepare_transfer(
     let manifest_json = serde_json::to_value(&manifest)
         .map_err(|e| HandoffError::Transport(format!("transfer manifest: {e}")))?;
 
+    // The staging window is priced in legs, so the spend itself is
+    // the bound's unit: the attempt mints no more Prepare operations
+    // than the staged bytes bought, whatever wall clock or re-sent
+    // position a leg's answer takes — a pass's frozen `now` never
+    // sees the time legs spend inside it (#738 review). The ordinal
+    // ledger is the authoritative count: a minted-but-faulted leg
+    // spends the same op a landed one did. A pre-split row mints
+    // under no priced bound — its legs answer to the sealed run
+    // deadline alone. Spending the last priced leg is a refusal of
+    // this attempt's transfer, retryable under the attempt bound —
+    // the next attempt mints under a fresh verification id, so its
+    // transfer is a new journal that re-stages from zero under its
+    // own priced budget; the journaled-position resume above holds
+    // across passes within an attempt, not across attempts.
+    let item_bytes: Vec<u64> = material.items.iter().map(|i| i.body.len() as u64).collect();
+    let budget_spent = |detail: &RunDetail| staging_budget_spent(detail, &item_bytes);
+    if budget_spent(detail) {
+        return Ok(PrepareLeg::Refused {
+            reason: "verification staging spent its priced transfer legs".into(),
+        });
+    }
+    // The leg budget bounds the attempt's total spend; this second
+    // count bounds what a single pass may still spend on the wall
+    // clock — `drive_run` checks the bound once per pass, and a
+    // resumed pass entering just before it could otherwise mint its
+    // whole remaining budget past the deadline (#738 review). The
+    // pass defers rather than refuses here: the phase guard issues
+    // the typed refusal once the bound itself elapses.
+    let window_legs = staging_window_legs(detail, run, now_unix_seconds);
+    let mut pass_mints = 0u64;
+    if pass_mints >= window_legs {
+        return Ok(PrepareLeg::Pending);
+    }
+
     // declare — the journaled position the endpoint already holds
     // replays as `pending`; a `prepared` verdict is the bound-request
     // shortcut answering for a committed request.
     let mut legs = 0usize;
+    pass_mints += 1;
     match issue_prepare_leg(
         store,
         run,
@@ -1878,6 +2300,14 @@ fn drive_prepare_transfer(
             if legs >= MAX_TRANSFER_LEGS_PER_PASS {
                 return Ok(PrepareLeg::Pending);
             }
+            if budget_spent(detail) {
+                return Ok(PrepareLeg::Refused {
+                    reason: "verification staging spent its priced transfer legs".into(),
+                });
+            }
+            if pass_mints >= window_legs {
+                return Ok(PrepareLeg::Pending);
+            }
             let end = (staged + manifest.chunk_size).min(item.body.len() as u64);
             let body = &item.body[staged as usize..end as usize];
             let chunk = ExecutorChunkV1::new(
@@ -1893,6 +2323,7 @@ fn drive_prepare_transfer(
                     .map_err(|e| HandoffError::Transport(format!("chunk header: {e}")))?,
                 "data_b64": base64_encode(body),
             });
+            pass_mints += 1;
             match issue_prepare_leg(
                 store,
                 run,
@@ -1926,6 +2357,14 @@ fn drive_prepare_transfer(
     // finalize — the endpoint commits the declared manifest into the
     // same prepared tree the inline path produces.
     if legs >= MAX_TRANSFER_LEGS_PER_PASS {
+        return Ok(PrepareLeg::Pending);
+    }
+    if budget_spent(detail) {
+        return Ok(PrepareLeg::Refused {
+            reason: "verification staging spent its priced transfer legs".into(),
+        });
+    }
+    if pass_mints >= window_legs {
         return Ok(PrepareLeg::Pending);
     }
     match issue_prepare_leg(
@@ -2800,6 +3239,72 @@ mod slot_hold_tests {
         ] {
             assert_eq!(
                 run_holds_execution_slot(&run(phase, detail)),
+                want,
+                "phase={phase} detail={detail:?}"
+            );
+        }
+    }
+
+    /// #726: a refusal is freed only while the record proves the
+    /// remote run never started — the durable flag, or a pre-flag
+    /// row's deadline note with no start ordinal spent. A spent
+    /// start, any other refusal reason, or a detail that cannot be
+    /// parsed keeps the attempt (fail closed).
+    #[test]
+    fn pre_launch_refusal_recognition() {
+        for (phase, detail, want) in [
+            (
+                "refused",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed before the remote run started","deterministic_refusal":false,"op_counts":{"prepare":37}}"#,
+                ),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification staging deadline elapsed before the remote run started"}"#,
+                ),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed before the remote run started","op_counts":{"prepare":37,"start":1}}"#,
+                ),
+                false,
+            ),
+            (
+                "refused",
+                Some(r#"{"note":"verification deadline elapsed"}"#),
+                false,
+            ),
+            (
+                "refused",
+                Some(r#"{"note":"collected set lacks verification.json"}"#),
+                false,
+            ),
+            ("refused", Some(r#"{"deterministic_refusal":true}"#), false),
+            ("refused", None, false),
+            ("refused", Some("not json"), false),
+            (
+                "lost",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                false,
+            ),
+            (
+                "acknowledged",
+                Some(r#"{"refused_before_remote_start":true}"#),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                run(phase, detail).refused_before_remote_start(),
                 want,
                 "phase={phase} detail={detail:?}"
             );

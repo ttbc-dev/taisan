@@ -83,6 +83,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -1848,7 +1850,7 @@ fn a_stop_request_reaches_the_writer_and_inspection_reads_writer_state() {
     );
     // An inspection read returns the recorded writer_state.
     let view = store
-        .transact(|tx| projection::supervision(tx, &eid))
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
         .unwrap()
         .expect("supervision record");
     assert_eq!(view.writer_state, Some(WriterState::Running));
@@ -1880,7 +1882,7 @@ fn a_stop_request_reaches_the_writer_and_inspection_reads_writer_state() {
     // The inspection read returns the recorded writer_state after the
     // stop is verified.
     let view = store
-        .transact(|tx| projection::supervision(tx, &eid))
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
         .unwrap()
         .expect("supervision record");
     assert_eq!(view.writer_state, Some(WriterState::Stopped));
@@ -3084,6 +3086,70 @@ fn an_exited_report_settles_a_requested_stop() {
     assert_eq!(held_claims(&store), (0, 0), "terminal release");
 }
 
+/// The zero-invocation settle (#711): a request the dispatch gate
+/// tombstones without ever minting an Invocation leaves the stop drive
+/// nothing to resolve — the Execution would wait forever for a
+/// process-exit observation that can never arrive. The surviving
+/// request row names the settle fact's identity: with every writer
+/// vacuously resolved the stopping Execution reaches `cancelled` and
+/// releases the slot and reservations, and a later pass re-driving the
+/// same scope (the restart-mid-settle case) changes nothing.
+#[test]
+fn a_tombstoned_request_with_no_invocation_settles_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("zero-inv-settle");
+    let (w, eid) = submit_and_admit(&store, "k-zi1");
+    let sup = supervisor("hang", root);
+
+    // Cancel while the minted request is still pending, then tombstone
+    // it the way the dispatch gate does: the consumed mark lands with
+    // no Invocation row ever recorded.
+    cancel(&store, &w, "k-zi2");
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Stopping);
+    assert_eq!(
+        held_claims(&store),
+        (1, 2),
+        "the stop request alone releases nothing"
+    );
+    let request_id = format!("{}:inv:0", eid.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "no writer was ever minted"
+    );
+
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Cancelled,
+        "the surviving request row carries the settle fact"
+    );
+    assert_eq!(
+        held_claims(&store),
+        (0, 0),
+        "the slot and the change-binding reservations release on settle"
+    );
+
+    // A pass re-driving the scope after the fact landed — the
+    // restart-mid-settle shape — emits no conflicting report and moves
+    // nothing.
+    sup.drive_stops_scoped(&store, NOW + 1, None, &mut || NOW + 1, None)
+        .unwrap();
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+    assert_eq!(held_claims(&store), (0, 0));
+}
+
 /// A missing PID alone releases nothing: an unresolved writer with no
 /// recorded identity cannot be signaled or proven, so the stop drives the
 /// Execution to `uncertain` and the slot and reservation stay held.
@@ -3275,7 +3341,7 @@ fn a_mid_stop_crash_holds_the_slot_until_stop_and_effects_reconcile() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let record = store
-        .transact(|tx| projection::supervision(tx, &eid))
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -3393,6 +3459,9 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
                     "adapter_version":"1.0.0","runtime_version":"fixture-1.0.0"}"#
                     .to_vec(),
                 success: true,
+                exit_code: Some(0),
+                stderr: Vec::new(),
+                stderr_truncated: false,
             })
         }
     }
@@ -3446,7 +3515,7 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
             "no second writer is spawned while the writer is unverified"
         );
         let record = store
-            .transact(|tx| projection::supervision(tx, &eid))
+            .transact(|tx| projection::supervision(tx, &eid, NOW))
             .unwrap()
             .unwrap();
         assert_eq!(record.writer_state, Some(WriterState::Unknown));
@@ -3473,9 +3542,70 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
         "the slot releases only after verification; reservations keep the WIP"
     );
     let record = store
-        .transact(|tx| projection::supervision(tx, &eid))
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
         .unwrap()
         .unwrap();
     assert_eq!(record.writer_state, Some(WriterState::Stopped));
     assert!(record.capacity_slot.is_none());
+}
+
+/// #710: the supervision record's Execution deadline is the
+/// active-runtime bound — `started + runtime_limit` shifted by the
+/// durably recorded `paused_seconds_total`, and while a pause stays
+/// open the reported instant slides with `now`. It is the same
+/// bound the request body and the executor binding derive, so the
+/// record never reports a bound that already fired for a live
+/// resumed Execution.
+#[test]
+fn the_supervision_deadline_excludes_recorded_pause_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "sv-deadline");
+    // Started 2h ago under a 1h limit with 90 min durably paused:
+    // the raw wall instant is spent, the active bound has 30 min left.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&eid)?.expect("execution");
+            exec.budget.runtime_limit_seconds = 3600;
+            exec.started_unix_seconds = Some(NOW - 7200);
+            exec.paused_seconds_total = 5400;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let record = store
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.deadline_unix_seconds,
+        Some(NOW + 1800),
+        "the reported deadline shifts by the recorded pause span"
+    );
+
+    // While a pause stays open the still-open span at `paused_since`
+    // counts too: the instant slides forward with the pause.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&eid)?.expect("execution");
+            exec.state = ExecutionState::Paused;
+            exec.paused_since_unix_seconds = Some(NOW - 600);
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let record = store
+        .transact(|tx| projection::supervision(tx, &eid, NOW))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.deadline_unix_seconds,
+        Some(NOW + 2400),
+        "the open pause span shifts the reported deadline too"
+    );
 }

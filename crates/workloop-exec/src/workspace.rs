@@ -1572,145 +1572,162 @@ fn prepare_locked(
                     detail: "workspace path is a symlink".into(),
                 });
             }
-            let receipt = receipt
-                .as_ref()
-                .ok_or_else(|| PreparationError::WorkspaceConflict {
-                    detail: "workspace exists without a receipt".into(),
-                })?;
-            if !same_pin(receipt) {
-                return Err(PreparationError::WorkspaceConflict {
-                    detail: "workspace exists under a different pin".into(),
-                });
-            }
-            let reused = if receipt.request_digest == gate.request.request_digest {
-                if receipt.head != gate.head {
+            // A still-empty `ws-<work>` is residue a launch created
+            // but never populated — the pre-#764 review launch ran
+            // `create_dir_all` on the shared checkout and left exactly
+            // that; no receipt could ever bind it, and an empty
+            // directory carries no foreign content the receipt gate
+            // exists to refuse. Reclaim it and take the fresh-build
+            // path: `remove_dir` is itself the race check — a
+            // directory that gained entries since the read fails the
+            // call and stays evidence for the verdicts below.
+            let reclaimed_residue = meta.is_dir()
+                && std::fs::read_dir(&final_path)
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(false)
+                && std::fs::remove_dir(&final_path).is_ok();
+            if !reclaimed_residue {
+                let receipt =
+                    receipt
+                        .as_ref()
+                        .ok_or_else(|| PreparationError::WorkspaceConflict {
+                            detail: "workspace exists without a receipt".into(),
+                        })?;
+                if !same_pin(receipt) {
                     return Err(PreparationError::WorkspaceConflict {
-                        detail: "receipt head disagrees with the request pin".into(),
+                        detail: "workspace exists under a different pin".into(),
                     });
                 }
-                verify_existing(
-                    &final_path,
-                    &gate.branch,
-                    &gate.base,
-                    &gate.head,
-                    &gate.declared_artifacts,
-                )?;
-                // The reused receipt may carry no stamp — or a stale
-                // one — after a crash in a previous commit-then-stamp
-                // window; converge it under the same flock.
-                let control = control.clone();
-                let work_id = gate.work.id.0.clone();
-                // The stamp binds the receipt bytes durable at the
-                // receipt path — read them back rather than trusting a
-                // re-serialization to reproduce the same encoding.
-                let receipt_bytes = std::fs::read(receipt_path(&control, &gate.work.id.0))
-                    .map_err(PreparationError::Io)?;
-                revalidate(
-                    store,
-                    request_id,
-                    source,
-                    handoff,
-                    now_unix_seconds,
-                    &gate,
-                    move || {
-                        ensure_receipt_stamp(
-                            &control,
-                            &work_id,
-                            &receipt_bytes,
-                            Some(receipt_stamp),
-                        )
-                    },
-                )?;
-                true
-            } else {
-                match verify_existing(
-                    &final_path,
-                    &gate.branch,
-                    &gate.base,
-                    &gate.head,
-                    &gate.declared_artifacts,
-                ) {
-                    Ok(()) => {
-                        // A different durable request of the same Work may
-                        // take over the managed workspace — a retried
-                        // Execution's fresh Coding request or a Fix
-                        // continuing from an acknowledged predecessor —
-                        // only after the live tree proves it still matches
-                        // this request's pins; the receipt is then
-                        // re-bound to the new digest. A tree whose only
-                        // delta is untracked files at this request's
-                        // declared artifact paths verifies too: that is
-                        // the previous round's expected output, not dirt.
-                        let control = control.clone();
-                        let work_id = gate.work.id.0.clone();
-                        let request_digest = gate.request.request_digest.clone();
-                        let head = gate.head.clone();
-                        revalidate(
-                            store,
-                            request_id,
-                            source,
-                            handoff,
-                            now_unix_seconds,
-                            &gate,
-                            move || {
-                                write_receipt(
-                                    &control,
-                                    &work_id,
-                                    &Receipt {
-                                        request_digest,
-                                        head,
-                                        ..receipt.clone()
-                                    },
-                                    Some(receipt_stamp),
-                                )
-                            },
-                        )?;
-                        true
+                let reused = if receipt.request_digest == gate.request.request_digest {
+                    if receipt.head != gate.head {
+                        return Err(PreparationError::WorkspaceConflict {
+                            detail: "receipt head disagrees with the request pin".into(),
+                        });
                     }
-                    // A tree that does not verify under this request's
-                    // pins — dirty, advanced, or otherwise off-pin — is
-                    // the preserved evidence a failed run left behind
-                    // (the expected post-`artifact_recovery` state), not
-                    // a refusal. Move it aside under the bounded archive
-                    // and fall through to the fresh-build path below:
-                    // the retried lane gets a clean tree at its own
-                    // pins and the WIP is kept as evidence instead of
-                    // blocking the retry on operator cleanup. Only a
-                    // conflict verdict archives: an I/O failure still
-                    // refuses so a transient error never moves the
-                    // preserved tree.
-                    Err(PreparationError::WorkspaceConflict { .. }) => {
-                        archive_preserved_tree(
-                            &workspace_root,
-                            &gate.work.id.0,
-                            &receipt.request_digest,
-                        )?;
-                        false
+                    verify_existing(
+                        &final_path,
+                        &gate.branch,
+                        &gate.base,
+                        &gate.head,
+                        &gate.declared_artifacts,
+                    )?;
+                    // The reused receipt may carry no stamp — or a stale
+                    // one — after a crash in a previous commit-then-stamp
+                    // window; converge it under the same flock.
+                    let control = control.clone();
+                    let work_id = gate.work.id.0.clone();
+                    // The stamp binds the receipt bytes durable at the
+                    // receipt path — read them back rather than trusting a
+                    // re-serialization to reproduce the same encoding.
+                    let receipt_bytes = std::fs::read(receipt_path(&control, &gate.work.id.0))
+                        .map_err(PreparationError::Io)?;
+                    revalidate(
+                        store,
+                        request_id,
+                        source,
+                        handoff,
+                        now_unix_seconds,
+                        &gate,
+                        move || {
+                            ensure_receipt_stamp(
+                                &control,
+                                &work_id,
+                                &receipt_bytes,
+                                Some(receipt_stamp),
+                            )
+                        },
+                    )?;
+                    true
+                } else {
+                    match verify_existing(
+                        &final_path,
+                        &gate.branch,
+                        &gate.base,
+                        &gate.head,
+                        &gate.declared_artifacts,
+                    ) {
+                        Ok(()) => {
+                            // A different durable request of the same Work may
+                            // take over the managed workspace — a retried
+                            // Execution's fresh Coding request or a Fix
+                            // continuing from an acknowledged predecessor —
+                            // only after the live tree proves it still matches
+                            // this request's pins; the receipt is then
+                            // re-bound to the new digest. A tree whose only
+                            // delta is untracked files at this request's
+                            // declared artifact paths verifies too: that is
+                            // the previous round's expected output, not dirt.
+                            let control = control.clone();
+                            let work_id = gate.work.id.0.clone();
+                            let request_digest = gate.request.request_digest.clone();
+                            let head = gate.head.clone();
+                            revalidate(
+                                store,
+                                request_id,
+                                source,
+                                handoff,
+                                now_unix_seconds,
+                                &gate,
+                                move || {
+                                    write_receipt(
+                                        &control,
+                                        &work_id,
+                                        &Receipt {
+                                            request_digest,
+                                            head,
+                                            ..receipt.clone()
+                                        },
+                                        Some(receipt_stamp),
+                                    )
+                                },
+                            )?;
+                            true
+                        }
+                        // A tree that does not verify under this request's
+                        // pins — dirty, advanced, or otherwise off-pin — is
+                        // the preserved evidence a failed run left behind
+                        // (the expected post-`artifact_recovery` state), not
+                        // a refusal. Move it aside under the bounded archive
+                        // and fall through to the fresh-build path below:
+                        // the retried lane gets a clean tree at its own
+                        // pins and the WIP is kept as evidence instead of
+                        // blocking the retry on operator cleanup. Only a
+                        // conflict verdict archives: an I/O failure still
+                        // refuses so a transient error never moves the
+                        // preserved tree.
+                        Err(PreparationError::WorkspaceConflict { .. }) => {
+                            archive_preserved_tree(
+                                &workspace_root,
+                                &gate.work.id.0,
+                                &receipt.request_digest,
+                            )?;
+                            false
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                };
+                if reused {
+                    if let Some(target) = &gate.conflict_target {
+                        // The reused tree pins the produced head but was built
+                        // before this request bound the conflict target — the
+                        // object the remote-less worker must merge. Import it
+                        // from the configured source exactly as a fresh build
+                        // does; the pin checks above already proved the tree.
+                        import_conflict_target(&final_path, source, target)?;
+                    }
+                    return Ok(PreparedWorkspace {
+                        path: final_path,
+                        branch: gate.branch,
+                        base: gate.base,
+                        head: gate.head,
+                        request_digest: gate.request.request_digest,
+                    });
                 }
-            };
-            if reused {
-                if let Some(target) = &gate.conflict_target {
-                    // The reused tree pins the produced head but was built
-                    // before this request bound the conflict target — the
-                    // object the remote-less worker must merge. Import it
-                    // from the configured source exactly as a fresh build
-                    // does; the pin checks above already proved the tree.
-                    import_conflict_target(&final_path, source, target)?;
-                }
-                return Ok(PreparedWorkspace {
-                    path: final_path,
-                    branch: gate.branch,
-                    base: gate.base,
-                    head: gate.head,
-                    request_digest: gate.request.request_digest,
-                });
+                // Otherwise the preserved tree was just archived and
+                // `final_path` is free; the shared build below lands a
+                // clean tree at this request's pins and re-binds the
+                // receipt.
             }
-            // Otherwise the preserved tree was just archived and
-            // `final_path` is free; the shared build below lands a
-            // clean tree at this request's pins and re-binds the
-            // receipt.
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(PreparationError::Io(e)),

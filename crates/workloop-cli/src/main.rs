@@ -9,6 +9,7 @@ mod intake;
 mod run_loop;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use run_loop::{
@@ -199,6 +200,15 @@ enum Commands {
         /// branch.
         #[arg(long)]
         base: String,
+        /// Approve this Work under the named invariant set instead of
+        /// the installation default (#688): the id must resolve
+        /// against the approved registry — the installation's
+        /// `worker_dispatch.invariant_set` plus its declared
+        /// `worker_dispatch.invariant_sets` — or admission refuses.
+        /// The flag selects among approved sets; it never weakens
+        /// what a stamped set requires.
+        #[arg(long)]
+        invariant_set: Option<String>,
     },
     Retry {
         #[command(flatten)]
@@ -211,6 +221,59 @@ enum Commands {
         target: WorkTarget,
         #[arg(long)]
         execution: String,
+        /// Operator instruction recorded on the Execution and carried,
+        /// one-shot, as a marked trailing constraints entry in the next
+        /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
+        #[arg(long)]
+        note: Option<String>,
+        /// The operator-override disposition (#772): discharge one
+        /// approved-set invariant id whose recorded violation paused
+        /// the lane, durably attributed on the recovery ledger.
+        /// Requires `--rationale`; semantic items only — `proof:`-bound
+        /// safety invariants cannot be overridden.
+        #[arg(long)]
+        override_invariant: Option<String>,
+        /// The human justification recorded verbatim with the
+        /// decision — required and bounded at 2048 UTF-8 bytes when
+        /// `--override-invariant` is given, refused otherwise.
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// Extend a Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709). Consumed usage stays cumulative; the widened bound lets
+    /// a later `retry` dispatch instead of instantly re-failing, so an
+    /// extension that does not lift the ceiling above consumed
+    /// automatic seconds is `invalid_request` naming that figure.
+    ExtendBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Seconds added to the recorded limit; must be positive.
+        #[arg(long)]
+        seconds: u64,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
+    },
+    /// Extend a Work's recorded `max_fix_invocations` — the recorded
+    /// operator answer to a `fix_budget_exhausted` pause (#769).
+    /// Consumed usage stays cumulative; the widened bound lets a later
+    /// `resume` dispatch instead of instantly re-pausing on the
+    /// unchanged bound, so an extension that does not lift the bound
+    /// above consumed fix invocations is `invalid_request` naming that
+    /// figure.
+    ExtendFixBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Fix invocations added to the recorded bound; must be
+        /// positive.
+        #[arg(long)]
+        invocations: u32,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
     },
     Cancel {
         #[command(flatten)]
@@ -599,6 +662,77 @@ pub(crate) fn main() {
     }
 }
 
+/// How long a mutating operator command waits on the store writer lock
+/// before `SQLITE_BUSY` surfaces as the typed `store` refusal. The run
+/// loop's per-phase commits hold the writer through most of a ~150 s
+/// pass, so the store's 5 s default made every mutating command racing
+/// a pass fail with `store error: database is locked` (#742). The bound
+/// spans a normal pass; the connection's busy handler retries each
+/// lock acquisition — the open-time housekeeping writes and the
+/// mutation's `BEGIN IMMEDIATE` — on a bounded backoff, so a command
+/// commits once the writer releases. Past the bound the refusal is
+/// unchanged: fail-closed, same `store` reason, no silent success.
+const OPERATOR_BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Whether the command writes to the store. Only mutating operator
+/// commands open with [`OPERATOR_BUSY_TIMEOUT`]. Read-only commands
+/// still contend for the writer lock briefly — `init`'s housekeeping
+/// writes run on every open — but keep the 5s default so they fail
+/// fast with the typed `store` refusal instead of waiting out a pass;
+/// `run` is the loop that holds the lock, so a longer wait there
+/// would just delay store-error latency. The match is exhaustive so
+/// a new command must decide its class.
+fn command_writes(command: &Commands) -> bool {
+    match command {
+        Commands::Submit { .. }
+        | Commands::Adopt { .. }
+        | Commands::Retry { .. }
+        | Commands::Resume { .. }
+        | Commands::ExtendBudget { .. }
+        | Commands::ExtendFixBudget { .. }
+        | Commands::Cancel { .. }
+        | Commands::Acknowledge { .. }
+        | Commands::JudgeFindings { .. }
+        | Commands::ReleaseJudgment { .. }
+        | Commands::ClaimResources { .. }
+        | Commands::ReleaseResources { .. }
+        | Commands::Propose { .. }
+        | Commands::Intake => true,
+        // Nested commands classify explicitly too: a new mutating
+        // Retention variant must decide, not silently fall to the
+        // read-only wait.
+        Commands::Retention { command } => match command {
+            RetentionCommands::Cleanup { execute, .. } => *execute,
+            RetentionCommands::Report => false,
+        },
+        Commands::Run { .. }
+        | Commands::WorkList
+        | Commands::IntakeRuns { .. }
+        | Commands::IntakeDetail { .. }
+        | Commands::WorkDetail { .. }
+        | Commands::Attention { .. }
+        | Commands::Capacity
+        | Commands::Anomalies { .. }
+        | Commands::CommandResult { .. }
+        | Commands::Evidence { .. }
+        | Commands::Init { .. }
+        | Commands::Check { .. }
+        | Commands::SandboxRelay { .. } => false,
+    }
+}
+
+fn open_store(
+    command: &Commands,
+    db: &Path,
+    capacity: u32,
+) -> Result<SqliteStore, workloop_core::store::StoreError> {
+    if command_writes(command) {
+        SqliteStore::open_with_busy_timeout(db, capacity, OPERATOR_BUSY_TIMEOUT)
+    } else {
+        SqliteStore::open(db, capacity)
+    }
+}
+
 fn run(cli: Cli) -> i32 {
     // The in-sandbox CONNECT relay is spawned by the containment
     // wrapper as the sandbox init: it must run before any
@@ -698,7 +832,7 @@ fn run(cli: Cli) -> i32 {
             Some(StoreProbe::Existing) => {}
         }
     }
-    let store = match SqliteStore::open(&db_abs, installation.capacity) {
+    let store = match open_store(&cli.command, &db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),
     };
@@ -802,6 +936,7 @@ fn run(cli: Cli) -> i32 {
             target_branch,
             head,
             base,
+            invariant_set,
         } => {
             if issue.len() != issue_revision.len() || issue.len() != issue_digest.len() {
                 return usage(
@@ -851,6 +986,7 @@ fn run(cli: Cli) -> i32 {
                 constraints: constraint,
                 verification_argv: verification.iter().map(|s| shlex_split(s)).collect(),
                 verification_writable_paths: verification_writable_path,
+                invariant_set,
                 binding: Box::new(AdoptBinding {
                     change,
                     source_branch,
@@ -868,10 +1004,39 @@ fn run(cli: Cli) -> i32 {
             expected_work_version: target.expected_version,
             expected_execution_id: ExecutionId(expected_execution),
         })),
-        Commands::Resume { target, execution } => mutation(request(CommandBody::Resume {
+        Commands::Resume {
+            target,
+            execution,
+            note,
+            override_invariant,
+            rationale,
+        } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
+            note,
+            override_invariant,
+            rationale,
+        })),
+        Commands::ExtendBudget {
+            target,
+            seconds,
+            rationale,
+        } => mutation(request(CommandBody::ExtendBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_seconds: seconds,
+            rationale,
+        })),
+        Commands::ExtendFixBudget {
+            target,
+            invocations,
+            rationale,
+        } => mutation(request(CommandBody::ExtendFixBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_invocations: invocations,
+            rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),
@@ -1074,6 +1239,11 @@ fn run(cli: Cli) -> i32 {
                 run_loop::TickSchedule::default()
             });
             let mut passes_done = 0u32;
+            // The consecutive-abort streak (#601): one aborted pass
+            // degrades to its own tick and the loop continues; only a
+            // streak reaching the bound — a fault that cannot
+            // self-heal — exits loud with the last abort reason.
+            let mut abort_streak = run_loop::AbortStreak::default();
             loop {
                 if shutdown_requested() {
                     break;
@@ -1129,29 +1299,54 @@ fn run(cli: Cli) -> i32 {
                     "taisan: pass {passes_done}: {} phase(s)",
                     report.phases.len()
                 );
-                if let Some(reason) = report.abort_reason() {
-                    // Join a still-running invocation before exiting —
-                    // otherwise its selector child is orphaned past the
-                    // process boundary.
-                    if let Some(driver) = intake_driver.as_mut() {
-                        driver.finish();
-                    }
+                if let Some(reason) = abort_streak.record(&report) {
+                    // A streak at the bound cannot self-heal — exit
+                    // loud with the last abort reason, joining a
+                    // still-running invocation first so its selector
+                    // child is not orphaned past the process boundary.
+                    join_invocation(&mut intake_driver);
                     return emit(envelope::error_envelope(
                         Some(identity()),
                         envelope::ErrorClass::Store,
                         &reason,
                     ));
                 }
-                // A pass that aborted starts no new intake work — the
-                // invocation would only sit under finish()'s join on
-                // the error path. `--once` still evaluates scheduling:
-                // the startup-due intake is part of the one pass the
-                // run documents, joined by finish() before the terminal
-                // envelope.
-                if let Some(driver) = intake_driver.as_mut() {
+                // A bounded run ends on this pass — said once here so
+                // the degraded notice below and the break agree on it.
+                let last_pass = once || (ticks != 0 && passes_done >= ticks);
+                if let Some(reason) =
+                    abort_streak.degraded_notice(&report, !last_pass && !shutdown_requested())
+                {
+                    // The pass aborted below the bound: its report is
+                    // already durable and the failure surfaced once —
+                    // degrade this tick and let the next pass re-enter
+                    // the full phase order (#601). A streak left open
+                    // by an earlier abort must not stamp a pass that
+                    // ran no work — every phase skipped on a shutdown
+                    // boundary — with a reason it did not earn, and a
+                    // run ending here reports the pending reason in
+                    // its terminal envelope rather than claiming it
+                    // continues.
+                    eprintln!("taisan: pass {passes_done} degraded ({reason}); continuing");
+                }
+                // A pass that aborted starts no new intake work — a
+                // selector launched on a faulted pass would only build
+                // on the same failure — and neither does a pass that
+                // ran no phase inside an open streak: scheduling waits
+                // for a clean pass, which the idle gap below enforces
+                // the same way while the streak is open. A shutdown
+                // observed at the boundary stops new work finish()
+                // would only have to join. `--once` still evaluates
+                // scheduling on a clean pass: the startup-due intake is
+                // part of the one pass the run documents, joined by
+                // finish() before the terminal envelope.
+                if !shutdown_requested()
+                    && abort_streak.may_schedule_intake(&report)
+                    && let Some(driver) = intake_driver.as_mut()
+                {
                     driver.maybe_tick(&store, now());
                 }
-                if once || (ticks != 0 && passes_done >= ticks) {
+                if last_pass {
                     break;
                 }
                 // Sleep to the next pass in short slices so a signal
@@ -1173,8 +1368,13 @@ fn run(cli: Cli) -> i32 {
                     // of the pass interval — evaluate it inside the
                     // idle gap so a long interval cannot starve it. A
                     // shutdown observed inside the slice must not spawn
-                    // an invocation finish() then has to join.
-                    if let Some(driver) = intake_driver.as_mut() {
+                    // an invocation finish() then has to join. An open
+                    // abort streak suppresses scheduling here exactly
+                    // as at the pass boundary — the streak only closes
+                    // on a clean pass.
+                    if abort_streak.pending_reason().is_none()
+                        && let Some(driver) = intake_driver.as_mut()
+                    {
                         driver.maybe_tick(&store, now());
                     }
                 }
@@ -1184,6 +1384,20 @@ fn run(cli: Cli) -> i32 {
             // adapter timeout.
             if let Some(driver) = intake_driver.as_mut() {
                 driver.finish();
+            }
+            // A run that ends inside an open abort streak — a bounded
+            // `--once`/`--ticks` run terminating mid-streak, or a
+            // shutdown that lands there — reports the last abort
+            // reason in the same error-envelope shape the bound exit
+            // carries: a failed pass surfaces once via the loop's own
+            // output and exit status, never hidden behind a clean
+            // `run` result (#601).
+            if let Some(reason) = abort_streak.pending_reason() {
+                return emit(envelope::error_envelope(
+                    Some(identity()),
+                    envelope::ErrorClass::Store,
+                    reason,
+                ));
             }
             // The run's terminal result is exactly one envelope — kind
             // `run`, carrying the final work-list — no matter how many
@@ -2619,6 +2833,8 @@ mod tests {
             lanes: Default::default(),
             required_checks: vec![],
             invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
             allowed_effects: AllowedEffects {
                 workspace_write: true,
                 host_write: true,
@@ -2898,6 +3114,7 @@ mod tests {
                 revision: 1,
                 items: vec!["no-todo".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec!["artifact_json".into(), "process_control".into()],
         });
         installation.verification_egress_allowlist = vec!["static.crates.io".into()];
@@ -2964,6 +3181,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = build_supervisor(&config(), &installation, &state_root)

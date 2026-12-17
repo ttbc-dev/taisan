@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, RejectionCode, WorkVersion, canonical_payload, payload_digest,
+    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
+    WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -74,6 +75,22 @@ pub struct WorkloopConfig {
     /// stamp when it exists, so configuration drift after admission
     /// can never re-scope what a check judges.
     pub invariant_set: Option<SpecInvariantSet>,
+    /// The additional approved invariant sets `adopt --invariant-set`
+    /// may name for that Work only (#688): with `invariant_set` they
+    /// form the approved registry the flag's id resolves against. An
+    /// id absent from both refuses at admission — never a silent
+    /// stamp.
+    pub invariant_sets: Vec<SpecInvariantSet>,
+    /// The bounded error the `worker_dispatch` invariant-set
+    /// declarations produced at config resolution (#688): `Some`
+    /// when a declared `invariant_set`/`invariant_sets` entry failed
+    /// validation — a malformed declaration rides the config like
+    /// `placement`'s `Result` so the stamping consumers (`submit`,
+    /// `adopt`) refuse the configuration error rather than silently
+    /// dropping a configured set or misreporting it as an unapproved
+    /// id. `None` when the section is absent, declares no sets, or
+    /// validates.
+    pub invariant_set_error: Option<String>,
     pub allowed_effects: AllowedEffects,
     pub budget: ExecutionBudget,
     /// The Work-wide recovery policy stamped at acceptance.
@@ -446,6 +463,31 @@ fn rejected_now(
         evidence,
         committed_at: tx.last_seq().unwrap_or(0),
     }
+}
+
+/// The approved-set gate shared by `submit` and `adopt` (#688): a
+/// malformed `worker_dispatch` invariant-set declaration is a
+/// configuration error, never "no sets" — admission refuses with the
+/// bounded detail rather than silently stamping nothing or
+/// misreporting it as an unapproved set id. `None` lets the command
+/// reach its own checks.
+fn invariant_set_config_gate(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+) -> Option<CommandDecision> {
+    config.invariant_set_error.as_ref().map(|detail| {
+        rejected_now(
+            tx,
+            RejectionCode::ConfigurationInvalid,
+            None,
+            vec![
+                detail.clone(),
+                "repair the installation record's worker_dispatch invariant-set \
+                 declarations, then re-issue the command"
+                    .into(),
+            ],
+        )
+    })
 }
 
 /// The version precondition shared by every existing-Work Command.
@@ -837,11 +879,6 @@ pub fn current_target(
     } else {
         None
     };
-    let observations = if adopted_binding.is_some() {
-        tx.all_observations()?
-    } else {
-        tx.observations_for_work(work_id)?
-    };
     let (change, target_branch) = match applied_opened_change(tx, work_id)? {
         Some(pair) => pair,
         None => match &adopted_binding {
@@ -855,6 +892,14 @@ pub fn current_target(
             ),
             None => return Ok(None),
         },
+    };
+    // The adopted path cannot subject-scope its reads, so it scopes by
+    // the bound change identity and the branch-state kind instead —
+    // index-driven reads, not the full log (#733).
+    let observations = if adopted_binding.is_some() {
+        tx.observations_for_change(&change)?
+    } else {
+        tx.observations_for_work(work_id)?
     };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
@@ -905,7 +950,14 @@ pub fn current_target(
     // Latest target-branch revision, so a target-only move changes the
     // diff target without any head change. An adopted binding falls
     // back to the host-read revision recorded at bind time.
-    let target_revision = observations
+    let adopted_branch_states;
+    let target_revision_observations: &[Observation] = if adopted_binding.is_some() {
+        adopted_branch_states = tx.observations_of_kind("branch_state")?;
+        &adopted_branch_states
+    } else {
+        &observations
+    };
+    let target_revision = target_revision_observations
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -982,6 +1034,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set,
             binding,
         } => decide_adopt(
             tx,
@@ -992,6 +1045,7 @@ fn decide(
             constraints,
             verification_argv,
             verification_writable_paths,
+            invariant_set.as_deref(),
             binding,
         ),
         CommandBody::ClaimResources {
@@ -1015,12 +1069,46 @@ fn decide(
             work_id,
             expected_work_version,
             execution_id,
+            note,
+            override_invariant,
+            rationale,
         } => decide_resume(
             tx,
+            req,
             work_id,
             *expected_work_version,
             execution_id,
+            note.as_deref(),
+            override_invariant.as_deref(),
+            rationale.as_deref(),
             now_unix_seconds,
+        ),
+        CommandBody::ExtendBudget {
+            work_id,
+            expected_work_version,
+            additional_seconds,
+            rationale,
+        } => decide_extend_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_seconds,
+            rationale,
+            now_unix_seconds,
+        ),
+        CommandBody::ExtendFixBudget {
+            work_id,
+            expected_work_version,
+            additional_invocations,
+            rationale,
+        } => decide_extend_fix_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_invocations,
+            rationale,
         ),
         CommandBody::Cancel {
             work_id,
@@ -1077,6 +1165,9 @@ fn decide_submit(
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
 ) -> Verdict {
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // Host-instance identity is canonicalized once, at admission, before
     // any claim check or spec binding: the selector path derives source
     // repositories from profile endpoints (`https://api.github.com`)
@@ -1197,6 +1288,7 @@ fn decide_submit(
         binding,
         None,
         None,
+        config.invariant_set.clone(),
     )
 }
 
@@ -1249,6 +1341,7 @@ fn decide_adopt(
     constraints: &[String],
     verification_argv: &[Vec<String>],
     verification_writable_paths: &[String],
+    invariant_set: Option<&str>,
     adopt: &AdoptBinding,
 ) -> Verdict {
     let AdoptBinding {
@@ -1258,6 +1351,9 @@ fn decide_adopt(
         head,
         base,
     } = adopt;
+    if let Some(decision) = invariant_set_config_gate(tx, config) {
+        return Ok((decision, vec![]));
+    }
     // The immutable spec is as mandatory as the binding: an adopted
     // Work reviews and fixes toward this goal, so admission without
     // one would converge against nothing.
@@ -1388,6 +1484,29 @@ fn decide_adopt(
             ));
         }
     }
+    // The durable `change_bindings` row carries the same one-owner
+    // contract on the arm side (#599): it can name a lane or
+    // review-arm Work the `change_binding` column never carries, so a
+    // live bound Work refuses adoption the same way. A row naming a
+    // terminal Work does not refuse — the acceptance commit re-binds
+    // the row to the admitted Work below.
+    let bound_row = tx.change_binding(&change.repository, change.change_request.as_str())?;
+    if let Some(existing) = &bound_row
+        && live.contains(&existing.work_id)
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(existing.work_id.clone()),
+                vec![format!(
+                    "change request {} already bound to {}",
+                    change.change_request, existing.work_id.0
+                )],
+            ),
+            vec![],
+        ));
+    }
     // Recorded observation may disagree with the bound head: a
     // `ChangeHead` fact already on file for this change names the head
     // the coordinator last saw. Admission binds the operator's exact
@@ -1399,7 +1518,7 @@ fn decide_adopt(
     // derives — so a delayed older observation cannot shadow the head
     // the coordinator actually last saw.
     let recorded_head = tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, obs)| {
@@ -1536,9 +1655,62 @@ fn decide_adopt(
         adopted_seq: EventSequence::default(),
     };
 
+    // A named `--invariant-set` id (#688) resolves against the
+    // approved registry — the installation default set plus every
+    // declared `invariant_sets` entry — and stamps that set onto this
+    // Work's spec in place of the default. The flag widens *which*
+    // approved set an adoption carries; a proof-bound set selected
+    // this way keeps its proof bindings verbatim (#664 made the
+    // adopted head a verification subject, so a bound set is
+    // provable either way). An id the registry does not carry is a
+    // typed refusal at admission — the evidence names the refused id
+    // and both recovery paths, never a silent fall-back.
+    let spec_invariant_set = match invariant_set {
+        None => config.invariant_set.clone(),
+        Some(id) => {
+            let registry = || {
+                config
+                    .invariant_set
+                    .iter()
+                    .chain(config.invariant_sets.iter())
+            };
+            match registry().find(|set| set.id == id) {
+                Some(set) => Some(set.clone()),
+                None => {
+                    let approved: Vec<&str> = registry().map(|set| set.id.as_str()).collect();
+                    let approved = if approved.is_empty() {
+                        "none".to_string()
+                    } else {
+                        approved.join(", ")
+                    };
+                    return Ok((
+                        rejected(
+                            tx,
+                            RejectionCode::UnsupportedCapability,
+                            None,
+                            vec![
+                                format!(
+                                    "invariant set {id:?} is not an approved set of this \
+                                     installation (approved: {approved})"
+                                ),
+                                "adopt --invariant-set <id> names an approved invariant \
+                                 set — re-issue with one of the listed ids"
+                                    .into(),
+                                "alternatively run adopt under an alternate --config whose \
+                                 worker_dispatch.invariant_set carries the intended set"
+                                    .into(),
+                            ],
+                        )?,
+                        vec![],
+                    ));
+                }
+            }
+        }
+    };
+
     // The adopted Work's first Invocation is Review — the change's
     // head already exists and only needs converging, never producing.
-    admit_work(
+    let (decision, mut effects) = admit_work(
         tx,
         config,
         req,
@@ -1550,14 +1722,60 @@ fn decide_adopt(
         host_binding,
         Some(Box::new(change_binding)),
         Some(InvocationRole::Review),
-    )
+        spec_invariant_set,
+    )?;
+    // The `change_bindings` row names the change's live bound work
+    // (#599): acceptance re-binds a row left naming a terminal Work to
+    // the admitted Work, and writes the row outright when adoption
+    // precedes any arm resolution, so `binding.work_id`-keyed arm
+    // dispatch and sealed-coverage checks resolve against the live
+    // work — never a dead producer. CAS on `recorded_seq` turns a row
+    // concurrently advanced past what admission read into a typed
+    // conflict; the adopted binding's target/base revisions ride the
+    // row exactly as the arm-side adoption records them — `base` is
+    // the operator-bound fork point and `target_revision` the
+    // freshest arm-recorded host-read of the base branch (the D2
+    // adoption records the triggering arm's; the re-bind records the
+    // newest arm's for the change). The adoption write replaces the
+    // revision columns outright — a value the adoption record does
+    // not carry clears rather than inheriting the previous bound
+    // Work's.
+    if let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        committed_at: seq,
+        ..
+    } = &decision
+    {
+        let target_revision = tx
+            .arms_for_change(&change.repository, change.change_request.as_str())?
+            .iter()
+            .rev()
+            .find_map(|arm| arm.target_revision.clone());
+        effects.push(Effect::UpsertChangeBinding {
+            binding: crate::arm::ChangeBinding {
+                repository: change.repository.clone(),
+                change_request: change.change_request.as_str().to_string(),
+                work_id: work_id.clone(),
+                target_branch: Some(target_branch.to_string()),
+                base: Some(base.clone()),
+                target_revision,
+                provenance: crate::arm::BindingProvenance::CliAdopted,
+                recorded_seq: *seq,
+            },
+            expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
+        });
+    }
+    Ok((decision, effects))
 }
 
 /// The shared admission tail for `submit` and `adopt`: the durable spec
 /// snapshot, the Work row, the first queued Execution, issue claims,
 /// and the accepted decision — everything after the per-command
 /// admission validation. `first_role` arms `next_role`; `None` leaves
-/// the default `Coding`.
+/// the default `Coding`. `spec_invariant_set` is the approval-bound
+/// invariant set the spec stamps — the installation default for
+/// `submit`, or the named set `adopt --invariant-set` resolved
+/// against the approved registry (#688).
 #[allow(clippy::too_many_arguments)]
 fn admit_work(
     tx: &mut dyn TxView,
@@ -1571,6 +1789,7 @@ fn admit_work(
     binding: HostBinding,
     change_binding: Option<Box<ChangeBinding>>,
     first_role: Option<InvocationRole>,
+    spec_invariant_set: Option<SpecInvariantSet>,
 ) -> Verdict {
     // The #672 declaration stamps normalized grammar at admission: an
     // unusable writable-path declaration is `invalid_request` here,
@@ -1599,7 +1818,7 @@ fn admit_work(
         verification_writable_paths,
         required_checks: config.required_checks.clone(),
         lanes: config.lanes.clone(),
-        invariant_set: config.invariant_set.clone(),
+        invariant_set: spec_invariant_set,
     };
     let payload_json = serde_json::to_value(&spec_payload).map_err(|e| StoreError::Internal {
         detail: format!("spec payload: {e}"),
@@ -1721,7 +1940,9 @@ pub(crate) fn new_execution(
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
+        resume_note: None,
     })
 }
 
@@ -1968,6 +2189,37 @@ fn decide_retry(
             vec![],
         ));
     }
+    // The Work-wide automatic-time ceiling gates retry at decision
+    // time (#741): it is monotonic, so a successor minted past it can
+    // only be terminated by the same bound at admission — a
+    // dead-letter Execution burning an ordinal, a version bump, and
+    // operator attention. The boundary is `>=`, deliberately stricter
+    // than the dispatch seam's `>`: at `used == limit` zero automatic
+    // seconds remain and the successor could never dispatch. The
+    // source Execution is terminal, so no open pause needs charging
+    // into human-decision waiting here — the recorded usage row is
+    // exact. The repair is a widened bound (extend-budget) or new
+    // Work; the refusal names both.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    if let Some(automatic) = automatic_seconds_used(&usage, now_unix_seconds)
+        && automatic >= work.policy.automatic_time_limit_seconds
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![format!(
+                    "automatic-time ceiling consumed ({automatic} s used of {} s limit); \
+                     extend the budget (extend-budget) or resubmit as new Work",
+                    work.policy.automatic_time_limit_seconds
+                )],
+            ),
+            vec![],
+        ));
+    }
     // The successor Execution re-acquires the Work's source claims;
     // they were released at terminal settlement. A newer Work owning
     // any of them blocks the retry.
@@ -2141,13 +2393,126 @@ fn prerequisites_satisfied(
     Ok(unmet)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_resume(
     tx: &mut dyn TxView,
+    req: &CommandRequest,
     work_id: &WorkId,
     expected_version: WorkVersion,
     execution_id: &ExecutionId,
+    note: Option<&str>,
+    override_invariant: Option<&str>,
+    rationale: Option<&str>,
     now_unix_seconds: i64,
 ) -> Verdict {
+    // The note bound is input shape, refused before any state check:
+    // the evidence names a length and a content digest, never the
+    // operator's text (#704).
+    if let Some(note) = note
+        && note.len() > MAX_RESUME_NOTE_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "resume note exceeds {MAX_RESUME_NOTE_BYTES} bytes: {} bytes, sha256:{}",
+                    note.len(),
+                    sha256_hex("resume-note-v1", note.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The override disposition's shape is input shape too (#772):
+    // `--override-invariant` requires a `rationale`, a `rationale`
+    // names nothing without it, and a `note` is meaningless on a
+    // disposition that mints no continuation — each pairing refused
+    // before any state check. The rationale bound and its refusal
+    // evidence are the same class every audit decision applies.
+    if let Some(rationale) = rationale
+        && (rationale.trim().is_empty() || rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES)
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "override rationale empty or exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("resume-override-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    if let Some(id) = override_invariant
+        && id.trim().is_empty()
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["override invariant id is blank".into()],
+            ),
+            vec![],
+        ));
+    }
+    if let Some(id) = override_invariant
+        && id.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "override invariant id exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    id.len(),
+                    sha256_hex("resume-override-invariant-v1", id.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    if override_invariant.is_some() && rationale.is_none() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["override requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    if override_invariant.is_none() && rationale.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["rationale given without an invariant to override".into()],
+            ),
+            vec![],
+        ));
+    }
+    if note.is_some() && override_invariant.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["note rides a minted continuation; an override discharges the lane — pick one disposition".into()],
+            ),
+            vec![],
+        ));
+    }
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
         Err(mut d) => {
@@ -2211,8 +2576,30 @@ fn decide_resume(
             vec![],
         ));
     }
+    // A spent pause has no live lane for an override to discharge:
+    // refusing is the honest answer — accepting would settle the row
+    // terminally while silently dropping the recorded disposition and
+    // its rationale. The terminal settlement itself belongs to
+    // recovery-intent firing, which carries no operator answer.
+    if let Some(limit) = paused_exhausted_limit(&execution, now_unix_seconds)
+        && override_invariant.is_some()
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![format!(
+                    "the pause's {} bound is already spent — the lane settles \
+                     terminally and an override discharges nothing on it",
+                    limit.terminal_code()
+                )],
+            ),
+            vec![],
+        ));
+    }
     if let Some((effects, seq, next_version)) =
-        paused_exhaustion_effects(tx, &work, &execution, now_unix_seconds)?
+        paused_exhaustion_effects(tx, &work, &execution, note, now_unix_seconds)?
     {
         let command_id = CommandId(tx.alloc_id("cmd")?);
         return Ok((
@@ -2226,8 +2613,21 @@ fn decide_resume(
             effects,
         ));
     }
+    // The third disposition (#772): `--override-invariant` discharges
+    // a judged violation item durably instead of re-driving repair.
+    if let Some(invariant_id) = override_invariant {
+        return decide_resume_override(
+            tx,
+            req,
+            &work,
+            &execution,
+            invariant_id,
+            rationale.expect("pairing check guarantees rationale"),
+            now_unix_seconds,
+        );
+    }
     let (effects, seq, next_version) =
-        paused_requeue_effects(tx, &work, &execution, now_unix_seconds)?;
+        paused_requeue_effects(tx, &work, &execution, note, now_unix_seconds)?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
     Ok((
         CommandDecision::Accepted {
@@ -2241,16 +2641,580 @@ fn decide_resume(
     ))
 }
 
+/// The invariant ids an `invariant_override` decision discharged for
+/// one produced revision (#772). The scope signature is parsed, never
+/// trusted blindly: a malformed signature discharges nothing — and a
+/// waiver binds the invariant-set generation it was granted under, so
+/// a spec re-approval carrying a different set digest re-arms every
+/// discharged item rather than letting a stale waiver silently
+/// discharge a newly proof-bound or newly added member.
+fn invariant_overrides_for(
+    tx: &dyn ReadView,
+    work: &Work,
+    produced: &str,
+) -> Result<BTreeSet<String>, StoreError> {
+    let Some(set_digest) = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .and_then(|s| s.payload.invariant_set)
+        .map(|set| set.digest)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let mut discharged = BTreeSet::new();
+    for decision in tx.recovery_decisions(&work.id)? {
+        if decision.classification != "invariant_override" {
+            continue;
+        }
+        let Some(signature) = &decision.signature else {
+            continue;
+        };
+        let Ok(scope) = serde_json::from_str::<serde_json::Value>(signature) else {
+            continue;
+        };
+        if scope.get("set_digest").and_then(|d| d.as_str()) != Some(set_digest.as_str()) {
+            continue;
+        }
+        if scope.get("produced").and_then(|p| p.as_str()) != Some(produced) {
+            continue;
+        }
+        if let Some(id) = scope.get("invariant_id").and_then(|i| i.as_str()) {
+            discharged.insert(id.to_string());
+        }
+    }
+    Ok(discharged)
+}
+
+/// The enumerable violated ids the accepted report for one check
+/// Invocation carries — the same fact read `check_report_classification`
+/// makes, scoped to the violated claims (#772).
+fn check_report_violated_ids(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    check: &Invocation,
+) -> Result<Vec<String>, StoreError> {
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            violated_ids,
+            ..
+        } = &observation.fact
+            && invocation_id == &check.id
+        {
+            return Ok(violated_ids.clone());
+        }
+    }
+    Ok(vec![])
+}
+
+/// The `Inconclusive` item ids one check Invocation's judgment still
+/// carries (#772): the accepted report's enumerable
+/// `inconclusive_ids` plus the bound assessment's `Inconclusive`
+/// verdict items. A mixed `Negative` + `Inconclusive` judgment keeps
+/// the report's `negative` class, so a discharge that empties the
+/// violated set must consult the items — never the classification
+/// alone — before it releases the publish.
+fn check_inconclusive_ids(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    check: &Invocation,
+) -> Result<Vec<String>, StoreError> {
+    let mut ids = BTreeSet::new();
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            inconclusive_ids,
+            ..
+        } = &observation.fact
+            && invocation_id == &check.id
+        {
+            ids.extend(inconclusive_ids.iter().cloned());
+        }
+    }
+    for observation in tx.observations_for_work(work_id)? {
+        if let ObservationFact::Assessment {
+            invocation_id,
+            items,
+            ..
+        } = &observation.fact
+            && invocation_id.as_ref() == Some(&check.id)
+        {
+            ids.extend(
+                items
+                    .iter()
+                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Inconclusive)
+                    .map(|i| i.id.clone()),
+            );
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// The lane's standing judged violations as the gates would re-derive
+/// them on the next pass: produced revision → violated invariant ids
+/// (#772). A negative report on a pending produced (pre-publish) and a
+/// bound negative assessment on the accepted head each contribute —
+/// whichever the next gate pass would pause on is the same evidence.
+fn standing_violations(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
+    let mut standing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    let check = invocations
+        .iter()
+        .rev()
+        .find(|i| i.role == InvocationRole::InvariantCheck)
+        .cloned();
+    // Only a live subject's negative report stands: a check whose
+    // bound produced is stale or superseded is evidence the next gate
+    // pass rechecks, never evidence the pause holds — discharging its
+    // obsolete ids must not be the release price.
+    let producing_pos = invocations.iter().rposition(|i| {
+        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+            && i.state == InvocationState::Done
+    });
+    if let Some(check) = &check
+        && check.state == InvocationState::Done
+        && tx.worker_request_body(&check.request_id)?.is_some()
+        && matches!(
+            check_report_classification(tx, &execution.id, check)?,
+            Some(ReportClassification::Negative)
+        )
+        && let Some(produced) = check_bound_produced(tx, check)?
+        && matches!(
+            check_subject(
+                tx,
+                work,
+                &execution.id,
+                producing_pos.map(|p| &invocations[p]),
+                check
+            )?,
+            CheckSubject::PendingProduced | CheckSubject::CurrentHead
+        )
+    {
+        standing
+            .entry(produced)
+            .or_default()
+            .extend(check_report_violated_ids(tx, &execution.id, check)?);
+    }
+    // Machine-derived negatives stand the same way the lane's next
+    // settle pass would pause on them: the live mechanical resolution
+    // — not only minted facts — contributes its `Negative` items, so a
+    // discharge that ignores them would release the lane into an
+    // immediate re-pause churn.
+    if let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))?
+        && let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)?
+        && let Some(resolution) = mechanical_lane_resolution(tx, work, &spec)?
+    {
+        standing
+            .entry(artifact.produced.clone())
+            .or_default()
+            .extend(
+                resolution
+                    .items
+                    .iter()
+                    .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                    .map(|i| i.id.clone()),
+            );
+    }
+    if let Some(target) = current_target(tx, &work.id)? {
+        // The accepted head's bound judgment is standing evidence only
+        // while the head is still what the lane settles: a newer
+        // pending produced supersedes it for publication — once the
+        // pending scope's own violations are discharged the pending
+        // gate releases the publish, so a superseded head item must
+        // not stay in the discharge price the pause holds for (#772
+        // review).
+        let pending = lane_pending_produced(
+            tx,
+            work,
+            &execution.id,
+            producing_pos.map(|p| &invocations[p]),
+        )?;
+        let head_is_live = pending
+            .as_deref()
+            .is_none_or(|p| p == target.head.object.as_str());
+        // The same binding rule the gate applies (:9674): only a
+        // request-body-bearing check binds assessments — a v1 check
+        // leaves the unbound facts the pause read.
+        let bound_to = match &check {
+            Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
+            _ => None,
+        };
+        if head_is_live
+            && let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
+                &tx.observations_for_work(&work.id)?,
+                &target,
+                bound_to.as_ref(),
+            )
+        {
+            standing
+                .entry(target.head.object.clone())
+                .or_default()
+                .extend(
+                    items
+                        .iter()
+                        .filter(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                        .map(|i| i.id.clone()),
+                );
+        }
+    }
+    Ok(standing)
+}
+
+/// The lane's still-standing violated invariant ids paired with the
+/// produced revision each was judged on (#772): the same evidence
+/// `decide_resume_override` scopes discharges against — a negative
+/// report on a pending produced plus a bound negative assessment on
+/// the accepted head — minus the ids a recorded `invariant_override`
+/// already discharged. The v2 Fix request builder binds the pairs as
+/// `invariant`-kind failed evidence: a report-judged violation is
+/// what a repair `resume` re-drives, and it records no mechanical
+/// `VerificationResult` for the prepublication origin to read.
+pub fn standing_violated_invariant_scopes(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut pairs = Vec::new();
+    for (produced, ids) in standing_violations(tx, work, execution)? {
+        let discharged = invariant_overrides_for(tx, work, &produced)?;
+        pairs.extend(
+            ids.iter()
+                .filter(|id| !discharged.contains(*id))
+                .map(|id| (produced.clone(), id.clone())),
+        );
+    }
+    Ok(pairs)
+}
+
+/// The durable artifact that produced `produced` on this lane — the
+/// acknowledged handoff row naming it, or the adopted-head provenance
+/// row for adopted Work (#382). `None` when no durable artifact owns
+/// the revision: `invariant`-kind fix evidence stamps the artifact its
+/// `produced` field actually came from, never the predecessor's id
+/// laid over a different revision (#772 review).
+pub fn lane_artifact_id_for_produced(
+    tx: &dyn ReadView,
+    work: &Work,
+    produced: &str,
+) -> Result<Option<String>, StoreError> {
+    for execution in tx.executions_for_work(&work.id)?.iter().rev() {
+        for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
+            if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix) {
+                continue;
+            }
+            for required in &writer.required_artifacts {
+                let artifact_id = format!("{}/{}", writer.id.0, required.kind);
+                if let Some(row) = tx.artifact_handoff(&artifact_id)?
+                    && row.state == HandoffState::Acknowledged
+                    && row.produced.as_deref() == Some(produced)
+                {
+                    return Ok(Some(artifact_id));
+                }
+            }
+        }
+    }
+    let adopted_id = format!("{ADOPTED_ARTIFACT_PREFIX}{}/{}", work.id.0, produced);
+    if tx.adopted_artifact(&adopted_id)?.is_some() {
+        return Ok(Some(adopted_id));
+    }
+    Ok(None)
+}
+
+/// The operator-override disposition of `resume` (#772): discharges
+/// one judged violation item — durable, attributed, scoped to the
+/// produced revision the judgment bound. Only an `invariant_violation`
+/// pause's semantic items qualify; `proof:`-bound items are
+/// machine-verified safety invariants and refuse. When the override
+/// leaves no undischarged item standing, the Execution returns to
+/// `waiting|reconciliation` so the publish/completion gates re-evaluate
+/// under the discharge; uncovered items keep it paused.
+fn decide_resume_override(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work: &Work,
+    execution: &Execution,
+    invariant_id: &str,
+    rationale: &str,
+    now_unix_seconds: i64,
+) -> Verdict {
+    // The current pause must be the violation pause this override
+    // answers: the pause decision is recoverable because the pause
+    // recorded its detail verbatim on the Execution. Anything else —
+    // a spec hold, budget pause, base-degradation pause — refuses.
+    let pause_reason = execution.pause_reason.clone().unwrap_or_default();
+    let pause_decision = if pause_reason.is_empty() {
+        None
+    } else {
+        tx.recovery_decisions(&work.id)?
+            .into_iter()
+            .filter(|d| d.execution_id.as_ref() == Some(&execution.id) && d.detail == pause_reason)
+            .max_by_key(|d| d.seq)
+    };
+    if !matches!(
+        pause_decision.as_ref().map(|d| d.classification.as_str()),
+        Some("invariant_violation")
+    ) {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work.id.clone()),
+                vec!["execution is not paused on an invariant violation".into()],
+            ),
+            vec![],
+        ));
+    }
+    // Approved-set membership and bound-ness come from the stamped
+    // spec: an unknown id can never have been judged, and a
+    // `proof:`-bound item is machine-verified — no operator call can
+    // discharge a bound safety invariant. A spec carrying no set at
+    // all — the unstamped/legacy/s1 shape — owns no approved member
+    // an override could name; discharging on its raw items would let
+    // an operator call waive machine-measured evidence, so it refuses
+    // fail-closed.
+    let spec = tx.spec(&work.id, Some(work.approved_spec))?;
+    let Some(set) = spec.as_ref().and_then(|s| s.payload.invariant_set.as_ref()) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work.id.clone()),
+                vec![
+                    "the approved spec carries no invariant set — there is no \
+                     approved member an override can name"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    };
+    match set.items.iter().find(|i| i.id() == invariant_id) {
+        Some(item) if item.proof().is_some() => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    Some(work.id.clone()),
+                    vec![format!(
+                        "invariant {invariant_id} is proof-bound — mechanical \
+                         verification results cannot be overridden"
+                    )],
+                ),
+                vec![],
+            ));
+        }
+        None => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    Some(work.id.clone()),
+                    // A non-member id is unvalidated operator input —
+                    // durable refusal evidence never echoes it, the same
+                    // treatment the oversized-id refusal applies (#772
+                    // review).
+                    vec![format!(
+                        "override invariant id is not in the approved invariant \
+                         set: {} bytes, sha256:{}",
+                        invariant_id.len(),
+                        sha256_hex("resume-override-invariant-v1", invariant_id.as_bytes()),
+                    )],
+                ),
+                vec![],
+            ));
+        }
+        _ => {}
+    }
+    // The violation must still stand: the same durable evidence the
+    // lane gates read decides which item ids are overrideable.
+    let standing = standing_violations(tx, work, execution)?;
+    if standing.values().all(|ids| ids.is_empty()) {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work.id.clone()),
+                vec!["no standing invariant violation — the judged evidence is absent or predates item-level records".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The CLI names no produced revision, so the override discharges
+    // the id on every produced scope it currently stands on — waiving
+    // only the newest would leave a scope the next override can never
+    // reach (`already discharged` on the max it re-derives), wedging
+    // the pause permanently.
+    let scopes: Vec<String> = standing
+        .iter()
+        .filter(|(_p, ids)| ids.contains(invariant_id))
+        .map(|(p, _)| p.clone())
+        .collect();
+    if scopes.is_empty() {
+        let standing_ids: Vec<String> = standing
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work.id.clone()),
+                vec![format!(
+                    "invariant {invariant_id} is not among the standing violated items: {}",
+                    standing_ids.join(", ")
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let mut uncovered_scopes = Vec::new();
+    for p in &scopes {
+        if !invariant_overrides_for(tx, work, p)?.contains(invariant_id) {
+            uncovered_scopes.push(p.clone());
+        }
+    }
+    if uncovered_scopes.is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work.id.clone()),
+                vec![format!(
+                    "invariant {invariant_id} on produced {} is already discharged by a recorded override",
+                    scopes
+                        .iter()
+                        .map(|p| short_revision(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // Any uncovered item still standing keeps the pause: the lane's
+    // next gate pass would re-pause on it anyway, so staying paused is
+    // the honest state rather than a churning release. The receipt
+    // names each standing id once — an id violated on two produced
+    // revisions is one uncovered item.
+    let mut uncovered = Vec::new();
+    for (p, ids) in &standing {
+        let discharged = invariant_overrides_for(tx, work, p)?;
+        uncovered.extend(
+            ids.iter()
+                .filter(|i| i.as_str() != invariant_id && !discharged.contains(*i))
+                .cloned(),
+        );
+    }
+    uncovered.sort();
+    uncovered.dedup();
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let mut effects = vec![Effect::UpdateWork {
+        work: next_work,
+        expected: work.version,
+    }];
+    for produced in &uncovered_scopes {
+        let decision_seq = tx.alloc_seq()?;
+        effects.push(Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work.id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: "invariant_override".into(),
+                signature: Some(
+                    serde_json::json!({
+                        "invariant_id": invariant_id,
+                        "produced": produced,
+                        // The waiver binds the invariant-set
+                        // generation it was granted under: a spec
+                        // re-approval carrying a different set digest
+                        // re-arms the discharged item rather than
+                        // inheriting the old waiver (#772 review).
+                        "set_digest": set.digest,
+                    })
+                    .to_string(),
+                ),
+                prerequisites: vec![],
+                detail: format!(
+                    "invariant {invariant_id} on produced {} overridden \
+                     by {actor_kind} {}: {rationale}",
+                    short_revision(produced),
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq: decision_seq,
+            },
+        });
+    }
+    if uncovered.is_empty() {
+        // Fully discharged: return the lane to `waiting|reconciliation`
+        // so the publish/completion gates re-evaluate under the
+        // discharge — the pause span still bills as human-decision
+        // waiting exactly like the repair path.
+        let mut next = execution.clone();
+        next.state = ExecutionState::Waiting;
+        next.waiting_reason = Some(WaitingReason::Reconciliation);
+        next.desired_action = None;
+        next.pause_reason = None;
+        next.repair_prerequisites = vec![];
+        next.close_pause_span(now_unix_seconds);
+        effects.extend(close_pause_effects(tx, work, execution, now_unix_seconds)?);
+        effects.push(Effect::UpdateExecution {
+            execution: next,
+            expected_state: ExecutionState::Paused,
+        });
+        effects.push(Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        });
+    }
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work.id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::InvariantOverridden {
+                invariant_id: invariant_id.to_string(),
+                uncovered_remaining: uncovered,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
 /// The bound a `paused` Execution has exhausted, if any: the coding
-/// budget, or the absolute runtime deadline. Paused wall time counts
-/// against the deadline, so `resume`, recovery-intent firing and the
-/// timed sweep all settle on it instead of requeueing.
+/// budget, or the active-runtime deadline. Paused wall time is excluded
+/// from the deadline, so it binds a `paused` Execution only when the
+/// active clock had nothing left to grant when the pause opened —
+/// `resume` and recovery-intent firing then settle on it instead of
+/// requeueing (#710). The spent check reads `deadline <= now`, the same
+/// boundary the request builder refuses: at exact equality the sliding
+/// open span pins the deadline to `now` itself, so a strict `>` could
+/// never fire and the row would cycle resume → admit → refuse → pause
+/// forever.
 fn paused_exhausted_limit(execution: &Execution, now_unix_seconds: i64) -> Option<BudgetLimit> {
     execution
         .budget_exhaustion(&InvocationRole::Coding)
         .or_else(|| {
             execution
-                .over_runtime(now_unix_seconds)
+                .runtime_spent(now_unix_seconds)
                 .then_some(BudgetLimit::Runtime)
         })
 }
@@ -2264,12 +3228,13 @@ fn paused_exhaustion_effects(
     tx: &mut dyn TxView,
     work: &Work,
     execution: &Execution,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<Option<(Vec<Effect>, EventSequence, u64)>, StoreError> {
     let Some(limit) = paused_exhausted_limit(execution, now_unix_seconds) else {
         return Ok(None);
     };
-    paused_limit_effects(tx, work, execution, limit, now_unix_seconds).map(Some)
+    paused_limit_effects(tx, work, execution, limit, note, now_unix_seconds).map(Some)
 }
 
 /// The terminal commit for a `paused` Execution that exhausted `limit`:
@@ -2280,11 +3245,15 @@ fn paused_limit_effects(
     work: &Work,
     execution: &Execution,
     limit: BudgetLimit,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
+    // The accepted resume's note stays recorded for audit even though
+    // no mint will ever consume it (#704).
+    next.resume_note = note.map(str::to_string);
     next.terminal_code = Some(limit.terminal_code().to_string());
     next.outcome = Some(Outcome {
         state: ExecutionState::Failed,
@@ -2293,6 +3262,9 @@ fn paused_limit_effects(
         evidence_refs: vec![],
         recorded_seq: seq,
     });
+    // The pause is over: the terminal row records the complete span
+    // rather than leaving an open `paused_since` on a dead Execution.
+    next.close_pause_span(now_unix_seconds);
     let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
     let mut next_work = work.clone();
     next_work.version += 1;
@@ -2353,6 +3325,7 @@ fn paused_requeue_effects(
     tx: &mut dyn TxView,
     work: &Work,
     execution: &Execution,
+    note: Option<&str>,
     now_unix_seconds: i64,
 ) -> Result<(Vec<Effect>, EventSequence, u64), StoreError> {
     let seq = tx.alloc_seq()?;
@@ -2361,13 +3334,56 @@ fn paused_requeue_effects(
     next.enqueued_seq = seq;
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
-    next.paused_since_unix_seconds = None;
+    next.close_pause_span(now_unix_seconds);
+    // The operator's instruction rides the Execution until the next
+    // Coding/Fix request mint consumes it (#704). A resume without
+    // `--note` writes `None` so no stale note can reach a later
+    // request; the non-Command callers pass the recorded note back so
+    // a pending one is never silently dropped.
+    next.resume_note = note.map(str::to_string);
     // A `fix` disposition on the current round's judgment wires the
     // bounded fix account — the same continuation `release_judgment`
     // records — so a bare `resume` cannot starve it back into an
     // arm-recorded or default role (#574).
     if judgment_demands_fix(tx, &work.id)? {
         next.next_role = Some(InvocationRole::Fix);
+    }
+    // Repair disposition (#772): a bare `resume` on an
+    // `invariant_violation` pause re-drives the bounded fix lane — the
+    // violation pause that recorded no continuation held for an
+    // operator answer, and repair IS that answer. Bound-proof pauses
+    // already recorded their own `Fix` continuation at pause time;
+    // `base_degradation` keeps the default (the change is not the
+    // defect). Adopted Work owns no producing writer to repair
+    // through — its hold stays the operator's.
+    if next.next_role.is_none()
+        && work.provenance != WorkProvenance::Adopted
+        && work.change_binding.is_none()
+    {
+        let pause_reason = execution.pause_reason.clone().unwrap_or_default();
+        let violation_pause = !pause_reason.is_empty()
+            && tx.recovery_decisions(&work.id)?.iter().any(|d| {
+                d.execution_id.as_ref() == Some(&execution.id)
+                    && d.classification == "invariant_violation"
+                    && d.detail == pause_reason
+            });
+        if violation_pause {
+            // Enumerable standing evidence routes the bounded fix
+            // lane. A pause predating item-level records — or one
+            // whose judged subjects all went stale — cannot honestly
+            // bind a Fix (its mint would refuse `evidence_missing`
+            // and the override path refuses an empty standing set,
+            // wedging the lane): the honest continuation is the
+            // lane's own recovery for missing evidence — re-mint the
+            // check so a fresh report re-judges the live subject and
+            // re-pauses with enumerable ids, or clears the hold.
+            let enumerable = !standing_violated_invariant_scopes(tx, work, execution)?.is_empty();
+            next.next_role = Some(if enumerable {
+                InvocationRole::Fix
+            } else {
+                InvocationRole::InvariantCheck
+            });
+        }
     }
     let mut next_work = work.clone();
     next_work.version += 1;
@@ -2773,6 +3789,321 @@ fn decide_cancel(
             Ok(accept(vec![], work.version))
         }
     }
+}
+
+/// The recorded operator answer to an `automatic_time_exhausted` halt
+/// (#709): extend the Work's recorded `automatic_time_limit_seconds` by an
+/// explicitly authorized amount. Consumed `automatic_seconds_used` is
+/// preserved — the decision writes the policy field and the recovery
+/// ledger, never the usage counters (halt-recovery-policy.md §8 names
+/// this "the existing explicitly-authorized Work-policy-change path"). A
+/// Work need not be exhausted to extend; the ceiling comparison reads
+/// the recorded policy, so the widened bound applies everywhere the next
+/// gate evaluates. The widened bound must exceed the automatic seconds
+/// consumed at decision time — derived the way the ceiling gates read
+/// it, with an Execution's still-open pause charged as human-decision
+/// waiting, never automatic usage: an extension that leaves the ceiling
+/// at-or-below `automatic_seconds_used` cannot deliver the recorded
+/// outcome — a `retry` that can dispatch — so it is refused
+/// `invalid_request` with the consumed figure named in the evidence.
+fn decide_extend_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_seconds: u64,
+    rationale: &str,
+    now_unix_seconds: i64,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_seconds == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a positive additional_seconds".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.automatic_time_limit_seconds;
+    let Some(new_limit) = previous_limit.checked_add(additional_seconds) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget overflows automatic_time_limit_seconds".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The rationale lands verbatim on the durable ledger — bound it
+    // like the resume note: the refusal names a length and a content
+    // digest, never the operator's text.
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-budget-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The usage snapshot rides the decision row for audit; nothing in it
+    // is touched — consumed automatic time stays cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same derivation every ceiling gate reads:
+    // a widened bound at-or-below the automatic seconds already consumed
+    // leaves the next `retry` instantly re-failing the unchanged gate —
+    // the documented outcome needs the new limit strictly above it. The
+    // refusal names the consumed figure so the operator can size the
+    // next delta. The consumed figure charges the Work's still-open
+    // pause as human-decision waiting — what `close_pause_effects` will
+    // persist when it closes — so a paused Work's extension is sized
+    // against the figure the gates will actually read. `usage` itself
+    // stays the recorded row for the ledger's `usage_after`.
+    let consumed_usage = match tx.active_execution(work_id)? {
+        Some(execution) => usage_charging_open_pause(&usage, &execution, now_unix_seconds),
+        None => usage.clone(),
+    };
+    if let Some(used) = automatic_seconds_used(&consumed_usage, now_unix_seconds)
+        && new_limit <= used
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-budget insufficient: automatic_seconds_used {used} \
+                     already meets the widened limit {new_limit}"
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.automatic_time_limit_seconds = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "automatic_time_limit_seconds {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::AutomaticTimeLimitExtended {
+                previous_seconds: previous_limit,
+                new_seconds: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
+/// `extend-fix-budget` — the recorded operator answer to a
+/// `fix_budget_exhausted` pause (#769), in the same authorized
+/// policy-change class as `extend-budget` (#709): additive widening of
+/// the Work's recorded `max_fix_invocations` under the Work-version
+/// precondition, actor/old/new/rationale on the recovery ledger,
+/// consumed `fix_invocations_used` untouched.
+fn decide_extend_fix_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_invocations: u32,
+    rationale: &str,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_invocations == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget requires a positive additional_invocations".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.max_fix_invocations;
+    let Some(new_limit) = previous_limit.checked_add(additional_invocations) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget overflows max_fix_invocations".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-fix-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    // The rationale lands verbatim on the durable ledger — bound it
+    // like the resume note: the refusal names a length and a content
+    // digest, never the operator's text.
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-fix-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-fix-budget-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The usage snapshot rides the decision row for audit; nothing in
+    // it is touched — consumed fix invocations stay cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same bound the dispatch gate reads: a
+    // widened bound at-or-below the fix invocations already consumed
+    // leaves the next `resume` instantly re-pausing the unchanged
+    // gate — the documented outcome needs the new bound strictly
+    // above it. The refusal names the consumed figure so the operator
+    // can size the next delta.
+    if new_limit <= usage.fix_invocations_used {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-fix-budget insufficient: fix_invocations_used {} \
+                     already meets the widened limit {new_limit}",
+                    usage.fix_invocations_used
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.max_fix_invocations = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "fix_budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "max_fix_invocations {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::FixInvocationLimitExtended {
+                previous_invocations: previous_limit,
+                new_invocations: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
 }
 
 fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<String>, StoreError> {
@@ -3192,7 +4523,7 @@ fn decide_release_judgment(
     next.enqueued_seq = seq;
     next.pause_reason = None;
     next.repair_prerequisites = vec![];
-    next.paused_since_unix_seconds = None;
+    next.close_pause_span(now_unix_seconds);
     next.waiting_reason = None;
     // `fix` dispositions route the next admission to the bounded fix
     // account; terminal dispositions leave the recorded or default
@@ -3290,6 +4621,42 @@ pub fn admit_queued(
             }
         }
     };
+    // A resolved `Review` whose current diff target already carries a
+    // sealed `complete` round is a re-review with nothing to learn:
+    // the mint binds `current_target`, which is exactly what the round
+    // covered (#773). Coverage is re-derived here — at the mint, not at
+    // arm time — because the two recorded-role producers can outlive
+    // the round they were armed against: an arm's `paused`-dispatch
+    // `next_role = Review`, or a `review_arm` successor's unarmed
+    // default, resolves only when a resume/requeue readmits, and a
+    // sealed round may have landed in the gap (production w-145:
+    // findings seal → resume → requeue re-reviewed the identical head,
+    // burning `review_rounds_used` on the same findings). The
+    // suppression parks the Execution on the settle lane rather than
+    // minting: undispositioned findings re-enter the level-triggered
+    // `pause_for_undispositioned_findings` human gate — the only legal
+    // continuation while dispositions are owed — and a clean or judged
+    // round converges through `release_judgment`/discharge. Explicit
+    // mints (`admit_queued_role`: the arm's coverage-gated dispatch,
+    // the transient retry, conflict and empty-produce re-drives) mint
+    // under their own authority, and a moved diff target has no
+    // matching round, so legitimate re-reviews are untouched.
+    if execution.state == ExecutionState::Queued
+        && role == InvocationRole::Review
+        && let Some(target) = current_target(tx, &execution.work_id)?
+        && latest_round_for_target(tx, &execution.work_id, &target)?
+            .is_some_and(|round| round.completeness == "complete")
+    {
+        let mut next = execution.clone();
+        next.state = ExecutionState::Waiting;
+        next.waiting_reason = Some(WaitingReason::Reconciliation);
+        next.next_role = None;
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+        return Ok(None);
+    }
     // The judged round still binds the current target, is complete,
     // and every decision in it resolved accept/dismiss: the judgment's
     // own continuation is completion over the reviewed head — the
@@ -3423,11 +4790,14 @@ pub fn admit_queued_role(
         return Ok(None);
     }
 
-    // The absolute runtime deadline gates a requeued Execution here: one
-    // resumed inside its budget can cross the deadline while `queued`, and
-    // admission runs phases before the sweep, which leaves `queued` alone.
+    // The active-time runtime deadline gates a requeued Execution here:
+    // one resumed inside its budget can cross the deadline while `queued`,
+    // and admission runs phases before the sweep, which leaves `queued` alone.
     // A first dispatch has no anchor yet, so queue time before it stays free.
-    if execution.state == ExecutionState::Queued && execution.over_runtime(now_unix_seconds) {
+    // The spent boundary matches the request builder's refusal: at
+    // `now == deadline` nothing remains to grant, so admitting would
+    // only mint a request the builder must refuse (#710).
+    if execution.state == ExecutionState::Queued && execution.runtime_spent(now_unix_seconds) {
         let limit = BudgetLimit::Runtime;
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
@@ -3667,6 +5037,15 @@ pub fn admit_queued_role(
         // Invocation lifecycle plus receipts, never a produced diff.
         map.insert("required_artifacts".into(), serde_json::json!([]));
     }
+    // The resume note is one-shot (#704): a writer mint moves it off
+    // the Execution onto this request's durable row in the same commit
+    // — crash-safe, and bound to exactly this `request_id`. A read-only
+    // mint leaves it pending for the next writer request.
+    let resume_note = if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
+        execution.resume_note.clone()
+    } else {
+        None
+    };
     let request = InvocationRequest {
         // One durable request per recorded attempt; the attempt counter
         // makes re-admission ids unique.
@@ -3689,33 +5068,47 @@ pub fn admit_queued_role(
         // records with the request and is immutable. A configuration
         // reload binds only requests admitted after it.
         placement: Some(placement.binding_for(&role)),
+        resume_note,
     };
     let mut next = execution.clone();
     next.state = ExecutionState::Ready;
     next.waiting_reason = None;
     // The runtime budget anchors at first dispatch; a resumed Execution
-    // keeps its original anchor and counters.
+    // keeps its original anchor and counters. Pause spans closed before
+    // this anchor were queue-side waits the bound never measured —
+    // keeping them in `paused_seconds_total` would grant the first
+    // dispatch `runtime_limit` plus all pre-dispatch pause time, so the
+    // exclusion ledger starts empty here (#710).
     if next.started_seq.is_none() {
         next.started_seq = Some(seq);
         next.started_unix_seconds = Some(now_unix_seconds);
+        next.paused_seconds_total = 0;
     }
     next.invocations_used += 1;
     if role == InvocationRole::Review {
         next.review_rounds_used += 1;
     }
     next.next_role = None;
+    if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
+        next.resume_note = None;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next.clone(),
         expected_state: execution.state.clone(),
     })?;
     // Work-wide accounting: first dispatch anchors automatic time; a fix
-    // admission charges the fix account.
+    // admission charges the fix account. Every admission also re-anchors
+    // the no-progress clock — the freshly committed request is a new
+    // attempt whose stall window starts at this mint, so recovery and
+    // queue waits a survived Execution sat out are never measured as the
+    // new invocation's missing progress (#748).
     let mut usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     if usage.first_dispatch_unix_seconds.is_none() {
         usage.first_dispatch_unix_seconds = Some(now_unix_seconds);
     }
+    usage.last_dispatch_unix_seconds = Some(now_unix_seconds);
     if role == InvocationRole::Fix {
         usage.fix_invocations_used += 1;
     }
@@ -4286,7 +5679,7 @@ fn capability_state(
     // The newest report is the host's complete declaration: a
     // capability absent from it is revoked — falling back to an older
     // report's entry would keep a withdrawn grant usable.
-    let observations = tx.all_observations()?;
+    let observations = tx.observations_of_kind("capability_report")?;
     let mut latest_report: Option<(i64, usize, &Vec<crate::observation::CapabilityEntry>)> = None;
     for (index, o) in observations.iter().enumerate() {
         if let ObservationFact::CapabilityReport {
@@ -4402,12 +5795,10 @@ pub fn handle_observation(
             // the same identity is a producer conflict — like a changed
             // payload under one idempotency key, it is rejected, never
             // silently folded into the recorded row.
-            let stored = store.transact(|tx| {
-                Ok(tx
-                    .all_observations()?
-                    .into_iter()
-                    .find(|o| o.delivery == obs.delivery))
-            })?;
+            let stored = match obs.delivery.as_ref() {
+                Some(delivery) => store.transact(|tx| tx.observation_for_delivery(delivery))?,
+                None => None,
+            };
             let same_fact = stored.is_some_and(|existing| {
                 canonical_json(&serde_json::to_value(&existing.fact).unwrap_or_default())
                     == canonical_json(&serde_json::to_value(&obs.fact).unwrap_or_default())
@@ -4445,6 +5836,27 @@ pub fn reassess_source_gates(
         }
         Ok(())
     })
+}
+
+/// Re-drive the `capability_held` publish evaluation without ingesting
+/// a fact, for a capability pass whose merged report deduped against
+/// the latest recorded report. The report's re-drive is the only
+/// event that releases a Work parked at the capability gate, so
+/// suppressing the observation must not suppress the sweep — a Work
+/// whose merged report repeats the latest (its required set already
+/// authorized by an earlier bounded report) would otherwise stay
+/// parked behind an authorized ledger forever. `bound` is the subject
+/// the suppressed observation would have carried: the scoped Work for
+/// a `run --work` pass, `None` — the host-wide sweep — for an
+/// unscoped one.
+pub fn reassess_capability_waiters(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    host: &HostInstanceId,
+    bound: Option<&WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    store.transact(|tx| redrive_capability_waiters(tx, config, host, bound, now_unix_seconds))
 }
 
 /// Only the observations dedupe index classifies an insert as a replay;
@@ -4506,9 +5918,18 @@ fn assess(
     // turn a capability-blocked publish chain loose: re-drive every
     // Waiting execution on the reported host. `maybe_publish`
     // re-checks each precondition itself, so the sweep is safe on
-    // every report — changed or not.
+    // every report — changed or not. A report carrying a work
+    // subject — one a scoped `run --work` pass issued — bounds the
+    // sweep to that Work, so the diagnostic pass records intents only
+    // inside its scope.
     if let ObservationFact::CapabilityReport { host, .. } = &obs.fact {
-        redrive_capability_waiters(tx, config, host, now_unix_seconds)?;
+        redrive_capability_waiters(
+            tx,
+            config,
+            host,
+            obs.subject_work_id.as_ref(),
+            now_unix_seconds,
+        )?;
     }
     // Material progress resets the equivalent-failure streak and stamps
     // the no-progress clock with its durable basis.
@@ -4587,13 +6008,18 @@ fn assess(
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                if let Some(role) = tx
+                if let Some(inv) = tx
                     .invocations_for_execution(&execution.id)?
                     .into_iter()
                     .find(|inv| inv.id == *invocation_id && inv.request_id == live_request)
-                    .map(|inv| inv.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    // The mint charged the role and moved the one-shot
+                    // note onto the request row in the same commit; the
+                    // refused attempt hands both back (#704).
+                    let consumed_note = tx
+                        .request(&inv.request_id)?
+                        .and_then(|request| request.resume_note);
+                    refund_refused_attempt(tx, &mut next, inv.role, consumed_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
@@ -4737,12 +6163,11 @@ fn assess(
                     execution.invocations_used.saturating_sub(1)
                 );
                 if *request_id == live_request
-                    && let Some(role) = tx
+                    && let Some(request) = tx
                         .request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
-                        .map(|request| request.role)
                 {
-                    refund_refused_attempt(tx, &mut next, role)?;
+                    refund_refused_attempt(tx, &mut next, request.role, request.resume_note)?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -4772,6 +6197,22 @@ fn assess(
         ObservationFact::HostActionResult {
             status, action_id, ..
         } => {
+            // The #320 review-effect split: verdict posting is a
+            // required effect whose failures park under review-scoped
+            // names, while thread resolve / status comments are
+            // advisory — a failed side effect records a warning on
+            // the decision ledger, never a pause or a transport
+            // charge. The downgrade is scoped to review-lane intents:
+            // the same action kinds under the publication role are
+            // required writes and keep mandatory-receipt semantics.
+            let intent = tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == *action_id);
+            let advisory = intent.as_ref().is_some_and(is_advisory_review_effect);
+            let verdict_post = intent
+                .as_ref()
+                .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
             if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
@@ -4783,7 +6224,14 @@ fn assess(
                 })?;
             }
             if let HostActionStatus::Failed { reason } = status {
-                if is_authorization_verdict(reason) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        format!("advisory review side effect failed ({reason})"),
+                    )?;
+                } else if is_authorization_verdict(reason) {
                     if execution.state == ExecutionState::Waiting {
                         // An authorization/eligibility verdict is terminal
                         // for the intent: retrying cannot change the
@@ -4794,7 +6242,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_authorization_denied",
+                            if verdict_post {
+                                "review_permission_denied"
+                            } else {
+                                "effect_authorization_denied"
+                            },
                             "the stage effect was denied or the actor was ineligible; \
                              human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4825,7 +6277,11 @@ fn assess(
                         pause_for_repair(
                             tx,
                             &execution,
-                            "effect_refused",
+                            if verdict_post {
+                                "review_refused"
+                            } else {
+                                "effect_refused"
+                            },
                             "the stage effect was refused; an identical re-issue \
                              buys the same verdict — human action required",
                             vec![RepairPrerequisite::OperatorDecision],
@@ -4885,23 +6341,35 @@ fn assess(
                     }
                 }
             }
-            if matches!(status, HostActionStatus::Unsupported { .. })
-                && execution.state == ExecutionState::Waiting
-            {
-                // The operation is outside the host's capability map:
-                // terminal and explicit, never a transport failure and
-                // never retried. Pause for an operator decision instead
-                // of wedging on an effect that can never land or
-                // re-issuing the intent without bound.
-                pause_for_repair(
-                    tx,
-                    &execution,
-                    "unsupported_effect",
-                    "the stage effect is outside the host's capability map; \
-                     human action required",
-                    vec![RepairPrerequisite::OperatorDecision],
-                    now_unix_seconds,
-                )?;
+            if matches!(status, HostActionStatus::Unsupported { .. }) {
+                if advisory {
+                    record_advisory_effect_warning(
+                        tx,
+                        &execution,
+                        action_id,
+                        "advisory review side effect is outside the host's capability map"
+                            .to_string(),
+                    )?;
+                } else if execution.state == ExecutionState::Waiting {
+                    // The operation is outside the host's capability map:
+                    // terminal and explicit, never a transport failure and
+                    // never retried. Pause for an operator decision instead
+                    // of wedging on an effect that can never land or
+                    // re-issuing the intent without bound.
+                    pause_for_repair(
+                        tx,
+                        &execution,
+                        if verdict_post {
+                            "review_permission_denied"
+                        } else {
+                            "unsupported_effect"
+                        },
+                        "the stage effect is outside the host's capability map; \
+                         human action required",
+                        vec![RepairPrerequisite::OperatorDecision],
+                        now_unix_seconds,
+                    )?;
+                }
             }
             // A terminal settle that deferred on this outstanding effect
             // may complete now — but only when every writer is already
@@ -5760,6 +7228,63 @@ fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
 }
 
+/// Whether the intent's effect is an advisory review side-effect —
+/// the thread bookkeeping and status comments the #320 contract
+/// degrades to a warning rather than a lane block: a failed resolve
+/// or comment cannot change the recorded verdict, so it never pauses
+/// the lane and never holds settlement. The downgrade binds the
+/// review lanes only (`review`/`discussion` role bindings): the same
+/// action kinds recorded under the publication role are required
+/// writes — `comment_create` covers ordinary comments the accepted
+/// profile requires — and keep the authorization pause, refusal
+/// pause, and transport accounting of every other required effect.
+/// Verdict posting (`publish_review_feedback`) and the delivery
+/// effects keep the required mandatory-receipt semantics.
+pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
+    matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
+        && matches!(
+            intent.action,
+            HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
+        )
+}
+
+/// Whether the intent is the review lane's verdict posting — the
+/// required side of the #320 split whose failures park with
+/// review-scoped verdicts rather than the generic stage-effect names.
+fn is_verdict_post_effect(action: &HostAction) -> bool {
+    matches!(action, HostAction::PublishReviewFeedback { .. })
+}
+
+/// A durable warning for a failed advisory review side effect (#320):
+/// the decision ledger records the failure class without pausing the
+/// lane or charging the transport account — the effect was never
+/// Outcome-required.
+fn record_advisory_effect_warning(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    action_id: &str,
+    detail: String,
+) -> Result<(), StoreError> {
+    let usage = tx
+        .work_usage(&execution.work_id)?
+        .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: execution.work_id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "review_side_effect_warning".into(),
+            signature: Some(action_id.to_string()),
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
 /// Whether a failed host-action receipt reports a stale-position
 /// verdict — the lease's own refusal: `stale_head` when the guarded
 /// ref's observed position differs from the recorded one. Terminal
@@ -5826,10 +7351,17 @@ pub fn material_progress_basis(fact: &ObservationFact) -> Option<MaterialProgres
 
 /// The Work's material-progress clock, derived from the durable usage
 /// row. `last_progress_at` is the committed timestamp of the last
-/// material-progress record; a Work with no commit anchors at first
-/// dispatch. A stored signal that cannot be read — a timestamp
-/// without its recorded basis, or one preceding first dispatch — is
-/// `Unknown`: surfaced, never treated as progress or as death.
+/// material-progress record, or the latest dispatch when no newer
+/// progress exists — a Work with neither anchors at first dispatch. A
+/// stored signal that cannot be read — a timestamp without its
+/// recorded basis, or one preceding first dispatch — is `Unknown`:
+/// surfaced, never treated as progress or as death.
+///
+/// The dispatch anchor is what keeps a recovered Work alive (#748): a
+/// pause, recovery requeue, or operator resume re-dispatches through
+/// the same admission seam, and the freshly minted invocation measures
+/// its own `no_progress_seconds` window from that commit — the waits
+/// the chain survived are never billed as the new writer's stall.
 pub fn material_progress(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -5838,8 +7370,12 @@ pub fn material_progress(
         return Ok(MaterialProgressSignal::NotStarted);
     };
     let first = usage.first_dispatch_unix_seconds;
+    let dispatched = [usage.last_dispatch_unix_seconds, first]
+        .into_iter()
+        .flatten()
+        .max();
     match usage.last_progress_unix_seconds {
-        None => match first {
+        None => match dispatched {
             Some(at) => Ok(MaterialProgressSignal::Reading(MaterialProgress {
                 work_id: work_id.clone(),
                 last_progress_at: at,
@@ -5848,10 +7384,13 @@ pub fn material_progress(
             None => Ok(MaterialProgressSignal::NotStarted),
         },
         Some(at) if usage.last_progress_basis.is_some() && first.is_none_or(|f| at >= f) => {
+            let anchor = dispatched.map_or(at, |d| d.max(at));
             Ok(MaterialProgressSignal::Reading(MaterialProgress {
                 work_id: work_id.clone(),
-                last_progress_at: at,
-                basis: usage.last_progress_basis,
+                last_progress_at: anchor,
+                basis: (anchor == at)
+                    .then_some(usage.last_progress_basis)
+                    .flatten(),
             }))
         }
         Some(_) => Ok(MaterialProgressSignal::Unknown),
@@ -6228,6 +7767,12 @@ fn mark_invocation(
 /// spawned hands both back: `next_role` re-arms so a `resume` re-issues
 /// the recorded role instead of degrading to `Coding`, and the bounded
 /// ledgers refund so the re-issued dispatch is charged exactly once.
+/// The writer mint also moved the one-shot `resume_note` onto the
+/// request row and cleared the Execution in the same commit (#704):
+/// `consumed_note` restores it, since an instruction that never reached
+/// a worker stays pending — only a fresh note-less `resume` may clear
+/// it. A refused read-only mint consumed nothing (`resume_note` is
+/// `None` on its row), so the restore is a no-op there.
 /// `invocations_used` deliberately stays charged: every request-creation
 /// attempt counts against `max_invocations`, and the counter mints
 /// request ids that must never repeat.
@@ -6235,8 +7780,12 @@ fn refund_refused_attempt(
     tx: &mut dyn TxView,
     next: &mut Execution,
     role: InvocationRole,
+    consumed_note: Option<String>,
 ) -> Result<(), StoreError> {
     next.next_role = Some(role.clone());
+    if let Some(note) = consumed_note {
+        next.resume_note = Some(note);
+    }
     match role {
         InvocationRole::Fix => {
             let mut usage = tx
@@ -6510,19 +8059,24 @@ fn assess_artifact(
 
 /// Re-drive `maybe_publish` for every Waiting execution whose Work
 /// binds the reported host. A capability report carries no work or
-/// execution subject, so without this sweep a publish chain blocked
-/// on `capability_held` would wait for an unrelated observation to
-/// re-fire — the level-triggered gap that left authorized work
-/// parked at `waiting` with zero intents.
+/// execution subject of its own, so without this sweep a publish chain
+/// blocked on `capability_held` would wait for an unrelated observation
+/// to re-fire — the level-triggered gap that left authorized work
+/// parked at `waiting` with zero intents. `bound` — the subject Work a
+/// scoped `run --work` report was issued under — narrows the sweep to
+/// that Work, so the scoped pass never records intents for
+/// out-of-scope Works.
 fn redrive_capability_waiters(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     host: &HostInstanceId,
+    bound: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     for work in tx.works()? {
-        if canonical_host_instance(work.binding.repository.host.as_str())
-            != canonical_host_instance(host.as_str())
+        if bound.is_some_and(|w| work.id != *w)
+            || canonical_host_instance(work.binding.repository.host.as_str())
+                != canonical_host_instance(host.as_str())
         {
             continue;
         }
@@ -7406,7 +8960,9 @@ fn repair_rank(class: RequirementLifecycle) -> u8 {
 /// `bound-marker-v1:deferred:<class>` row names its class —
 /// `session_unavailable`/`slot_busy` (transient backpressure) stay
 /// pending while pin/drive/artifact classes are repair-owed
-/// `unavailable`; exhausted attempts resolve
+/// `unavailable`; a refusal recorded before the remote run ever
+/// started is transient coordinator-side slowness — freed, never an
+/// attempt (#726); exhausted attempts resolve
 /// through the recorded row, identical to the local read). Rows: deadline marker →
 /// unproven; refused-enforcement digest → unavailable; conflict
 /// marker → contested; any other bound marker → unavailable; a
@@ -7435,7 +8991,15 @@ fn mechanical_requirement_lifecycle(
         if attempts.last().is_some_and(|r| !r.is_terminal()) {
             return RequirementLifecycle::Pending;
         }
-        let exhausted = attempts.len() >= MAX_VERIFY_ATTEMPTS
+        // Attempt accounting counts only runs the remote may have
+        // executed: a refusal recorded before the remote run ever
+        // started is transient coordinator-side slowness — retry-
+        // eligible, never exhausting the bound (#726).
+        let spent = attempts
+            .iter()
+            .filter(|r| !r.refused_before_remote_start())
+            .count();
+        let exhausted = spent >= MAX_VERIFY_ATTEMPTS
             || attempts
                 .last()
                 .is_some_and(|r| r.phase == "refused" && r.deterministic_refusal());
@@ -7512,6 +9076,64 @@ fn requirement_row_lifecycle(
     // A concluded row under a resolved environment: the command ran
     // and could not prove — honest unproven.
     RequirementLifecycle::Unproven
+}
+
+/// Machine evidence owed beyond the invariant set's `proof:` items
+/// (#738): a remote-placed artifact's `verification_argv` rows are
+/// machine-owned whether or not a bound item names them — the checker
+/// binds them as staged `verification_evidence`, so a live or
+/// retryable run can still land the verdict an unproven read depends
+/// on. The caller applies the signal to the `invariant_unproven`
+/// terminals only — a mint or a recheck is owed regardless. The
+/// classification is the same D-1 lifecycle bound items use: a
+/// nonterminal run or a terminal run with attempts owed stays
+/// pending; deterministic refusals, repair-owed deferral classes, and
+/// exhausted attempts do not hold. A remote-pinned slot with no run
+/// or marker row at all is also Pending — the `!exhausted` arm reads
+/// it as the sweep owing the first engagement (a drive pass lands a
+/// run or a typed deferral, `drive_unwired` included, within the
+/// pass); holding the terminal there is what keeps it from racing
+/// ahead of that first pass. Locally placed artifacts record no
+/// run rows — their drive's own pass owns the evidence.
+fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool, StoreError> {
+    let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, work)? else {
+        return Ok(false);
+    };
+    if !artifact.remote_verify {
+        return Ok(false);
+    }
+    let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
+        return Ok(false);
+    };
+    let results = tx.verification_results(&artifact.artifact_id)?;
+    let runs = tx.verification_runs_for_artifact(&artifact.artifact_id)?;
+    for (index, argv) in spec.payload.verification_argv.iter().enumerate() {
+        if argv.is_empty() {
+            continue;
+        }
+        let requirement = format!("verification_argv[{index}]");
+        // A verdict under a resolved environment — or a contested
+        // slot — is evidence the run owes nothing further (#602
+        // Stage C, M11). A bound-marker row carries no proof
+        // authority even when its outcome field reads a verdict
+        // (D-7): it falls through to the lifecycle, which reads the
+        // live run behind it.
+        if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
+            crate::domain::is_conflict_bound_marker(&r.environment_digest)
+                || (matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                ) && !is_bound_marker(&r.environment_digest))
+        }) {
+            continue;
+        }
+        if mechanical_requirement_lifecycle(&requirement, argv, &artifact, &runs, &results)
+            == RequirementLifecycle::Pending
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The lane's mechanical resolution over the approval-bound set
@@ -8162,6 +9784,16 @@ fn invariant_lane_gate(
         MechanicalSettle::Hold => true,
         MechanicalSettle::Checker => false,
     };
+    // A retryable or live verification run on the assessed artifact is
+    // pending machine evidence even when no `proof:` item binds it —
+    // the checker binds the artifact's `verification_argv` rows as
+    // staged `verification_evidence`, so a terminal that pretends the
+    // evidence is final loses real work to consumed transport time
+    // (#738). Unlike `hold` it suppresses no mint — the check itself
+    // is owed regardless — it outranks only the `invariant_unproven`
+    // terminals, the same D-1 precedence pending bound evidence
+    // carries.
+    let evidence_pending = !hold && verification_evidence_pending(tx, work)?;
     let check = trailing
         .iter()
         .rev()
@@ -8310,6 +9942,12 @@ fn invariant_lane_gate(
                             return Ok(true);
                         }
                         if classification == ReportClassification::Unproven {
+                            // Machine evidence the judgment lacked can
+                            // still land — a terminal on "could not
+                            // prove" waits for it (#738).
+                            if evidence_pending {
+                                return Ok(false);
+                            }
                             // A completed-but-unproven verdict on the
                             // pending revision is settled evidence
                             // (#575): the publish it judged can never
@@ -8326,15 +9964,71 @@ fn invariant_lane_gate(
                         }
                         // A settled negative claim on the pending
                         // revision never authorizes the publish it
-                        // already judged.
-                        pause_for_repair(
-                            tx,
-                            execution,
-                            "invariant_violation",
-                            "invariant check report classified negative",
-                            vec![RepairPrerequisite::OperatorDecision],
-                            now_unix_seconds,
-                        )?;
+                        // already judged — unless every violated item
+                        // the report enumerates was discharged by a
+                        // recorded operator override scoped to this
+                        // produced revision (#772). An unenumerable
+                        // violation (a report predating item-level
+                        // records) is fail-closed: it stays a pause.
+                        {
+                            let produced = check_bound_produced(tx, check)?;
+                            let violated = check_report_violated_ids(tx, &execution.id, check)?;
+                            let discharged = match &produced {
+                                Some(p) => invariant_overrides_for(tx, work, p)?,
+                                None => BTreeSet::new(),
+                            };
+                            let uncovered: Vec<String> = violated
+                                .iter()
+                                .filter(|id| !discharged.contains(*id))
+                                .cloned()
+                                .collect();
+                            if !violated.is_empty() && uncovered.is_empty() {
+                                // Every violated item is discharged —
+                                // but a sibling `Inconclusive` claim on
+                                // the same bound assessment is settled
+                                // "could not prove" evidence on this
+                                // revision (#772): the lane settles the
+                                // `invariant_unproven` terminal a
+                                // completed-unproven report takes
+                                // rather than publishing a revision the
+                                // set never proved.
+                                let inconclusive =
+                                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
+                                if !inconclusive.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    fail_terminal(
+                                        tx,
+                                        execution,
+                                        "invariant_unproven",
+                                        &format!(
+                                            "invariant check completed but unproven on the pending revision; inconclusive items: {}",
+                                            inconclusive.join(", ")
+                                        ),
+                                    )?;
+                                    return Ok(false);
+                                }
+                                return Ok(true);
+                            }
+                            let detail = if uncovered.len() < violated.len() {
+                                format!(
+                                    "invariant check report classified negative — \
+                                     still violated: {}",
+                                    uncovered.join(", ")
+                                )
+                            } else {
+                                "invariant check report classified negative".to_string()
+                            };
+                            pause_for_repair(
+                                tx,
+                                execution,
+                                "invariant_violation",
+                                &detail,
+                                vec![RepairPrerequisite::OperatorDecision],
+                                now_unix_seconds,
+                            )?;
+                        }
                         if let Some(current) = tx.execution(&execution.id)?
                             && current.state == ExecutionState::Stopping
                         {
@@ -8376,7 +10070,7 @@ fn invariant_lane_gate(
     // lane owes that evidence a re-judged assessment first.
     // Routing the violation into a bounded Fix is a separate
     // follow-up.
-    if !unjudged && assessment_records_violation(tx, &work.id, bound_to)? {
+    if !unjudged && assessment_records_violation(tx, work, bound_to)? {
         pause_for_repair(
             tx,
             execution,
@@ -8405,8 +10099,24 @@ fn invariant_lane_gate(
     // the unproven items, rather than passing the gate to publish and
     // then parking at `waiting` forever. Fresher unbound conclusive
     // evidence still outranks it: `unjudged` owes that evidence a
-    // re-judged assessment first.
-    if !unjudged && let Some(unproven) = assessment_unproven_items(tx, &work.id, bound_to)? {
+    // re-judged assessment first. And pending machine evidence
+    // outranks the unproven read the same way it outranks every other
+    // nonconclusive class (D-1): a `bound`/`prepared` run that spent
+    // its staging window is retryable, so a settle it could still
+    // contradict never terminals the Execution on consumed transport
+    // time alone (#738).
+    if !unjudged
+        && !hold
+        && let Some(unproven) = assessment_unproven_items(tx, work, bound_to)?
+    {
+        // Machine evidence the judgment lacked can still land — the
+        // terminal waits for it, and so does the v1 publish the
+        // suppressed terminal would otherwise fall through to (#738
+        // review): the gate must not convert a held "could not prove"
+        // into an authorized publish while the run is still owed.
+        if evidence_pending {
+            return Ok(false);
+        }
         fail_terminal(
             tx,
             execution,
@@ -8434,17 +10144,17 @@ fn invariant_lane_gate(
         let Some(target) = current_target(tx, &work.id)? else {
             return Ok(false);
         };
+        // Item-level satisfaction under operator override (#772): a
+        // `Negative` verdict the operator discharged for this produced
+        // revision counts satisfied — the same rule the completion
+        // gate applies — so the released lane passes instead of
+        // parking `waiting` forever.
+        let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
         let positive = lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to)
             .is_some_and(|fact| match fact {
                 ObservationFact::Assessment {
                     complete, items, ..
-                } => {
-                    *complete
-                        && !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive)
-                }
+                } => assessment_items_satisfied(*complete, items, &discharged).is_some(),
                 _ => false,
             });
         if positive {
@@ -9268,25 +10978,21 @@ fn terminal_report_outcome(
 /// A `Done` review Invocation whose accepted `WorkerReport`
 /// classified `Invalid` solely for `limit_exceeded` — the durable
 /// permanent collection refusal every lane settles `failed` under
-/// (#670). The newest review Invocation decides: a refusal recorded
-/// under a superseded attempt is stale fact, never the current
-/// lane's verdict. A mixed-reason `Invalid` is not this class — a
-/// second refusal reason is its own evidence question.
+/// (#670). The newest review Invocation bound to the target the lane
+/// currently owes decides: a refusal recorded under a superseded
+/// attempt — or under a superseded head — is stale fact for the
+/// current obligation, never the current lane's verdict. A
+/// mixed-reason `Invalid` is not this class — a second refusal
+/// reason is its own evidence question.
 fn review_limit_exceeded(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     invocations: &[Invocation],
+    target: &DiffTarget,
 ) -> Result<bool, StoreError> {
-    let Some(review) = invocations
-        .iter()
-        .rev()
-        .find(|i| i.role == InvocationRole::Review)
-    else {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
         return Ok(false);
     };
-    if review.state != InvocationState::Done {
-        return Ok(false);
-    }
     Ok(matches!(
         check_report_classification(tx, execution_id, review)?,
         Some(ReportClassification::Invalid { ref reasons })
@@ -9316,6 +11022,382 @@ fn review_lane_satisfied(
                 .iter()
                 .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
         }))
+}
+
+/// The #320 reviewer/judge failure taxonomy (`docs/halt-recovery-policy.md`
+/// §6): the recovery action a failed Review Invocation earns, derived
+/// from its durable `WorkerReport` classification plus the envelope's
+/// own `reason_code` — the fact keeps the code exactly so
+/// `auth_unavailable` and `provider_unavailable` no longer collapse
+/// into one flattened `Unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewFailureClass {
+    /// Crash or provider outage — a bounded retry under the Work-wide
+    /// `recovery.unavailable_retries` account buys a fresh attempt;
+    /// exhaustion parks for an operator decision.
+    Transient,
+    /// Authentication/credential failure — a bounded retry buys the
+    /// same verdict until the credential is renewed (#319), so the
+    /// Execution parks scoped to the review.
+    Credential,
+    /// Deterministic provider/worker verdict — an identical re-issue
+    /// buys the same refusal, so the Execution parks rather than
+    /// spending retry budget or settling a generic failure.
+    NonRetryableProvider,
+    // The taxonomy's fourth class — a permission/capability denial —
+    // has no `WorkerReport` encoding: the §6.2 reason set is closed
+    // and the worker cannot express it. Permission denials surface on
+    // the host-effect path instead, where the verdict-posting receipt
+    // parks under the same `review_permission_denied` name.
+}
+
+/// Classify one review Invocation's durable report verdict.
+/// `None` is not a failure disposition — judgment classes
+/// (`success`/`negative`/`unproven`) and the `limit_exceeded`-only
+/// `invalid` that `collection_limit_exceeded` owns.
+fn classify_review_failure(
+    classification: &ReportClassification,
+    reason_code: Option<&str>,
+) -> Option<ReviewFailureClass> {
+    match classification {
+        ReportClassification::Success
+        | ReportClassification::Negative
+        | ReportClassification::Unproven => None,
+        // No report after a confirmed exit — the crash class.
+        ReportClassification::Absent => Some(ReviewFailureClass::Transient),
+        ReportClassification::Unavailable => Some(match reason_code {
+            Some("auth_unavailable") => ReviewFailureClass::Credential,
+            // The request could never be fulfilled — an identical
+            // re-issue buys the same verdict.
+            Some("missing_required_input") => ReviewFailureClass::NonRetryableProvider,
+            // `provider_unavailable` — and pre-#320 facts that carry
+            // no code keep today's retry-eligible reading.
+            _ => ReviewFailureClass::Transient,
+        }),
+        ReportClassification::Failure { code } => Some(match code.as_str() {
+            // Fresh bounds come with each retry, and a worker's own
+            // internal fault may not recur — both stay retry-eligible;
+            // the account still bounds the loop.
+            "deadline_reached"
+            | "max_turns_reached"
+            | "output_limit_reached"
+            | "internal_error" => ReviewFailureClass::Transient,
+            // `provider_refused`, `invalid_request`, `unsupported_role`
+            // — and any future code: a deterministic verdict parks
+            // rather than retrying blind.
+            _ => ReviewFailureClass::NonRetryableProvider,
+        }),
+        ReportClassification::Invalid { reasons } => {
+            // The collection-bound refusal keeps its own terminal
+            // disposition (#670); any other `invalid` is a report the
+            // worker wrote badly — possibly a torn write — so it
+            // stays retry-eligible under the same account.
+            if !reasons.is_empty() && reasons.iter().all(|r| r == "limit_exceeded") {
+                None
+            } else {
+                Some(ReviewFailureClass::Transient)
+            }
+        }
+    }
+}
+
+/// The `(classification, reason_code, detail)` triple a
+/// `WorkerReport` fact recorded.
+type ReportVerdict = (ReportClassification, Option<String>, Option<String>);
+
+/// The newest `Done` Review Invocation bound to the lane's current
+/// target — its durable report verdict, the `(classification,
+/// reason_code, detail)` its first-accepted `WorkerReport` fact
+/// recorded. `None` when no bound review resolved or its report slot
+/// is still unresolved: a failure recorded for a head the lane no
+/// longer owes is stale fact, never the current head's verdict —
+/// the same superseded-target discipline `bind_review` applies to
+/// gate evidence.
+fn newest_review_report(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+    target: &DiffTarget,
+) -> Result<Option<ReportVerdict>, StoreError> {
+    let Some(review) = newest_bound_review(tx, invocations, target)? else {
+        return Ok(None);
+    };
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            classification,
+            reason_code,
+            detail,
+            ..
+        } = &observation.fact
+            && invocation_id == &review.id
+        {
+            return Ok(Some((
+                classification.clone(),
+                reason_code.clone(),
+                detail.clone(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest `Done` Review Invocation whose durable request bound
+/// the target the lane currently owes — the freshest verdict *for
+/// this target*. Reviews still in flight supply no verdict and
+/// `Done` reviews bound to a superseded target are stale fact for
+/// the current obligation — both are skipped, so an older review
+/// bound to *this* target still decides even when a newer attempt
+/// is already in flight: the classes the settle parks are exactly
+/// the ones an identical re-issue reproduces.
+fn newest_bound_review<'i>(
+    tx: &dyn ReadView,
+    invocations: &'i [Invocation],
+    target: &DiffTarget,
+) -> Result<Option<&'i Invocation>, StoreError> {
+    for review in invocations
+        .iter()
+        .rev()
+        .filter(|i| i.role == InvocationRole::Review && i.state == InvocationState::Done)
+    {
+        if review_binds_target(tx, review, target)? {
+            return Ok(Some(review));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the review Invocation's durable request bound the target
+/// the lane currently owes. The retained `worker_request_body` wire
+/// record is the only durable proof of which `(change, head, target
+/// revision)` the dispatch examined — the same authority `bind_review`
+/// and the launch record use — and the comparison follows its
+/// identical-target rule: movement in any field invalidates the
+/// binding, and a wire body minted before the revision binding
+/// existed (absent `target_revision`) proves no match. A request
+/// with no retained v2 body — a legacy v1 dispatch — cannot prove
+/// which target it examined, so its verdict keeps the retry-eligible
+/// reading the closed arm ledger still bounds. A recorded body that
+/// fails verification or carries a non-review task is corrupt
+/// durable state — an `Internal` error, never silently unbound.
+fn review_binds_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(body) = tx.worker_request_body(&review.request_id)? else {
+        return Ok(false);
+    };
+    if !body.verifies() {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "worker request body for {} is corrupt or non-v2",
+                review.request_id
+            ),
+        });
+    }
+    let request =
+        WorkerRequestV2::parse(&body.canonical_body).map_err(|e| StoreError::Internal {
+            detail: format!(
+                "worker request body for {} does not parse: {e}",
+                review.request_id
+            ),
+        })?;
+    let TaskBody::CodeReview {
+        target: wire_target,
+        ..
+    } = request.task
+    else {
+        return Err(StoreError::Internal {
+            detail: format!(
+                "review request {} carries a non-review task",
+                review.request_id
+            ),
+        });
+    };
+    Ok(target.change.change_request.as_str() == wire_target.change
+        && target.head.object == wire_target.head
+        && wire_target.target_revision.is_some()
+        && target.target_revision.as_ref().map(|r| r.object.as_str())
+            == wire_target.target_revision.as_deref())
+}
+
+/// The Work-wide transient-review account (#320), counted like
+/// `unavailable_check_results`: every Review Invocation's
+/// first-accepted `WorkerReport` fact classing `Transient` is one
+/// unit, across all executions and heads — `recovery.unavailable_retries`
+/// tolerates that many failures before the park.
+fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, StoreError> {
+    let mut used = 0u32;
+    for execution in tx.executions_for_work(work_id)? {
+        let observations = tx.observations_for_execution(&execution.id)?;
+        let mut reported = std::collections::HashMap::new();
+        for observation in &observations {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                classification,
+                reason_code,
+                ..
+            } = &observation.fact
+            {
+                reported.entry(invocation_id).or_insert(matches!(
+                    classify_review_failure(classification, reason_code.as_deref()),
+                    Some(ReviewFailureClass::Transient)
+                ));
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if invocation.role == InvocationRole::Review
+                && reported.get(&invocation.id).copied().unwrap_or(false)
+            {
+                used += 1;
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Park the Execution on a classified review failure: the named pause
+/// reason records the verdict class durably (plus its `RecoveryDecision`
+/// row), `OperatorDecision` gates the resume, and `next_role = Review`
+/// sends the resumed queue slot straight back into the review rather
+/// than re-producing — the same continuation the arm dispatch's
+/// `Paused` branch records.
+fn park_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    class: ReviewFailureClass,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let classification = match class {
+        ReviewFailureClass::Transient => "review_transient_exhausted",
+        ReviewFailureClass::Credential => "review_credential_denied",
+        ReviewFailureClass::NonRetryableProvider => "review_refused",
+    };
+    pause_for_repair(
+        tx,
+        execution,
+        classification,
+        detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        now_unix_seconds,
+    )?;
+    let Some(mut current) = tx.execution(&execution.id)? else {
+        return Ok(());
+    };
+    if current.next_role != Some(InvocationRole::Review)
+        && matches!(
+            current.state,
+            ExecutionState::Stopping | ExecutionState::Paused
+        )
+    {
+        let mut next = current.clone();
+        next.next_role = Some(InvocationRole::Review);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next.clone(),
+            expected_state: current.state.clone(),
+        })?;
+        current = next;
+    }
+    // Every writer is already resolved (both callers prove it before
+    // reaching here), so the recorded pause settles immediately — the
+    // same writer-stop proof `pause_for_undispositioned_findings` and
+    // `settle_terminal_report` apply.
+    if current.state == ExecutionState::Stopping {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+/// The #320 review-failure disposition for the newest `Done` review
+/// Invocation — the settle seam both `assess_completion` (producing
+/// and adopted works) and `assess_review_arm_discharge` (review-arm
+/// vehicles) share so identical world state earns an identical park.
+/// Returns `true` when this pass recorded a park. A `Transient`
+/// failure inside the retry account returns `false`: the coverage
+/// scan's arm re-drive owns the bounded retry — the account, not the
+/// settle, decides when retries stop.
+fn settle_review_failure(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    work: &Work,
+    execution: &Execution,
+    invocations: &[Invocation],
+    target: &DiffTarget,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let Some((classification, reason_code, detail)) =
+        newest_review_report(tx, &execution.id, invocations, target)?
+    else {
+        return Ok(false);
+    };
+    let Some(class) = classify_review_failure(&classification, reason_code.as_deref()) else {
+        return Ok(false);
+    };
+    let detail = detail.unwrap_or_default();
+    let detail = if detail.is_empty() {
+        match class {
+            ReviewFailureClass::Transient => {
+                "transient review failure under bounded retry".to_string()
+            }
+            ReviewFailureClass::Credential => {
+                "review authentication failed; credential renewal required".to_string()
+            }
+            ReviewFailureClass::NonRetryableProvider => {
+                "review refused deterministically; an identical re-issue buys the same verdict"
+                    .to_string()
+            }
+        }
+    } else {
+        detail
+    };
+    if class == ReviewFailureClass::Transient {
+        let used = review_transient_results(tx, &work.id)?;
+        if used <= work.policy.unavailable_retries {
+            // An arming recorded without a minted request — the
+            // `paused` dispatch's `next_role = Review` continuation —
+            // keeps its head covered while this Execution lives: the
+            // coverage scan can never observe the discharged review
+            // as uncovered, so the bounded retry it owes mints here.
+            // Every other dispatch's consumed request already reads
+            // uncovered once its Invocation resolves, and the scan's
+            // re-arm owns the retry for it.
+            let continuation_armed = tx.arms_for_work(&work.id)?.iter().any(|arm| {
+                arm.state == crate::arm::ArmState::Armed
+                    && arm.armed_execution_id.as_ref() == Some(&execution.id)
+                    && arm.armed_request_id.is_none()
+            });
+            if continuation_armed {
+                admit_queued_role(
+                    tx,
+                    config,
+                    &execution.id,
+                    InvocationRole::Review,
+                    now_unix_seconds,
+                )?;
+                return Ok(true);
+            }
+            // Retry budget remains — the coverage scan's re-arm
+            // machinery re-drives the review; no settle record.
+            return Ok(false);
+        }
+        park_review_failure(
+            tx,
+            config,
+            execution,
+            class,
+            &format!(
+                "transient review failures exhausted recovery.unavailable_retries \
+                 ({used} recorded): {detail}"
+            ),
+            now_unix_seconds,
+        )?;
+    } else {
+        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+    }
+    Ok(true)
 }
 
 fn settle_terminal_report(
@@ -9486,6 +11568,35 @@ fn assessment_incomplete(
     )
 }
 
+/// One assessment's item-level satisfaction under operator override
+/// (#772): `Positive` items satisfy outright; a `Negative` item counts
+/// satisfied only when a recorded `invariant_override` discharged it
+/// for the produced revision — in which case the `complete` flag is
+/// satisfied too, since a Negative-judged assessment seals
+/// `complete:false` even though coverage verified exact at classify
+/// time. Returns the overridden item ids when satisfied.
+fn assessment_items_satisfied(
+    complete: bool,
+    items: &[crate::observation::AssessmentItem],
+    discharged: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let overridden: Vec<String> = items
+        .iter()
+        .filter(|i| {
+            i.verdict == crate::observation::AssessmentVerdict::Negative
+                && discharged.contains(&i.id)
+        })
+        .map(|i| i.id.clone())
+        .collect();
+    ((complete || !overridden.is_empty())
+        && !items.is_empty()
+        && items.iter().all(|i| {
+            i.verdict == crate::observation::AssessmentVerdict::Positive
+                || overridden.contains(&i.id)
+        }))
+    .then_some(overridden)
+}
+
 /// Evidence the lane's newest assessment records a conclusive
 /// violation: the newest `Assessment` fact on the current target
 /// carries a `Negative` item — the check affirmatively judged an
@@ -9496,18 +11607,23 @@ fn assessment_incomplete(
 /// recheck bound under the `incomplete` shape.
 fn assessment_records_violation(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = current_target(tx, &work.id)? else {
         return Ok(false);
     };
+    // A `Negative` item discharged by a recorded operator override —
+    // scoped to this produced revision — no longer pauses the lane
+    // (#772). The judgment itself stays durable evidence forever.
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
             |fact| match fact {
-                ObservationFact::Assessment { items, .. } => items
-                    .iter()
-                    .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative),
+                ObservationFact::Assessment { items, .. } => items.iter().any(|i| {
+                    i.verdict == crate::observation::AssessmentVerdict::Negative
+                        && !discharged.contains(&i.id)
+                }),
                 _ => false,
             },
         ),
@@ -9517,7 +11633,13 @@ fn assessment_records_violation(
 /// Evidence the lane's newest assessment finished its pass but could
 /// not prove every invariant (#575): the newest `Assessment` fact on
 /// the current target is `complete` — the check judged the full set —
-/// yet still carries `Inconclusive` items. Returns their ids, in the
+/// yet still carries `Inconclusive` items. A `Negative` item seals
+/// `complete:false` even on exact coverage, so under a recorded
+/// operator override the discharge — not the raw flag — decides
+/// whether the check finished judging: an assessment whose violations
+/// are all discharged reads as a completed pass, and any
+/// `Inconclusive` item it still carries is the same settled unproven
+/// evidence (#772). Returns the inconclusive ids, in the
 /// assessment's own order. `None` when the newest assessment is
 /// all-positive, incomplete (`complete:false`/no items — the #515
 /// recheck path owns that shape and is never conflated with it), or a
@@ -9527,20 +11649,32 @@ fn assessment_records_violation(
 /// lane's outcome.
 fn assessment_unproven_items(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<Option<Vec<String>>, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = current_target(tx, &work.id)? else {
         return Ok(None);
     };
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).and_then(|fact| {
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).and_then(|fact| {
             match fact {
                 ObservationFact::Assessment {
-                    complete: true,
-                    items,
-                    ..
+                    complete, items, ..
                 } => {
+                    let judged = *complete
+                        || (items
+                            .iter()
+                            .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                            && items
+                                .iter()
+                                .filter(|i| {
+                                    i.verdict == crate::observation::AssessmentVerdict::Negative
+                                })
+                                .all(|i| discharged.contains(&i.id)));
+                    if !judged {
+                        return None;
+                    }
                     let unproven: Vec<String> = items
                         .iter()
                         .filter(|i| {
@@ -9696,7 +11830,7 @@ fn assess_completion(
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
         if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
-            return assess_review_arm_discharge(tx, &work, execution);
+            return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());
     }
@@ -9763,8 +11897,8 @@ fn assess_completion(
     // identical rows settle the same way, under the same defer rule
     // every terminal settle applies. A lane already satisfied by a
     // sealed complete round is never displaced by a later refusal.
-    if review_limit_exceeded(tx, &execution.id, &invocations)?
-        && let Some(target) = current_target(tx, &work.id)?
+    if let Some(target) = current_target(tx, &work.id)?
+        && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
         if defer_terminal_while_outstanding(
@@ -9782,6 +11916,33 @@ fn assess_completion(
             "review collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 reviewer/judge failure taxonomy: the newest `Done`
+    // review's durable class decides — a `Transient` failure inside
+    // the Work-wide `recovery.unavailable_retries` account is left
+    // to the coverage scan's re-arm with no settle record, while
+    // exhaustion and every deterministic class parks the Execution
+    // with a named verdict instead of wedging `waiting` until the
+    // runtime bound or degrading to a generic failure. A lane
+    // already satisfied by a sealed complete round is never
+    // displaced by a later refusal.
+    let review_lane_declared = tx
+        .spec(&work.id, Some(work.approved_spec))?
+        .is_some_and(|spec| spec.payload.lanes.code_review);
+    if review_lane_declared
+        && let Some(target) = current_target(tx, &work.id)?
+        && !review_lane_satisfied(tx, &work.id, &target)?
+        && settle_review_failure(
+            tx,
+            config,
+            &work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
+    {
+        return Ok(());
     }
     // Only the latest resolved writer's declared set gates: a
     // superseded writer's declared set is stale exactly like its facts
@@ -9981,6 +12142,7 @@ fn assess_completion(
             Some(LaneArtifactReadiness::Ready(artifact))
                 if artifact.produced == target.head.object
         );
+    let mut overridden_items: Vec<String> = Vec::new();
     if spec.payload.lanes.invariant_check && !mechanical_satisfied {
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -10006,7 +12168,19 @@ fn assess_completion(
             return Ok(());
         }
         let check = check.expect("checked implies a recorded check");
-        let ok = if tx.worker_request_body(&check.request_id)?.is_some() {
+        // Item-level satisfaction under operator override (#772): a
+        // `Negative` verdict counts satisfied when a recorded
+        // `invariant_override` discharged it for this produced
+        // revision. A Negative-judged assessment sealed `complete:false`
+        // — coverage was verified exact at classify time — so the
+        // discharged shape evaluates `complete` as satisfied too.
+        let discharged = invariant_overrides_for(tx, &work, &target.head.object)?;
+        let items_satisfied = |complete: &bool,
+                               items: &Vec<crate::observation::AssessmentItem>|
+         -> Option<Vec<String>> {
+            assessment_items_satisfied(*complete, items, &discharged)
+        };
+        overridden_items = if tx.worker_request_body(&check.request_id)?.is_some() {
             let report_ready = match check_report_classification(tx, &execution.id, check)? {
                 Some(ReportClassification::Success | ReportClassification::Negative) => {
                     matches!(
@@ -10016,38 +12190,29 @@ fn assess_completion(
                 }
                 _ => false,
             };
-            report_ready
-                && lane_assessment(&observations, &target, Some(&check.id)).is_some_and(|fact| {
-                    match fact {
-                        ObservationFact::Assessment {
-                            complete, items, ..
-                        } => {
-                            *complete
-                                && !items.is_empty()
-                                && items.iter().all(|i| {
-                                    i.verdict == crate::observation::AssessmentVerdict::Positive
-                                })
-                        }
-                        _ => false,
-                    }
-                })
-        } else {
-            lane_assessment(&observations, &target, None).is_some_and(|fact| match fact {
-                ObservationFact::Assessment {
+            if !report_ready {
+                return Ok(());
+            }
+            match lane_assessment(&observations, &target, Some(&check.id)) {
+                Some(ObservationFact::Assessment {
                     complete, items, ..
-                } => {
-                    *complete
-                        && !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|i| i.verdict == crate::observation::AssessmentVerdict::Positive)
-                }
-                _ => false,
-            })
+                }) => match items_satisfied(complete, items) {
+                    Some(o) => o,
+                    None => return Ok(()),
+                },
+                _ => return Ok(()),
+            }
+        } else {
+            match lane_assessment(&observations, &target, None) {
+                Some(ObservationFact::Assessment {
+                    complete, items, ..
+                }) => match items_satisfied(complete, items) {
+                    Some(o) => o,
+                    None => return Ok(()),
+                },
+                _ => return Ok(()),
+            }
         };
-        if !ok {
-            return Ok(());
-        }
     }
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
@@ -10056,7 +12221,18 @@ fn assess_completion(
     next.outcome = Some(Outcome {
         state: ExecutionState::Succeeded,
         code: Some("succeeded".into()),
-        detail: Some(format!("verified target {}", target.head)),
+        detail: Some(if overridden_items.is_empty() {
+            format!("verified target {}", target.head)
+        } else {
+            // The override is honest in the success record itself: the
+            // lane passed under a recorded operator discharge, never
+            // because the invariant was satisfied (#772).
+            format!(
+                "verified target {} — under operator override: {}",
+                target.head,
+                overridden_items.join(", ")
+            )
+        }),
         evidence_refs: completion_evidence(tx, &work, &spec, execution, &target)?,
         recorded_seq: seq,
     });
@@ -10116,8 +12292,10 @@ fn assess_completion(
 /// no `budget` RecoveryDecision: nothing here spent a bound.
 fn assess_review_arm_discharge(
     tx: &mut dyn TxView,
+    config: &WorkloopConfig,
     work: &Work,
     execution: &Execution,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
@@ -10137,6 +12315,7 @@ fn assess_review_arm_discharge(
             tx,
             &execution.id,
             &tx.invocations_for_execution(&execution.id)?,
+            &target,
         )?
     {
         if defer_terminal_while_outstanding(
@@ -10154,6 +12333,26 @@ fn assess_review_arm_discharge(
             "review arm collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
         );
+    }
+    // The #320 taxonomy the producing lane's settle applies, under
+    // the same still-owed gate: a `Transient` failure inside the
+    // Work-wide account leaves the vehicle `waiting` for the
+    // coverage re-arm minted under it; exhaustion and every
+    // deterministic class parks the vehicle scoped to the review —
+    // the bound ship's own outcome is untouched either way.
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    if !round.as_ref().is_some_and(|r| r.completeness == "complete")
+        && settle_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            &invocations,
+            &target,
+            now_unix_seconds,
+        )?
+    {
+        return Ok(());
     }
     let Some(round) = round else {
         return Ok(());
@@ -10502,6 +12701,26 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
     Some(elapsed - usage.human_wait_seconds_total.min(elapsed))
 }
 
+/// `usage` as every ceiling gate reads it once `execution`'s still-open
+/// pause closes: the unclosed span is human-decision waiting — exactly
+/// what `close_pause_effects` will persist on the transition — never
+/// automatic usage. Saturating like the persisted fold; a `paused_since`
+/// ahead of the clock contributes nothing. Read-side only: the recorded
+/// row stays untouched.
+fn usage_charging_open_pause(
+    usage: &WorkUsage,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> WorkUsage {
+    let mut usage = usage.clone();
+    if let Some(paused_since) = execution.paused_since_unix_seconds {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
+    }
+    usage
+}
+
 /// Timed decisions the loop owes the store: runtime limits, recovery
 /// bounds, the Work-wide automatic-time ceiling, and budget exhaustion.
 /// Each is a committed decision checked against the stored limit and
@@ -10522,6 +12741,13 @@ pub fn sweep(
 /// `sweep_conflict` deferral, and the pass continues with the others.
 /// Only an infrastructure failure — the store itself unreadable —
 /// returns `Err` and aborts the phase.
+///
+/// The sweep is the loop's protective enforcement — it records
+/// runtime/budget stops — so it always covers every nonterminal
+/// execution each pass: deferring an execution would let it run past
+/// the bound the pass was meant to enforce, and the stable listing
+/// order has no rotation to guarantee a deferred tail is ever
+/// reached (#733 review).
 pub fn sweep_scoped(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -10689,9 +12915,11 @@ fn sweep_one(
             // none configured. Queue time never consumes runtime.
         }
         ExecutionState::Paused => {
-            // The runtime deadline is absolute: paused wall time counts
-            // against it, and past it `resume`, recovery-intent firing
-            // and admission all refuse to continue, so the Execution
+            // The runtime deadline is an active-time bound: paused wall
+            // time never consumes it (#710), so it binds a `paused`
+            // Execution only when the active clock was already spent
+            // before the pause — `resume`, recovery-intent firing and
+            // admission all refuse to continue, so the Execution
             // settles instead of parking. The pause already
             // proves no writer can act; only an outstanding host write
             // defers the terminal commit.
@@ -10707,8 +12935,16 @@ fn sweep_one(
                 )? {
                     return Ok(SweepOutcome::Unchanged);
                 }
-                let (effects, _seq, _version) =
-                    paused_limit_effects(tx, &work, &execution, limit, now_unix_seconds)?;
+                // No Command carried a note; a pending one survives
+                // recorded on the terminal row for audit (#704).
+                let (effects, _seq, _version) = paused_limit_effects(
+                    tx,
+                    &work,
+                    &execution,
+                    limit,
+                    execution.resume_note.as_deref(),
+                    now_unix_seconds,
+                )?;
                 for effect in &effects {
                     tx.apply(effect)?;
                 }
@@ -11270,13 +13506,8 @@ fn fire_requeue_intent(
     // pause would count as automatic time and terminally fail the
     // Execution the design says must be excluded.
     let usage = tx.work_usage(&work.id)?;
-    let automatic_exhausted = usage.is_some_and(|mut usage| {
-        if let Some(paused_since) = execution.paused_since_unix_seconds {
-            usage.human_wait_seconds_total = usage
-                .human_wait_seconds_total
-                .saturating_add((now - paused_since).max(0) as u64);
-        }
-        automatic_seconds_used(&usage, now)
+    let automatic_exhausted = usage.is_some_and(|usage| {
+        automatic_seconds_used(&usage_charging_open_pause(&usage, execution, now), now)
             .is_some_and(|a| a > work.policy.automatic_time_limit_seconds)
     });
     if automatic_exhausted {
@@ -11305,7 +13536,11 @@ fn fire_requeue_intent(
     {
         return Ok(FireOutcome::Held("outbox_reconciliation".into()));
     }
-    if let Some((effects, _seq, _version)) = paused_exhaustion_effects(tx, &work, execution, now)? {
+    // An automatic firing carries no new note but must not drop a
+    // pending one — it rides the Execution until a writer mint (#704).
+    if let Some((effects, _seq, _version)) =
+        paused_exhaustion_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?
+    {
         consume_intent(tx, &intent.intent_id)?;
         for effect in &effects {
             tx.apply(effect)?;
@@ -11354,7 +13589,8 @@ fn fire_requeue_intent(
         })?;
         return Ok(FireOutcome::Retired);
     }
-    let (effects, _seq, _version) = paused_requeue_effects(tx, &work, execution, now)?;
+    let (effects, _seq, _version) =
+        paused_requeue_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?;
     consume_intent(tx, &intent.intent_id)?;
     for effect in &effects {
         tx.apply(effect)?;
@@ -11545,6 +13781,188 @@ mod lifecycle_tests {
                 ),
                 want,
                 "class {class}"
+            );
+        }
+    }
+
+    /// The #320 review/judge failure taxonomy's full decision table:
+    /// the durable classification plus the envelope's own
+    /// `reason_code` decide bounded retry vs scoped park, with
+    /// judgment classes and the `limit_exceeded`-only refusal owning
+    /// no disposition here.
+    #[test]
+    fn review_failure_taxonomy_decision_table() {
+        use ReportClassification as RC;
+        use ReviewFailureClass as FC;
+        let cases: &[(&RC, Option<&str>, Option<FC>)] = &[
+            // Judgment classes are outcomes, never failures.
+            (&RC::Success, None, None),
+            (&RC::Negative, None, None),
+            (&RC::Unproven, None, None),
+            // No report after a confirmed exit — the crash class.
+            (&RC::Absent, None, Some(FC::Transient)),
+            // The envelope code splits the flattened `unavailable`.
+            (
+                &RC::Unavailable,
+                Some("auth_unavailable"),
+                Some(FC::Credential),
+            ),
+            (
+                &RC::Unavailable,
+                Some("missing_required_input"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Unavailable,
+                Some("provider_unavailable"),
+                Some(FC::Transient),
+            ),
+            // Pre-#320 facts carry no code — retry-eligible reading.
+            (&RC::Unavailable, None, Some(FC::Transient)),
+            // Bounds and worker-internal faults stay retry-eligible;
+            // every other failure code is a deterministic verdict.
+            (
+                &RC::Failure {
+                    code: "deadline_reached".into(),
+                },
+                Some("deadline_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "max_turns_reached".into(),
+                },
+                Some("max_turns_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "output_limit_reached".into(),
+                },
+                Some("output_limit_reached"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "internal_error".into(),
+                },
+                Some("internal_error"),
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Failure {
+                    code: "provider_refused".into(),
+                },
+                Some("provider_refused"),
+                Some(FC::NonRetryableProvider),
+            ),
+            (
+                &RC::Failure {
+                    code: "invalid_request".into(),
+                },
+                Some("invalid_request"),
+                Some(FC::NonRetryableProvider),
+            ),
+            // `limit_exceeded`-only is #670's own terminal class; any
+            // other `invalid` is a possibly-torn write — retryable.
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into()],
+                },
+                None,
+                None,
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["limit_exceeded".into(), "report.unreadable".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+            (
+                &RC::Invalid {
+                    reasons: vec!["report.unsafe_path".into()],
+                },
+                None,
+                Some(FC::Transient),
+            ),
+        ];
+        for (classification, reason_code, want) in cases {
+            assert_eq!(
+                classify_review_failure(classification, *reason_code),
+                *want,
+                "{classification:?} / {reason_code:?}"
+            );
+        }
+    }
+
+    /// The #320 advisory downgrade is scoped to review-lane intents:
+    /// the same PostComment/ResolveThread action recorded under the
+    /// publication role is a required write — `comment_create` covers
+    /// ordinary comments the accepted profile requires — and keeps
+    /// mandatory-receipt semantics (pause + transport accounting).
+    #[test]
+    fn advisory_review_effect_requires_a_review_lane_role() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let head = CommitRevision::new(repository.clone(), "h-1").unwrap();
+        let intent = |role: ActorRole, action: HostAction| HostActionIntent {
+            action_id: "act".into(),
+            work_id: WorkId("w".into()),
+            host: host.clone(),
+            repository: repository.clone(),
+            role,
+            actor: HostActorRef {
+                host: host.clone(),
+                actor: crate::identity::HostActorId::trusted("a"),
+            },
+            action,
+            payload_digest: "d".into(),
+            status: HostActionStatus::Pending,
+            authenticated_actor: None,
+            effects: vec![],
+            created_seq: 0,
+        };
+        let comment = || HostAction::PostComment {
+            change: change.clone(),
+            expected_head: head.clone(),
+            marker: "m".into(),
+            body: "b".into(),
+        };
+        let resolve = || HostAction::ResolveThread {
+            change: change.clone(),
+            thread_id: "t".into(),
+            head: head.clone(),
+        };
+        for (role, action, want) in [
+            (ActorRole::Review, comment(), true),
+            (ActorRole::Review, resolve(), true),
+            (ActorRole::Discussion, comment(), true),
+            (ActorRole::Discussion, resolve(), true),
+            (ActorRole::Publication, comment(), false),
+            (ActorRole::Publication, resolve(), false),
+            (
+                ActorRole::Review,
+                HostAction::PublishReviewFeedback {
+                    change: change.clone(),
+                    head: head.clone(),
+                    body: "v".into(),
+                },
+                false,
+            ),
+        ] {
+            let i = intent(role, action);
+            assert_eq!(
+                is_advisory_review_effect(&i),
+                want,
+                "{role:?} {}",
+                i.action.name()
             );
         }
     }

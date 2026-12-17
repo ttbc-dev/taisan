@@ -60,6 +60,8 @@ fn config() -> WorkloopConfig {
         lanes: LanePolicy::default(),
         required_checks: vec![],
         invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -2109,6 +2111,105 @@ fn corrupt_progress_surfaces_as_unknown_never_as_progress() {
     assert_eq!(e.state, ExecutionState::Ready, "never treated as death");
 }
 
+/// #748 (w-140/e-2161): a `source_unavailable` pause that recovers
+/// through a bounded requeue mints a fresh invocation — the
+/// no-progress clock re-anchors at that admission commit, so the
+/// recovered writer gets its own `no_progress_seconds` window instead
+/// of firing on the stale commit a survived attempt left behind.
+#[test]
+fn a_recovery_redispatch_reanchors_the_no_progress_clock() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let (w, e1) = submit(&store, "r748-redispatch");
+    // The shape the incident left: an accepted artifact committed ~1.9 h
+    // ago under the first attempt, then a source_unavailable pause the
+    // recovery chain sat out before the requeue fired.
+    pause(&store, &e1, vec![RepairPrerequisite::AutomaticRequeue]);
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.first_dispatch_unix_seconds = Some(NOW - 7200);
+            usage.last_progress_unix_seconds = Some(NOW - 6900);
+            usage.last_progress_basis = Some(MaterialProgressBasis::AcceptedArtifact);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let _intent_id = schedule(&store, &w, Some(&e1), "requeue", NOW);
+    let scan = consume(&store, NOW, None, None, 16);
+    assert_eq!(
+        scan.requeued, 1,
+        "the recovery chain requeues the paused Execution"
+    );
+    assert_eq!(execution(&store, &e1).state, ExecutionState::Queued);
+
+    // Admission mints the recovery invocation — the durable dispatch
+    // stamp lands in the same commit as the request.
+    store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &cfg, &e1, NOW).map(|_| ()))
+        .unwrap();
+    assert_eq!(execution(&store, &e1).state, ExecutionState::Ready);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.last_dispatch_unix_seconds,
+        Some(NOW),
+        "the recovery mint re-anchors the no-progress clock"
+    );
+    assert_eq!(
+        usage.last_progress_unix_seconds,
+        Some(NOW - 6900),
+        "the progress ledger itself is never rewritten"
+    );
+
+    // Inside the fresh invocation's window — the incident fired the
+    // kill ~110 s into it — `no_progress` does not derive.
+    for t in [NOW + 110, NOW + 1799] {
+        let items = match store.transact(|tx| attention(tx, Some(&w), t)).unwrap() {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("expected found, got {other:?}"),
+        };
+        assert!(
+            !items.iter().any(|a| a.reason == "no_progress"),
+            "the recovered invocation measures its own window at t={t}: {items:?}"
+        );
+    }
+    // The bound itself is unchanged: the window closing without
+    // material progress still surfaces the Attention.
+    let items = match store
+        .transact(|tx| attention(tx, Some(&w), NOW + 1800))
+        .unwrap()
+    {
+        QueryResult::Found { value, .. } => value,
+        other => panic!("expected found, got {other:?}"),
+    };
+    assert!(
+        items.iter().any(|a| a.reason == "no_progress"),
+        "a genuinely stalled run still fires the bound"
+    );
+
+    // A progress commit newer than the dispatch stays the anchor — the
+    // clock never moves earlier than the recorded progress.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.last_progress_unix_seconds = Some(NOW + 2000);
+            usage.last_progress_basis = Some(MaterialProgressBasis::AcceptedArtifact);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let signal = store
+        .transact(|tx| workloop_core::work::material_progress(tx, &w))
+        .unwrap();
+    assert_eq!(
+        signal,
+        MaterialProgressSignal::Reading(MaterialProgress {
+            work_id: w.clone(),
+            last_progress_at: NOW + 2000,
+            basis: Some(MaterialProgressBasis::AcceptedArtifact),
+        }),
+        "a progress commit newer than the dispatch anchors at its own commit"
+    );
+}
+
 // ---- #592: a requeue intent's bound pin must still hold at dispatch ----
 
 fn change() -> ChangeRequestRef {
@@ -2282,7 +2383,9 @@ fn paused_successor(store: &SqliteStore, w: &WorkId) -> ExecutionId {
                     recovery_deadline_unix_seconds: None,
                     uncertain_since_unix_seconds: None,
                     paused_since_unix_seconds: Some(NOW),
+                    paused_seconds_total: 0,
                     next_role: Some(InvocationRole::Fix),
+                    resume_note: None,
                 },
             })?;
             Ok(eid)

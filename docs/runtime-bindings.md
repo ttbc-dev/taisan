@@ -19,7 +19,7 @@ The bindings a managed Worker consumes:
 
 | Sandbox path | Mode | Contents |
 | --- | --- | --- |
-| `/taisan/runtime-auth` | read-only bind of exactly one file | The staged runtime credential for this Invocation only; absent when no `worker_credential_ref` is configured |
+| `/taisan/runtime-auth` | read-only bind of exactly one file | The staged runtime credential for this Invocation only; absent when no `worker_credential_ref` is configured — and absent on `describe` probes, whose grant never stages the credential at all (#580) |
 | `/taisan/provider-config` | read-only bind of exactly one file | The `taisan.worker.bindings/1` contract document; absent when no `worker_provider_config` is configured |
 | `/taisan/proxy.sock` | read-only bind | The supervisor CONNECT proxy socket; absent when `worker_model_api_hosts` is empty |
 | Packaged runtime paths | read-only binds | The Worker executable and every absolute path its argv names, bound at their own path under the fixed system prefixes or as per-path read-only binds |
@@ -66,8 +66,14 @@ fails the gate unread instead of being hashed before validation runs.
 The credential is configured only as a provider *reference*
 (`env:`/`file:`/`command:` — see
 [installation-config.md](installation-config.md)) and is resolved and
-staged fresh at every contained launch and `describe` probe: the
-latest provider value is what the next Invocation observes. Each
+staged fresh at every contained launch: the latest provider value is
+what the next Invocation observes — though only a launch binds it. A
+`describe` probe resolves the same grant — re-resolving the reference
+and re-validating the provider contract once per probe — but never
+stages or mounts the credential: the probe runs worker argv whose
+stderr feeds a durable refusal record, so credential material would
+be a leak path, and a staged file with no mount consumer would be
+secret material left on disk for nothing (#580). Each launch
 grant stages its own `0600` supervisor-owned file under a unique
 per-grant name carrying the staging boundary's owner tag —
 `runtime-auth.p<pid>.i<instance>.<seq>` — bound read-only at

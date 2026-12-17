@@ -21,6 +21,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,7 +194,18 @@ impl ConnectProxy {
                         std::thread::spawn(move || handle_conn(stream, conn_state));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(25));
+                        // Wait for readiness instead of a fixed sleep:
+                        // the idle loop must not churn accept/EAGAIN,
+                        // and the poll timeout bounds how late the
+                        // shutdown flag is seen (#733).
+                        let mut pfd = libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        unsafe {
+                            libc::poll(&mut pfd, 1, 250);
+                        }
                     }
                     Err(_) => break,
                 }

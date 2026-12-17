@@ -350,6 +350,21 @@ pub enum Effect {
         operation_id: String,
         receipt_body: Vec<u8>,
     },
+    /// Strip the stored receipt from a recorded operation, returning
+    /// it to recorded-but-unanswered. The only strippable answer is
+    /// the resendable `refused`/`limit_exceeded` `start` receipt a
+    /// pre-upgrade build could seal (contract §4): it was never the
+    /// operation's verdict, and a resend strips it before the wire
+    /// send so the row reads unanswered through the re-admission
+    /// window (#756). An unrecorded operation refuses with
+    /// `ConstraintConflict`; an already-unanswered row replays
+    /// idempotently; a stored receipt that is any other answer is a
+    /// `ConstraintConflict` — a recorded verdict can never be
+    /// un-answered.
+    ClearExecutorReceipt {
+        request_id: String,
+        operation_id: String,
+    },
     /// Full-row upsert of the durable remote-collection record
     /// (`docs/executor-transport-contract.md` §6, #376). One request
     /// admits one collection identity: a row naming a different
@@ -1199,6 +1214,52 @@ pub trait ReadView {
     fn observations_for_work(&self, work_id: &WorkId) -> Result<Vec<Observation>, StoreError>;
     /// System-scope facts not bound to one Work (capability reports).
     fn all_observations(&self) -> Result<Vec<Observation>, StoreError>;
+
+    /// Observations whose fact carries this change-request identity in
+    /// any recorded change slot — `$.change` (`change_head`, `check`,
+    /// `merge_check`, `change_merged`, `change_closed`),
+    /// `$.target.change` (`mergeability`, `review`, `assessment`), or
+    /// `$.subject.change` (a `host_read` of a change-scoped subject) —
+    /// in durable order. The read narrows by `(repository,
+    /// change_request)`; the serialized host spelling is deliberately
+    /// not part of the key — rows written before host-instance
+    /// unification carry raw endpoint spellings — so callers keep the
+    /// parsed-fact comparison. The default filters the full log;
+    /// stores index the slot instead (#733).
+    fn observations_for_change(
+        &self,
+        change: &ChangeRequestRef,
+    ) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.change() == Some(change))
+            .collect())
+    }
+
+    /// Observations whose fact's serialized `$.kind` tag equals
+    /// `kind`, in durable order. The default filters the full log;
+    /// stores index the tag instead (#733).
+    fn observations_of_kind(&self, kind: &str) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.kind_tag() == kind)
+            .collect())
+    }
+
+    /// The recorded observation carrying this delivery identity, if
+    /// any — the dedupe-conflict read-back. The default scans; stores
+    /// resolve it through the delivery index (#733).
+    fn observation_for_delivery(
+        &self,
+        delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .find(|o| o.delivery.as_ref() == Some(delivery)))
+    }
 
     /// All outbox rows; `pending`/`unknown` are outstanding effects.
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
