@@ -1975,3 +1975,100 @@ fn an_unreadable_round_table_surfaces_as_a_class_error() {
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// INV-002 (round-3 finding): `source_gate = unavailable` is a hold
+/// state — "a hold, not proof of unchanged content" per the
+/// SourceGate docs — so the works_source_gate record class counts it
+/// and the inventory shape names it (changed|needs_check|unavailable).
+#[test]
+fn an_unavailable_source_gate_counts() {
+    let unique = format!(
+        "taisan-census-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit_with_sources(
+        &store,
+        "gate-unavailable",
+        vec![SourceSnapshot {
+            issue: IssueRef {
+                repository: repo(),
+                issue: IssueId::trusted("7"),
+                display_number: Some(7),
+            },
+            source_revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+    );
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE works SET source_gate='unavailable' WHERE id=?1",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "works_source_gate").count,
+        Some(1),
+        "the unavailable gate is a hold the class counts: {c:?}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// INV-002 (round-3 finding): every coverage class but `covered`
+/// names an uncovered head the §6 scan re-arms, retargets, or
+/// re-evaluates — failed/incomplete/declined rows are live position
+/// records, never terminal bookkeeping. The review_coverage record
+/// class counts all five non-covered classes.
+#[test]
+fn uncovered_coverage_rows_count() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    store
+        .transact(|tx| {
+            for (i, class) in [
+                CoverageClass::Covered,
+                CoverageClass::NeverRun,
+                CoverageClass::InFlight,
+                CoverageClass::Failed,
+                CoverageClass::Incomplete,
+                CoverageClass::Declined,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let recorded_seq = tx.alloc_seq().unwrap();
+                tx.write_review_coverage(&ReviewCoverage {
+                    repository: repo(),
+                    change: change(),
+                    head: rev(&format!("head-{i}")),
+                    class: *class,
+                    decision: "arm:arm-1".into(),
+                    work_id: None,
+                    arm_id: None,
+                    observed_unix_seconds: NOW,
+                    recorded_seq,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "review_coverage").count,
+        Some(5),
+        "every non-covered coverage row counts: {c:?}"
+    );
+}

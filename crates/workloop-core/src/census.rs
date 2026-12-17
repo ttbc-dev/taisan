@@ -1113,16 +1113,15 @@ fn record_class_count(
         "review_coverage" => Ok(tx
             .review_coverages()?
             .iter()
-            .filter(|c| {
-                matches!(
-                    c.class,
-                    crate::coverage::CoverageClass::NeverRun
-                        | crate::coverage::CoverageClass::InFlight
-                )
-            })
+            .filter(|c| !matches!(c.class, crate::coverage::CoverageClass::Covered))
             .count()),
         "issue_claims" => Ok(tx.issue_claims()?.len()),
         "unjudged_rounds" => unjudged_round_count.clone(),
-        _ => Ok(0),
+        // An inventory class with no counter arm can never report a
+        // numeric count — the same contract a failed read follows:
+        // `error`, never a silent zero (module-contracts.md).
+        _ => Err(StoreError::Internal {
+            detail: format!("record class '{}' has no census counter", class.name),
+        }),
     }
 }

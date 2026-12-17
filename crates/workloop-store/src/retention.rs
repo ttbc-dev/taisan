@@ -1025,15 +1025,12 @@ impl SqliteStore {
             });
         }
 
-        // Phase A: read cadence + candidates (no fs work under a lock).
-        let (last_sweep_at, candidates, pinned_eligible, erroring) = {
-            let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+        // Phase A: read the cadence marker (no fs work under a lock).
+        let last_sweep_at = {
+            let guard = self.conn.lock().map_err(|_| StoreError::Internal {
                 detail: "store lock poisoned".into(),
             })?;
-            let tx = guard
-                .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(internal)?;
-            let last: Option<String> = tx
+            let last: Option<String> = guard
                 .query_row(
                     "SELECT value FROM store_meta WHERE key='retention_last_sweep_at'",
                     [],
@@ -1041,7 +1038,76 @@ impl SqliteStore {
                 )
                 .optional()
                 .map_err(map_err)?;
-            let last_sweep_at = last.and_then(|s| s.parse::<i64>().ok());
+            last.and_then(|s| s.parse::<i64>().ok())
+        };
+
+        if let Some(last) = last_sweep_at
+            && now_unix_seconds.saturating_sub(last) < params.interval_seconds
+        {
+            return Ok(SweepReport::cadence_deferred());
+        }
+
+        let mut report = SweepReport {
+            ran: true,
+            ..SweepReport::default()
+        };
+        let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
+            detail: format!("retention root {}: {e}", root.display()),
+        })?;
+
+        // Phase B (AC2, #330): reconcile the open reclaim plan through
+        // the same resumable execute path `retention cleanup` uses,
+        // before the candidate sweep runs. A plan that stalled
+        // mid-run — the cleanup command crashed, or its entries waited
+        // on a pass bound — is picked up here and driven to completion
+        // instead of stranding its pending entries outside every
+        // revisitor. The plan claims the pass's declared bounds first:
+        // a pass whose candidates would saturate `max_bodies`/
+        // `max_bytes` still revisits the plan, so candidate pressure
+        // can never starve it; the candidate phase below spends only
+        // what the plan left. Entries resolve against the current
+        // catalogue: a pin or protected path records `held`, a body
+        // already reclaimed records `unavailable`, and the plan
+        // completes once every entry carries an outcome. Entries are
+        // re-evaluated under the caller's category settings — the same
+        // object the operator's plan path uses.
+        let mut attempted_bodies: usize = 0;
+        let mut pass_bytes: u64 = 0;
+        let budget = PlanExecuteBudget {
+            bounds: PlanBounds {
+                max_bodies: params.max_bodies,
+                max_bytes: params.max_bytes,
+            },
+            spent_bodies: 0,
+            spent_bytes: 0,
+        };
+        if let Some(execution) = self.reclaim_plan_execute(
+            &params.settings,
+            &root_abs,
+            &params.protected,
+            params.delete_error_limit,
+            now_unix_seconds,
+            Some(&budget),
+        )? {
+            attempted_bodies = execution.reclaimed.len()
+                + execution.held.len()
+                + execution.failed.len()
+                + execution.unavailable.len();
+            pass_bytes = execution.bytes_reclaimed;
+            report.plans.push(execution);
+        }
+
+        // Phase C: read candidates over the post-plan catalogue (a
+        // body the plan just reclaimed never re-enters the pass as a
+        // stale candidate), then reclaim oldest-first until a pass
+        // bound stops it.
+        let (candidates, pinned_eligible, erroring) = {
+            let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+                detail: "store lock poisoned".into(),
+            })?;
+            let tx = guard
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(internal)?;
             let mut candidates = Vec::new();
             for state in ["reclaiming", "present"] {
                 let mut stmt = tx
@@ -1101,18 +1167,7 @@ impl SqliteStore {
                 .map_err(map_err)?;
             drop(stmt);
             drop(tx);
-            (last_sweep_at, candidates, pinned, erroring)
-        };
-
-        if let Some(last) = last_sweep_at
-            && now_unix_seconds.saturating_sub(last) < params.interval_seconds
-        {
-            return Ok(SweepReport::cadence_deferred());
-        }
-
-        let mut report = SweepReport {
-            ran: true,
-            ..SweepReport::default()
+            (candidates, pinned, erroring)
         };
         for body_id in erroring {
             report.held.push(HeldBody {
@@ -1127,15 +1182,10 @@ impl SqliteStore {
             });
         }
 
-        // Phase B: reclaim oldest-first until a pass bound stops it.
         // The body bound counts deletion attempts, not successes: a
         // failed delete has already paid the pass's cost, so it must
         // advance the bound instead of letting a pass walk the whole
         // candidate set when every attempt fails.
-        let mut attempted_bodies: usize = 0;
-        let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
-            detail: format!("retention root {}: {e}", root.display()),
-        })?;
         for (index, candidate) in candidates.iter().enumerate() {
             if attempted_bodies >= params.max_bodies {
                 if candidate.state == "present" {
@@ -1143,7 +1193,7 @@ impl SqliteStore {
                 }
                 continue;
             }
-            if report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes {
+            if pass_bytes.saturating_add(candidate.bytes) > params.max_bytes {
                 if candidate.bytes > params.max_bytes {
                     // A body larger than the whole pass bound can
                     // never fit any pass, so stopping here would
@@ -1264,6 +1314,7 @@ impl SqliteStore {
                         self.finish_reclaim(&candidate.body_id, &reason, now_unix_seconds)?;
                     if transitioned == 1 {
                         report.bytes_reclaimed += candidate.bytes;
+                        pass_bytes += candidate.bytes;
                         report.reclaimed.push(ReclaimedBody {
                             body_id: candidate.body_id.clone(),
                             bytes: candidate.bytes,
@@ -1286,43 +1337,6 @@ impl SqliteStore {
                         reason: format!("delete_failed({failures}): {detail}"),
                     });
                 }
-            }
-        }
-
-        // Phase C (AC2, #330): reconcile the open reclaim plan through
-        // the same resumable execute path `retention cleanup` uses. A
-        // plan that stalled mid-run — the cleanup command crashed, or
-        // its entries waited on a pass bound — is picked up here and
-        // driven to completion instead of stranding its pending
-        // entries outside every revisitor. Entries resolve against
-        // the post-sweep catalogue: a body this pass already reclaimed
-        // records `unavailable:already_reclaimed`, a pin or protected
-        // path records `held`, and the plan completes once every
-        // entry carries an outcome.
-        // The pass's declared bounds apply to the plan phase too:
-        // plan entries spend only the budget Phase B left, so one
-        // pass never exceeds `max_bodies`/`max_bytes` across both
-        // phases, and entries are re-evaluated under the caller's
-        // category settings — the same object the operator's plan
-        // path uses.
-        if attempted_bodies < params.max_bodies && report.bytes_reclaimed < params.max_bytes {
-            let budget = PlanExecuteBudget {
-                bounds: PlanBounds {
-                    max_bodies: params.max_bodies,
-                    max_bytes: params.max_bytes,
-                },
-                spent_bodies: attempted_bodies,
-                spent_bytes: report.bytes_reclaimed,
-            };
-            if let Some(execution) = self.reclaim_plan_execute(
-                &params.settings,
-                &root_abs,
-                &params.protected,
-                params.delete_error_limit,
-                now_unix_seconds,
-                Some(&budget),
-            )? {
-                report.plans.push(execution);
             }
         }
 
@@ -1731,10 +1745,12 @@ pub struct PlanBounds {
 
 /// The budget a bounded caller charges plan execution against (#330).
 /// `bounds` are the pass's absolute limits; `spent_*` is what the
-/// pass already consumed outside the plan (the sweep's own candidate
-/// deletes). An entry permanently larger than `bounds.max_bytes` can
-/// never fit any pass and resolves `held`; an entry that merely does
-/// not fit what this pass has left stays pending for the next pass.
+/// pass already consumed outside the plan. An entry larger than
+/// `bounds.max_bytes` can never fit a bounded pass: the pass reports
+/// it `held` transiently but leaves it pending — the entry's revisit
+/// is the operator's unbounded `retention cleanup` path, whose plan
+/// authorization may be wider than the sweep's bound. An entry that
+/// merely does not fit what this pass has left also stays pending.
 /// `None` runs unbounded — the explicit `retention cleanup` path,
 /// whose plan was already bounded at creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2410,18 +2426,15 @@ impl SqliteStore {
                     break;
                 }
                 if entry.size_bytes > budget.bounds.max_bytes {
-                    // Larger than the whole bound: no pass can ever
-                    // fit it, so resolve it now with the permanent
-                    // hold the sweep applies to oversize candidates —
-                    // stalling the plan on an entry that can never
-                    // execute would hold every later entry forever.
-                    self.record_entry_outcome(
-                        &plan.plan_id,
-                        &entry.body_id,
-                        "held",
-                        "exceeds_max_bytes",
-                        now_unix_seconds,
-                    )?;
+                    // Larger than this caller's bound: no bounded pass
+                    // can ever fit it, but the plan's own authorization
+                    // may be wider — the operator's unbounded execute
+                    // path is this entry's revisit. A durable `held`
+                    // recorded here would wrongly retire the entry
+                    // under a bound the plan never accepted, so the
+                    // pass reports the hold transiently (the same way
+                    // the candidate phase reports an oversize body)
+                    // and leaves the entry pending.
                     execution.held.push(HeldBody {
                         body_id: entry.body_id.clone(),
                         reason: "exceeds_max_bytes".into(),

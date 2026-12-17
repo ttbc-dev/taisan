@@ -106,7 +106,7 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "works_source_gate",
         tables: &["works"],
-        non_terminal: "source_gate = changed|needs_check",
+        non_terminal: "source_gate = changed|needs_check|unavailable",
         owner: Reconciler::SourceRefresh,
         revisit: &[Revisit::EveryPass],
     },
@@ -283,7 +283,7 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "review_coverage",
         tables: &["review_coverage"],
-        non_terminal: "class = never_run|in_flight",
+        non_terminal: "class = never_run|in_flight|failed|incomplete|declined",
         owner: Reconciler::ReviewCoverage,
         revisit: &[Revisit::EveryPass],
     },
