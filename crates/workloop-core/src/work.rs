@@ -598,6 +598,70 @@ fn held_publish_branch(tx: &dyn ReadView, work: &Work) -> Result<Option<String>,
     Ok(held.into_iter().next())
 }
 
+/// Move the Work's held publish-lane claim to `minted` when the mint
+/// has moved off it. A pre-namespace in-flight Execution holds the
+/// legacy `work/<work-id>` reservation in the durable store; once a
+/// dead `push_ref` disqualifies the hold and the mint escapes to the
+/// namespaced ref, the claim must move in the same transaction that
+/// records the republish intent — otherwise the publish writes a ref
+/// no reservation covers and the burned ref stays claimed (#470).
+/// Only Execution-held Branch rows on the bound repository retarget —
+/// an external claim is its owner's record. An already-claimed minted
+/// key is left to the guarded push's expected-prior.
+fn retarget_publish_reservation(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    minted: &str,
+) -> Result<(), StoreError> {
+    let executions = tx.executions_for_work(&work.id)?;
+    let stale: Vec<ResourceReservation> = tx
+        .reservations()?
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id }
+                    if executions.iter().any(|e| e.id == *execution_id)
+            )
+        })
+        .filter(|r| match &r.resource {
+            WriteResource::Branch { repository, branch }
+                if repository == &work.binding.repository =>
+            {
+                branch != minted
+            }
+            _ => false,
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    for r in &stale {
+        tx.apply(&Effect::DeleteReservations {
+            resource_keys: vec![r.resource_key.clone()],
+            holder: r.holder.clone(),
+        })?;
+    }
+    let resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: minted.to_string(),
+    };
+    if tx.reservation(&resource.key())?.is_none() {
+        tx.apply(&Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: execution.id.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        })?;
+    }
+    Ok(())
+}
+
 /// The branch the next publish-chain intent targets: the adopted
 /// binding's source branch, else the ref the newest live recorded
 /// `push_ref` intent already targets, else — before any publish was
@@ -10636,6 +10700,7 @@ fn mint_republish_push(
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
     let branch = mint_publish_branch(&*tx, work, work_intents)?;
+    retarget_publish_reservation(tx, work, execution, &branch)?;
     let produced =
         CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
             .map_err(|e| StoreError::Internal { detail: e })?;

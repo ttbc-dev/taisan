@@ -17237,6 +17237,119 @@ fn a_held_reservation_pins_the_publish_ref_until_first_push() {
     );
 }
 
+/// The reservation follows the mint (#470): a pre-namespace in-flight
+/// Execution still holds the legacy `work/<work-id>` claim when a dead
+/// `push_ref` moves the mint to the namespaced ref — the transaction
+/// recording the republish intent retargets the claim, so the ref the
+/// publish actually writes is covered and the burned ref stops
+/// blocking claims.
+#[test]
+fn a_republish_retargets_the_held_reservation_to_the_minted_ref() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rt1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rt2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rt1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // Pre-namespace durable state: the Execution holds the legacy
+    // `work/<work-id>` claim and its only recorded push — minted before
+    // the namespace — is dead. The mint escapes to the namespaced ref
+    // while the claim still names the burned one.
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e1.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            },
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rt1-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p1"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the unpublished head");
+
+    let (intents, reservations) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?)))
+        .unwrap();
+    let push = intents
+        .iter()
+        .find(|i| {
+            matches!(&i.action, HostAction::PushRef { produced, .. } if produced.object == "p2")
+        })
+        .expect("the republish intent is recorded");
+    match &push.action {
+        HostAction::PushRef { branch, .. } => {
+            assert_eq!(branch, &publish_ref(&store, &w));
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        reservations.iter().all(|r| r.resource_key != legacy.key()),
+        "the burned claim is released, not retained: {reservations:?}"
+    );
+    let covering = reservations
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.resource,
+                WriteResource::Branch { repository, branch }
+                    if repository == &repo() && branch == &publish_ref(&store, &w)
+            )
+        })
+        .expect("the ref the publish writes is covered");
+    assert_eq!(
+        covering.holder,
+        ReservationHolder::Execution {
+            execution_id: e1.clone()
+        },
+        "the covering claim names the driving Execution"
+    );
+}
+
 // ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
 
 fn extend_budget(
