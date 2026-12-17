@@ -3959,6 +3959,8 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -4019,6 +4021,8 @@ fn a_superseded_head_review_failure_never_parks_the_current_target() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-2".into()),
             request_id: request_id2.clone(),
             classification: ReportClassification::Failure {
@@ -4101,6 +4105,8 @@ fn a_review_failure_without_a_bound_body_never_parks() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -4220,6 +4226,8 @@ fn a_bound_review_verdict_parks_after_an_abandoned_retry() {
         &work,
         &e2,
         ObservationFact::WorkerReport {
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
             invocation_id: InvocationId("review-1".into()),
             request_id: request_id.clone(),
             classification: ReportClassification::Failure {
@@ -4608,6 +4616,8 @@ fn a_resume_after_findings_seal_never_re_reviews_the_same_head() {
         &acknowledge(
             "resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 work_id: work.clone(),
                 expected_work_version: version,
                 execution_id: e2.clone(),
@@ -4721,6 +4731,8 @@ fn a_recorded_review_on_a_now_covered_head_discharges_without_a_mint() {
         &acknowledge(
             "resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 work_id: work.clone(),
                 expected_work_version: version,
                 execution_id: e1.clone(),

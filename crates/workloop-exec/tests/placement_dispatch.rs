@@ -2421,6 +2421,8 @@ fn an_invalid_placement_resolution_pauses_admission_for_repair() {
             origin: Origin("cli".into()),
             idempotency_key: "resume-bad-placement".into(),
             body: CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,

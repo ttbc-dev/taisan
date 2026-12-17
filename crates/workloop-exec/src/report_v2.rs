@@ -31,7 +31,10 @@ use workloop_core::observation::{
     ObservationFact, ReportCollectionGate, WorkerReportEvidence, report_collection_gate,
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
-use workloop_core::worker_v2::{ReportClassification, WorkerRequestV2};
+use workloop_core::worker_v2::{
+    ReportClassification, ReportItemVerdict, WorkerReportV2, WorkerRequestV2,
+    parse_invariant_members,
+};
 use workloop_store::retention::CategoryLimits;
 
 use crate::bodies::{BodyStore, CAS_CATEGORY};
@@ -276,61 +279,86 @@ pub fn collect(
         Err(e) => return Err(e),
     };
 
-    let (classification, report_evidence, reason_code) = if let Some(reason) = out_reason {
-        (
-            ReportClassification::Invalid {
-                reasons: vec![reason.into()],
-            },
-            None,
-            None,
-        )
-    } else {
-        match read_bounded(&out_dir.join("report.json"), wire.budget.max_report_bytes) {
-            BoundedRead::Absent => (ReportClassification::Absent, None, None),
-            BoundedRead::Unsafe => (
+    let (classification, report_evidence, reason_code, violated_ids, inconclusive_ids) =
+        if let Some(reason) = out_reason {
+            (
                 ReportClassification::Invalid {
-                    reasons: vec!["report.unsafe_path".into()],
+                    reasons: vec![reason.into()],
                 },
                 None,
                 None,
-            ),
-            BoundedRead::Unreadable => (
-                ReportClassification::Invalid {
-                    reasons: vec!["report.unreadable".into()],
-                },
-                None,
-                None,
-            ),
-            BoundedRead::Present {
-                bytes,
-                retained,
-                truncated,
-            } => {
-                // The shared collection classify: envelope first, the
-                // approved set only for judgment statuses — a set fault
-                // records `report.unverifiable`, never an abort that
-                // wedges the pass behind one invocation's CAS state.
-                let classified = crate::assessment_v2::classify_collected_report(
-                    store,
-                    bodies,
-                    &wire,
-                    &invocation.id.0,
-                    &bytes,
-                )?;
-                let evidence =
-                    retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
-                // The envelope's own reason code rides the fact: the
-                // classification flattens `auth_unavailable` and
-                // `provider_unavailable` into one `Unavailable` class,
-                // and the #320 taxonomy splits them on this code.
-                let reason_code = classified
-                    .report
-                    .as_ref()
-                    .map(|report| report.reason.code.clone());
-                (classified.classification, Some(evidence), reason_code)
+                vec![],
+                vec![],
+            )
+        } else {
+            match read_bounded(&out_dir.join("report.json"), wire.budget.max_report_bytes) {
+                BoundedRead::Absent => (ReportClassification::Absent, None, None, vec![], vec![]),
+                BoundedRead::Unsafe => (
+                    ReportClassification::Invalid {
+                        reasons: vec!["report.unsafe_path".into()],
+                    },
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                ),
+                BoundedRead::Unreadable => (
+                    ReportClassification::Invalid {
+                        reasons: vec!["report.unreadable".into()],
+                    },
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                ),
+                BoundedRead::Present {
+                    bytes,
+                    retained,
+                    truncated,
+                } => {
+                    // The shared collection classify: envelope first, the
+                    // approved set only for judgment statuses — a set fault
+                    // records `report.unverifiable`, never an abort that
+                    // wedges the pass behind one invocation's CAS state.
+                    let classified = crate::assessment_v2::classify_collected_report(
+                        store,
+                        bodies,
+                        &wire,
+                        &invocation.id.0,
+                        &bytes,
+                    )?;
+                    let evidence =
+                        retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
+                    // The envelope's own reason code rides the fact: the
+                    // classification flattens `auth_unavailable` and
+                    // `provider_unavailable` into one `Unavailable` class,
+                    // and the #320 taxonomy splits them on this code.
+                    let reason_code = classified
+                        .report
+                        .as_ref()
+                        .map(|report| report.reason.code.clone());
+                    // Member claims persist only on the verdict that
+                    // adopts them — a report judged
+                    // `unavailable`/`failure`/`invalid` never
+                    // contributed a durable claim set (#772 review).
+                    let (violated_ids, inconclusive_ids) =
+                        match (&classified.classification, &classified.report) {
+                            (
+                                ReportClassification::Negative | ReportClassification::Unproven,
+                                Some(report),
+                            ) => (violated_ids_of(report), inconclusive_ids_of(report)),
+                            _ => (vec![], vec![]),
+                        };
+                    (
+                        classified.classification,
+                        Some(evidence),
+                        reason_code,
+                        violated_ids,
+                        inconclusive_ids,
+                    )
+                }
             }
-        }
-    };
+        };
 
     // The log is auxiliary evidence collected under its own bound —
     // an absent, unsafe, or unreadable log never changes the report's
@@ -411,7 +439,41 @@ pub fn collect(
         detail,
         report: report_evidence,
         log: log_evidence,
+        violated_ids,
+        inconclusive_ids,
     }))
+}
+
+/// The approved-set ids a parsed report claimed `violates` (#772) —
+/// parsed under the same closed member grammar the classifier applies,
+/// so the durable fact enumerates exactly the items a negative
+/// judgment binds. Malformed member sets enumerate nothing.
+pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
+    parse_invariant_members(&report.invariant_items)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.verdict == ReportItemVerdict::Violates)
+                .map(|i| i.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The approved-set ids a parsed report claimed `inconclusive` (#772) —
+/// the sibling "could not prove" items a discharged violation leaves
+/// standing; the pending-publish gate settles them `unproven` rather
+/// than publishing on the discharge alone.
+pub(crate) fn inconclusive_ids_of(report: &WorkerReportV2) -> Vec<String> {
+    parse_invariant_members(&report.invariant_items)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.verdict == ReportItemVerdict::Inconclusive)
+                .map(|i| i.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

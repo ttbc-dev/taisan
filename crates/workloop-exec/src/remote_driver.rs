@@ -1979,6 +1979,8 @@ fn drive_collection(
                 crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2036,6 +2038,8 @@ fn drive_collection(
                 None,
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2237,6 +2241,8 @@ fn seal_collect_limit_exceeded(
         None,
         None,
         None,
+        vec![],
+        vec![],
         now_unix_seconds,
     )?;
     Ok(())
@@ -2303,6 +2309,8 @@ fn collect_transfer_refusal(
                 crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2345,6 +2353,8 @@ fn collect_transfer_refusal(
                 None,
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2951,6 +2961,8 @@ fn drive_collect_transfer(
                 crate::report_v2::bounded_detail_text(&detail),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             return Ok(true);
@@ -3084,6 +3096,8 @@ fn collect_items(
                 crate::report_v2::bounded_detail_text(reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             return Ok(true);
@@ -3278,6 +3292,19 @@ fn collect_items(
         } else {
             None
         };
+        // Member claims persist only on the verdict that adopts
+        // them — a report judged `unavailable`/`failure`/`invalid`
+        // never contributed a durable claim set (#772 review).
+        let (violated_ids, inconclusive_ids) =
+            match (&classified.classification, &classified.report) {
+                (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => {
+                    (
+                        crate::report_v2::violated_ids_of(report),
+                        crate::report_v2::inconclusive_ids_of(report),
+                    )
+                }
+                _ => (vec![], vec![]),
+            };
         emit_remote_report(
             store,
             config,
@@ -3288,6 +3315,8 @@ fn collect_items(
             detail,
             report_evidence,
             log_evidence,
+            violated_ids,
+            inconclusive_ids,
             now_unix_seconds,
         )?;
     }
@@ -3496,6 +3525,8 @@ fn emit_remote_report(
     detail: Option<String>,
     report_evidence: Option<WorkerReportEvidence>,
     log_evidence: Option<WorkerReportEvidence>,
+    violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
     let prior = store.transact(|tx| {
@@ -3553,6 +3584,8 @@ fn emit_remote_report(
             detail,
             report: report_evidence,
             log: log_evidence,
+            violated_ids,
+            inconclusive_ids,
         },
         format!("rec:{}:report:{}", request.request_id, marker),
         now_unix_seconds,
@@ -3604,6 +3637,8 @@ fn fence_corrupt_collection(
         crate::report_v2::bounded_detail_text(detail),
         None,
         None,
+        vec![],
+        vec![],
         now_unix_seconds,
     )
 }
@@ -3734,72 +3769,91 @@ fn emit_terminal_collection_report(
         .iter()
         .find(|e| canonical_item_id(&e.item_id) == "report");
     let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
-    let (classification, reason_code, report_evidence) = match (report_entry, report_member) {
-        (Some(_entry), Some((bytes, evidence))) => {
-            // The shared collection classify — identical to the live
-            // receipt path's call, so a repaired emit derives the same
-            // class a fresh pass would.
-            let classified = match bodies {
-                Some(bodies) => crate::assessment_v2::classify_collected_report(
-                    store,
-                    bodies,
-                    wire,
-                    &invocation.id.0,
-                    &bytes,
-                )?,
-                None => classify_report(
-                    &bytes,
-                    &ReportBinding {
-                        request_id: &request.request_id,
-                        invocation_id: &invocation.id.0,
-                        request_digest: &wire.request_digest,
-                        role: wire.role.clone(),
-                        invariant_set: None,
+    let (classification, reason_code, report_evidence, parsed_report) =
+        match (report_entry, report_member) {
+            (Some(_entry), Some((bytes, evidence))) => {
+                // The shared collection classify — identical to the live
+                // receipt path's call, so a repaired emit derives the same
+                // class a fresh pass would.
+                let classified = match bodies {
+                    Some(bodies) => crate::assessment_v2::classify_collected_report(
+                        store,
+                        bodies,
+                        wire,
+                        &invocation.id.0,
+                        &bytes,
+                    )?,
+                    None => classify_report(
+                        &bytes,
+                        &ReportBinding {
+                            request_id: &request.request_id,
+                            invocation_id: &invocation.id.0,
+                            request_digest: &wire.request_digest,
+                            role: wire.role.clone(),
+                            invariant_set: None,
+                        },
+                        wire.budget.max_report_bytes,
+                    ),
+                };
+                // Only the report's terminal classes may ride over the
+                // collection's sealed verdict (#641): a `success`/
+                // `negative` claim over an invalid collection is a rosy
+                // claim against produce the contract never adopted, so it
+                // falls back to the row's closed reason — while a
+                // malformed report keeps its own `invalid` diagnosis.
+                let reason_code = classified
+                    .report
+                    .as_ref()
+                    .map(|report| report.reason.code.clone());
+                let classification = match classified.classification {
+                    failure @ ReportClassification::Failure { .. } => failure,
+                    ReportClassification::Unavailable => ReportClassification::Unavailable,
+                    ReportClassification::Invalid { reasons } => {
+                        ReportClassification::Invalid { reasons }
+                    }
+                    _ => ReportClassification::Invalid {
+                        reasons: vec![reason],
                     },
-                    wire.budget.max_report_bytes,
-                ),
-            };
-            // Only the report's terminal classes may ride over the
-            // collection's sealed verdict (#641): a `success`/
-            // `negative` claim over an invalid collection is a rosy
-            // claim against produce the contract never adopted, so it
-            // falls back to the row's closed reason — while a
-            // malformed report keeps its own `invalid` diagnosis.
-            let reason_code = classified
-                .report
-                .as_ref()
-                .map(|report| report.reason.code.clone());
-            let classification = match classified.classification {
-                failure @ ReportClassification::Failure { .. } => failure,
-                ReportClassification::Unavailable => ReportClassification::Unavailable,
-                ReportClassification::Invalid { reasons } => {
-                    ReportClassification::Invalid { reasons }
-                }
-                _ => ReportClassification::Invalid {
+                };
+                (
+                    classification,
+                    reason_code,
+                    Some(evidence),
+                    classified.report,
+                )
+            }
+            (Some(_entry), None) => (
+                ReportClassification::Invalid {
                     reasons: vec![reason],
                 },
-            };
-            (classification, reason_code, Some(evidence))
-        }
-        (Some(_entry), None) => (
-            ReportClassification::Invalid {
-                reasons: vec![reason],
-            },
-            None,
-            None,
-        ),
-        (None, _) if reason == "collection_incomplete" => {
-            (ReportClassification::Absent, None, None)
-        }
-        (None, _) => (
-            ReportClassification::Invalid {
-                reasons: vec![reason],
-            },
-            None,
-            None,
-        ),
-    };
+                None,
+                None,
+                None,
+            ),
+            (None, _) if reason == "collection_incomplete" => {
+                (ReportClassification::Absent, None, None, None)
+            }
+            (None, _) => (
+                ReportClassification::Invalid {
+                    reasons: vec![reason],
+                },
+                None,
+                None,
+                None,
+            ),
+        };
     let log_evidence = member_bytes("log", wire.budget.max_log_bytes)?.map(|(_, e)| e);
+    // The report's member claims persist only when its own verdict
+    // survived — this emit adopts the collection's closed `Invalid`
+    // reason over any success/negative/unproven claim, so the claims
+    // a refused report parsed are never durable (#772 review).
+    let (violated_ids, inconclusive_ids) = match (&classification, &parsed_report) {
+        (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => (
+            crate::report_v2::violated_ids_of(report),
+            crate::report_v2::inconclusive_ids_of(report),
+        ),
+        _ => (vec![], vec![]),
+    };
     emit_remote_report(
         store,
         config,
@@ -3810,6 +3864,8 @@ fn emit_terminal_collection_report(
         detail,
         report_evidence,
         log_evidence,
+        violated_ids,
+        inconclusive_ids,
         now_unix_seconds,
     )
 }

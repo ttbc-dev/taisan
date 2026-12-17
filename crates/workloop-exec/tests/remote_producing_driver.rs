@@ -42,7 +42,7 @@ use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
 };
 use workloop_core::worker_v2::{
-    TaskBody, WorkerRequestV2, report_canonical_body, report_v2_digest,
+    ReportClassification, TaskBody, WorkerRequestV2, report_canonical_body, report_v2_digest,
 };
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{self, HandoffLayout};
@@ -5556,5 +5556,83 @@ fn a_manifest_violating_chunk_faults_instead_of_sealing() {
         execution.state,
         ExecutionState::Paused,
         "no RepairPause: nothing terminal was recorded"
+    );
+}
+
+/// #772 review: an invalid collection's sealed verdict forces the
+/// rosy claim to `Invalid` — and the refused report's parsed member
+/// claims never persist as durable violated/inconclusive ids. A
+/// report the collection contract refused to adopt contributes no
+/// claim set: the lane owes missing evidence a recheck, not standing
+/// ids derived from rejected input.
+#[test]
+fn a_negative_report_on_an_invalid_collection_persists_no_member_claims() {
+    let rig = rig("invalid-collection-claims");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-invalid-claims");
+    let (driver, _factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = membered_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "invariant_check",
+        "negative",
+        "violations_found",
+        None,
+        json!([{"id": "no-todo", "verdict": "violates", "refs": []}]),
+    );
+    seed_unrepaired_terminal_collection(
+        &rig,
+        &seeded,
+        "col-1",
+        &[
+            ("report.json", report.as_slice(), "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    );
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW + 120,
+    )
+    .unwrap();
+
+    let (classification, violated_ids, inconclusive_ids) =
+        execution_facts(&rig.store, &seeded.execution_id)
+            .into_iter()
+            .find_map(|f| match f {
+                ObservationFact::WorkerReport {
+                    classification,
+                    violated_ids,
+                    inconclusive_ids,
+                    ..
+                } => Some((classification, violated_ids, inconclusive_ids)),
+                _ => None,
+            })
+            .expect("one WorkerReport fact");
+    assert!(
+        matches!(classification, ReportClassification::Invalid { .. }),
+        "the rosy claim falls back to the sealed reason: {classification:?}"
+    );
+    assert!(
+        violated_ids.is_empty() && inconclusive_ids.is_empty(),
+        "the refused report's member claims are never durable: \
+         {violated_ids:?} {inconclusive_ids:?}"
     );
 }
