@@ -16,9 +16,13 @@
 //! characters, brace expansion, command substitution inside double
 //! quotes), wrapper options
 //! that shift the inner command's resolution root (`env -C`, `sudo -D`,
-//! `sudo -R`, `--chdir`, `--chroot`), cwd-mutating builtins spelled as
-//! a bare program word (`cd`, `chdir`, `pushd`, `popd`), and wrapper
-//! options outside the closed per-wrapper inventory.
+//! `sudo -R`, `--chdir`, `--chroot`), `env`/`sudo` `NAME=value`
+//! assignments naming an execution-redirecting variable (`PATH`, shell
+//! startup files, `LD_*`/`DYLD_*` loader directives, spawned-helper and
+//! config-redirect names — the closed inventory below), cwd-mutating
+//! builtins spelled as a bare program word (`cd`, `chdir`, `pushd`,
+//! `popd`), and wrapper options outside the closed per-wrapper
+//! inventory.
 //!
 //! This evaluator is not wired to a production call site in this
 //! repository: the supervised seams spawn declared argv — the
@@ -143,6 +147,15 @@ pub enum RefusalReason {
     /// so the word refuses rather than evaluate later segments against
     /// the wrong root.
     ResolutionRootShift { builtin: String },
+    /// An `env`/`sudo` `NAME=value` assignment names a variable that can
+    /// redirect the inner command's execution — program resolution
+    /// (`PATH`), a shell startup file (`BASH_ENV`, `ENV`, `ZDOTDIR`), a
+    /// loader directive (`LD_*`, `DYLD_*`), an interpreter load path, a
+    /// config file the inner program reads, or a helper the tool spawns.
+    /// The program or file that variable points at never passes the
+    /// allowlist or the path deny, so the assignment refuses rather than
+    /// being stripped.
+    EnvAssignmentRedirect { variable: String },
 }
 
 impl fmt::Display for RefusalReason {
@@ -192,6 +205,10 @@ impl fmt::Display for RefusalReason {
             Self::ResolutionRootShift { builtin } => write!(
                 f,
                 "builtin '{builtin}' shifts the shell's resolution root and is not statically evaluable"
+            ),
+            Self::EnvAssignmentRedirect { variable } => write!(
+                f,
+                "environment variable '{variable}' can redirect the inner command's execution and is not statically evaluable"
             ),
         }
     }
@@ -930,14 +947,8 @@ fn evaluate_segment(
                 },
             ));
         }
-        let inner_argv = unwrap(&name, &segment.argv).map_err(|detail| {
-            refusal(
-                segment,
-                segment_index,
-                name.clone(),
-                RefusalReason::Unparseable { detail },
-            )
-        })?;
+        let inner_argv = unwrap(&name, &segment.argv)
+            .map_err(|reason| refusal(segment, segment_index, name.clone(), reason))?;
         let Some(inner_argv) = inner_argv else {
             return Err(refusal(
                 segment,
@@ -1187,10 +1198,10 @@ fn check_paths(
         if operands {
             // Past the end-of-options marker every token is an operand:
             // a `-`-prefixed or `NAME=value` spelling is a literal path
-            // here, not an option.
-            if token != "-" {
-                deny(token)?;
-            }
+            // here, not an option — and a bare `-` is a real operand
+            // path (`rm -- -` unlinks `<root>/-`), never an option
+            // spelling, so it is checked the same way.
+            deny(token)?;
             continue;
         }
         // A `@`-prefixed operand names a response file in tool grammars
@@ -1328,9 +1339,12 @@ fn check_paths(
 }
 
 fn path_candidate(token: &str) -> bool {
-    if token.is_empty() || token == "-" {
+    if token.is_empty() {
         return false;
     }
+    // A `-`-prefixed token is an option spelling, not a path — except a
+    // bare `-`, which grammars like `rm -` open as a literal operand
+    // path, so it is inspected the same way.
     if token.starts_with('-') && token != "-" {
         return false;
     }
@@ -1444,9 +1458,162 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
     ShellCommand::NotRequested
 }
 
+/// Environment variable names an `env`/`sudo` `NAME=value` assignment
+/// may not carry: each one can make the inner process run code the
+/// evaluator never saw, so the program it names never passes the
+/// allowlist or the path deny. The set is closed by class:
+///
+/// - command resolution and shell startup/hook files: `PATH`, `IFS`,
+///   `ENV`, `BASH_ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `PS4`
+/// - config/home redirects — a config file the inner program reads can
+///   itself name programs (`core.pager`, gpg `agent-program`,
+///   `credential_process`, kubeconfig exec plugins, hg hooks, ...):
+///   `HOME`, `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `WGETRC`, `GNUPGHOME`,
+///   `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `KUBECONFIG`,
+///   `DOCKER_CONFIG`, `HGRCPATH`
+/// - spawned-helper and toolchain program-name variables — the tool
+///   exec's the named program: `GIT_SSH`/`GIT_SSH_COMMAND`/
+///   `GIT_EXEC_PATH`/`GIT_PAGER`/`GIT_EDITOR`/`GIT_EXTERNAL_DIFF`/
+///   `GIT_ASKPASS`/`GIT_PROXY_COMMAND`, the askpass/rsh/editor/pager
+///   family, the shell variable build tools spawn recipes through
+///   (`SHELL`), compiler/toolchain names (`CC`/`CXX`/`LD`/`AR`/...),
+///   and runtime/toolchain homes (`JAVA_HOME`, `DOTNET_ROOT`,
+///   `GRADLE_USER_HOME`, `RUSTC`/`RUSTC_WRAPPER`/`CARGO_*`/`RUSTFLAGS`,
+///   `GOFLAGS`, `MAVEN_OPTS`/`ANT_OPTS`, `DIRENV_*`)
+/// - interpreter injection points: `PYTHONPATH`/`PYTHONHOME`/
+///   `PYTHONSTARTUP`/`PYTHONBREAKPOINT`/`PYTHONINSPECT`/
+///   `PYTHONEXECUTABLE`, `RUBYOPT`/`RUBYLIB`, `NODE_OPTIONS`,
+///   `JAVA_TOOL_OPTIONS`/`JDK_JAVA_OPTIONS`/`_JAVA_OPTIONS`,
+///   `LUA_PATH`/`LUA_CPATH`/`LUA_INIT`, `GEM_HOME`/`GEM_PATH`/
+///   `BUNDLE_GEMFILE`, `TAR_OPTIONS` (arg-to-exec via
+///   `--checkpoint-action`)
+const EXECUTION_REDIRECTING_ENV_VARS: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "PS4",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CONFIG_DIRS",
+    "WGETRC",
+    "GNUPGHOME",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "KUBECONFIG",
+    "DOCKER_CONFIG",
+    "HGRCPATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "SSH_ASKPASS",
+    "SUDO_ASKPASS",
+    "CVS_RSH",
+    "RSYNC_RSH",
+    "PAGER",
+    "MANPAGER",
+    "EDITOR",
+    "VISUAL",
+    "BROWSER",
+    "FCEDIT",
+    "SVN_EDITOR",
+    "HGEDITOR",
+    "VIMINIT",
+    "EXINIT",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "LESSEDIT",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONBREAKPOINT",
+    "PYTHONINSPECT",
+    "PYTHONEXECUTABLE",
+    "RUBYOPT",
+    "RUBYLIB",
+    "NODE_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "LUA_INIT",
+    "GEM_HOME",
+    "GEM_PATH",
+    "BUNDLE_GEMFILE",
+    "SHELL",
+    "BASH",
+    "MAKEFLAGS",
+    "CC",
+    "CXX",
+    "CPP",
+    "LD",
+    "AR",
+    "AS",
+    "NM",
+    "RANLIB",
+    "STRIP",
+    "OBJCOPY",
+    "OBJDUMP",
+    "YACC",
+    "LEX",
+    "BISON",
+    "FLEX",
+    "M4",
+    "PERL",
+    "PYTHON",
+    "RUBY",
+    "JAVA_HOME",
+    "JRE_HOME",
+    "DOTNET_ROOT",
+    "GRADLE_USER_HOME",
+    "TAR_OPTIONS",
+    "GOFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTDOC",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "MAVEN_OPTS",
+    "ANT_OPTS",
+    "CURL_HOME",
+    "DIRENV_DIR",
+    "DIRENV_CONFIG",
+];
+
+/// Prefix families of the same class: dynamic-loader directives
+/// (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`,
+/// ...), git's env-carried config (`GIT_CONFIG_COUNT` with
+/// `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`), cargo's per-target
+/// toolchain overrides (`CARGO_TARGET_*_LINKER`, `CARGO_TARGET_*_RUNNER`,
+/// `CARGO_TARGET_*_RUSTFLAGS`), and perl's `-M`-capable `PERL5*` family.
+const EXECUTION_REDIRECTING_ENV_PREFIXES: &[&str] =
+    &["LD_", "DYLD_", "GIT_CONFIG_", "CARGO_TARGET_", "PERL5"];
+
+/// Whether an `env`/`sudo` assignment variable can redirect the inner
+/// command's execution — see [`EXECUTION_REDIRECTING_ENV_VARS`].
+fn redirects_inner_execution(variable: &str) -> bool {
+    EXECUTION_REDIRECTING_ENV_VARS.contains(&variable)
+        || EXECUTION_REDIRECTING_ENV_PREFIXES
+            .iter()
+            .any(|prefix| variable.starts_with(prefix))
+}
+
 /// Strip a wrapper's own options and env assignments, returning the inner
 /// argv. `Ok(None)` means the wrapper had no inner command.
-fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
+fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, RefusalReason> {
+    let unparseable = |detail: String| RefusalReason::Unparseable { detail };
     let mut index = 1;
     while index < argv.len() {
         let arg = &argv[index];
@@ -1460,6 +1627,16 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
         // reach the operand arm so the inner argv is refused as an
         // EnvAssignmentPrefix rather than silently stripped.
         if is_env_assignment(arg) && matches!(name, "env" | "sudo") {
+            // `is_env_assignment` guarantees the `=` split.
+            let (variable, _) = arg.split_once('=').unwrap();
+            // A variable that can redirect the inner command's execution
+            // names a program the evaluator never saw — refuse rather
+            // than strip it.
+            if redirects_inner_execution(variable) {
+                return Err(RefusalReason::EnvAssignmentRedirect {
+                    variable: variable.to_string(),
+                });
+            }
             index += 1;
             continue;
         }
@@ -1472,12 +1649,14 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, String> {
             }
             break;
         }
-        let consumed = wrapper_option(name, argv, index)?;
+        let consumed = wrapper_option(name, argv, index).map_err(unparseable)?;
         match consumed {
             OptionValue::None => index += 1,
             OptionValue::Next => {
                 if index + 1 >= argv.len() {
-                    return Err(format!("wrapper '{name}' option '{arg}' has no value"));
+                    return Err(unparseable(format!(
+                        "wrapper '{name}' option '{arg}' has no value"
+                    )));
                 }
                 index += 2;
             }

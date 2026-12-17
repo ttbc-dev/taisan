@@ -1689,3 +1689,96 @@ fn eval_and_trap_command_strings_are_recursively_evaluated() {
     let policy = guard_policy(root.path(), &["tools/eval"], &[]);
     assert!(evaluate_command("tools/eval 'ignored'", &policy).is_ok());
 }
+
+#[test]
+fn a_dash_operand_is_a_path_candidate_before_and_after_double_dash() {
+    let root = Root::new("dash-operand");
+    // A file literally named `-` is a real operand path: `rm -- -`
+    // unlinks `<root>/-` and `cat -` reads it. The deny therefore cannot
+    // skip the spelling — a configured `-` rule must deny it, whether it
+    // appears before or after the end-of-options marker.
+    std::fs::write(root.path().join("-"), "x").unwrap();
+    let policy = guard_policy(root.path(), &["rm", "cat"], &["-"]);
+    for command in ["rm -- -", "rm -", "cat -- -", "cat -"] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // Without a `-` rule the spelling is not over-denied: `cat -` reads
+    // stdin and `cat -- -` stays a plain operand.
+    let policy = guard_policy(root.path(), &["cat", "rm"], &["secret"]);
+    assert!(evaluate_command("cat -", &policy).is_ok());
+    assert!(evaluate_command("cat -- -", &policy).is_ok());
+    assert!(evaluate_command("rm -- -", &policy).is_ok());
+    assert!(evaluate_command("cat public/file -- -", &policy).is_ok());
+}
+
+#[test]
+fn execution_redirecting_env_assignments_refuse() {
+    let root = Root::new("env-redirect");
+    // An `env`/`sudo` `NAME=value` word whose variable redirects the
+    // inner command's execution names a program the evaluator never
+    // saw: `env PATH=public/bin cat` execs `public/bin/cat`, and a
+    // startup/config/loader/helper variable hands the inner process a
+    // file or program that never passed the allowlist or the path deny.
+    // The assignment refuses rather than being stripped.
+    let policy = guard_policy(
+        root.path(),
+        &["env", "sudo", "cat", "bash", "zsh", "git"],
+        &["secret"],
+    );
+    for command in [
+        "env PATH=public/bin cat public/file",
+        "env IFS=, cat public/file",
+        "env BASH_ENV=public/hook bash -c 'cat public/file'",
+        "env ENV=public/hook bash -c 'cat public/file'",
+        "env ZDOTDIR=public/z zsh -c 'cat public/file'",
+        "env PROMPT_COMMAND=runme bash -i -c 'cat public/file'",
+        "env LD_PRELOAD=public/x.so cat public/file",
+        "env DYLD_INSERT_LIBRARIES=public/x.dylib cat public/file",
+        "env HOME=public git log",
+        "env XDG_CONFIG_HOME=public git log",
+        "env GIT_CONFIG_GLOBAL=public/cfg git log",
+        "env GIT_SSH=public/x git fetch",
+        "env PAGER=public/p git log",
+        "env PERL5OPT=-Mlib cat public/file",
+        "env NODE_OPTIONS=--require=public/hook cat public/file",
+        "env RUBYOPT=-rpublic/hook cat public/file",
+        "env SHELL=public/sh make build",
+        "env CC=public/cc make build",
+        "env MAKEFLAGS=-f=public/mk make build",
+        "env RUSTC_WRAPPER=public/w cargo build",
+        "env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=public/l cargo build",
+        "env TAR_OPTIONS=--checkpoint-action=exec=x tar cf out a",
+        "sudo PATH=public/bin cat public/file",
+        "sudo GIT_SSH_COMMAND=public/x git fetch",
+    ] {
+        let refusal = evaluate_command(command, &policy).unwrap_err_or_else(|| {
+            panic!("{command:?} admitted an execution-redirecting assignment")
+        });
+        assert!(
+            matches!(refusal.reason, RefusalReason::EnvAssignmentRedirect { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // Benign data assignments still strip and admit — the `env` wrapper
+    // remains the sanctioned spelling for env prefixes, and names merely
+    // sharing a prefix (`ENVIRONMENT`, `GITH`) are not covered.
+    assert!(evaluate_command("env FOO=bar cat public/file", &policy).is_ok());
+    assert!(evaluate_command("sudo FOO=bar cat public/file", &policy).is_ok());
+    assert!(evaluate_command("env ENVIRONMENT=staging cat public/file", &policy).is_ok());
+    // A benign variable naming a forbidden path still denies on the
+    // value through the operand `=` arm.
+    let policy = guard_policy(root.path(), &["env", "cat"], &["secret"]);
+    let refusal = evaluate_command("env GIT_DIR=secret cat public/file", &policy)
+        .expect_err("a forbidden value still denies on the path");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}

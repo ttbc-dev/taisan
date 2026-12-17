@@ -301,6 +301,61 @@ fn an_unresolved_parent_dir_climb_cannot_be_cleared() {
 }
 
 #[test]
+fn a_glob_rule_resolves_parent_dir_through_symlinks() {
+    let root = Root::new("glob-dotdot");
+    // `link` resolves to `public/nested`, so `link/../secret` is
+    // physically `public/secret`: the kernel climbs `..` from the
+    // link's resolved target, not its lexical parent. A glob rule must
+    // name the same region the filesystem does — folding `..` before
+    // resolution would aim the rule at `root/secret` and miss the real
+    // coverage, the same escape literal rules refuse to make.
+    std::fs::create_dir_all(root.path().join("public/nested")).unwrap();
+    std::fs::create_dir_all(root.path().join("public/secret")).unwrap();
+    std::fs::write(root.path().join("public/secret/key.pem"), "x").unwrap();
+    std::fs::write(root.path().join("secret/key.pem"), "x").unwrap();
+    std::os::unix::fs::symlink(root.path().join("public/nested"), root.path().join("link"))
+        .unwrap();
+    let forbidden = vec!["link/../secret/*.pem".to_string()];
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("public/secret/key.pem"),
+        &forbidden
+    ));
+    assert!(!path_forbidden(
+        root.path(),
+        Path::new("secret/key.pem"),
+        &forbidden
+    ));
+    // The allow direction resolves the same physical region.
+    assert!(path_allowed(
+        root.path(),
+        Path::new("public/secret/key.pem"),
+        &forbidden
+    ));
+    // The overlap helper reasons about the physically covered region:
+    // `public/secret` intersects the glob's match region, `secret` does
+    // not.
+    assert!(allowed_forbidden_overlap(
+        root.path(),
+        &["public/secret".to_string()],
+        &forbidden
+    ));
+    assert!(!allowed_forbidden_overlap(
+        root.path(),
+        &["secret".to_string()],
+        &forbidden
+    ));
+    // A rule whose `..` resolves within the root keeps its folded
+    // meaning: `public/../secret` is physically `root/secret`.
+    let forbidden = vec!["public/../secret/*.pem".to_string()];
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("secret/key.pem"),
+        &forbidden
+    ));
+}
+
+#[test]
 fn scoped_permission_overlapping_a_global_forbidden_rule_escalates() {
     let root = Root::new("conflict");
     let allowed = vec!["secret".to_string()];

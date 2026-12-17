@@ -500,13 +500,21 @@ fn has_glob(entry: &str) -> bool {
 
 fn canonicalize_pattern(root: &Path, entry: &str) -> PathBuf {
     let pattern = Path::new(entry);
-    let lexical = normalize_path(root, pattern);
+    // Join without folding `..`: like `canonicalize_path`, a `..` must
+    // climb from the resolved parent — a symlink followed by `..`
+    // climbs from the link's target, so folding first would aim the
+    // rule at a region the filesystem never names.
+    let joined = if pattern.is_absolute() {
+        pattern.to_path_buf()
+    } else {
+        root.join(pattern)
+    };
     // Resolve only the components before the first wildcard; leave the
     // wildcard suffix intact for matching.
     let mut prefix = PathBuf::new();
     let mut suffix: Vec<OsString> = Vec::new();
     let mut wildcard_seen = false;
-    for component in lexical.components() {
+    for component in joined.components() {
         let text = component.as_os_str().to_string_lossy();
         if !wildcard_seen && has_glob(&text) {
             wildcard_seen = true;
