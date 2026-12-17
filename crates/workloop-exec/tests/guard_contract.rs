@@ -1592,3 +1592,66 @@ fn a_path_bearing_allowlist_entry_does_not_admit_a_bare_name() {
     let policy = guard_policy(root.path(), &["cat"], &["secret"]);
     assert!(evaluate_command("cat public/file", &policy).is_ok());
 }
+
+#[test]
+fn eval_and_trap_command_strings_are_recursively_evaluated() {
+    let root = Root::new("eval-trap");
+    // `eval` joins its arguments into one command string the shell
+    // parses and executes; `trap`'s first non-option argument is a
+    // command string the shell runs when the signal fires. Both are
+    // the same inline-command surface as `sh -c` — checked as a
+    // literal operand (`cat secret/file` is not under `secret`), they
+    // would bypass the deny whenever the word is allowlisted.
+    let policy = guard_policy(root.path(), &["eval", "trap", "cat"], &["secret"]);
+    for command in [
+        "eval 'cat secret/file'",
+        "eval cat 'secret/file'",
+        "trap 'cat secret/file' EXIT",
+        "trap -- 'cat secret/file' EXIT",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} smuggled an inline command"));
+        assert!(
+            matches!(
+                refusal.reason,
+                RefusalReason::ForbiddenPath { .. } | RefusalReason::ResolutionRootShift { .. }
+            ),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // The recursion applies at every nesting the evaluator sees —
+    // inside a shell `-c` string and through wrapper unwrap — and the
+    // inner segments see the same rules (a nested `cd` refuses).
+    let policy = guard_policy(
+        root.path(),
+        &["eval", "trap", "cat", "sh", "env", "builtin"],
+        &["secret"],
+    );
+    for command in [
+        "sh -c 'eval \"cat secret/file\"'",
+        "env eval 'cat secret/file'",
+        "builtin eval 'cat secret/file'",
+        "eval 'cd public; cat ../secret/file'",
+        "trap 'cd public' EXIT",
+        "eval 'trap \"cat secret/file\" EXIT'",
+    ] {
+        evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} nested an unchecked inline command"));
+    }
+    // Benign inner commands pass under the same allowlist — the carrier
+    // word is transparent exactly like `sh -c`.
+    assert!(evaluate_command("eval 'cat public/file'", &policy).is_ok());
+    assert!(evaluate_command("trap 'cat public/file' EXIT", &policy).is_ok());
+    // `eval` with no arguments and `trap`'s non-command forms carry no
+    // inline command — the allowlist gates the word itself.
+    assert!(evaluate_command("eval", &policy).is_ok());
+    assert!(evaluate_command("trap -l", &policy).is_ok());
+    assert!(evaluate_command("trap '' EXIT", &policy).is_ok());
+    let bare = guard_policy(root.path(), &["cat"], &["secret"]);
+    evaluate_command("trap -l", &bare).expect_err("an unallowlisted trap still refuses");
+    // A `/`-carrying spelling execs a subprocess — never the builtin —
+    // so it stays a path-qualified program on its own entry.
+    let policy = guard_policy(root.path(), &["tools/eval"], &[]);
+    assert!(evaluate_command("tools/eval 'ignored'", &policy).is_ok());
+}

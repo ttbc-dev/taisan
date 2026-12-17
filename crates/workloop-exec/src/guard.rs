@@ -4,7 +4,8 @@
 //! This evaluator never executes anything. Given a shell-style command
 //! string it parses segments, strips exactly the wrappers named in the
 //! closed inventory (recursively and with a fixed depth), recursively
-//! evaluates `sh`/`bash`/`dash`/`zsh -c` strings, and applies the path
+//! evaluates `sh`/`bash`/`dash`/`zsh -c` strings, `eval` argument
+//! strings, and `trap` actions, and applies the path
 //! matcher to every path-like argv token before a segment can be allowed.
 //! Non-unwrappable executors (`xargs`, `find -exec`/`-execdir`,
 //! `parallel`, ...) are matched on their own identity only: their argv is
@@ -118,9 +119,12 @@ pub enum RefusalReason {
     WrapperDepthExceeded { wrapper: String, depth: usize },
     /// A wrapper had no inner command to evaluate.
     WrapperHasNoCommand { wrapper: String },
-    /// A shell `-c` string could not be parsed.
+    /// An inline command string — a shell `-c`/`--command` argument,
+    /// an `eval` argument string, or a `trap` action — could not be
+    /// parsed.
     UnparseableShellCommand { shell: String, detail: String },
-    /// A shell `-c`/`--command` form carried no inline command.
+    /// An inline-command form — a shell `-c`/`--command`, `eval`, or
+    /// `trap` — carried no command to evaluate.
     ShellHasNoCommand { shell: String },
     /// A non-unwrappable executor was used without an allowlist entry for
     /// its own identity.
@@ -815,6 +819,61 @@ fn evaluate_segment(
             RefusalReason::ResolutionRootShift { builtin: name },
         ));
     }
+    if !path_qualified {
+        // A bare `eval` word is the builtin that joins its arguments
+        // into one command string the shell parses and executes; a
+        // bare `trap` word's first non-option argument is a command
+        // string the shell runs when the signal fires. Both are the
+        // same inline-command surface as `sh -c` — statically present,
+        // so they are recursively evaluated under the same rules
+        // rather than refused. `eval`/`trap` with no command argument
+        // (`trap -l`, `trap -p`, an empty `trap ''` ignore spelling)
+        // falls through to the allowlist on the word itself, and a
+        // `/`-carrying spelling execs a subprocess that never reaches
+        // the builtin.
+        match name.as_str() {
+            "eval" if segment.argv.len() > 1 => {
+                let inline = segment.argv[1..].join(" ");
+                return evaluate_inline_command(
+                    &inline,
+                    "eval string",
+                    segment,
+                    segment_index,
+                    depth,
+                    policy,
+                    &name,
+                );
+            }
+            "trap" => {
+                // `trap [action] [signal...]`: the action is the first
+                // argument — after an optional `--` — while a leading
+                // option (`-p`, `-l`) makes the call a query with no
+                // action. An empty action or `-` is the documented
+                // ignore/reset spelling: no command string, so the
+                // word falls through to the allowlist.
+                let mut args = segment.argv[1..].iter().map(String::as_str);
+                let action = match args.next() {
+                    Some("--") => args.next(),
+                    first => first,
+                };
+                if let Some(action) = action
+                    && !action.is_empty()
+                    && !action.starts_with('-')
+                {
+                    return evaluate_inline_command(
+                        action,
+                        "trap action",
+                        segment,
+                        segment_index,
+                        depth,
+                        policy,
+                        &name,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     if path_qualified {
         // Admission first, then the basename's semantics: once the
         // operator admits `tools/sh`, the word is a shell invocation
@@ -843,60 +902,15 @@ fn evaluate_segment(
                 ));
             }
             ShellCommand::Inline(inline) => {
-                if inline.len() > MAX_COMMAND_BYTES {
-                    return Err(refusal(
-                        segment,
-                        segment_index,
-                        inline.to_string(),
-                        RefusalReason::OverBound {
-                            kind: "shell -c string",
-                        },
-                    ));
-                }
-                if depth >= policy.wrapper_depth() {
-                    return Err(refusal(
-                        segment,
-                        segment_index,
-                        name.clone(),
-                        RefusalReason::WrapperDepthExceeded {
-                            wrapper: name.clone(),
-                            depth,
-                        },
-                    ));
-                }
-                let (inner, _) = parse_command(inline).map_err(|detail| {
-                    refusal(
-                        segment,
-                        segment_index,
-                        name.clone(),
-                        RefusalReason::UnparseableShellCommand {
-                            shell: name.clone(),
-                            detail,
-                        },
-                    )
-                })?;
-                if inner.is_empty() {
-                    return Err(refusal(
-                        segment,
-                        segment_index,
-                        name.clone(),
-                        RefusalReason::ShellHasNoCommand {
-                            shell: name.clone(),
-                        },
-                    ));
-                }
-                if inner.len() > MAX_PIPELINE_SEGMENTS {
-                    return Err(refusal(
-                        segment,
-                        segment_index,
-                        name.clone(),
-                        RefusalReason::TooManySegments,
-                    ));
-                }
-                for inner_segment in &inner {
-                    evaluate_segment(inner_segment, segment_index, depth + 1, policy)?;
-                }
-                return Ok(());
+                return evaluate_inline_command(
+                    inline,
+                    "shell -c string",
+                    segment,
+                    segment_index,
+                    depth,
+                    policy,
+                    &name,
+                );
             }
         }
     }
@@ -947,6 +961,72 @@ fn evaluate_segment(
         return Ok(());
     }
     evaluate_allowlist(segment, segment_index, &name, policy)
+}
+
+/// Evaluate an inline command string — a shell `-c`/`--command`
+/// argument, an `eval` argument string, or a `trap` action — under
+/// the same bounds and per-segment rules as the outer command.
+fn evaluate_inline_command(
+    inline: &str,
+    kind: &'static str,
+    segment: &Segment,
+    segment_index: usize,
+    depth: usize,
+    policy: &GuardPolicy,
+    name: &str,
+) -> Result<(), CommandRefusal> {
+    if inline.len() > MAX_COMMAND_BYTES {
+        return Err(refusal(
+            segment,
+            segment_index,
+            inline.to_string(),
+            RefusalReason::OverBound { kind },
+        ));
+    }
+    if depth >= policy.wrapper_depth() {
+        return Err(refusal(
+            segment,
+            segment_index,
+            name.to_string(),
+            RefusalReason::WrapperDepthExceeded {
+                wrapper: name.to_string(),
+                depth,
+            },
+        ));
+    }
+    let (inner, _) = parse_command(inline).map_err(|detail| {
+        refusal(
+            segment,
+            segment_index,
+            name.to_string(),
+            RefusalReason::UnparseableShellCommand {
+                shell: name.to_string(),
+                detail,
+            },
+        )
+    })?;
+    if inner.is_empty() {
+        return Err(refusal(
+            segment,
+            segment_index,
+            name.to_string(),
+            RefusalReason::ShellHasNoCommand {
+                shell: name.to_string(),
+            },
+        ));
+    }
+    if inner.len() > MAX_PIPELINE_SEGMENTS {
+        return Err(refusal(
+            segment,
+            segment_index,
+            name.to_string(),
+            RefusalReason::TooManySegments,
+        ));
+    }
+    for inner_segment in &inner {
+        evaluate_segment(inner_segment, segment_index, depth + 1, policy)?;
+    }
+    Ok(())
 }
 
 fn evaluate_allowlist(
