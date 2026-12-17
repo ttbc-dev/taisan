@@ -313,6 +313,37 @@ fn paused_work(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
     (work_id, eid)
 }
 
+fn ack_attention(store: &SqliteStore, work_id: &WorkId, attention_id: &str) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work_id.clone(),
+                attention_id: attention_id.into(),
+                actor_id: "op".into(),
+            })
+        })
+        .unwrap();
+}
+
+/// The attention-id shape the projection emits for a wait under the
+/// Execution's current enqueued_seq — the census's ack predicate
+/// scopes to that generation.
+fn attention_id_for(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    reason: &str,
+    anchor: &str,
+    execution_id: &ExecutionId,
+) -> String {
+    let enqueued_seq = store
+        .transact(|tx| Ok(tx.execution(execution_id)?.unwrap().enqueued_seq))
+        .unwrap();
+    format!(
+        "att:{}:{}:{}:{}:{}:0",
+        work_id.0, reason, anchor, execution_id.0, enqueued_seq
+    )
+}
+
 #[test]
 fn unjudged_round_materializes_answerable_episode() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -1344,8 +1375,15 @@ fn deferral_subjects_capture_their_own_execution() {
 
     let report = service(&store, EPISODE_SERVICE_PER_TICK);
     assert_eq!(report.materialized, 1, "{report:?}");
+    // resource_auth is a human-gated class — the episode escalates
+    // instead of minting an answerable diagnosis request
+    // (docs/halt-recovery-policy.md).
+    assert_eq!(report.escalated, 1, "{report:?}");
+    assert_eq!(report.requests_minted, 0, "{report:?}");
     let ep = &episodes_for(&store, &work_id)[0];
     assert_eq!(ep.halt_class, HaltClass::ResourceAuth);
+    assert_eq!(ep.state, HaltEpisodeState::Escalated);
+    assert!(ep.escalation.is_some());
     let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
 
     // The execution item binds the subject's execution — a terminal
@@ -1685,4 +1723,199 @@ fn the_work_episode_bound_refuses_new_bindings() {
         WORK_MAX_EPISODES,
         "the cap on distinct bindings holds"
     );
+}
+
+#[test]
+fn a_paused_judgment_ack_between_detection_and_capture_clears() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = paused_work(&store, "pa1");
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "judgment_waits")
+        .expect("the unacknowledged paused_judgment wait detects");
+    // An acknowledgement naming the wait's current generation commits
+    // between detection and capture — the episode's condition no
+    // longer holds, so revalidation clears it instead of minting.
+    ack_attention(
+        &store,
+        &work_id,
+        &attention_id_for(&store, &work_id, "paused_judgment", "j-1", &eid),
+    );
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert_eq!(outcome, MaterializeOutcome::Cleared, "{outcome:?}");
+    assert!(episodes_for(&store, &work_id).is_empty());
+}
+
+#[test]
+fn an_orphaned_finding_clears_when_a_writer_goes_unresolved() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = halted_work(&store, "ow1");
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "orphaned_findings")
+        .expect("the uncovered round's finding detects as orphaned");
+    // A writer goes live between detection and capture — it may still
+    // disposition the round's findings, so the census's suppression
+    // predicate must clear the condition rather than mint a stale
+    // ownership episode.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(format!("inv-{}", eid.0)),
+                    request_id: format!("{}:inv:0", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Running,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            })
+        })
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert_eq!(outcome, MaterializeOutcome::Cleared, "{outcome:?}");
+    assert!(episodes_for(&store, &work_id).is_empty());
+}
+
+#[test]
+fn bounded_set_items_keep_the_newest_tail() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "bt1");
+    // Thirty-three sealed rounds — one past the set-item bound — so
+    // the oldest round drops out of the bounded tail.
+    for i in 0..33 {
+        seal_unjudged(&store, &work_id, &format!("sha-t{i}"), NOW);
+    }
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work_id)).unwrap();
+    assert_eq!(rounds.len(), 33);
+    let oldest = rounds.first().unwrap().id.clone();
+    let newest = rounds.last().unwrap().id.clone();
+    // The subject round is the newest — under first-N truncation it
+    // was exactly the evidence the bound dropped.
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "judgment_waits" && d.subject_id.as_deref() == Some(&newest))
+        .expect("the newest unjudged round detects");
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    let MaterializeOutcome::Materialized {
+        snapshot_digest, ..
+    } = outcome
+    else {
+        panic!("the episode materializes: {outcome:?}");
+    };
+    let rounds_item = items_for(&store, &snapshot_digest)
+        .into_iter()
+        .find(|i| i.item_key == "rounds")
+        .unwrap();
+    assert!(rounds_item.truncated);
+    let body = store
+        .transact(|tx| {
+            tx.episode_evidence(
+                rounds_item.item_digest.as_deref().unwrap(),
+                &rounds_item.snapshot_digest,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
+    let captured: Vec<&str> = doc["rounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["round_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(captured.len(), 32, "the bound still holds");
+    assert!(
+        captured.contains(&newest.as_str()),
+        "the newest (subject) round survives the bound: {captured:?}"
+    );
+    assert!(
+        !captured.contains(&oldest.as_str()),
+        "the oldest round is the one dropped"
+    );
+}
+
+#[test]
+fn an_orphaned_finding_survives_a_stale_set_digest_judgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = halted_work(&store, "ow2");
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "orphaned_findings")
+        .expect("the uncovered round's finding detects as orphaned");
+    let round = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.into_iter().next().unwrap()))
+        .unwrap();
+    // A judgment that commits without binding the round's set_digest
+    // does NOT cover it — the census emits orphans on uncovered
+    // rounds, so revalidation must keep the condition rather than
+    // treat any judgment row as coverage.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: "jd-stale".into(),
+                    work_id: work_id.clone(),
+                    round_id: round.id.clone(),
+                    set_digest: "digest-from-an-older-generation".into(),
+                    decisions: vec![],
+                    actor_id: "op".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert!(
+        matches!(outcome, MaterializeOutcome::Materialized { .. }),
+        "the orphan condition still holds: {outcome:?}"
+    );
+}
+
+#[test]
+fn an_orphaned_finding_clears_when_a_covering_judgment_commits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = halted_work(&store, "ow3");
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "orphaned_findings")
+        .expect("the uncovered round's finding detects as orphaned");
+    let round = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.into_iter().next().unwrap()))
+        .unwrap();
+    // A judgment binding the round's exact set_digest covers it — the
+    // census would no longer emit the orphan.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: "jd-cover".into(),
+                    work_id: work_id.clone(),
+                    round_id: round.id.clone(),
+                    set_digest: round.set_digest.clone(),
+                    decisions: vec![],
+                    actor_id: "op".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert_eq!(outcome, MaterializeOutcome::Cleared, "{outcome:?}");
+    assert!(episodes_for(&store, &work_id).is_empty());
 }

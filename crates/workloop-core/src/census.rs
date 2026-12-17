@@ -380,8 +380,14 @@ fn ack_names_current_wait(ack: &str, execution: &Execution) -> bool {
 
 /// Attention-id structural match: `att:{work}:{reason}:{anchor}:{exec}:{seq}:{count}`.
 /// Prefix + reason + current-generation suffix; tolerant of anchor and
-/// evidence-count drift within the generation.
-fn ack_matches(ack: &str, work_id: &WorkId, reason: &str, execution: &Execution) -> bool {
+/// evidence-count drift within the generation. Shared with episode
+/// revalidation, which re-checks the same predicate in-transaction.
+pub(crate) fn ack_matches(
+    ack: &str,
+    work_id: &WorkId,
+    reason: &str,
+    execution: &Execution,
+) -> bool {
     ack.starts_with(&format!("att:{}:{}:", work_id.0, reason))
         && ack_names_current_wait(ack, execution)
 }

@@ -479,6 +479,19 @@ enum Revalidate {
         round_id: String,
         set_digest: String,
     },
+    /// The Execution is still paused at the recorded wait generation
+    /// AND no `paused_judgment` acknowledgement names that generation
+    /// — an ack committed between detection and materialization
+    /// clears the condition.
+    PausedJudgmentUnacked {
+        execution_id: ExecutionId,
+        paused_since_unix_seconds: Option<i64>,
+    },
+    /// The round still has no judgment AND the Work still has no
+    /// unresolved writer — the census suppresses orphans while a live
+    /// writer may still disposition them, so a writer that becomes
+    /// unresolved between detection and commit clears the condition.
+    OrphanedFinding { round_id: String },
     /// The deferral row for the Execution is still recorded.
     DeferralHeld { execution_id: ExecutionId },
     /// The outbox hold for the action is still recorded.
@@ -582,12 +595,10 @@ pub fn detect_halt_conditions(
                         "paused judgment wait unacknowledged: {}",
                         pause_reason.as_deref().unwrap_or("no recorded reason")
                     ),
-                    escalation_hint: paused_escalation_hint(halt_class),
-                    revalidate: Revalidate::ExecutionState {
+                    escalation_hint: class_escalation_hint(halt_class),
+                    revalidate: Revalidate::PausedJudgmentUnacked {
                         execution_id: execution_id.clone(),
-                        state: ExecutionState::Paused,
                         paused_since_unix_seconds: *paused_since_unix_seconds,
-                        enqueued_seq: None,
                     },
                 })
             }
@@ -709,9 +720,8 @@ pub fn detect_halt_conditions(
                     Some(format!("report-only ownership: {ownership_reason}"))
                 }
             },
-            revalidate: Revalidate::RoundUncovered {
+            revalidate: Revalidate::OrphanedFinding {
                 round_id: round_id.clone(),
-                set_digest: String::new(),
             },
         });
     }
@@ -736,7 +746,9 @@ pub fn detect_halt_conditions(
             condition_key: format!("parked_deferral:{}:{since_seq}", execution_id.0),
             detector: "parked_selector_starvation",
             detail: reason.clone(),
-            escalation_hint: None,
+            // H4 is a human-gated class (§4): the episode records the
+            // condition and escalates — no diagnosis request mints.
+            escalation_hint: class_escalation_hint(HaltClass::ResourceAuth),
             revalidate: Revalidate::DeferralHeld {
                 execution_id: execution_id.clone(),
             },
@@ -857,7 +869,7 @@ pub fn detect_halt_conditions(
                     execution.pause_reason.as_deref(),
                     &execution.repair_prerequisites,
                 );
-                let hint = paused_escalation_hint(halt_class);
+                let hint = class_escalation_hint(halt_class);
                 Some(HaltDetection {
                     work_id: execution.work_id.clone(),
                     halt_class,
@@ -931,10 +943,10 @@ fn classify_paused(
     HaltClass::MissingInfo
 }
 
-/// The escalation hint a paused-execution class carries — identical
-/// whether the detection came from the census's judgment_waits leg
-/// or the execution-state leg.
-fn paused_escalation_hint(halt_class: HaltClass) -> Option<String> {
+/// The escalation hint a human-gated class carries — identical
+/// whether the detection came from the census's judgment_waits leg,
+/// the execution-state leg, or the parked-deferral leg.
+fn class_escalation_hint(halt_class: HaltClass) -> Option<String> {
     match halt_class {
         HaltClass::ApprovalSpec => Some("a required human decision is outstanding".into()),
         HaltClass::ResourceAuth => Some("resource/auth preconditions are human-gated".into()),
@@ -988,6 +1000,55 @@ fn condition_holds(tx: &dyn ReadView, det: &HaltDetection) -> Result<bool, Store
         } => tx
             .judgment_for_round(round_id)
             .map(|j| !j.is_some_and(|j| set_digest.is_empty() || j.set_digest == *set_digest)),
+        Revalidate::PausedJudgmentUnacked {
+            execution_id,
+            paused_since_unix_seconds,
+        } => match tx.execution(execution_id)? {
+            Some(e)
+                if e.state == ExecutionState::Paused
+                    && e.paused_since_unix_seconds == *paused_since_unix_seconds =>
+            {
+                // The wait is unacknowledged only while no
+                // `paused_judgment` ack names this generation — the
+                // same predicate the census leg emits on.
+                Ok(!tx
+                    .attention_acks(&det.work_id)?
+                    .iter()
+                    .any(|a| census::ack_matches(a, &det.work_id, "paused_judgment", &e)))
+            }
+            _ => Ok(false),
+        },
+        Revalidate::OrphanedFinding { round_id } => {
+            // The census emits an orphan only while the round is
+            // uncovered — no judgment binds its exact set_digest —
+            // AND no writer for the Work is unresolved. Revalidation
+            // re-checks both: a covering judgment or a writer that
+            // becomes unresolved between detection and commit
+            // suppresses the condition.
+            let Some(round) = tx
+                .rounds_for_work(&det.work_id)?
+                .into_iter()
+                .find(|r| r.id == *round_id)
+            else {
+                return Ok(false);
+            };
+            if tx
+                .judgment_for_round(round_id)?
+                .is_some_and(|j| j.set_digest == round.set_digest)
+            {
+                return Ok(false);
+            }
+            for e in tx.executions_for_work(&det.work_id)? {
+                if tx
+                    .invocations_for_execution(&e.id)?
+                    .iter()
+                    .any(|i| i.state.is_unresolved_writer())
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Revalidate::DeferralHeld { execution_id } => tx
             .deferrals()
             .map(|d| d.iter().any(|d| d.execution_id == *execution_id)),
@@ -1730,7 +1791,12 @@ fn gather_items(
                 let total = invocations.len();
                 let mut truncated = total > MAX_LIST_ITEMS;
                 let mut doc = Vec::new();
-                for inv in invocations.iter().take(MAX_LIST_ITEMS) {
+                // The bounded tail is the NEWEST rows — the current
+                // subject's invocation is the evidence that matters.
+                for inv in invocations
+                    .iter()
+                    .skip(total.saturating_sub(MAX_LIST_ITEMS))
+                {
                     let request = match tx.request(&inv.request_id) {
                         Ok(r) => r.map(|r| {
                             json!({
@@ -1794,7 +1860,9 @@ fn gather_items(
             let total = rounds.len();
             let mut truncated = total > MAX_LIST_ITEMS;
             let mut doc = Vec::new();
-            for round in rounds.iter().take(MAX_LIST_ITEMS) {
+            // The bounded tail is the NEWEST rounds — the subject
+            // round is almost always the most recent.
+            for round in rounds.iter().skip(total.saturating_sub(MAX_LIST_ITEMS)) {
                 let judgment = match tx.judgment_for_round(&round.id) {
                     Ok(j) => j.map(|j| {
                         json!({
@@ -1825,7 +1893,7 @@ fn gather_items(
                             "occurrences_total": occurrences.len(),
                             "occurrences": occurrences
                                 .iter()
-                                .take(MAX_LIST_ITEMS)
+                                .skip(occurrences.len().saturating_sub(MAX_LIST_ITEMS))
                                 .map(|o| json!({
                                     "id": o.id,
                                     "source_key": o.source_key,
@@ -1922,7 +1990,7 @@ fn gather_items(
                 ItemContent::Value(json!({
                     "intents": intents
                         .iter()
-                        .take(MAX_LIST_ITEMS)
+                        .skip(total.saturating_sub(MAX_LIST_ITEMS))
                         .map(|i| json!({
                             "intent_id": i.intent_id,
                             "kind": i.kind,
@@ -2086,7 +2154,7 @@ fn gather_items(
             let mut doc = json!({
                 "outbox_intents": outbox
                     .iter()
-                    .take(MAX_LIST_ITEMS)
+                    .skip(outbox.len().saturating_sub(MAX_LIST_ITEMS))
                     .map(|a| json!({
                         "action_id": a.action_id,
                         "status": a.status,
