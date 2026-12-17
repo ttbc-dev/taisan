@@ -976,6 +976,92 @@ fn check_and_review_facts_carry_the_examined_head_and_inherit_nothing() {
     assert_eq!(current_head(&store, &work_id), Some(rev("head-2")));
 }
 
+/// Round-5 finding: a merged pull is dead history — the refresh mints
+/// no head read for it. A head fact stamped post-merge would rank
+/// newer than the recorded merge and defeat the arm's
+/// terminal-subject retirement (`change_terminal`).
+#[test]
+fn a_merged_pulls_refresh_mints_no_live_head_read() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "merged-poll");
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 10)
+        .unwrap();
+    let baseline = observations(&store, &work_id).len();
+
+    // The remote merges, then the dead lane's head branch still moves
+    // (a post-merge push). The next poll must mint no live evidence.
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "post-merge-head");
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 20)
+        .unwrap();
+
+    let obs = observations(&store, &work_id);
+    assert_eq!(
+        obs.len(),
+        baseline,
+        "a merged pull's refresh mints no facts: {obs:?}"
+    );
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "post-merge-head"
+        )),
+        "no live head read for a dead lane"
+    );
+}
+
+/// The symmetric delivery path: the fresh pull read that follows a
+/// webhook keeps minting the current head for an open or
+/// closed-unmerged lane (the reopen path) but never for a merged one.
+#[test]
+fn a_delivery_post_read_mints_no_head_for_a_merged_pull() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "merged-wh");
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "post-merge-head");
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "delivery-post-merge".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::Check {
+                    change: change.clone(),
+                    head: rev("post-merge-head"),
+                    check_id: "ci".into(),
+                    producer: publisher(),
+                    conclusion: CheckConclusion::Success,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert_eq!(receipt, IngestReceipt::Recorded);
+    assert!(
+        !observations(&store, &work_id).iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "post-merge-head"
+        )),
+        "the delivery's fresh read mints no head for a merged pull"
+    );
+}
+
 #[test]
 fn head_mismatch_aborts_both_head_bound_writes_and_never_reissues() {
     let store = SqliteStore::in_memory(1).unwrap();

@@ -845,7 +845,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         if let Ok(pull) = self
             .client
             .read_pull(&change.repository, &change.change_request)
+            && !pull.merged
         {
+            // A merged pull's head is dead-lane data, never live
+            // evidence: minting it would stamp a head read newer than
+            // the recorded merge and defeat terminal retirement. A
+            // closed-unmerged pull keeps its read — the reopen path.
             let head = CommitRevision::new(change.repository.clone(), pull.head_sha.clone())
                 .map_err(|detail| StoreError::Internal { detail })?;
             // The read is keyed by the delivery that triggered it, not
@@ -1048,6 +1053,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 },
                 now_unix_seconds,
             )?;
+            return Ok(());
+        }
+        // A merged pull is the landed terminal the merge pass owns —
+        // the refresh mints no head read for a dead lane: a head fact
+        // stamped now would rank newer than the recorded merge and
+        // defeat the arm's terminal-subject retirement. Unlike a close
+        // a merge is irreversible, so the lane can never produce live
+        // evidence again; the merge pass's recorded tuple is its
+        // revisit path.
+        if pull.merged {
             return Ok(());
         }
         let head = CommitRevision::new(change.repository.clone(), pull.head_sha)
