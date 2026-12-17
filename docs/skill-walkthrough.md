@@ -545,6 +545,7 @@ $ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T10
     "leaks": [],
     "limit": 1,
     "reservations": [],
+    "unbacked": [],
     "used": 0
   },
   "reason": null,

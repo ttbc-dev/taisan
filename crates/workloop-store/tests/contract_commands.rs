@@ -4512,6 +4512,15 @@ fn a_transition_into_a_holding_state_claims_a_free_row() {
         claim_records(&store, &e3).is_empty(),
         "a saturated pool mints no record"
     );
+
+    // The unbacked hold is surfaced, never silent: the capacity view
+    // names the rowless `waiting` resident — the mirror image of
+    // `leaks` — while every row-backed resident stays off the list.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
 }
 
 /// #324: a terminal-blocked record whose writer is unproven keeps its

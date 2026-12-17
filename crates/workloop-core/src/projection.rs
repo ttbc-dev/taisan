@@ -239,6 +239,14 @@ pub struct CapacityView {
     /// surfaced on the holders themselves, never here: the writer
     /// question is still open on them by design.
     pub leaks: Vec<ExecutionId>,
+    /// The mirror-image anomaly (#324 review): nonterminal Executions in
+    /// a holding state that own no slot row — the residents the
+    /// accounting rule counts but the table cannot back. Only a
+    /// saturated pool at the moment of a correctness-mandatory
+    /// transition produces this; the resident re-claims on a later
+    /// holding-state update, so an entry here is transient — a
+    /// persistent one names a resident that never updates.
+    pub unbacked: Vec<ExecutionId>,
 }
 
 fn store_source() -> SourceStatus {
@@ -1092,12 +1100,15 @@ pub fn attention_bounded(
 /// deferred Execution with its diagnostic — the stall explanation surface.
 /// Each hold is classified under the accounting rule (#324): `leaks`
 /// reports held slots with no live holder, and a terminal-blocked hold
-/// names the writer proof that would release it.
+/// names the writer proof that would release it. `unbacked` reports the
+/// mirror image — a holding-state Execution with no slot row.
 pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreError> {
     let pending = tx.pending_requests()?;
     let mut holders = Vec::new();
     let mut leaks = Vec::new();
+    let mut holder_ids = std::collections::HashSet::new();
     for (execution_id, since) in tx.slot_holders()? {
+        holder_ids.insert(execution_id.clone());
         let execution = tx.execution(&execution_id)?;
         let hold = match &execution {
             None => SlotHold::Leak {
@@ -1149,6 +1160,12 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
     let limit = tx.slot_limit()?;
     let reservations = tx.reservations()?;
     let deferred = tx.deferrals()?;
+    let unbacked: Vec<ExecutionId> = tx
+        .nonterminal_executions()?
+        .into_iter()
+        .filter(|e| e.state.holds_capacity() && !holder_ids.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
     Ok(QueryResult::Found {
         value: CapacityView {
             used: holders.len(),
@@ -1157,6 +1174,7 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
             reservations,
             deferred,
             leaks,
+            unbacked,
         },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
