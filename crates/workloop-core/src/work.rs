@@ -2839,8 +2839,15 @@ fn decide_resume_override(
                     tx,
                     RejectionCode::InvalidRequest,
                     Some(work.id.clone()),
+                    // A non-member id is unvalidated operator input —
+                    // durable refusal evidence never echoes it, the same
+                    // treatment the oversized-id refusal applies (#772
+                    // review).
                     vec![format!(
-                        "invariant {invariant_id} is not in the approved invariant set"
+                        "override invariant id is not in the approved invariant \
+                         set: {} bytes, sha256:{}",
+                        invariant_id.len(),
+                        sha256_hex("resume-override-invariant-v1", invariant_id.as_bytes()),
                     )],
                 ),
                 vec![],

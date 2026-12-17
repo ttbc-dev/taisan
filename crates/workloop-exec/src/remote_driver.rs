@@ -3292,6 +3292,19 @@ fn collect_items(
         } else {
             None
         };
+        // Member claims persist only on the verdict that adopts
+        // them — a report judged `unavailable`/`failure`/`invalid`
+        // never contributed a durable claim set (#772 review).
+        let (violated_ids, inconclusive_ids) =
+            match (&classified.classification, &classified.report) {
+                (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => {
+                    (
+                        crate::report_v2::violated_ids_of(report),
+                        crate::report_v2::inconclusive_ids_of(report),
+                    )
+                }
+                _ => (vec![], vec![]),
+            };
         emit_remote_report(
             store,
             config,
@@ -3302,16 +3315,8 @@ fn collect_items(
             detail,
             report_evidence,
             log_evidence,
-            classified
-                .report
-                .as_ref()
-                .map(crate::report_v2::violated_ids_of)
-                .unwrap_or_default(),
-            classified
-                .report
-                .as_ref()
-                .map(crate::report_v2::inconclusive_ids_of)
-                .unwrap_or_default(),
+            violated_ids,
+            inconclusive_ids,
             now_unix_seconds,
         )?;
     }
@@ -3838,6 +3843,17 @@ fn emit_terminal_collection_report(
             ),
         };
     let log_evidence = member_bytes("log", wire.budget.max_log_bytes)?.map(|(_, e)| e);
+    // The report's member claims persist only when its own verdict
+    // survived — this emit adopts the collection's closed `Invalid`
+    // reason over any success/negative/unproven claim, so the claims
+    // a refused report parsed are never durable (#772 review).
+    let (violated_ids, inconclusive_ids) = match (&classification, &parsed_report) {
+        (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => (
+            crate::report_v2::violated_ids_of(report),
+            crate::report_v2::inconclusive_ids_of(report),
+        ),
+        _ => (vec![], vec![]),
+    };
     emit_remote_report(
         store,
         config,
@@ -3848,14 +3864,8 @@ fn emit_terminal_collection_report(
         detail,
         report_evidence,
         log_evidence,
-        parsed_report
-            .as_ref()
-            .map(crate::report_v2::violated_ids_of)
-            .unwrap_or_default(),
-        parsed_report
-            .as_ref()
-            .map(crate::report_v2::inconclusive_ids_of)
-            .unwrap_or_default(),
+        violated_ids,
+        inconclusive_ids,
         now_unix_seconds,
     )
 }

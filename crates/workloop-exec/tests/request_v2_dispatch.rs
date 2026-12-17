@@ -16578,12 +16578,26 @@ fn an_override_answer_refuses_ineligible_and_malformed_shapes() {
         ),
         RejectionCode::InvalidRequest
     );
-    assert_eq!(
-        rejected(
-            resume_answer(&rig, "ic-ref-3", Some("bogus".into()), Some("r".into())),
-            "not in the approved invariant set"
-        ),
-        RejectionCode::InvalidRequest
+    // A non-member id is unvalidated operator input: the durable
+    // refusal names its length and digest, never the value itself —
+    // the same never-echo treatment the oversized refusal applies.
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = resume_answer(&rig, "ic-ref-3", Some("bogus".into()), Some("r".into()))
+    else {
+        panic!("a non-member invariant id is a typed refusal");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("not in the approved invariant set")
+            && evidence.contains("5 bytes")
+            && evidence.contains("sha256:"),
+        "the refusal names the class, length, and digest: {evidence}"
+    );
+    assert!(
+        !evidence.contains("bogus"),
+        "the refusal never echoes the refused value: {evidence}"
     );
     assert_eq!(
         rejected(

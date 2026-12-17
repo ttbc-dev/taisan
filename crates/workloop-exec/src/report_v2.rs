@@ -337,16 +337,18 @@ pub fn collect(
                         .report
                         .as_ref()
                         .map(|report| report.reason.code.clone());
-                    let violated_ids = classified
-                        .report
-                        .as_ref()
-                        .map(violated_ids_of)
-                        .unwrap_or_default();
-                    let inconclusive_ids = classified
-                        .report
-                        .as_ref()
-                        .map(inconclusive_ids_of)
-                        .unwrap_or_default();
+                    // Member claims persist only on the verdict that
+                    // adopts them — a report judged
+                    // `unavailable`/`failure`/`invalid` never
+                    // contributed a durable claim set (#772 review).
+                    let (violated_ids, inconclusive_ids) =
+                        match (&classified.classification, &classified.report) {
+                            (
+                                ReportClassification::Negative | ReportClassification::Unproven,
+                                Some(report),
+                            ) => (violated_ids_of(report), inconclusive_ids_of(report)),
+                            _ => (vec![], vec![]),
+                        };
                     (
                         classified.classification,
                         Some(evidence),
