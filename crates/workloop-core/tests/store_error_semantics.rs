@@ -404,6 +404,7 @@ impl ReadView for FailingTx<'_> {
     fn episode_evidence(
         &self,
         _item_digest: &str,
+        _snapshot_digest: &str,
     ) -> Result<Option<workloop_core::episode::EpisodeEvidence>, StoreError> {
         unimplemented!()
     }

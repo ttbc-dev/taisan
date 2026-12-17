@@ -1098,7 +1098,11 @@ CREATE INDEX IF NOT EXISTS episode_snapshot_items_digest
 
 -- Content-addressed evidence bodies. `item_digest` is the tagged
 -- digest of `body`; reads re-verify the digest so a corrupted body is
--- a Corrupt-class refusal, never served as evidence.
+-- a Corrupt-class refusal, never served as evidence. Bodies dedup
+-- across snapshots: `snapshot_digest` records the snapshot that first
+-- captured the body (provenance only — a later snapshot's association
+-- lives in its own `episode_snapshot_items` row, and reads serve the
+-- requesting snapshot's digest).
 CREATE TABLE IF NOT EXISTS episode_evidence (
     item_digest TEXT PRIMARY KEY,
     snapshot_digest TEXT NOT NULL,

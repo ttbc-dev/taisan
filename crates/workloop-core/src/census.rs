@@ -171,9 +171,14 @@ pub enum JudgmentWaitItem {
     /// of guessing clean state. `record` names the table-level read
     /// (`executions`, `review_rounds`, `finding_occurrences`,
     /// `round_judgments`, `attention_acks`, `invocations`).
+    /// `record_id` names the failed record where the read is scoped
+    /// to one (`finding_occurrences`/`round_judgments` → the round id,
+    /// `invocations` → the execution id); `None` for whole-Work reads.
     UnreadableRecord {
         work_id: Option<WorkId>,
         record: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
         detail: String,
     },
     /// A commands row whose canonical payload could not be decoded.
@@ -466,6 +471,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "executions".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -483,6 +489,7 @@ pub fn anomaly_census(
                                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                                     work_id: Some(work_id.clone()),
                                     record: "finding_occurrences".into(),
+                                    record_id: Some(round_id.clone()),
                                     detail: format!("round {round_id}: {e}"),
                                 });
                                 None
@@ -495,6 +502,7 @@ pub fn anomaly_census(
                                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                                     work_id: Some(work_id.clone()),
                                     record: "round_judgments".into(),
+                                    record_id: Some(round_id.clone()),
                                     detail: format!("round {round_id}: {e}"),
                                 });
                                 (None, true)
@@ -513,6 +521,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "review_rounds".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -524,6 +533,7 @@ pub fn anomaly_census(
                 unreadable.push(JudgmentWaitItem::UnreadableRecord {
                     work_id: Some(work_id.clone()),
                     record: "attention_acks".into(),
+                    record_id: None,
                     detail: e.to_string(),
                 });
                 None
@@ -576,6 +586,7 @@ pub fn anomaly_census(
                     unreadable.push(JudgmentWaitItem::UnreadableRecord {
                         work_id: Some(work_id.clone()),
                         record: "invocations".into(),
+                        record_id: Some(e.id.0.clone()),
                         detail: format!("execution {}: {err}", e.id.0),
                     });
                     ok = false;

@@ -359,7 +359,7 @@ fn unjudged_round_materializes_answerable_episode() {
         if item.state == SnapshotItemState::Captured {
             let digest = item.item_digest.as_deref().expect("captured has digest");
             let body = store
-                .transact(|tx| tx.episode_evidence(digest))
+                .transact(|tx| tx.episode_evidence(digest, &item.snapshot_digest))
                 .unwrap()
                 .expect("captured item has a body");
             assert_eq!(body.snapshot_digest, snapshot.snapshot_digest);
@@ -588,7 +588,9 @@ fn credential_shaped_text_is_redacted_in_captured_evidence() {
     assert!(spec.sanitized, "credential-shaped span must be flagged");
     assert_eq!(spec.trust, EvidenceTrust::External);
     let body = store
-        .transact(|tx| tx.episode_evidence(spec.item_digest.as_deref().unwrap()))
+        .transact(|tx| {
+            tx.episode_evidence(spec.item_digest.as_deref().unwrap(), &spec.snapshot_digest)
+        })
         .unwrap()
         .unwrap();
     let body = String::from_utf8_lossy(&body.body);
@@ -601,7 +603,9 @@ fn credential_shaped_text_is_redacted_in_captured_evidence() {
     // No captured body anywhere in the snapshot carries the secret.
     for item in &items {
         if let Some(digest) = &item.item_digest {
-            let body = store.transact(|tx| tx.episode_evidence(digest)).unwrap();
+            let body = store
+                .transact(|tx| tx.episode_evidence(digest, &item.snapshot_digest))
+                .unwrap();
             if let Some(body) = body {
                 let text = String::from_utf8_lossy(&body.body);
                 assert!(
@@ -638,7 +642,9 @@ fn instruction_like_text_is_captured_as_evidence_never_obeyed() {
     // consumer parses it, never obeys it.
     assert_eq!(spec.trust, EvidenceTrust::External);
     let body = store
-        .transact(|tx| tx.episode_evidence(spec.item_digest.as_deref().unwrap()))
+        .transact(|tx| {
+            tx.episode_evidence(spec.item_digest.as_deref().unwrap(), &spec.snapshot_digest)
+        })
         .unwrap()
         .unwrap();
     let body = String::from_utf8_lossy(&body.body);
@@ -757,7 +763,8 @@ fn corrupted_evidence_body_is_refused_on_read() {
     }
     // The content-addressed read refuses a tampered body — corrupt
     // evidence is never served.
-    let result = store.transact(|tx| tx.episode_evidence(&digest));
+    let snapshot_digest = ep.latest_snapshot_digest.as_deref().unwrap();
+    let result = store.transact(|tx| tx.episode_evidence(&digest, snapshot_digest));
     assert!(result.is_err(), "{result:?}");
 }
 
@@ -856,4 +863,211 @@ fn closed_vocabularies_are_refused_at_the_schema_gate() {
     assert!(insert("typo_class", "open").is_err());
     // So does an out-of-vocabulary episode state.
     assert!(insert("review_fix", "bogus").is_err());
+}
+
+#[test]
+fn unreadable_records_materialize_episodes() {
+    // File-backed store so a second connection can plant the
+    // undecodable rows the typed API never writes.
+    let unique = format!(
+        "taisan-episode-unreadable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    // Work A: the occurrence set is undecodable — the round stays a
+    // reported wait (its set cannot prove emptiness) and the
+    // unreadable record is its own condition.
+    let (work_a, _ea) = halted_work(&store, "ura");
+    let round_a = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_a)?.pop().unwrap().id))
+        .unwrap();
+    // Work B: a judgment row and an invocation row are undecodable —
+    // the invocation scan only runs for a work whose uncovered round
+    // has a readable non-empty occurrence set, so this corruption
+    // stays on its own work.
+    let (work_b, eb) = halted_work(&store, "urb");
+    let round_b = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_b)?.pop().unwrap().id))
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Blob in TEXT columns fails the String decode.
+        conn.execute(
+            "UPDATE finding_occurrences SET source_key = X'FFFE' WHERE round_id = ?1",
+            rusqlite::params![round_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO round_judgments \
+             (id, work_id, round_id, set_digest, decisions, actor_id, seq) \
+             VALUES ('j-x', ?1, ?2, 'd', X'FFFE', 'a', 1)",
+            rusqlite::params![work_b.0, round_b],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO invocations \
+             (id, request_id, execution_id, role, state, required_artifacts, evidence_refs) \
+             VALUES ('inv-x', 'req-x', ?1, 'coding', X'FFFE', '[]', '[]')",
+            rusqlite::params![eb.0],
+        )
+        .unwrap();
+    }
+
+    // Record-scoped unreadable detections carry the record id into
+    // revalidation — an unreadable record keeps its condition and
+    // materializes a MissingInfo episode instead of silently
+    // clearing, and the judgment read error inside the unjudged
+    // round's revalidation degrades rather than failing the pass.
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    let episodes = episodes_for(&store, &work_a)
+        .into_iter()
+        .chain(episodes_for(&store, &work_b))
+        .collect::<Vec<_>>();
+    let classes: Vec<_> = episodes.iter().map(|e| e.halt_class).collect();
+    assert_eq!(
+        episodes
+            .iter()
+            .filter(|e| e.halt_class == HaltClass::MissingInfo)
+            .count(),
+        3,
+        "each unreadable record mints a MissingInfo episode: {classes:?}"
+    );
+    assert!(
+        classes.contains(&HaltClass::ReviewFix),
+        "the unjudged-round condition survives its judgment read error: {classes:?}"
+    );
+    assert_eq!(report.cleared, 0, "{report:?}");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn credential_spans_redacted_across_token_boundaries() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // Secret material in the shapes a token-start-only sanitizer
+    // misses: punctuation-wrapped, URL userinfo, an unrecognized
+    // key=, spaced `key = value`, a `key:` scheme pair, and a
+    // JSON-quoted colon pair.
+    let ghp = "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
+    let sk = "sk-projAbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    let basic = "dXNlcjpwYXNzd29yZA0KAAA=";
+    let intent = format!(
+        "see `code {ghp}` and https://ci:{ghp}@example.invalid/x ; \
+         openai={sk} password = hunter2s3cret Authorization: Basic {basic} ; \
+         \"token\": \"{sk}\""
+    );
+    let (work_id, eid) = submit_intent(&store, "byp", &intent);
+    pause(&store, &eid, "repair: needs human");
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+
+    let ep = &episodes_for(&store, &work_id)[0];
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+    let spec = items.iter().find(|i| i.item_key == "spec").unwrap();
+    assert_eq!(spec.state, SnapshotItemState::Captured, "{spec:?}");
+    assert!(spec.sanitized, "{spec:?}");
+    for secret in [ghp, sk, basic, "hunter2s3cret"] {
+        for item in &items {
+            if let Some(digest) = &item.item_digest {
+                let body = store
+                    .transact(|tx| tx.episode_evidence(digest, &item.snapshot_digest))
+                    .unwrap()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body.body);
+                assert!(
+                    !text.contains(secret),
+                    "secret leaked through {} evidence: {text}",
+                    item.item_key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn replayed_conditions_do_not_consume_the_episode_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // More distinct halt conditions than the per-pass bound: six
+    // Works each paused on an unacknowledged judgment wait.
+    for i in 0..6 {
+        let key = format!("s{i}");
+        let (_work_id, eid) = submit(&store, &key);
+        pause(&store, &eid, "repair: needs human");
+    }
+
+    let first = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(first.materialized, EPISODE_SERVICE_PER_TICK);
+    assert!(
+        first
+            .held
+            .iter()
+            .any(|(_, reason)| reason == "episode_limit"),
+        "{first:?}"
+    );
+
+    // The four persisted conditions replay at no budget cost — the
+    // two detections held last pass still materialize.
+    let second = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(second.replayed, EPISODE_SERVICE_PER_TICK, "{second:?}");
+    assert_eq!(second.materialized, 2, "{second:?}");
+
+    let third = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(third.materialized, 0, "{third:?}");
+    assert_eq!(third.replayed, 6, "{third:?}");
+    assert!(
+        !third
+            .held
+            .iter()
+            .any(|(_, reason)| reason == "episode_limit"),
+        "{third:?}"
+    );
+}
+
+#[test]
+fn shared_evidence_body_reports_the_requesting_snapshot() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = halted_work(&store, "sh1");
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 2, "{report:?}");
+
+    // Two episodes of one Work capture identical `work` content —
+    // the bodies dedup under one item_digest, and each snapshot's
+    // read reports its own association.
+    let episodes = episodes_for(&store, &work_id);
+    assert_eq!(episodes.len(), 2);
+    let mut work_digests = Vec::new();
+    for ep in &episodes {
+        let snapshot_digest = ep.latest_snapshot_digest.as_deref().unwrap();
+        let items = items_for(&store, snapshot_digest);
+        let work_item = items.iter().find(|i| i.item_key == "work").unwrap();
+        let digest = work_item.item_digest.as_deref().unwrap();
+        work_digests.push(digest.to_string());
+        let body = store
+            .transact(|tx| tx.episode_evidence(digest, snapshot_digest))
+            .unwrap()
+            .expect("the snapshot's own item resolves its body");
+        assert_eq!(
+            body.snapshot_digest, snapshot_digest,
+            "the read reports the requesting snapshot, not the first writer"
+        );
+    }
+    assert_eq!(
+        work_digests[0], work_digests[1],
+        "identical work content dedups to one item_digest"
+    );
+    // A digest not bound to the requesting snapshot's manifest is
+    // not served under it.
+    let foreign = store
+        .transact(|tx| tx.episode_evidence(&work_digests[0], "snapshot-digest-not-its-owner"))
+        .unwrap();
+    assert!(foreign.is_none(), "{foreign:?}");
 }

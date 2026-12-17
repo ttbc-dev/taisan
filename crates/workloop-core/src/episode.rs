@@ -593,6 +593,7 @@ pub fn detect_halt_conditions(
             JudgmentWaitItem::UnreadableRecord {
                 work_id,
                 record,
+                record_id,
                 detail,
             } => {
                 let work_id = match (work_id, scope) {
@@ -605,14 +606,17 @@ pub fn detect_halt_conditions(
                         work_id: work_id.clone(),
                         halt_class: HaltClass::MissingInfo,
                         subject_kind: SubjectKind::Record,
-                        subject_id: None,
-                        condition_key: format!("unreadable:{record}"),
+                        subject_id: record_id.clone(),
+                        condition_key: format!(
+                            "unreadable:{record}:{}",
+                            record_id.as_deref().unwrap_or("-")
+                        ),
                         detector: "judgment_waits",
                         detail: detail.clone(),
                         escalation_hint: None,
                         revalidate: Revalidate::RecordUnreadable {
                             record: record.clone(),
-                            record_id: None,
+                            record_id: record_id.clone(),
                         },
                     });
                 }
@@ -940,48 +944,51 @@ fn state_name(state: &ExecutionState) -> &'static str {
 /// of clearance: it keeps the condition so the unreadable state is
 /// itself captured as evidence.
 fn condition_holds(tx: &dyn ReadView, det: &HaltDetection) -> Result<bool, StoreError> {
-    match &det.revalidate {
+    // A read error is not proof of clearance: it keeps the condition
+    // (`unwrap_or(true)`) so the unreadable state is itself captured
+    // as evidence — the materialization gather then records the
+    // failed reads as gaps/markers instead of aborting the pass.
+    let holds = match &det.revalidate {
         Revalidate::ExecutionState {
             execution_id,
             state,
             paused_since_unix_seconds,
             enqueued_seq,
-        } => Ok(tx.execution(execution_id)?.is_some_and(|e| {
-            e.state == *state
-                && (e.state != ExecutionState::Paused
-                    || e.paused_since_unix_seconds == *paused_since_unix_seconds)
-                && enqueued_seq.is_none_or(|s| e.enqueued_seq == s)
-        })),
+        } => tx.execution(execution_id).map(|e| {
+            e.is_some_and(|e| {
+                e.state == *state
+                    && (e.state != ExecutionState::Paused
+                        || e.paused_since_unix_seconds == *paused_since_unix_seconds)
+                    && enqueued_seq.is_none_or(|s| e.enqueued_seq == s)
+            })
+        }),
         Revalidate::RoundUncovered {
             round_id,
             set_digest,
-        } => {
-            let covered = tx
-                .judgment_for_round(round_id)?
-                .is_some_and(|j| set_digest.is_empty() || j.set_digest == *set_digest);
-            Ok(!covered)
-        }
-        Revalidate::DeferralHeld { execution_id } => Ok(tx
-            .deferrals()?
-            .iter()
-            .any(|d| d.execution_id == *execution_id)),
-        Revalidate::OutboxHeld { action_id } => {
-            Ok(tx.outbox_holds()?.iter().any(|h| h.action_id == *action_id))
-        }
-        Revalidate::SourceGateHeld => Ok(tx.work(&det.work_id)?.is_some_and(|w| {
-            matches!(w.source_gate, SourceGate::Changed | SourceGate::NeedsCheck)
-        })),
-        Revalidate::HumanJudgmentWait { execution_id } => {
-            Ok(tx.execution(execution_id)?.is_some_and(|e| {
+        } => tx
+            .judgment_for_round(round_id)
+            .map(|j| !j.is_some_and(|j| set_digest.is_empty() || j.set_digest == *set_digest)),
+        Revalidate::DeferralHeld { execution_id } => tx
+            .deferrals()
+            .map(|d| d.iter().any(|d| d.execution_id == *execution_id)),
+        Revalidate::OutboxHeld { action_id } => tx
+            .outbox_holds()
+            .map(|h| h.iter().any(|h| h.action_id == *action_id)),
+        Revalidate::SourceGateHeld => tx.work(&det.work_id).map(|w| {
+            w.is_some_and(|w| matches!(w.source_gate, SourceGate::Changed | SourceGate::NeedsCheck))
+        }),
+        Revalidate::HumanJudgmentWait { execution_id } => tx.execution(execution_id).map(|e| {
+            e.is_some_and(|e| {
                 e.state == ExecutionState::Waiting
                     && e.waiting_reason == Some(crate::domain::WaitingReason::HumanJudgment)
-            }))
-        }
+            })
+        }),
         Revalidate::RecordUnreadable { record, record_id } => {
             let readable = record_read(tx, &det.work_id, record, record_id.as_deref());
             Ok(readable.is_err())
         }
-    }
+    };
+    Ok(holds.unwrap_or(true))
 }
 
 /// The single-record read a `RecordUnreadable` revalidation retries:
@@ -1006,7 +1013,15 @@ fn record_read(
             .ok_or_else(|| StoreError::Internal {
                 detail: format!("command {command_id} unreadable or absent"),
             }),
-        _ => Ok(()),
+        ("invocations", Some(execution_id)) => tx
+            .invocations_for_execution(&ExecutionId(execution_id.to_string()))
+            .map(|_| ()),
+        // A record kind this build cannot re-read can never prove the
+        // record readable — unverifiable keeps the condition, never
+        // clears it.
+        _ => Err(StoreError::Internal {
+            detail: format!("record read for {record} unverifiable"),
+        }),
     }
 }
 
@@ -1048,25 +1063,52 @@ const CREDENTIAL_PREFIXES: &[&str] = &[
     "eyJ",
 ];
 
+/// Characters a credential span may contain; anything else delimits
+/// the span — quotes, backticks, parens, `:`, `@`, `.`.
+fn credential_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=')
+}
+
+/// A word naming a credential-bearing key. Quotes around the key
+/// (`"password":`) are punctuation, not part of the name.
+fn secret_key(key: &str) -> bool {
+    let k = key.trim_matches(|c: char| c == '"' || c == '\'' || c == '`');
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "token" | "password" | "secret" | "api_key" | "apikey" | "authorization"
+    )
+}
+
+/// An auth-scheme keyword that introduces — but is not itself — the
+/// credential: the secret is the token that follows.
+fn scheme_keyword(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| !credential_char(c));
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "digest" | "negotiate"
+    )
+}
+
 /// One token is credential-shaped when it carries a known secret
-/// prefix or is a long unbroken high-entropy run (a base64-ish blob
-/// of 48+ characters that is not a plain hex object id — commit ids
-/// are evidence, not secrets).
+/// prefix at its start or right after a delimiter — URL userinfo,
+/// `key=` values, and quoted/embedded spans all count — or is a long
+/// unbroken high-entropy run (a base64-ish blob of 48+ characters
+/// that is not a plain hex object id — commit ids are evidence, not
+/// secrets).
 fn credential_shaped(token: &str) -> bool {
-    let t = token.trim_end_matches(|c: char| {
-        !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '+' && c != '/' && c != '='
-    });
+    // Delimiters can wrap a credential at either end — quotes,
+    // backticks, parens — so trim both sides before shape checks.
+    let t = token.trim_matches(|c: char| !credential_char(c));
     if t.len() < 8 {
         return false;
     }
-    if CREDENTIAL_PREFIXES.iter().any(|p| t.starts_with(p)) {
+    if CREDENTIAL_PREFIXES.iter().any(|p| {
+        t.match_indices(p)
+            .any(|(i, _)| i == 0 || !credential_char(t.as_bytes()[i - 1] as char))
+    }) {
         return true;
     }
-    if t.len() >= 48
-        && t.chars().all(|c| {
-            c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
-        })
-        && !t.chars().all(|c| c.is_ascii_hexdigit())
+    if t.len() >= 48 && t.chars().all(credential_char) && !t.chars().all(|c| c.is_ascii_hexdigit())
     {
         return true;
     }
@@ -1074,54 +1116,82 @@ fn credential_shaped(token: &str) -> bool {
 }
 
 /// Sanitize one free-text field: credential-shaped spans redact to
-/// `<redacted>`, `key=value` secrets redact their value, and the
-/// result is cut at `MAX_TEXT_BYTES` on a UTF-8 boundary. An input
-/// that reduces to nothing after redaction reports it — the caller
-/// records a `refused` item, never an empty body masquerading as
-/// captured content.
+/// `<redacted>`, `key=value`/`key:` secrets redact their value, and
+/// the result is cut at `MAX_TEXT_BYTES` on a UTF-8 boundary. An
+/// input that reduces to nothing after redaction reports it — the
+/// caller records a `refused` item, never an empty body masquerading
+/// as captured content.
 fn sanitize_text(raw: &str) -> SanitizedText {
     let mut out = String::with_capacity(raw.len().min(MAX_TEXT_BYTES));
     let mut sanitized = false;
     let mut redact_next = false;
+    // A bare secret-key word (`password` in `password = s3cret`)
+    // whose `=` separator may arrive as its own token.
+    let mut pending_key = false;
     for piece in raw.split_inclusive(char::is_whitespace) {
         let trimmed = piece.trim_end();
         let trailing = &piece[trimmed.len()..];
-        if redact_next && !trimmed.is_empty() {
+        if trimmed.is_empty() {
+            out.push_str(trailing);
+            continue;
+        }
+        if redact_next {
             out.push_str("<redacted>");
             sanitized = true;
-            redact_next = false;
-        } else if trimmed.eq_ignore_ascii_case("bearer")
-            || trimmed.ends_with('=')
-                && matches!(
-                    trimmed[..trimmed.len() - 1].to_ascii_lowercase().as_str(),
-                    "token" | "password" | "secret" | "api_key" | "apikey" | "authorization"
-                )
-        {
-            out.push_str(trimmed);
-            redact_next = true;
+            pending_key = false;
+            // `Authorization: Bearer <x>` — the scheme keyword is not
+            // the credential; the token after it still is.
+            redact_next = scheme_keyword(trimmed);
+        } else if pending_key && trimmed.starts_with('=') {
+            // `key = value` / `key =value`: the spaced form of `key=`.
             sanitized = true;
-        } else if let Some(eq) = trimmed.find('=') {
-            let (key, value) = trimmed.split_at(eq);
-            if !value.is_empty()
-                && matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "token" | "password" | "secret" | "api_key" | "apikey" | "authorization"
-                )
-            {
-                out.push_str(key);
+            pending_key = false;
+            if trimmed.len() == 1 {
+                out.push('=');
+                redact_next = true;
+            } else {
                 out.push_str("=<redacted>");
+            }
+        } else {
+            pending_key = false;
+            if scheme_keyword(trimmed) {
+                out.push_str(trimmed);
+                redact_next = true;
                 sanitized = true;
+            } else if trimmed.ends_with('=') && secret_key(&trimmed[..trimmed.len() - 1]) {
+                // `key=` with the value as the next token.
+                out.push_str(trimmed);
+                redact_next = true;
+                sanitized = true;
+            } else if trimmed.ends_with(':') && secret_key(&trimmed[..trimmed.len() - 1]) {
+                // `key:` — `Authorization: Bearer x`,
+                // `"password": "x"`. The scheme-keyword rule above
+                // keeps a `Bearer`/`Basic` value redacted too.
+                out.push_str(trimmed);
+                redact_next = true;
+                sanitized = true;
+            } else if let Some(eq) = trimmed.find('=') {
+                let (key, value) = trimmed.split_at(eq);
+                let value = &value[1..];
+                if secret_key(key) || credential_shaped(value) {
+                    out.push_str(key);
+                    out.push_str("=<redacted>");
+                    sanitized = true;
+                } else if credential_shaped(trimmed) {
+                    out.push_str("<redacted>");
+                    sanitized = true;
+                } else {
+                    out.push_str(trimmed);
+                }
+            } else if secret_key(trimmed) {
+                out.push_str(trimmed);
+                pending_key = true;
             } else if credential_shaped(trimmed) {
                 out.push_str("<redacted>");
                 sanitized = true;
             } else {
                 out.push_str(trimmed);
             }
-        } else if credential_shaped(trimmed) {
-            out.push_str("<redacted>");
-            sanitized = true;
-        } else {
-            out.push_str(trimmed);
         }
         out.push_str(trailing);
     }
@@ -1243,13 +1313,18 @@ fn gather_basis(tx: &dyn TxView, det: &HaltDetection, work: &Work) -> Result<Val
         }
         Err(e) => json!({ "read_error": e.to_string() }),
     };
-    let execution = det
+    let execution_read = det
         .subject_id
         .as_deref()
         .filter(|_| det.subject_kind == SubjectKind::Execution)
-        .map(|id| tx.execution(&ExecutionId(id.to_string())))
-        .transpose()?
-        .flatten();
+        .map(|id| tx.execution(&ExecutionId(id.to_string())));
+    // A failed read is not an abort: the degraded basis records the
+    // error marker so the digest binds what was actually readable.
+    let (execution, execution_read_error) = match execution_read {
+        Some(Ok(e)) => (e, None),
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, None),
+    };
     let spec = tx.spec(&work.id, Some(work.spec));
     let failed_stage = execution
         .as_ref()
@@ -1273,13 +1348,17 @@ fn gather_basis(tx: &dyn TxView, det: &HaltDetection, work: &Work) -> Result<Val
         "failed_stage": failed_stage,
         "preconditions": {
             "source_gate": work.source_gate.name(),
-            "execution": execution.as_ref().map(|e| json!({
-                "id": e.id.0,
-                "state": state_name(&e.state),
-                "waiting_reason": e.waiting_reason,
-                "desired_action": e.desired_action,
-                "repair_prerequisites": e.repair_prerequisites,
-            })),
+            "execution": match (&execution, &execution_read_error) {
+                (Some(e), _) => json!({
+                    "id": e.id.0,
+                    "state": state_name(&e.state),
+                    "waiting_reason": e.waiting_reason,
+                    "desired_action": e.desired_action,
+                    "repair_prerequisites": e.repair_prerequisites,
+                }),
+                (None, Some(err)) => json!({ "read_error": err }),
+                (None, None) => Value::Null,
+            },
         },
     }))
 }
@@ -2362,9 +2441,11 @@ pub struct EpisodeServiceReport {
 }
 
 /// The bounded pass step of policy §6: re-derive the halt conditions
-/// and materialize at most `limit` episode bindings, each inside its
-/// own transaction with the condition revalidated before commit.
-/// Capture is the only write this step performs.
+/// and materialize at most `limit` new episode bindings, each inside
+/// its own transaction with the condition revalidated before commit.
+/// Replay and clearance mint nothing and never consume the bound —
+/// persistent conditions must not starve later detections. Capture
+/// is the only write this step performs.
 pub fn service_halt_episodes(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -2379,7 +2460,6 @@ pub fn service_halt_episodes(
         detect_halt_conditions(tx, &CensusBounds::default(), &installation_host, scope)
     })?;
     report.detections = detections.len();
-    let mut evaluated = 0usize;
     for det in detections {
         if let Some(d) = deadline
             && clock() >= d
@@ -2387,13 +2467,15 @@ pub fn service_halt_episodes(
             report.deferred += 1;
             continue;
         }
-        if evaluated >= limit {
+        // The bound counts new bindings only: a replayed or cleared
+        // condition mints nothing, so counting it would let already-
+        // materialized conditions starve every later detection.
+        if report.materialized >= limit {
             report
                 .held
                 .push((det.condition_key.clone(), "episode_limit".into()));
             continue;
         }
-        evaluated += 1;
         let key = det.condition_key.clone();
         match store.transact(|tx| materialize_episode(tx, &det, clock())) {
             Ok(MaterializeOutcome::Materialized {

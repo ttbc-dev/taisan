@@ -1462,12 +1462,18 @@ pub trait ReadView {
         snapshot_digest: &str,
     ) -> Result<Vec<crate::episode::EpisodeSnapshotItem>, StoreError>;
 
-    /// One evidence body by item digest; the read re-verifies the
-    /// tagged digest — a corrupted body is a `Corrupt`-class refusal,
-    /// never served as evidence.
+    /// One evidence body by item digest, scoped to the snapshot
+    /// manifest that references it. Bodies dedup across snapshots by
+    /// `item_digest`, so the read joins `episode_snapshot_items` to
+    /// prove the body belongs to `snapshot_digest` — the returned
+    /// `snapshot_digest` is the requesting snapshot's, never another
+    /// snapshot's. The read also re-verifies the tagged body digest:
+    /// a corrupted body is a `Corrupt`-class refusal, never served as
+    /// evidence.
     fn episode_evidence(
         &self,
         item_digest: &str,
+        snapshot_digest: &str,
     ) -> Result<Option<crate::episode::EpisodeEvidence>, StoreError>;
 
     /// Every diagnosis request minted against one episode.

@@ -2641,8 +2641,6 @@ fn episode_item_from_row(row: &rusqlite::Row<'_>) -> Result<EpisodeSnapshotItem,
     })
 }
 
-const EPISODE_EVIDENCE_COLS: &str = "item_digest, snapshot_digest, body, bytes";
-
 const DIAGNOSIS_REQUEST_COLS: &str = "request_id, work_id, episode_id, basis_digest, \
      attempt_ordinal, adapter_binding_digest, deadline_unix_seconds, \
      state, minted_seq";
@@ -4622,21 +4620,30 @@ impl ReadView for Tx<'_> {
         )
     }
 
-    fn episode_evidence(&self, item_digest: &str) -> Result<Option<EpisodeEvidence>, StoreError> {
-        let row: Option<(String, String, Vec<u8>, i64)> = self
+    fn episode_evidence(
+        &self,
+        item_digest: &str,
+        snapshot_digest: &str,
+    ) -> Result<Option<EpisodeEvidence>, StoreError> {
+        // Bodies dedup across snapshots by item_digest; the join
+        // proves this digest is a member of the requesting
+        // snapshot's manifest, and the served association is the
+        // requesting snapshot's — not whichever snapshot wrote the
+        // body first.
+        let row: Option<(String, Vec<u8>, i64)> = self
             .tx
             .query_row(
-                &format!(
-                    "SELECT {EPISODE_EVIDENCE_COLS} FROM episode_evidence \
-                     WHERE item_digest=?1"
-                ),
-                params![item_digest],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT e.item_digest, e.body, e.bytes FROM episode_evidence e \
+                 JOIN episode_snapshot_items i \
+                   ON i.item_digest = e.item_digest AND i.snapshot_digest = ?2 \
+                 WHERE e.item_digest = ?1",
+                params![item_digest, snapshot_digest],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(map_err)?;
         match row {
-            Some((digest, snapshot_digest, body, bytes)) => {
+            Some((digest, body, bytes)) => {
                 // Content-addressed: a body that fails its digest is
                 // corrupt — a refusal, never served as evidence.
                 if sha256_hex(EVIDENCE_TAG, &body) != digest {
@@ -4649,7 +4656,7 @@ impl ReadView for Tx<'_> {
                 }
                 Ok(Some(EpisodeEvidence {
                     item_digest: digest,
-                    snapshot_digest,
+                    snapshot_digest: snapshot_digest.to_string(),
                     body,
                     bytes,
                 }))
