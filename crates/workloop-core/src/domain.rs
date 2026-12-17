@@ -1945,6 +1945,41 @@ pub struct RoundJudgment {
     pub seq: EventSequence,
 }
 
+/// The cross-round convergence context the judgment surface carries
+/// (#770): where a sealed round sits in the Work's review/fix loop —
+/// its ordinal against the round bound, per-round and cumulative
+/// finding counts, which of its finding keys earlier sealed rounds
+/// already carried, the fix account's usage, and every head the rounds
+/// covered. Read-only decision support: it changes no gate, pause, or
+/// disposition semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConvergence {
+    /// This round's 1-based ordinal among the Work's sealed rounds.
+    pub round_ordinal: u64,
+    /// Sealed rounds recorded for the Work.
+    pub sealed_rounds: u64,
+    /// Occurrence count per sealed round, oldest first.
+    pub findings_per_round: Vec<u64>,
+    /// Every occurrence the Work's sealed rounds carry.
+    pub cumulative_findings: u64,
+    /// This round's finding keys no earlier sealed round carried.
+    pub new_finding_keys: Vec<String>,
+    /// This round's finding keys an earlier sealed round already carried.
+    pub recurring_finding_keys: Vec<String>,
+    /// Review rounds the Work's current Execution has consumed, and its
+    /// recorded bound. `None` when the Work has no Execution to read
+    /// the counters from.
+    pub review_rounds_used: Option<u32>,
+    pub max_review_rounds: Option<u32>,
+    /// Fix invocations charged to the Work account, and its recorded
+    /// bound (`recovery.max_fix_invocations`).
+    pub fix_invocations_used: u32,
+    pub max_fix_invocations: u32,
+    /// Distinct heads the Work's sealed rounds covered, in first-seal
+    /// order.
+    pub heads_reviewed: Vec<crate::identity::CommitRevision>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

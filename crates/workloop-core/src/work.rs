@@ -894,6 +894,72 @@ pub fn latest_round_for_target(
         .rfind(|r| &r.target == target))
 }
 
+/// The cross-round convergence context the judgment surface carries
+/// (#770): where `round` sits in the Work's review/fix loop — its
+/// 1-based ordinal against the sealed-round count, per-round and
+/// cumulative finding counts, which of its finding keys earlier sealed
+/// rounds already carried, the review-round and fix accounts' usage
+/// against their recorded bounds, and every head the rounds covered.
+/// Derived read-only decision support: computing it mints no gate and
+/// changes no disposition semantics.
+pub fn review_convergence(
+    tx: &dyn ReadView,
+    work: &Work,
+    round: &ReviewRound,
+) -> Result<ReviewConvergence, StoreError> {
+    let rounds = tx.rounds_for_work(&work.id)?;
+    let mut findings_per_round = Vec::with_capacity(rounds.len());
+    let mut cumulative_findings = 0u64;
+    let mut prior_keys: BTreeSet<String> = BTreeSet::new();
+    let mut heads_reviewed: Vec<CommitRevision> = Vec::new();
+    let mut round_ordinal = 0u64;
+    let mut new_finding_keys = Vec::new();
+    let mut recurring_finding_keys = Vec::new();
+    for (index, sealed) in rounds.iter().enumerate() {
+        let occurrences = tx.occurrences(&sealed.id)?;
+        findings_per_round.push(occurrences.len() as u64);
+        cumulative_findings += occurrences.len() as u64;
+        if !heads_reviewed.contains(&sealed.target.head) {
+            heads_reviewed.push(sealed.target.head.clone());
+        }
+        if sealed.id == round.id {
+            round_ordinal = index as u64 + 1;
+            let keys: BTreeSet<String> = occurrences.iter().map(|o| o.source_key.clone()).collect();
+            new_finding_keys = keys.difference(&prior_keys).cloned().collect();
+            recurring_finding_keys = keys.intersection(&prior_keys).cloned().collect();
+        }
+        prior_keys.extend(occurrences.iter().map(|o| o.source_key.clone()));
+    }
+    // The Work's attention-carrying Execution owns the round budget —
+    // the same row the pause gate and the projections read.
+    let execution = if let Some(active) = tx.active_execution(&work.id)? {
+        Some(active)
+    } else {
+        tx.executions_for_work(&work.id)?.into_iter().last()
+    };
+    let (review_rounds_used, max_review_rounds) = match &execution {
+        Some(e) => (Some(e.review_rounds_used), Some(e.budget.max_review_rounds)),
+        None => (None, None),
+    };
+    let fix_invocations_used = tx
+        .work_usage(&work.id)?
+        .map(|u| u.fix_invocations_used)
+        .unwrap_or(0);
+    Ok(ReviewConvergence {
+        round_ordinal,
+        sealed_rounds: rounds.len() as u64,
+        findings_per_round,
+        cumulative_findings,
+        new_finding_keys,
+        recurring_finding_keys,
+        review_rounds_used,
+        max_review_rounds,
+        fix_invocations_used,
+        max_fix_invocations: work.policy.max_fix_invocations,
+        heads_reviewed,
+    })
+}
+
 type Verdict = Result<(CommandDecision, Vec<Effect>), StoreError>;
 
 fn decide(
@@ -4285,6 +4351,12 @@ fn decide_judge(
             vec![],
         ));
     }
+    // The accepted answer is self-describing (#770): the recorded
+    // judgment carries the convergence context the operator judged
+    // against — round ordinal vs the bound, per-round finding counts,
+    // recurring keys, fix-account usage — so the judgment surface shows
+    // where in the loop the decision landed.
+    let convergence = review_convergence(tx, &work, &round)?;
     let seq = tx.alloc_seq()?;
     let judgment = RoundJudgment {
         id: tx.alloc_id("jdg")?,
@@ -4303,7 +4375,10 @@ fn decide_judge(
             command_id,
             work_id: Some(work_id.clone()),
             work_version: Some(next_work.version),
-            effect: CommandEffect::StateChanged,
+            effect: CommandEffect::JudgmentRecorded {
+                round_id: round.id.clone(),
+                convergence: Box::new(convergence),
+            },
             committed_at: seq,
         },
         vec![
