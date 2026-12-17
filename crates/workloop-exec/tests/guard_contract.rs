@@ -694,6 +694,28 @@ fn a_line_continuation_after_dollar_still_marks_the_expansion() {
 }
 
 #[test]
+fn non_shell_whitespace_does_not_split_words() {
+    let root = Root::new("shell-blank-grammar");
+    let policy = guard_policy(root.path(), &["tools/cat"], &[]);
+    // POSIX shell blanks are space and tab; newline is a command
+    // separator handled above. Other Unicode whitespace stays inside
+    // the word, so it must not let a different program spelling match
+    // the declared `tools/cat` entry.
+    for whitespace in ['\r', '\u{b}', '\u{c}', '\u{a0}'] {
+        let command = format!("tools/cat{whitespace}x");
+        let refusal = evaluate_command(&command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} was split on non-shell whitespace"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::CommandNotAllowed { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    assert!(evaluate_command("tools/cat public/file", &policy).is_ok());
+    assert!(evaluate_command("tools/cat\tpublic/file", &policy).is_ok());
+}
+
+#[test]
 fn unquoted_newline_splits_segments() {
     let root = Root::new("newline-segments");
     let policy = guard_policy(root.path(), &["cat"], &[]);
@@ -1620,6 +1642,15 @@ fn eval_and_trap_command_strings_are_recursively_evaluated() {
             refusal.reason
         );
     }
+    // After an explicit `--` the first operand is the action even when
+    // it begins with `-`; the shell will still run it as a command
+    // string, so it cannot fall through as a query spelling.
+    let refusal = evaluate_command("trap -- '-; cat secret/file' EXIT", &policy)
+        .expect_err("a dash-leading action after -- was not evaluated");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandNotAllowed { .. }
+    ));
     // The recursion applies at every nesting the evaluator sees —
     // inside a shell `-c` string and through wrapper unwrap — and the
     // inner segments see the same rules (a nested `cd` refuses).
@@ -1647,7 +1678,10 @@ fn eval_and_trap_command_strings_are_recursively_evaluated() {
     // inline command — the allowlist gates the word itself.
     assert!(evaluate_command("eval", &policy).is_ok());
     assert!(evaluate_command("trap -l", &policy).is_ok());
+    assert!(evaluate_command("trap -p", &policy).is_ok());
     assert!(evaluate_command("trap '' EXIT", &policy).is_ok());
+    assert!(evaluate_command("trap - EXIT", &policy).is_ok());
+    assert!(evaluate_command("trap -- - EXIT", &policy).is_ok());
     let bare = guard_policy(root.path(), &["cat"], &["secret"]);
     evaluate_command("trap -l", &bare).expect_err("an unallowlisted trap still refuses");
     // A `/`-carrying spelling execs a subprocess — never the builtin —

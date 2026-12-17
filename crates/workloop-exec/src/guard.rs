@@ -638,7 +638,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                     tokens.push(Token::Separator);
                 }
             }
-            c if c.is_whitespace() => {
+            ' ' | '\t' => {
                 flush(&mut tokens, &mut word, &mut expandable, &mut word_begun)?;
             }
             _ => word.push(c),
@@ -848,17 +848,20 @@ fn evaluate_segment(
                 // `trap [action] [signal...]`: the action is the first
                 // argument — after an optional `--` — while a leading
                 // option (`-p`, `-l`) makes the call a query with no
-                // action. An empty action or `-` is the documented
-                // ignore/reset spelling: no command string, so the
-                // word falls through to the allowlist.
+                // action. After `--` option parsing has ended, so a
+                // `-`-leading operand is still the action the shell
+                // runs, not a query flag. An empty action or `-` is the
+                // documented ignore/reset spelling: no command string,
+                // so the word falls through to the allowlist.
                 let mut args = segment.argv[1..].iter().map(String::as_str);
-                let action = match args.next() {
-                    Some("--") => args.next(),
-                    first => first,
+                let (action, options_ended) = match args.next() {
+                    Some("--") => (args.next(), true),
+                    first => (first, false),
                 };
                 if let Some(action) = action
                     && !action.is_empty()
-                    && !action.starts_with('-')
+                    && action != "-"
+                    && (options_ended || !action.starts_with('-'))
                 {
                     return evaluate_inline_command(
                         action,
