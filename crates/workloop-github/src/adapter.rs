@@ -1895,13 +1895,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         for (work_id, change) in attributed_change_pairs(store, scope)? {
             let key = format!("{}:{change}", work_id.0);
-            if let Some(d) = deadline
-                && clock() >= d
-            {
-                report.deadline_cut = true;
-                report.deferred.push(key);
-                continue;
-            }
+            // The eligibility filters run before the deadline arm — a
+            // window that crosses while only candidates the pass would
+            // skip anyway remain has stopped no serviceable work, so
+            // it stamps no cut and names no deferred remainder (#329
+            // review; the declared-sources loop above already orders
+            // its binding check this way).
             if change.repository != config.host.repository
                 || !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)?
             {
@@ -1916,6 +1915,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             else {
                 continue;
             };
+            if let Some(d) = deadline
+                && clock() >= d
+            {
+                report.deadline_cut = true;
+                report.deferred.push(key);
+                continue;
+            }
             let before = self.poll_records;
             self.refresh_change_for_work(
                 store,

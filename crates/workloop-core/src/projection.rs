@@ -340,7 +340,11 @@ struct DispatchStall {
 }
 
 fn dispatch_stall(tx: &dyn ReadView) -> Result<Option<DispatchStall>, StoreError> {
-    for payload in tx.recent_unscoped_events("tick_report", STALL_REPORT_SCAN_BOUND)? {
+    for payload in tx.recent_unscoped_events(
+        "tick_report",
+        Some("dispatch_admission"),
+        STALL_REPORT_SCAN_BOUND,
+    )? {
         let Ok(report) = serde_json::from_str::<StallReport>(&payload) else {
             continue;
         };

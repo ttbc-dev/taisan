@@ -1441,6 +1441,81 @@ fn the_fixture_mirrors_item_bound_precedence_over_the_window() {
     );
 }
 
+/// Honest attribution (#329 review): the changed-source loop arms the
+/// deadline only for a candidate the pass would actually service. A
+/// window that crosses while only unserviceable candidates remain —
+/// here, changes attributed to a repository this installation does
+/// not serve — has stopped no work, so it stamps no cut and names no
+/// deferred remainder.
+#[test]
+fn an_unserviceable_refresh_tail_never_arms_the_window() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let api = InMemoryGitHub::new();
+    for index in 0..3 {
+        let work = submit(&store, &config, &format!("foreign-tail-{index}"));
+        let foreign = ChangeRequestRef {
+            repository: RepositoryRef::new(host(), RepositoryId::trusted("elsewhere")),
+            change_request: ChangeRequestId::trusted(format!("cr-foreign-{index}")),
+            display_number: Some(1),
+        };
+        record_change(&store, &work, &foreign);
+    }
+
+    let mut adapter = GitHubAdapter::new(api);
+    // The clock crosses the deadline during the candidate walk: every
+    // candidate is foreign, so none of them may arm the window.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = adapter
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 2), None)
+        .unwrap();
+    assert!(
+        !report.deadline_cut,
+        "a tail the pass cannot service is not a window cut: {:?}",
+        report.deferred
+    );
+    assert!(
+        report.deferred.is_empty(),
+        "no serviceable item was deferred: {:?}",
+        report.deferred
+    );
+}
+
+/// The same loop's deadline arm still governs real candidates: an
+/// eligible (work, change) pair the window has already crossed defers
+/// under the pass's own cut, so the tail is never silently dropped.
+#[test]
+fn a_serviceable_candidate_past_the_window_still_cuts() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let api = InMemoryGitHub::new();
+    let work = submit(&store, &config, "cut-eligible");
+    record_change(&store, &work, &change("cr-cut-eligible"));
+
+    let mut adapter = GitHubAdapter::new(api);
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = adapter
+        .refresh_sources(&store, &config, &mut clock, Some(NOW + 2), None)
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert!(
+        report
+            .deferred
+            .iter()
+            .any(|d| d.starts_with(&format!("{}:", work.0))),
+        "the unserviced pair is named in the remainder: {:?}",
+        report.deferred
+    );
+}
+
 #[test]
 fn the_pass_deadline_defers_merge_detection() {
     let store = SqliteStore::in_memory(8).unwrap();

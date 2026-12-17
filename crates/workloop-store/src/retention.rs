@@ -1179,9 +1179,6 @@ impl SqliteStore {
                         body_id: candidate.body_id.clone(),
                         reason: "exceeds_max_bytes".into(),
                     });
-                    if candidate.state == "present" {
-                        report.eligible_remaining += 1;
-                    }
                     continue;
                 }
                 // Deterministic oldest-first: the bound stops the pass;

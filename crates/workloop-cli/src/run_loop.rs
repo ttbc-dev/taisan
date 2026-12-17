@@ -3078,6 +3078,61 @@ mod tests {
         );
     }
 
+    /// #329 review: the derivation's bounded scan counts evidence,
+    /// not rows. However many pre-gate-skipped unscoped reports land
+    /// after the deciding report, they can never push it out of the
+    /// scan's view — the same displacement rule the R4 seam already
+    /// gives scoped reports — so the signal stays open until a later
+    /// gate-evaluated report resolves it.
+    #[test]
+    fn pre_gate_skipped_reports_cannot_displace_the_stall_deciding_report() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The stall-marked unscoped report opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        let opened = attention(&store)
+            .into_iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("the stalled unscoped report opens the signal");
+
+        // Well past the scan bound's 32, a flood of unscoped reports
+        // that never reached `dispatch_admission`'s gate neither
+        // closes the signal nor pushes the deciding report out of
+        // the derivation's view.
+        let mut aborted: [&str; 9] = ["skipped"; 9];
+        aborted[0] = "completed";
+        aborted[1] = "failed";
+        for index in 0..48i64 {
+            append_phased_stall_report(&store, NOW + 1 + index, &aborted, &[]);
+        }
+        let views = attention(&store);
+        let stall = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("non-evidence reports can never displace the deciding report");
+        assert_eq!(
+            stall.attention_id, opened.attention_id,
+            "the open episode keeps its original anchor"
+        );
+
+        // A later gate-evaluated report without the marker still
+        // closes it.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean gate-evaluated report closes the signal"
+        );
+    }
+
     /// A `tick_report` written before the `stalls` marker existed
     /// still loads: the absent field defaults empty — the report
     /// feeds the resumed deferral streaks exactly as before and

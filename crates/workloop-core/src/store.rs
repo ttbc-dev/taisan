@@ -1217,11 +1217,16 @@ pub trait ReadView {
     /// a derivation that must read the newest *unscoped* record (the
     /// `tick_report` stall marker, #329) cannot let those records
     /// consume the bound — however many sit between two unscoped
-    /// reports, the newest unscoped one is always in view. Stores
-    /// with no event log return none.
+    /// reports, the newest unscoped one is always in view.
+    /// `evaluated_phase`, when given, narrows further to reports whose
+    /// `phases` carry that phase evaluated (any status but `skipped`):
+    /// a pass that never reached the phase's gate writes a `skipped`
+    /// entry and is not evidence, so those reports cannot consume the
+    /// bound either. Stores with no event log return none.
     fn recent_unscoped_events(
         &self,
         _kind: &str,
+        _evaluated_phase: Option<&str>,
         _limit: usize,
     ) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())

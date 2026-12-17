@@ -855,8 +855,9 @@ fn an_oversized_body_is_held_without_starving_the_sweep() {
         report.held
     );
     assert_eq!(
-        report.eligible_remaining, 1,
-        "the held body stays eligible for a raised bound"
+        report.eligible_remaining, 0,
+        "a held body is examined and dispositioned — not a bound-stopped \
+         remainder; the durable `present` row still sees a raised bound"
     );
     assert!(oversized.exists());
     assert!(!small.exists());
@@ -1072,6 +1073,54 @@ fn a_bound_stopped_sweep_with_a_reclaiming_tail_does_not_advance_the_cadence() {
         again.failed.len(),
         1,
         "the reclaiming row is resumed, not left for the interval: {again:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a completed sweep that examined every candidate and
+/// held the oversized one IS complete — the hold is a disposition,
+/// not an unexamined remainder. The cadence stamp records the
+/// completion so the next pass honors the interval instead of
+/// re-sweeping the same hold every pass.
+#[test]
+fn a_completed_sweep_holding_an_oversized_body_advances_the_cadence() {
+    let dir = root("oversized-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let oversized = register(
+        &store,
+        &dir,
+        "oversized",
+        NOW - 300,
+        Some(NOW - 10),
+        false,
+        200,
+    );
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(report.reclaimed.len(), 0);
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "oversized" && h.reason == "exceeds_max_bytes"),
+        "{:?}",
+        report.held
+    );
+    assert!(oversized.exists());
+
+    // Inside the interval the next pass is cadence-deferred: the
+    // sweep completed, the held body is already dispositioned.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(
+        !again.ran && again.defer_reason.as_deref() == Some("cadence"),
+        "a completed sweep honors its interval: {again:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
