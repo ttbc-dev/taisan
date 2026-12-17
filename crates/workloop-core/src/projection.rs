@@ -300,9 +300,9 @@ const DISPATCH_STALL_SCOPE: &str = "stall:dispatch_admission";
 const STALL_REPORT_SCAN_BOUND: usize = 32;
 
 /// Minimal durable tick-report shape the stall derivation reads:
-/// scope, start, and the stall marker — unknown fields ignored, a
-/// malformed payload skipped as not-a-report rather than treated as
-/// evidence either way.
+/// scope, start, the stall marker, and the phase statuses — unknown
+/// fields ignored, a malformed payload skipped as not-a-report rather
+/// than treated as evidence either way.
 #[derive(Debug, Deserialize)]
 struct StallReport {
     #[serde(default)]
@@ -311,6 +311,19 @@ struct StallReport {
     started_unix_seconds: i64,
     #[serde(default)]
     stalls: Vec<String>,
+    #[serde(default)]
+    phases: Vec<StallPhase>,
+}
+
+/// The one phase entry the derivation inspects: whether this pass's
+/// own gate evaluated it. A `skipped` entry is always a pre-gate skip
+/// (`pass_aborted`/`shutdown`) — the gate never ran, so the report's
+/// `stalls` list is carried-over streak state, not a fresh
+/// observation.
+#[derive(Debug, Deserialize)]
+struct StallPhase {
+    phase: String,
+    status: String,
 }
 
 /// The open dispatch-stall signal (#329): the newest unscoped tick
@@ -332,6 +345,20 @@ fn dispatch_stall(tx: &dyn ReadView) -> Result<Option<DispatchStall>, StoreError
             continue;
         };
         if report.scope.is_some() {
+            continue;
+        }
+        // A report whose pass never reached the phase's gate carries
+        // no evidence either way — the same rule the read seam applies
+        // to scoped reports and the resume scan applies to pre-gate
+        // skips. Its `stalls` marker is a streak left over from an
+        // earlier pass; counting it would open or re-anchor a stall
+        // the pass never observed (#329 review).
+        if report
+            .phases
+            .iter()
+            .find(|p| p.phase == "dispatch_admission")
+            .is_none_or(|p| p.status == "skipped")
+        {
             continue;
         }
         return Ok(report

@@ -2297,12 +2297,14 @@ impl FixtureGithub {
     /// enumerates from its model — open means registered and not
     /// merged — and a change id never registered with its scoped ref
     /// cannot be scoped to a repository, so it is skipped.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
@@ -2313,6 +2315,7 @@ impl FixtureGithub {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let mut pulls = Vec::new();
                 for (change_id, head) in &self.changes {

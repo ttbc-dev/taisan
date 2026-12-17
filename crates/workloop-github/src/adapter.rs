@@ -1762,6 +1762,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let pulls = self
                     .client

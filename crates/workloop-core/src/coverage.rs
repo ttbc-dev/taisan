@@ -353,6 +353,12 @@ pub struct CoverageReport {
     /// flag, so an item-bound or arm-outcome deferral never
     /// masquerades as a window cut (#329).
     pub deadline_cut: bool,
+    /// The gate slot — not the servicing window — stopped at least
+    /// one repository or pull: the enumeration's exempt latency
+    /// shifted the servicing deadline onto the pass's own deadline
+    /// cap (#329 review). Named separately so the phase report can
+    /// label it the tick's cut, never the class window's.
+    pub gate_cut: bool,
 }
 
 /// Order the configured repository scope least-recently-serviced

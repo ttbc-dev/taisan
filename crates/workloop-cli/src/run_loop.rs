@@ -683,7 +683,7 @@ impl HostDriver for FixtureGithub {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
-        _read_deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         FixtureGithub::reconcile_review_coverage(
@@ -692,6 +692,7 @@ impl HostDriver for FixtureGithub {
             config,
             clock,
             deadline,
+            read_deadline,
             &reconcile.repositories,
             &scan_bounds(reconcile),
         )
@@ -1179,6 +1180,13 @@ pub fn run_pass<H: HostDriver>(
                                             "cut={}",
                                             cut_label(class_deadline, phase_deadline, PHASES[1])
                                         ));
+                                    } else if r.gate_cut {
+                                        // The enumeration's exempt
+                                        // latency pushed the shifted
+                                        // servicing deadline onto the
+                                        // gate slot — the tick's own
+                                        // cut, never the class window's.
+                                        p.reason = Some("cut=tick.deadline".into());
                                     }
                                     p
                                 }
@@ -2479,6 +2487,43 @@ mod tests {
         store.append_event("tick_report", &payload).unwrap();
     }
 
+    /// A durable `tick_report` for a pass that aborted before a
+    /// phase's gate — `skipped` entries from the failure down, the
+    /// `stalls` list still carrying whatever the streak stood at when
+    /// the report was written. The stall derivation must read it as
+    /// non-evidence, never a fresh observation (#329 review).
+    fn append_phased_stall_report(
+        store: &SqliteStore,
+        started: i64,
+        statuses: &[&str; 9],
+        stalls: &[&str],
+    ) {
+        let phases = PHASES
+            .iter()
+            .zip(statuses.iter())
+            .map(|(name, status)| {
+                let mut p = PhaseReport::new(name, status);
+                if *status == "skipped" {
+                    p.reason = Some("pass_aborted".into());
+                }
+                p
+            })
+            .collect();
+        let payload = serde_json::to_string(&TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: started,
+            deadline_unix_seconds: started + TICK as i64,
+            deadline_exceeded: false,
+            aborted: true,
+            stalls: stalls.iter().map(|s| s.to_string()).collect(),
+            phases,
+        })
+        .unwrap();
+        store.append_event("tick_report", &payload).unwrap();
+    }
+
     /// #721: a phase deferred its bound's worth of passes in a row is
     /// guaranteed the next slot — the gate escalates it to a fresh
     /// bounded slice instead of deferring forever, and the streak then
@@ -2969,6 +3014,67 @@ mod tests {
                 .iter()
                 .all(|v| v.reason != "dispatch_starved"),
             "a clean unscoped report closes the signal"
+        );
+    }
+
+    /// #329 review: a report whose pass never reached
+    /// `dispatch_admission`'s gate — every entry from the failure down
+    /// is `skipped` — carries no evidence either way. Its `stalls`
+    /// list is the streak's carried-over state, not a fresh
+    /// observation, so it neither re-anchors the open signal at its
+    /// own start nor closes it; the next gate-evaluated report decides.
+    #[test]
+    fn a_pre_gate_skipped_report_carries_no_stall_evidence() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The bound-hit pass opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        let opened = attention(&store)
+            .into_iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("the stalled report opens the signal");
+
+        // A pass that aborted before the gate still persists a
+        // marker — the at-bound streak is state at write time, not an
+        // observation. It cannot re-anchor the episode at its own
+        // (later) start.
+        let mut aborted: [&str; 9] = ["skipped"; 9];
+        aborted[0] = "completed";
+        aborted[1] = "failed";
+        append_phased_stall_report(&store, NOW + 5, &aborted, &["dispatch_admission"]);
+        let views = attention(&store);
+        let stall = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("a non-evidence report cannot close the signal either");
+        assert_eq!(
+            stall.attention_id, opened.attention_id,
+            "the carried-over marker cannot re-anchor the episode"
+        );
+
+        // Nor does a marker-less pre-gate report close the signal.
+        append_phased_stall_report(&store, NOW + 6, &aborted, &[]);
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "non-evidence counts neither toward opening nor closing"
+        );
+
+        // The next gate-evaluated report resolves the signal.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean gate-evaluated report closes the signal"
         );
     }
 
