@@ -2926,6 +2926,52 @@ mod tests {
         );
     }
 
+    /// #329 review: scoped diagnostic reports interleave with the
+    /// driver's passes in the same event log. However many land after
+    /// the deciding report, they can never push the newest unscoped
+    /// report out of the derivation's view — the scan's bound counts
+    /// unscoped reports only, so the signal stays open until a later
+    /// unscoped report resolves it.
+    #[test]
+    fn scoped_reports_cannot_displace_the_stall_deciding_report() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The stall-marked unscoped report opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "the stalled unscoped report opens the signal"
+        );
+        // Well past the scan bound's 32, a flood of scoped reports
+        // neither closes the signal nor hides the deciding report.
+        for index in 0..48i64 {
+            append_stall_report(&store, NOW + 1 + index, &[], Some("w-scoped"));
+        }
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "scoped reports can never close the signal"
+        );
+        // A later unscoped report without the marker still closes it.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean unscoped report closes the signal"
+        );
+    }
+
     /// A `tick_report` written before the `stalls` marker existed
     /// still loads: the absent field defaults empty — the report
     /// feeds the resumed deferral streaks exactly as before and

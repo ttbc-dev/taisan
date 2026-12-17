@@ -1211,6 +1211,22 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// The `limit` newest audit-log payloads for one kind whose
+    /// payload carries no `scope`, newest first. Scoped diagnostic
+    /// passes interleave with the driver's passes in the same log, so
+    /// a derivation that must read the newest *unscoped* record (the
+    /// `tick_report` stall marker, #329) cannot let those records
+    /// consume the bound — however many sit between two unscoped
+    /// reports, the newest unscoped one is always in view. Stores
+    /// with no event log return none.
+    fn recent_unscoped_events(
+        &self,
+        _kind: &str,
+        _limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Attention IDs already acknowledged for a Work.
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError>;
 

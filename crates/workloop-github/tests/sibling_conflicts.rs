@@ -691,6 +691,41 @@ fn the_pass_deadline_defers_the_merge_recheck() {
     assert_eq!(mergeability_facts(&store, &sibling_work), 0);
 }
 
+/// Record the pair's merge evidence directly — the durable proof the
+/// merge-scan leg reads instead of re-reading the pull.
+fn ingest_merge(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work: &WorkId,
+    change: &ChangeRequestRef,
+    head: &str,
+    base: &str,
+    target_branch: &str,
+) {
+    workloop_core::work::handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "sibling-test".into(),
+                event_id: format!("merged:{}:{}", work.0, change.change_request.as_str()),
+            }),
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeMerged {
+                change: change.clone(),
+                head: rev(head),
+                base: rev(base),
+                target_branch: target_branch.into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
 fn ingest_head(
     store: &SqliteStore,
     config: &WorkloopConfig,
@@ -1234,6 +1269,176 @@ fn merge_detection_reads_are_bounded_per_pass() {
             "a merge check resolves no execution"
         );
     }
+}
+
+/// Honest attribution (#329 review): when the detection bound and the
+/// deadline both govern the same remainder, the item bound takes
+/// precedence — the bound already stopped the work, so a clock that
+/// crosses the window while the bound-held remainder is being deferred
+/// stamps no cut.
+#[test]
+fn an_item_bound_merge_check_remainder_is_not_a_window_cut() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "old-base");
+    let unmerged = MAX_MERGE_CHECKS_PER_PASS + 2;
+    let _works = unmerged_works(&store, &config, &mut api, "bound-cut", unmerged);
+
+    let mut adapter = GitHubAdapter::new(api);
+    // The clock advances on every read: the pass spends the detection
+    // bound inside the deadline and crosses it only once the bound is
+    // holding the remainder — one clock read per attributed pair and
+    // one per serviced candidate puts the crossing on the first
+    // bound-held candidate.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut clock,
+            Some(NOW + 2 * MAX_MERGE_CHECKS_PER_PASS as i64 + 4),
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.merge_detections, MAX_MERGE_CHECKS_PER_PASS);
+    assert_eq!(
+        report
+            .deferred
+            .iter()
+            .filter(|d| d.starts_with("merge-check:"))
+            .count(),
+        unmerged - MAX_MERGE_CHECKS_PER_PASS,
+        "the remainder is deferred, not silently dropped: {:?}",
+        report.deferred
+    );
+    assert!(
+        !report.deadline_cut,
+        "the item bound, not the window, held the remainder: {:?}",
+        report.deferred
+    );
+}
+
+/// Honest attribution (#329 review): the merge-scan leg follows the
+/// same precedence — a remainder the scan bound already holds is never
+/// relabeled a window cut when the clock crosses mid-deferral.
+#[test]
+fn an_item_bound_merge_scan_remainder_is_not_a_window_cut() {
+    let store = SqliteStore::in_memory(16).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "old-base");
+    let targets = MAX_MERGE_RECHECKS_PER_PASS + 1;
+    for index in 0..targets {
+        let target = format!("scan-cut-target-{index}");
+        api.seed_branch(&repo(), &target, &format!("scan-cut-base-{index}"));
+        let work = submit(&store, &config, &format!("scan-cut-{index}"));
+        let change = change(&format!("cr-scan-cut-{index}"));
+        record_change(&store, &work, &change);
+        ingest_head(
+            &store,
+            &config,
+            &work,
+            &change,
+            &format!("scan-cut-head-{index}"),
+        );
+        ingest_merge(
+            &store,
+            &config,
+            &work,
+            &change,
+            &format!("scan-cut-head-{index}"),
+            &format!("scan-cut-base-{index}"),
+            &target,
+        );
+        finish_execution(&store, &work);
+    }
+
+    let mut adapter = GitHubAdapter::new(api);
+    // One clock read per attributed pair, then one per scanned merge:
+    // the deadline lands on the first candidate the scan bound holds.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut clock,
+            Some(NOW + targets as i64 + MAX_MERGE_RECHECKS_PER_PASS as i64 + 2),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        report
+            .deferred
+            .iter()
+            .filter(|d| d.starts_with("merge:"))
+            .count(),
+        targets - MAX_MERGE_RECHECKS_PER_PASS,
+        "the bound-held remainder is deferred, not dropped: {report:?}",
+    );
+    assert!(
+        !report.deadline_cut,
+        "the scan bound, not the window, held the remainder: {:?}",
+        report.deferred
+    );
+}
+
+/// The fixture adapter mirrors the production ordering (#329 review):
+/// a detection remainder the item bound holds is never relabeled a
+/// window cut when the clock crosses mid-deferral.
+#[test]
+fn the_fixture_mirrors_item_bound_precedence_over_the_window() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let unmerged = MAX_MERGE_CHECKS_PER_PASS + 2;
+    let mut fixture = FixtureGithub::new();
+    for index in 0..unmerged {
+        let work = submit(&store, &config, &format!("fixture-bound-cut-{index}"));
+        let change = change(&format!("cr-fixture-bound-cut-{index}"));
+        record_change(&store, &work, &change);
+        fixture.set_change_head(&change, &format!("bound-cut-head-{index}"), &actor());
+    }
+
+    // Same ticking clock as the production test: the deadline lands on
+    // the first bound-held candidate.
+    let mut tick = 0i64;
+    let mut clock = move || {
+        tick += 1;
+        NOW + tick
+    };
+    let report = fixture
+        .refresh_sources(
+            &store,
+            &config,
+            &mut clock,
+            Some(NOW + 2 * MAX_MERGE_CHECKS_PER_PASS as i64 + 4),
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.merge_detections, MAX_MERGE_CHECKS_PER_PASS);
+    assert_eq!(
+        report
+            .deferred
+            .iter()
+            .filter(|d| d.starts_with("merge-check:"))
+            .count(),
+        unmerged - MAX_MERGE_CHECKS_PER_PASS,
+        "the remainder is deferred, not silently dropped: {:?}",
+        report.deferred
+    );
+    assert!(
+        !report.deadline_cut,
+        "the item bound, not the window, held the remainder: {:?}",
+        report.deferred
+    );
 }
 
 #[test]

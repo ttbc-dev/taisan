@@ -2125,12 +2125,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let (head, target_branch, base_hint, newly_detected) = match recorded {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
-                    if deadline.is_some_and(|d| clock() >= d) {
-                        report.deadline_cut = true;
+                    // The item bound takes attribution precedence:
+                    // once it has bound the pass, the remaining
+                    // candidates count as a bound remainder — a clock
+                    // crossing while deferring them is never a window
+                    // cut (#329 review).
+                    if merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
-                    if merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
+                    if deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
@@ -2298,12 +2303,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
                 continue;
             }
-            if deadline.is_some_and(|d| clock() >= d) {
-                report.deadline_cut = true;
+            // The item bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // bound remainder — a clock crossing while deferring them
+            // is never a window cut (#329 review).
+            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
-            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if deadline.is_some_and(|d| clock() >= d) {
+                report.deadline_cut = true;
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }

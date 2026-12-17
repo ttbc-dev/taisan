@@ -2638,15 +2638,18 @@ impl FixtureGithub {
             if !merged {
                 // The bounded merge-detection mirror: the check runs in
                 // the shared key order, and the durable record it leaves
-                // is the ordering key the next pass reads.
+                // is the ordering key the next pass reads. The item
+                // bound takes attribution precedence over the window —
+                // a clock crossing while deferring a bound remainder is
+                // never a cut (#329 review).
+                if detections >= MAX_MERGE_CHECKS_PER_PASS {
+                    report.deferred.push(format!("merge-check:{change_id}"));
+                    continue;
+                }
                 if let Some(d) = deadline
                     && clock() >= d
                 {
                     report.deadline_cut = true;
-                    report.deferred.push(format!("merge-check:{change_id}"));
-                    continue;
-                }
-                if detections >= MAX_MERGE_CHECKS_PER_PASS {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
@@ -2813,14 +2816,17 @@ impl FixtureGithub {
                 }
                 continue;
             }
+            // The item bound takes attribution precedence over the
+            // window — a clock crossing while deferring a bound
+            // remainder is never a cut (#329 review).
+            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+                report.deferred.push(format!("merge:{change_id}"));
+                continue;
+            }
             if let Some(d) = deadline
                 && clock() >= d
             {
                 report.deadline_cut = true;
-                report.deferred.push(format!("merge:{change_id}"));
-                continue;
-            }
-            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }

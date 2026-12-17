@@ -293,9 +293,10 @@ fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>,
 const DISPATCH_STALL_SCOPE: &str = "stall:dispatch_admission";
 
 /// How far back the stall derivation reads durable `tick_report`
-/// records for the newest unscoped pass: scoped diagnostic passes
-/// interleave with the driver's passes, so the window must see past
-/// them — deliberately wider than the starvation bound itself.
+/// records for the newest unscoped pass. The read seam counts only
+/// unscoped reports, so interleaved scoped diagnostic passes can
+/// never push the deciding report out of the window — the bound is
+/// margin against malformed payloads, not reach past scoped records.
 const STALL_REPORT_SCAN_BOUND: usize = 32;
 
 /// Minimal durable tick-report shape the stall derivation reads:
@@ -326,7 +327,7 @@ struct DispatchStall {
 }
 
 fn dispatch_stall(tx: &dyn ReadView) -> Result<Option<DispatchStall>, StoreError> {
-    for payload in tx.recent_events("tick_report", STALL_REPORT_SCAN_BOUND)? {
+    for payload in tx.recent_unscoped_events("tick_report", STALL_REPORT_SCAN_BOUND)? {
         let Ok(report) = serde_json::from_str::<StallReport>(&payload) else {
             continue;
         };

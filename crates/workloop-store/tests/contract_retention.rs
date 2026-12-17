@@ -1011,3 +1011,67 @@ fn a_deadline_cut_sweep_does_not_advance_the_cadence() {
     assert!(!b2.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A bound-stopped sweep is not a completed sweep even when the
+/// untouched tail carries no `present` candidates (#329 review):
+/// `eligible_remaining` counts `present` rows only, so a tail of
+/// `reclaiming` rows is invisible to it — the stop itself, not the
+/// remainder count, must keep the cadence gate open.
+#[test]
+fn a_bound_stopped_sweep_with_a_reclaiming_tail_does_not_advance_the_cadence() {
+    let dir = root("reclaiming-tail-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The older body sweeps out cleanly; the younger one's delete can
+    // never succeed (its parent is a regular file), so the first pass
+    // leaves it `reclaiming` — unfinished work that is not a `present`
+    // candidate.
+    let good = register(&store, &dir, "good", NOW - 300, Some(NOW - 10), false, 8);
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, "block").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "stuck".into(),
+            category: "cas".into(),
+            path: blocker.join("stuck.blob").to_string_lossy().into_owned(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 200,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    // Pass 1 completes: `good` is reclaimed, `stuck` fails its delete
+    // and stays `reclaiming` for a later pass to resume.
+    let first = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
+    assert!(first.ran);
+    assert_eq!(first.reclaimed.len(), 1);
+    assert!(!good.exists());
+    assert_eq!(store.body_state("stuck").unwrap().unwrap().0, "reclaiming");
+
+    // Pass 2 is deadline-cut on its first candidate: the tail is a
+    // `reclaiming` row, so `eligible_remaining` reads 0 even though
+    // the pass stopped before finishing.
+    let cut = store
+        .retention_sweep(&params(), &dir, NOW + 10, Some(NOW + 10), &mut || NOW + 10)
+        .unwrap();
+    assert!(cut.deadline_cut, "{cut:?}");
+    assert_eq!(cut.eligible_remaining, 0, "{cut:?}");
+
+    // Inside the interval the unfinished reclaim resumes instead of
+    // cadence-deferring for a full interval.
+    let again = store
+        .retention_sweep(&params(), &dir, NOW + 11, None, &mut || NOW + 11)
+        .unwrap();
+    assert!(
+        again.ran,
+        "a bound-stopped sweep keeps the gate open: {again:?}"
+    );
+    assert_eq!(
+        again.failed.len(),
+        1,
+        "the reclaiming row is resumed, not left for the interval: {again:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
