@@ -796,6 +796,23 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 "change request is not attributed to this installation".into(),
             ));
         };
+        // The lane's current life bounds what the delivery may record —
+        // one read answers the event's own head fact and the fresh read
+        // behind it alike. A merged pull's head is dead-lane data,
+        // never live evidence: stamped at the event's emitted time it
+        // can outrank the recorded merge and defeat the arm's
+        // terminal-subject retirement (change_terminal, #330).
+        let pull = self
+            .client
+            .read_pull(&change.repository, &change.change_request)
+            .ok();
+        if matches!(&delivery.fact, WebhookFact::ChangeHead { .. })
+            && pull.as_ref().is_some_and(|p| p.merged)
+        {
+            return Ok(IngestReceipt::Rejected(
+                "the delivered head is dead-lane data: the pull is merged".into(),
+            ));
+        }
         // Evidence ranks by the time GitHub stamped on the event,
         // clamped to the delivery time — a delayed delivery cannot
         // post-date a read taken before it arrived.
@@ -840,46 +857,70 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             )?;
         }
         // The fresh read: what GitHub reports *now* is the recorded
-        // current head, ingested after (and therefore outranking) the
-        // event's own observation under the same ordering rule.
-        if let Ok(pull) = self
-            .client
-            .read_pull(&change.repository, &change.change_request)
-            && !pull.merged
-        {
-            // A merged pull's head is dead-lane data, never live
-            // evidence: minting it would stamp a head read newer than
-            // the recorded merge and defeat terminal retirement. A
-            // closed-unmerged pull keeps its read — the reopen path.
-            let head = CommitRevision::new(change.repository.clone(), pull.head_sha.clone())
-                .map_err(|detail| StoreError::Internal { detail })?;
-            // The read is keyed by the delivery that triggered it, not
-            // by the head it re-reports: a redelivery of the same
-            // webhook deduplicates, while a different delivery that
-            // observes a previously seen head (a force push back)
-            // still records the current head. Including the head keeps
-            // a redelivery after the host moved from reusing one
-            // identity for different content.
-            let event_id = format!("read:{change}:{}@{}", delivery.event_id, pull.head_sha);
-            self.ingest(
-                store,
-                config,
-                Observation {
-                    delivery: Some(DeliveryId {
-                        scope: DeliveryScope::Local,
-                        source: "github.poll".into(),
-                        event_id,
-                    }),
-                    subject_work_id: Some(work_id),
-                    subject_execution_id: execution_id,
-                    fact: ObservationFact::ChangeHead {
-                        change: change.clone(),
-                        head,
+        // current head — minted only while the lane is live. An open
+        // pull's read records the head (the reopen path needs no mint:
+        // the host reports reopened pulls Open); a closed-unmerged
+        // pull's read re-asserts the close the poll path records
+        // (#578), outranking the event's own head under the same
+        // ordering rule; a merged pull mints nothing — dead-lane data,
+        // the merge pass's tuple is the terminal record and its
+        // revisit path.
+        match &pull {
+            Some(pull) if pull.merged => {}
+            Some(pull) if pull.state == PullState::Closed => {
+                self.ingest(
+                    store,
+                    config,
+                    Observation {
+                        delivery: Some(DeliveryId {
+                            scope: DeliveryScope::Host {
+                                host: change.repository.host.clone(),
+                            },
+                            source: "github.poll".into(),
+                            event_id: format!("closed:{change}:{}", delivery.event_id),
+                        }),
+                        subject_work_id: Some(work_id.clone()),
+                        subject_execution_id: execution_id.clone(),
+                        fact: ObservationFact::ChangeClosed {
+                            change: change.clone(),
+                        },
+                        observed_unix_seconds: now_unix_seconds,
                     },
-                    observed_unix_seconds: now_unix_seconds,
-                },
-                now_unix_seconds,
-            )?;
+                    now_unix_seconds,
+                )?;
+            }
+            Some(pull) => {
+                let head = CommitRevision::new(change.repository.clone(), pull.head_sha.clone())
+                    .map_err(|detail| StoreError::Internal { detail })?;
+                // The read is keyed by the delivery that triggered it, not
+                // by the head it re-reports: a redelivery of the same
+                // webhook deduplicates, while a different delivery that
+                // observes a previously seen head (a force push back)
+                // still records the current head. Including the head keeps
+                // a redelivery after the host moved from reusing one
+                // identity for different content.
+                let event_id = format!("read:{change}:{}@{}", delivery.event_id, pull.head_sha);
+                self.ingest(
+                    store,
+                    config,
+                    Observation {
+                        delivery: Some(DeliveryId {
+                            scope: DeliveryScope::Local,
+                            source: "github.poll".into(),
+                            event_id,
+                        }),
+                        subject_work_id: Some(work_id),
+                        subject_execution_id: execution_id,
+                        fact: ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head,
+                        },
+                        observed_unix_seconds: now_unix_seconds,
+                    },
+                    now_unix_seconds,
+                )?;
+            }
+            None => {}
         }
         Ok(receipt)
     }

@@ -218,7 +218,7 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "bound_requests",
         tables: &["executor_bindings", "executor_operations"],
-        non_terminal: "operation receipt IS NULL",
+        non_terminal: "operation receipt IS NULL, or a binding with no operation row on a pending request",
         owner: Reconciler::InFlightSupervision,
         revisit: &[
             Revisit::EveryPass,

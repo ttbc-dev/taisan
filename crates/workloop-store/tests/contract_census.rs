@@ -1860,6 +1860,45 @@ fn fenced_and_pending_requests_are_counted() {
     );
 }
 
+/// A binding committed before any operation row — the insert lands
+/// separately ahead of dispatch — is stranded bound state the
+/// `bound_requests` class counts. A consumed request's binding is
+/// discharged bookkeeping and never counted.
+#[test]
+fn a_binding_without_operations_on_a_pending_request_is_counted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, eid) = submit(&store, "bind");
+    let stranded = format!("{}:inv:0", eid.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: stranded.clone(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding(&stranded),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "bound_requests").count,
+        Some(1),
+        "a pending request's unoperated binding is a non-terminal bound request"
+    );
+}
+
 /// INV-010: an `exported`-never-`bound` worker_request_export is
 /// tolerated residue — never a stop proof, never deleted — but the
 /// census counts it so the stranded record is visible.

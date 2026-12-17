@@ -1076,11 +1076,32 @@ fn record_class_count(
             .iter()
             .filter(|e| e.state == crate::worker::WorkerRequestExportState::Exported)
             .count()),
-        "bound_requests" => Ok(tx
-            .executor_operations()?
-            .iter()
-            .filter(|op| op.receipt_body.is_none())
-            .count()),
+        "bound_requests" => {
+            // A binding whose request never produced an operation row
+            // is stranded bound state too — the binding insert commits
+            // separately ahead of any dispatch — so the class counts
+            // bindings with no operation row plus every operation still
+            // awaiting its receipt. The pending-request join is the
+            // drain rule: a binding is durable replay identity, never
+            // deleted, and a settled or consumed request's binding is
+            // discharged bookkeeping, never a non-terminal row.
+            let ops = tx.executor_operations()?;
+            let operated: std::collections::HashSet<&str> =
+                ops.iter().map(|op| op.request_id.as_str()).collect();
+            let pending: std::collections::HashSet<String> = tx
+                .pending_requests()?
+                .iter()
+                .map(|r| r.request_id.clone())
+                .collect();
+            Ok(ops.iter().filter(|op| op.receipt_body.is_none()).count()
+                + tx.executor_bindings()?
+                    .iter()
+                    .filter(|b| {
+                        !operated.contains(b.request_id.as_str())
+                            && pending.contains(b.request_id.as_str())
+                    })
+                    .count())
+        }
         "executor_collections" => Ok(tx.incomplete_executor_collections()?.len()),
         "executor_reconcile_cursors" => Ok(tx
             .executor_reconciles()?
