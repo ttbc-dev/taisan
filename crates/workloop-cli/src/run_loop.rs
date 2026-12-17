@@ -6984,6 +6984,31 @@ mod tests {
         );
     }
 
+    /// The same unconditional-install rule holds on the drain leg's
+    /// `host_write`-denied early return (#329 review): a denied drain
+    /// makes no remote calls, but skipping the install would leave the
+    /// previous leg's deadline in the sticky slot — the slot must be
+    /// cleared (or set) before any early return.
+    #[test]
+    fn a_denied_drain_still_clears_the_sticky_read_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut denied = config();
+        denied.allowed_effects.host_write = false;
+        let mut adapter = production_adapter(FakeGitHub::new());
+        adapter
+            .reconcile_outbox_bounded(&store, &config(), &mut || NOW, Some(NOW + 30), None, 8)
+            .unwrap();
+        adapter
+            .apply_outbox_bounded(&store, &denied, &mut || NOW, None, None, 8)
+            .unwrap();
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 2, "{deadlines:?}");
+        assert!(
+            deadlines[1].is_none(),
+            "the denied drain still clears the leftover deadline: {deadlines:?}"
+        );
+    }
+
     /// Stall markers name only gated phases: a `deferrals` slot
     /// restored at-bound for a non-gated index (the timed sweep, the
     /// Attention derivation) is inert state — that phase can never

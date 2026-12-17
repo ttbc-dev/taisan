@@ -445,6 +445,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass forever nor blocks later independent intents.
         let mut report = OutboxReport::default();
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
+        let now = clock();
+        // The drain leg's own window bounds every remote call it
+        // makes — the same read-deadline mechanism the refresh and
+        // coverage passes install. The install is unconditional on
+        // the sticky client — before even the `host_write` early
+        // return: an unbounded or denied call clears the slot, so a
+        // leftover deadline from an earlier phase can never bound (or
+        // immediately refuse) the drain's reads and writes (#329
+        // review).
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // The installation-level `host_write` grant denies the whole
         // drain — the pass still classifies every pending in-scope
         // intent `host_write_denied` instead of returning an empty
@@ -472,17 +485,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             })?;
             return Ok(report);
         }
-        let now = clock();
-        // The drain leg's own window bounds every remote call it
-        // makes — the same read-deadline mechanism the refresh and
-        // coverage passes install. The install is unconditional on
-        // the sticky client: an unbounded call clears the slot, so a
-        // leftover deadline from an earlier phase can never bound (or
-        // immediately refuse) the drain's reads and writes.
-        self.client.set_read_deadline(deadline.map(|d| {
-            let remaining = d.saturating_sub(now).max(0) as u64;
-            Instant::now() + Duration::from_secs(remaining)
-        }));
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
