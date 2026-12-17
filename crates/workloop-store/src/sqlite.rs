@@ -3104,8 +3104,19 @@ fn update_execution(
     // a transition into either frees a retained row the same commit.
     // The release is a logged one: `release_slot` records it on
     // `event_log` when a held row is freed.
+    //
+    // The claim side binds the same way (#324 review): a holding-state
+    // resident with no row — a `queued`/`paused` Execution suppressed or
+    // discharged into `waiting` — claims a free row in the transition's
+    // own commit, so the accounting rule's "waiting holds one slot" is a
+    // ledger fact and not only a release boundary. A saturated pool
+    // claims nothing: the transition is correctness-mandatory and cannot
+    // be refused, and `used` already reads the limit there — the
+    // resident re-claims on a later update or competes at re-admission.
     if !e.state.holds_capacity() {
         release_slot(tx, &e.id)?;
+    } else {
+        claim_free_slot(tx, &e.id)?;
     }
     Ok(())
 }
@@ -3133,6 +3144,27 @@ fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreErro
             ],
         )?;
     }
+    Ok(())
+}
+
+/// Claim a free capacity-slot row for `execution_id` when it holds none
+/// — the conditional mirror of [`release_slot`], bound to the same
+/// durable transition (#324 review). A `waiting` resident's `waiting →
+/// queued` requeue releases and re-claims at admission; a resident that
+/// never passed admission would otherwise sit in a holding state the
+/// accounting rule counts without the row to back it. A holder keeps
+/// its single row (the `NOT EXISTS` guard — `Effect::ClaimSlot` stays
+/// the explicit, error-on-full claim), and a saturated pool claims
+/// nothing: the row can only exist below the configured limit.
+fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreError> {
+    tx.exec(
+        "UPDATE capacity_slots SET execution_id=?1 \
+         WHERE slot_id = (SELECT slot_id FROM capacity_slots \
+                          WHERE execution_id IS NULL AND slot_id < ?2 \
+                          LIMIT 1) \
+         AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1)",
+        params![execution_id.0, i64::from(tx.slot_limit()?)],
+    )?;
     Ok(())
 }
 

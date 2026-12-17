@@ -542,6 +542,7 @@ $ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T10
   "result": {
     "deferred": [],
     "holders": [],
+    "leaks": [],
     "limit": 1,
     "reservations": [],
     "used": 0

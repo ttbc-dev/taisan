@@ -39,10 +39,13 @@ pub enum Effect {
         execution: Execution,
     },
     /// Full-row write guarded by the state `work` read. The store enforces
-    /// the guard, not the transition's legality. A committed terminal state
-    /// also frees the execution's held capacity-slot row — a logged,
-    /// clamped release bound to the durable transition, not a silent write
-    /// (#593).
+    /// the guard, not the transition's legality. A committed non-holding
+    /// state (`queued`/`paused`/terminal) also frees the execution's held
+    /// capacity-slot row — a logged, clamped release bound to the durable
+    /// transition, not a silent write (#593, generalized by #324) — and an
+    /// update landing the execution in a holding state with no held row
+    /// claims a free one in the same commit, when a row below the
+    /// configured limit exists (#324 review).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,

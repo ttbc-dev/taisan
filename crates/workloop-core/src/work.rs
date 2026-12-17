@@ -4984,8 +4984,9 @@ pub fn admit_queued_role(
             })?;
         }
     }
-    // A paused/resumed Execution also retains its capacity slot; only a
-    // fresh admission must find a free one.
+    // A `waiting` Execution re-admitting under this seam (a Review or
+    // InvariantCheck mint) already holds its slot; anything else is a
+    // fresh admission and must find a free one.
     let holds_slot = tx
         .slot_holders()?
         .iter()
@@ -5103,6 +5104,16 @@ pub fn admit_queued_role(
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
         next.resume_note = None;
     }
+    // The claim lands before the state transition: `UpdateExecution`'s
+    // bound claim would otherwise see no held row and take a second one
+    // — the bound arm only fills a genuinely unheld holding-state
+    // resident, so the explicit claim must already stand when it runs
+    // (#324 review).
+    if !holds_slot {
+        tx.apply(&Effect::ClaimSlot {
+            execution_id: execution_id.clone(),
+        })?;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next.clone(),
         expected_state: execution.state.clone(),
@@ -5124,11 +5135,6 @@ pub fn admit_queued_role(
         usage.fix_invocations_used += 1;
     }
     tx.apply(&Effect::UpdateWorkUsage { usage })?;
-    if !holds_slot {
-        tx.apply(&Effect::ClaimSlot {
-            execution_id: execution_id.clone(),
-        })?;
-    }
     for res in resources {
         // Resources this Execution already holds stay held.
         if tx.reservation(&res.key())?.is_some() {

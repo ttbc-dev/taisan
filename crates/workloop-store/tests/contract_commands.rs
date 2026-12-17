@@ -4443,6 +4443,47 @@ fn a_transition_into_a_nonholding_state_releases_the_held_row() {
     assert_eq!(held(&store), 0, "entering queued freed the row");
 }
 
+/// #324 review: the claim side binds the same way — an update landing an
+/// Execution in a holding state with no held row claims a free one in
+/// the same commit, so a `queued`/`paused` record suppressed or
+/// discharged into `waiting` physically holds the slot the accounting
+/// rule counts it under. A holder never takes a second row, and a
+/// saturated pool claims nothing — the transition still commits.
+#[test]
+fn a_transition_into_a_holding_state_claims_a_free_row() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_w1, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc1"), NOW).unwrap());
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc2"), NOW).unwrap());
+    let (_w3, e3) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc3"), NOW).unwrap());
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // `waiting` holds one slot: a never-admitted `queued` record parked
+    // on the settle lane claims a free row, and the row is released and
+    // re-claimed across the `waiting → paused → waiting` span.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+
+    // A holder never takes a second row across holding-state moves.
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "still exactly one row");
+
+    // A saturated pool claims nothing: the suppression/discharge
+    // transition is correctness-mandatory and still commits — `used`
+    // already reads the limit there.
+    force_state(&store, &e2, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2);
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2, "a full pool commits without a row");
+}
+
 /// #324: a terminal-blocked record whose writer is unproven keeps its
 /// slot and the capacity surface reports the hold as
 /// retained-pending-proof, naming the missing proof — the status label
