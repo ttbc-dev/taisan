@@ -36,6 +36,7 @@
 
 use serde::Serialize;
 
+use crate::command::{CommandDecision, CommandId};
 use crate::domain::{
     EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
     RoundJudgment, WaitingReason, Work, WorkId,
@@ -182,7 +183,15 @@ pub enum JudgmentWaitItem {
         detail: String,
     },
     /// A commands row whose canonical payload could not be decoded.
-    UnreadableCommand { command_id: String, detail: String },
+    /// `work_id` is the owner recovered through durable links — the
+    /// recorded decision's target, then the intake candidate that
+    /// linked the command; `None` when neither names one.
+    UnreadableCommand {
+        command_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        work_id: Option<WorkId>,
+        detail: String,
+    },
 }
 
 /// A recorded Command reduced to release-path evidence.
@@ -445,6 +454,28 @@ fn classify_ownership(
     )
 }
 
+/// The Work an undecodable command still attributes to, recovered
+/// through links that survive payload corruption: the recorded
+/// decision's own target first, then the intake candidate that
+/// linked the command. A read failure or an absent link leaves the
+/// record unattributable — `None`.
+fn command_owner(tx: &dyn ReadView, command_id: &CommandId) -> Option<WorkId> {
+    if let Ok(Some(decision)) = tx.command_decision(command_id) {
+        let work_id = match decision {
+            CommandDecision::Accepted { work_id, .. } => work_id,
+            CommandDecision::Rejected {
+                current_work_id, ..
+            } => current_work_id,
+        };
+        if work_id.is_some() {
+            return work_id;
+        }
+    }
+    tx.intake_candidates_for_command(command_id)
+        .ok()
+        .and_then(|candidates| candidates.iter().find_map(|c| c.work_id.clone()))
+}
+
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
@@ -549,11 +580,15 @@ pub fn anomaly_census(
     }
 
     // Commands whose payload could not be decoded are unreadable
-    // records too — they can never prove a release happened.
+    // records too — they can never prove a release happened. The
+    // owning Work is recovered through links that survive payload
+    // corruption: the recorded decision's own target, then the
+    // intake candidate that linked the command.
     for c in &commands {
         if c.kind.is_none() {
             unreadable.push(JudgmentWaitItem::UnreadableCommand {
                 command_id: c.command_id.0.clone(),
+                work_id: command_owner(tx, &c.command_id),
                 detail: "canonical command payload undecodable".into(),
             });
         }

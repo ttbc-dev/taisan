@@ -621,8 +621,21 @@ pub fn detect_halt_conditions(
                     });
                 }
             }
-            JudgmentWaitItem::UnreadableCommand { command_id, detail } => {
-                if let Some(work_id) = scope.cloned() {
+            JudgmentWaitItem::UnreadableCommand {
+                command_id,
+                work_id,
+                detail,
+            } => {
+                // An attributed record answers only to its own scope;
+                // an unattributable one mints nothing — scoping it to
+                // an unrelated Work would record a misattributed
+                // episode. The census section still reports it.
+                let attributed = match (work_id, scope) {
+                    (Some(w), Some(s)) if w != s => None,
+                    (Some(w), _) => Some(w.clone()),
+                    (None, _) => None,
+                };
+                if let Some(work_id) = attributed {
                     detections.push(HaltDetection {
                         work_id,
                         halt_class: HaltClass::MissingInfo,
@@ -1079,6 +1092,21 @@ fn secret_key(key: &str) -> bool {
     )
 }
 
+/// The key a `key=`/`key:` separator names: the key-ish run —
+/// alphanumerics, `_`, quotes — immediately left of `end`, with any
+/// surrounding quotes dropped. Structural punctuation before the key
+/// (`{"token":` → `token`) does not hide it.
+fn key_at(token: &str, end: usize) -> &str {
+    let head = &token[..end];
+    let start = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'' | '`')))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    head[start..].trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
+}
+
 /// An auth-scheme keyword that introduces — but is not itself — the
 /// credential: the secret is the token that follows.
 fn scheme_keyword(token: &str) -> bool {
@@ -1142,15 +1170,17 @@ fn sanitize_text(raw: &str) -> SanitizedText {
             // `Authorization: Bearer <x>` — the scheme keyword is not
             // the credential; the token after it still is.
             redact_next = scheme_keyword(trimmed);
-        } else if pending_key && trimmed.starts_with('=') {
-            // `key = value` / `key =value`: the spaced form of `key=`.
+        } else if pending_key && trimmed.starts_with(['=', ':']) {
+            // `key = value` / `key : value`: the spaced form of
+            // `key=`/`key:`.
             sanitized = true;
             pending_key = false;
             if trimmed.len() == 1 {
-                out.push('=');
+                out.push(trimmed.chars().next().unwrap());
                 redact_next = true;
             } else {
-                out.push_str("=<redacted>");
+                out.push(trimmed.chars().next().unwrap());
+                out.push_str("<redacted>");
             }
         } else {
             pending_key = false;
@@ -1158,24 +1188,28 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                 out.push_str(trimmed);
                 redact_next = true;
                 sanitized = true;
-            } else if trimmed.ends_with('=') && secret_key(&trimmed[..trimmed.len() - 1]) {
-                // `key=` with the value as the next token.
-                out.push_str(trimmed);
-                redact_next = true;
-                sanitized = true;
-            } else if trimmed.ends_with(':') && secret_key(&trimmed[..trimmed.len() - 1]) {
-                // `key:` — `Authorization: Bearer x`,
-                // `"password": "x"`. The scheme-keyword rule above
-                // keeps a `Bearer`/`Basic` value redacted too.
-                out.push_str(trimmed);
-                redact_next = true;
-                sanitized = true;
-            } else if let Some(eq) = trimmed.find('=') {
-                let (key, value) = trimmed.split_at(eq);
-                let value = &value[1..];
-                if secret_key(key) || credential_shaped(value) {
-                    out.push_str(key);
-                    out.push_str("=<redacted>");
+            } else if let Some(sep) = trimmed.find(['=', ':']) {
+                // `key=value` / `key:value` — the separator may sit
+                // mid-token (`password:hunter2`) or behind structural
+                // punctuation (`{"token":"s3cret"}`). An empty value
+                // means the credential is the next token; a scheme
+                // keyword pushes it one token further.
+                let key = key_at(trimmed, sep);
+                let value = &trimmed[sep + 1..];
+                if secret_key(key) {
+                    out.push_str(&trimmed[..=sep]);
+                    sanitized = true;
+                    if value.is_empty() {
+                        redact_next = true;
+                    } else if scheme_keyword(value) {
+                        out.push_str(value);
+                        redact_next = true;
+                    } else {
+                        out.push_str("<redacted>");
+                    }
+                } else if credential_shaped(value) {
+                    out.push_str(&trimmed[..=sep]);
+                    out.push_str("<redacted>");
                     sanitized = true;
                 } else if credential_shaped(trimmed) {
                     out.push_str("<redacted>");
@@ -1183,7 +1217,9 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                 } else {
                     out.push_str(trimmed);
                 }
-            } else if secret_key(trimmed) {
+            } else if secret_key(key_at(trimmed, trimmed.len())) {
+                // A bare secret-key word — the `=`/`:` may arrive as
+                // its own token (`password = x`).
                 out.push_str(trimmed);
                 pending_key = true;
             } else if credential_shaped(trimmed) {
@@ -1289,6 +1325,10 @@ pub enum MaterializeOutcome {
     },
     /// The halt condition no longer holds — nothing is recorded.
     Cleared,
+    /// The condition would mint a new binding but the pass's
+    /// new-binding bound is spent — nothing is written; the caller
+    /// records it `held` for the next pass.
+    Held,
 }
 
 /// The decision-time basis the condition digest covers — built from
@@ -2050,12 +2090,15 @@ fn revisit_for(kind: &str) -> &'static str {
 /// Materialize one detected halt inside the caller's transaction:
 /// revalidate the condition, bind the basis, gather and sanitize the
 /// evidence, then commit the episode + snapshot + manifest + bodies
-/// atomically. Minted diagnosis requests stay `prepared` — capture
-/// authorizes no launch.
+/// atomically. `may_materialize` is the pass's new-binding budget —
+/// it gates only the point where a new binding would commit, after
+/// replay and clearance have already been decided. Minted diagnosis
+/// requests stay `prepared` — capture authorizes no launch.
 pub fn materialize_episode(
     tx: &mut dyn TxView,
     det: &HaltDetection,
     now_unix_seconds: i64,
+    may_materialize: bool,
 ) -> Result<MaterializeOutcome, StoreError> {
     if !condition_holds(tx, det)? {
         return Ok(MaterializeOutcome::Cleared);
@@ -2093,6 +2136,12 @@ pub fn materialize_episode(
             episode_id: existing.episode_id,
             snapshot_digest: existing.latest_snapshot_digest,
         });
+    }
+
+    // Only now is the outcome known to be a new binding — the bound
+    // gates exactly this point, never a replay or a clearance.
+    if !may_materialize {
+        return Ok(MaterializeOutcome::Held);
     }
 
     let drafts = gather_items(tx, det, &work)?;
@@ -2469,15 +2518,12 @@ pub fn service_halt_episodes(
         }
         // The bound counts new bindings only: a replayed or cleared
         // condition mints nothing, so counting it would let already-
-        // materialized conditions starve every later detection.
-        if report.materialized >= limit {
-            report
-                .held
-                .push((det.condition_key.clone(), "episode_limit".into()));
-            continue;
-        }
+        // materialized conditions starve every later detection. The
+        // gate therefore sits where the outcome is known — inside
+        // materialize_episode — not before the transaction runs.
         let key = det.condition_key.clone();
-        match store.transact(|tx| materialize_episode(tx, &det, clock())) {
+        let may_materialize = report.materialized < limit;
+        match store.transact(|tx| materialize_episode(tx, &det, clock(), may_materialize)) {
             Ok(MaterializeOutcome::Materialized {
                 escalated,
                 request_minted,
@@ -2489,6 +2535,7 @@ pub fn service_halt_episodes(
             }
             Ok(MaterializeOutcome::Replayed { .. }) => report.replayed += 1,
             Ok(MaterializeOutcome::Cleared) => report.cleared += 1,
+            Ok(MaterializeOutcome::Held) => report.held.push((key, "episode_limit".into())),
             Err(
                 StoreError::ConstraintConflict { .. }
                 | StoreError::StateConflict { .. }

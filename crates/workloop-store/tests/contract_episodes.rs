@@ -450,7 +450,7 @@ fn condition_cleared_before_capture_mints_nothing() {
         .unwrap();
 
     let outcome = store
-        .transact(|tx| materialize_episode(tx, det, NOW))
+        .transact(|tx| materialize_episode(tx, det, NOW, true))
         .unwrap();
     assert_eq!(outcome, MaterializeOutcome::Cleared);
     assert!(episodes_for(&store, &work_id).is_empty());
@@ -721,7 +721,7 @@ fn interrupted_materialization_commits_no_partial_snapshot() {
     // interrupted capture leaves no partial rows: the episode, its
     // snapshot, manifest, and bodies roll back together.
     let err: Result<(), StoreError> = store.transact(|tx| {
-        materialize_episode(tx, &det, NOW)?;
+        materialize_episode(tx, &det, NOW, true)?;
         Err(StoreError::Internal {
             detail: "simulated interruption".into(),
         })
@@ -953,15 +953,16 @@ fn credential_spans_redacted_across_token_boundaries() {
     let store = SqliteStore::in_memory(1).unwrap();
     // Secret material in the shapes a token-start-only sanitizer
     // misses: punctuation-wrapped, URL userinfo, an unrecognized
-    // key=, spaced `key = value`, a `key:` scheme pair, and a
-    // JSON-quoted colon pair.
+    // key=, spaced `key = value`, a `key:` scheme pair, a
+    // JSON-quoted colon pair, an unspaced `key:value`, and a
+    // JSON `{"key":"value"}` span.
     let ghp = "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
     let sk = "sk-projAbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
     let basic = "dXNlcjpwYXNzd29yZA0KAAA=";
     let intent = format!(
         "see `code {ghp}` and https://ci:{ghp}@example.invalid/x ; \
          openai={sk} password = hunter2s3cret Authorization: Basic {basic} ; \
-         \"token\": \"{sk}\""
+         \"token\": \"{sk}\" password:col0nseek {{\"token\":\"jsonv4l\"}}"
     );
     let (work_id, eid) = submit_intent(&store, "byp", &intent);
     pause(&store, &eid, "repair: needs human");
@@ -974,7 +975,7 @@ fn credential_spans_redacted_across_token_boundaries() {
     let spec = items.iter().find(|i| i.item_key == "spec").unwrap();
     assert_eq!(spec.state, SnapshotItemState::Captured, "{spec:?}");
     assert!(spec.sanitized, "{spec:?}");
-    for secret in [ghp, sk, basic, "hunter2s3cret"] {
+    for secret in [ghp, sk, basic, "hunter2s3cret", "col0nseek", "jsonv4l"] {
         for item in &items {
             if let Some(digest) = &item.item_digest {
                 let body = store
@@ -1070,4 +1071,117 @@ fn shared_evidence_body_reports_the_requesting_snapshot() {
         .transact(|tx| tx.episode_evidence(&work_digests[0], "snapshot-digest-not-its-owner"))
         .unwrap();
     assert!(foreign.is_none(), "{foreign:?}");
+}
+
+#[test]
+fn undecodable_commands_mint_on_the_owning_work() {
+    // File-backed store so a second connection can plant the
+    // undecodable rows the typed API never writes: one command whose
+    // payload is corrupt but whose recorded decision still names the
+    // owning Work, and one whose decision is undecodable too.
+    let unique = format!(
+        "taisan-episode-cmdowner-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_a, _ea) = submit(&store, "uca");
+    let (work_b, _eb) = submit(&store, "ucb");
+    let decision = serde_json::to_string(&CommandDecision::Accepted {
+        command_id: CommandId("cmd-owned".into()),
+        work_id: Some(work_a.clone()),
+        work_version: None,
+        effect: CommandEffect::StateChanged,
+        committed_at: 10,
+    })
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli', 'human', 'op', \
+             'k1', 'd', X'FFFE', 'cmd-owned', ?1, 999998)",
+            rusqlite::params![decision],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli', 'human', 'op', \
+             'k2', 'd', X'FFFE', 'cmd-orphan', 'not-json', 999999)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // The attributed record mints on its owning Work in an unscoped
+    // pass; a scope on another Work must not claim it, and the
+    // unattributable row mints nothing anywhere.
+    let scoped_b = detections(&store, Some(&work_b));
+    assert!(
+        !scoped_b
+            .iter()
+            .any(|d| d.condition_key.starts_with("unreadable_command:")),
+        "a foreign scope must not claim the record: {scoped_b:?}"
+    );
+    let all = detections(&store, None);
+    let owned: Vec<_> = all
+        .iter()
+        .filter(|d| d.condition_key.starts_with("unreadable_command:"))
+        .collect();
+    assert_eq!(owned.len(), 1, "{all:?}");
+    assert_eq!(owned[0].work_id, work_a);
+    assert_eq!(owned[0].subject_id.as_deref(), Some("cmd-owned"));
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+    let episodes = episodes_for(&store, &work_a);
+    assert_eq!(episodes.len(), 1, "{episodes:?}");
+    assert_eq!(episodes[0].subject_id.as_deref(), Some("cmd-owned"));
+    assert!(
+        episodes_for(&store, &work_b).is_empty(),
+        "no episode lands on the unrelated Work"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_spent_budget_gates_only_new_bindings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_a, _ea) = paused_work(&store, "spa");
+    let first = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(first.materialized, 1, "{first:?}");
+    let det_a = detections(&store, None).into_iter().next().unwrap();
+
+    // may_materialize=false — the pass bound is spent. The gate sits
+    // where the outcome is known: a replaying condition is still
+    // reported as a replay, never held before the transaction runs.
+    let replay = store
+        .transact(|tx| materialize_episode(tx, &det_a, NOW, false))
+        .unwrap();
+    assert!(
+        matches!(replay, MaterializeOutcome::Replayed { .. }),
+        "{replay:?}"
+    );
+
+    // A condition that would mint a new binding reports Held — and
+    // writes nothing — while the bound is spent.
+    let (work_b, _eb) = paused_work(&store, "spb");
+    let det_b = detections(&store, None)
+        .into_iter()
+        .find(|d| d.work_id == work_b)
+        .unwrap();
+    let held = store
+        .transact(|tx| materialize_episode(tx, &det_b, NOW, false))
+        .unwrap();
+    assert_eq!(held, MaterializeOutcome::Held);
+    assert!(episodes_for(&store, &work_b).is_empty());
 }
