@@ -4523,6 +4523,86 @@ fn a_transition_into_a_holding_state_claims_a_free_row() {
     assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
 }
 
+/// #324 review: the bound claim honors the same saturation rule
+/// admission enforces — a pool at or over the configured limit claims
+/// nothing, even while a free row sits below the bound. After a shrink
+/// leaves a held row past the bound, that overhang still counts toward
+/// `used`: a transition into a holding state must not push `used`
+/// further above the limit — the resident lands `unbacked` and the
+/// transition still commits.
+#[test]
+fn a_shrink_overhang_blocks_the_bound_claim_below_the_bound() {
+    let root = std::env::temp_dir().join(format!("workloop-shrink-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (e2, e3);
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (_w1, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov1"), NOW).unwrap(),
+        );
+        let (_w2, e2_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov2"), NOW).unwrap(),
+        );
+        let (_w3, e3_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov3"), NOW).unwrap(),
+        );
+        e2 = e2_;
+        e3 = e3_;
+        force_state(&store, &e1, ExecutionState::Waiting);
+        force_state(&store, &e2, ExecutionState::Waiting);
+        // e1 drains slot 0 — the freed low row is what used to invite a
+        // claim the overhang should have refused.
+        force_state(&store, &e1, ExecutionState::Paused);
+        assert_eq!(
+            store.transact(|tx| tx.slot_holders()).unwrap().len(),
+            1,
+            "e2 holds slot 1 alone"
+        );
+    }
+    // Reopening with a smaller capacity keeps e2's held row past the
+    // bound: `used` already reads the limit before anything new lands.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_limit()).unwrap(), 1);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the over-limit pool claims nothing — used must not grow past the bound"
+    );
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "no claim record is minted"
+    );
+
+    // The rowless hold is named, not silent — the same surface a
+    // saturated pool uses.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(
+        view.unbacked,
+        vec![e3.clone()],
+        "the overhang hold is named"
+    );
+
+    // When the overhang drains, the resident re-claims on its next
+    // holding-state update.
+    force_state(&store, &e2, ExecutionState::Paused);
+    force_state(&store, &e3, ExecutionState::Uncertain);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "e3 claims once a row below the bound is actually free"
+    );
+    assert_eq!(claim_records(&store, &e3).len(), 1);
+}
+
 /// #324: a terminal-blocked record whose writer is unproven keeps its
 /// slot and the capacity surface reports the hold as
 /// retained-pending-proof, naming the missing proof — the status label

@@ -3109,10 +3109,12 @@ fn update_execution(
     // resident with no row — a `queued`/`paused` Execution suppressed or
     // discharged into `waiting` — claims a free row in the transition's
     // own commit, so the accounting rule's "waiting holds one slot" is a
-    // ledger fact and not only a release boundary. A saturated pool
-    // claims nothing: the transition is correctness-mandatory and cannot
-    // be refused, and `used` already reads the limit there — the
-    // resident re-claims on a later update or competes at re-admission.
+    // ledger fact and not only a release boundary. A pool at or over the
+    // configured limit claims nothing — the held count, not just a free
+    // row below the bound, decides; shrink overhang leaves `used` at or
+    // over the limit and the transition is correctness-mandatory and
+    // cannot be refused — the resident lands `unbacked` and re-claims on
+    // a later update or competes at re-admission.
     // The claim is logged the same way: `claim_free_slot` records it on
     // `event_log` when a row is taken.
     if !e.state.holds_capacity() {
@@ -3156,8 +3158,12 @@ fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreErro
 /// never passed admission would otherwise sit in a holding state the
 /// accounting rule counts without the row to back it. A holder keeps
 /// its single row (the `NOT EXISTS` guard — `Effect::ClaimSlot` stays
-/// the explicit, error-on-full claim), and a saturated pool claims
-/// nothing: the row can only exist below the configured limit.
+/// the explicit, error-on-full claim), and a pool at or over the
+/// configured limit claims nothing: saturation is the held-count rule
+/// admission enforces (`slot_holders().len() >= slot_limit()`), so a
+/// free row below the bound does not alone authorize a claim — after a
+/// shrink leaves rows held past the bound, a free low row would
+/// otherwise push `used` above the limit the configuration sets.
 /// The claim is a logged one — an `Effect::ClaimSlot` record lands on
 /// `event_log` exactly when a row is taken, so the audit log never
 /// diverges from the live table (the log records the mutation, not the
@@ -3168,7 +3174,9 @@ fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreE
          WHERE slot_id = (SELECT slot_id FROM capacity_slots \
                           WHERE execution_id IS NULL AND slot_id < ?2 \
                           LIMIT 1) \
-         AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1)",
+         AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1) \
+         AND (SELECT COUNT(*) FROM capacity_slots \
+              WHERE execution_id IS NOT NULL) < ?2",
         params![execution_id.0, i64::from(tx.slot_limit()?)],
     )?;
     if n > 0 {
