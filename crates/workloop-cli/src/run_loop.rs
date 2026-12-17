@@ -1413,21 +1413,18 @@ pub fn run_pass<H: HostDriver>(
                 scope.is_some(),
             );
             // The window's two legs each own a bounded share: the
-            // read-only reconcile pass ends by the first half of the
-            // class budget measured from the same gate read, and the
-            // write drain keeps the window's remainder. A reconcile
-            // backlog — or one slow reconcile read — can therefore
-            // never consume the drain's share, so outbox writes make
-            // bounded progress every pass. A scoped pass consults no
-            // budgets: both legs share the slot.
-            let reconcile_deadline = if scope.is_none() {
-                class_deadline.min(
-                    gate_now
-                        .saturating_add((pass.settings.maintenance.host_outbox_seconds / 2) as i64),
-                )
-            } else {
-                class_deadline
-            };
+            // read-only reconcile pass ends by the midpoint of the
+            // effective window the legs share — the class window on a
+            // bounded pass, the granted slice on an exempt
+            // (escalated or scoped) pass — and the write drain keeps
+            // the remainder. The share is window-derived, never
+            // budget-derived, so an exempt slot is never re-bounded by
+            // the maintenance sub-budget; and a reconcile backlog —
+            // or one slow reconcile read — can never consume the
+            // drain's share, so outbox writes make bounded progress
+            // every pass.
+            let reconcile_deadline = class_deadline
+                .min(gate_now.saturating_add(class_deadline.saturating_sub(gate_now) / 2));
             let result = pass
                 .host
                 .reconcile_outbox_bounded(
@@ -6499,6 +6496,236 @@ mod tests {
         assert!(
             reconcile < drain,
             "the reconcile leg ends by the window's first half; the drain keeps the remainder"
+        );
+    }
+
+    /// A starvation-escalated outbox slot is exempt from the class
+    /// window — and the leg split is window-derived, not
+    /// budget-derived: the reconcile leg ends by the granted slice's
+    /// midpoint, never by `maintenance.host_outbox_seconds / 2`
+    /// (~7.5 s under the default 15 s budget), and the drain keeps
+    /// the rest (#329 review: re-bounding an escalated leg by the
+    /// configured budget would re-impose the window the escalation
+    /// just exempted).
+    #[test]
+    fn an_escalated_outbox_slot_splits_the_granted_slice_not_the_budget() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let mut schedule = TickSchedule::default();
+        let state_root = pass_state_root();
+        let calls = std::cell::Cell::new(0u32);
+        let mut blown = || {
+            let c = calls.get() + 1;
+            calls.set(c);
+            if c == 1 { NOW } else { NOW + TICK as i64 }
+        };
+        // The first blown pass defers every gated phase — host_outbox's
+        // single-deferral bound is spent.
+        run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &settings,
+                supervisor: None,
+                host: &mut adapter,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut blown,
+            &|| false,
+        );
+        // The second pass escalates host_outbox under a fresh bounded
+        // slice of one tick while every other gated phase still defers.
+        calls.set(0);
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &settings,
+                supervisor: None,
+                host: &mut adapter,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut blown,
+            &|| false,
+        );
+        assert_eq!(
+            report.phases[4].status, "completed",
+            "the escalated pass runs the outbox phase: {:?}",
+            report.phases[4]
+        );
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(
+            deadlines.len(),
+            2,
+            "only the escalated phase installed read deadlines: {deadlines:?}"
+        );
+        let reconcile = deadlines[0].expect("the reconcile leg installs its own deadline");
+        let drain = deadlines[1].expect("the drain installs its own deadline");
+        assert!(
+            reconcile > std::time::Instant::now() + std::time::Duration::from_secs(20),
+            "the escalated reconcile leg shares the granted slice (a full tick), \
+             not the maintenance half-budget: {reconcile:?}"
+        );
+        assert!(reconcile < drain, "the drain keeps the slice's remainder");
+    }
+
+    /// A deadline that trips at the loop head *after* the last intent
+    /// was drained stopped no work: the remainder is empty and the
+    /// report must not claim a window cut — otherwise the phase
+    /// stamps `cut=maintenance.host_outbox` for a drain that finished
+    /// everything in front of it (#329 review).
+    #[test]
+    fn an_empty_drain_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-drain-cut");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/drained", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut host = FixtureGithub::new();
+        let mut calls = 0u32;
+        let report = host
+            .apply_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(report.attempted, 1, "the single intent drained: {report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// The same honesty holds on the read-only leg: a reconcile whose
+    /// deadline trips only after every outstanding intent was
+    /// examined carries an empty remainder and no cut flag.
+    #[test]
+    fn an_empty_reconcile_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-reconcile-cut");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/examined", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let host = FixtureGithub::new();
+        let mut calls = 0u32;
+        let report = host
+            .reconcile_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(
+            report.examined, 1,
+            "the single intent was examined: {report:?}"
+        );
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// The production adapter's drain follows the same rule.
+    #[test]
+    fn an_empty_production_drain_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-prod-drain");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/prod-drained", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut fake = FakeGitHub::new();
+        fake.branches.insert(cfg_key("work/prod-drained"), Ok(None));
+        let mut adapter = production_adapter(fake);
+        let mut calls = 0u32;
+        let report = adapter
+            .apply_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(report.attempted, 1, "the single intent drained: {report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// And the production adapter's reconcile leg.
+    #[test]
+    fn an_empty_production_reconcile_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-prod-reconcile");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/prod-examined", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let mut calls = 0u32;
+        let report = adapter
+            .reconcile_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(
+            report.examined, 1,
+            "the single intent was examined: {report:?}"
+        );
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
         );
     }
 

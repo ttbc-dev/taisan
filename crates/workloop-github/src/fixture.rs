@@ -1529,10 +1529,16 @@ impl FixtureGithub {
                 let reason = if report.attempted >= max_items {
                     "max_items"
                 } else {
-                    report.deadline_cut = true;
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was attempted leaves an empty remainder
+                // and stamps no cut.
+                if reason == "deadline" {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -1665,9 +1671,7 @@ impl FixtureGithub {
         let mut examined = std::collections::HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
-                if report.examined < max_items {
-                    report.deadline_cut = true;
-                }
+                let by_deadline = report.examined < max_items;
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -1678,6 +1682,13 @@ impl FixtureGithub {
                         .map(|i| i.action_id)
                         .collect())
                 })?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was examined leaves an empty remainder
+                // and stamps no cut.
+                if by_deadline {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
