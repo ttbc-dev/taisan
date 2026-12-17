@@ -38,8 +38,8 @@ use serde::Serialize;
 
 use crate::command::{CommandDecision, CommandId};
 use crate::domain::{
-    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
-    RoundJudgment, WaitingReason, Work, WorkId,
+    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, RepairPrerequisite,
+    ReviewRound, RoundJudgment, WaitingReason, Work, WorkId,
 };
 use crate::identity::{HostInstanceId, RepositoryRef, SourceGate};
 use crate::store::{CommandRecord, OutboxHoldKind, ReadView, StoreError};
@@ -166,6 +166,10 @@ pub enum JudgmentWaitItem {
         work_id: WorkId,
         execution_id: ExecutionId,
         pause_reason: Option<String>,
+        /// The pause's recorded prerequisites — halt classification
+        /// needs them to distinguish an operator-decision wait from a
+        /// provider or budget stop without a second read.
+        repair_prerequisites: Vec<RepairPrerequisite>,
         paused_since_unix_seconds: Option<i64>,
     },
     /// A durable record the census could not decode; reported instead
@@ -692,6 +696,7 @@ pub fn anomaly_census(
                         work_id: work_id.clone(),
                         execution_id: e.id.clone(),
                         pause_reason: e.pause_reason.clone(),
+                        repair_prerequisites: e.repair_prerequisites.clone(),
                         paused_since_unix_seconds: e.paused_since_unix_seconds,
                     });
                 }

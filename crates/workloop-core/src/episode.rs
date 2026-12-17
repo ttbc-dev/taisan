@@ -33,8 +33,7 @@ use crate::census::{
     ParkedDeferral, ReleasedWaitBlock, SourceGateItem,
 };
 use crate::domain::{
-    Execution, ExecutionId, ExecutionState, RepairPrerequisite, Work, WorkId, canonical_json,
-    sha256_hex,
+    ExecutionId, ExecutionState, RepairPrerequisite, Work, WorkId, canonical_json, sha256_hex,
 };
 use crate::identity::{HostInstanceId, SourceGate};
 use crate::store::{OutboxHoldKind, ReadView, Store, StoreError, TxView};
@@ -563,12 +562,14 @@ pub fn detect_halt_conditions(
                 work_id,
                 execution_id,
                 pause_reason,
+                repair_prerequisites,
                 paused_since_unix_seconds,
             } => {
                 census_executions.push(execution_id.clone());
+                let halt_class = classify_paused(pause_reason.as_deref(), repair_prerequisites);
                 detections.push(HaltDetection {
                     work_id: work_id.clone(),
-                    halt_class: HaltClass::ReviewFix,
+                    halt_class,
                     subject_kind: SubjectKind::Execution,
                     subject_id: Some(execution_id.0.clone()),
                     condition_key: format!(
@@ -581,7 +582,7 @@ pub fn detect_halt_conditions(
                         "paused judgment wait unacknowledged: {}",
                         pause_reason.as_deref().unwrap_or("no recorded reason")
                     ),
-                    escalation_hint: None,
+                    escalation_hint: paused_escalation_hint(halt_class),
                     revalidate: Revalidate::ExecutionState {
                         execution_id: execution_id.clone(),
                         state: ExecutionState::Paused,
@@ -852,16 +853,11 @@ pub fn detect_halt_conditions(
                 },
             }),
             ExecutionState::Paused => {
-                let halt_class = classify_paused(&execution);
-                let hint = match halt_class {
-                    HaltClass::ApprovalSpec => {
-                        Some("a required human decision is outstanding".into())
-                    }
-                    HaltClass::ResourceAuth => {
-                        Some("resource/auth preconditions are human-gated".into())
-                    }
-                    _ => None,
-                };
+                let halt_class = classify_paused(
+                    execution.pause_reason.as_deref(),
+                    &execution.repair_prerequisites,
+                );
+                let hint = paused_escalation_hint(halt_class);
                 Some(HaltDetection {
                     work_id: execution.work_id.clone(),
                     halt_class,
@@ -915,8 +911,11 @@ pub fn detect_halt_conditions(
 /// map to: provider-side repair refusals are H3, budget-coded
 /// exhaustions are H4, a recorded operator-decision prerequisite is
 /// H6, and an unexplained pause is H5.
-fn classify_paused(execution: &Execution) -> HaltClass {
-    let reason = execution.pause_reason.as_deref().unwrap_or("");
+fn classify_paused(
+    pause_reason: Option<&str>,
+    repair_prerequisites: &[RepairPrerequisite],
+) -> HaltClass {
+    let reason = pause_reason.unwrap_or("");
     if reason.starts_with("repair:") {
         return HaltClass::ProviderError;
     }
@@ -926,13 +925,21 @@ fn classify_paused(execution: &Execution) -> HaltClass {
     {
         return HaltClass::ResourceAuth;
     }
-    if execution
-        .repair_prerequisites
-        .contains(&RepairPrerequisite::OperatorDecision)
-    {
+    if repair_prerequisites.contains(&RepairPrerequisite::OperatorDecision) {
         return HaltClass::ApprovalSpec;
     }
     HaltClass::MissingInfo
+}
+
+/// The escalation hint a paused-execution class carries — identical
+/// whether the detection came from the census's judgment_waits leg
+/// or the execution-state leg.
+fn paused_escalation_hint(halt_class: HaltClass) -> Option<String> {
+    match halt_class {
+        HaltClass::ApprovalSpec => Some("a required human decision is outstanding".into()),
+        HaltClass::ResourceAuth => Some("resource/auth preconditions are human-gated".into()),
+        _ => None,
+    }
 }
 
 /// The snake_case name an ExecutionState serializes to.
@@ -1083,25 +1090,36 @@ fn credential_char(c: char) -> bool {
 }
 
 /// A word naming a credential-bearing key. Quotes around the key
-/// (`"password":`) are punctuation, not part of the name.
+/// (`"password":`) are punctuation, not part of the name, and `-`
+/// normalizes to `_` so `api-key` and `api_key` are the same word.
+/// Beyond the literal list, the `*_token` / `*_secret` / `*_key`
+/// families name credential-bearing slots (`access_token`,
+/// `client_secret`, `private_key`, …); unseparated spellings like
+/// `apikey` stay literal.
 fn secret_key(key: &str) -> bool {
-    let k = key.trim_matches(|c: char| c == '"' || c == '\'' || c == '`');
+    let k = key
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
+        .to_ascii_lowercase()
+        .replace('-', "_");
     matches!(
-        k.to_ascii_lowercase().as_str(),
+        k.as_str(),
         "token" | "password" | "secret" | "api_key" | "apikey" | "authorization"
-    )
+    ) || k.ends_with("_token")
+        || k.ends_with("_secret")
+        || k.ends_with("_key")
 }
 
 /// The key a `key=`/`key:` separator names: the key-ish run —
-/// alphanumerics, `_`, quotes — immediately left of `end`, with any
-/// surrounding quotes dropped. Structural punctuation before the key
-/// (`{"token":` → `token`) does not hide it.
+/// alphanumerics, `_`, `-`, quotes — immediately left of `end`, with
+/// any surrounding quotes dropped. Structural punctuation before the
+/// key (`{"token":` → `token`) does not hide it, and `-` is inside
+/// the run so `api-key`/`access-token` resolve whole.
 fn key_at(token: &str, end: usize) -> &str {
     let head = &token[..end];
     let start = head
         .char_indices()
         .rev()
-        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'' | '`')))
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '"' | '\'' | '`')))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     head[start..].trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
@@ -1130,9 +1148,14 @@ fn credential_shaped(token: &str) -> bool {
     if t.len() < 8 {
         return false;
     }
+    // A prefix begins a credential span at token start or right after
+    // any non-alphanumeric delimiter — `/`, `=`, `@`, quotes, `:`
+    // all count, so `https://ghp_x@host` and `key=sk_...` redact.
+    // An alphanumeric byte before the prefix means the match is
+    // interior to a longer word (`mask-`, `ask-`, `9sk-`) and stays.
     if CREDENTIAL_PREFIXES.iter().any(|p| {
         t.match_indices(p)
-            .any(|(i, _)| i == 0 || !credential_char(t.as_bytes()[i - 1] as char))
+            .any(|(i, _)| i == 0 || !t.as_bytes()[i - 1].is_ascii_alphanumeric())
     }) {
         return true;
     }
@@ -1247,6 +1270,23 @@ fn sanitize_text(raw: &str) -> SanitizedText {
     }
 }
 
+/// Whether every string leaf in `value` reduced to the `<redacted>`
+/// marker or whitespace — the credential was the content; only
+/// structural numbers/bools/nulls remain, no usable text evidence.
+/// Only consulted when the sanitizer already fired, so a doc that is
+/// all-redacted strings is "entirely credential-shaped".
+fn fully_redacted(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            let t = s.trim();
+            t.is_empty() || t == "<redacted>"
+        }
+        Value::Array(items) => items.iter().all(fully_redacted),
+        Value::Object(map) => map.values().all(fully_redacted),
+        _ => true,
+    }
+}
+
 /// Walk a JSON document sanitizing every string value in place —
 /// the uniform boundary: any text captured from a durable record can
 /// carry untrusted or secret-shaped material, so every string field
@@ -1325,10 +1365,12 @@ pub enum MaterializeOutcome {
     },
     /// The halt condition no longer holds — nothing is recorded.
     Cleared,
-    /// The condition would mint a new binding but the pass's
-    /// new-binding bound is spent — nothing is written; the caller
-    /// records it `held` for the next pass.
-    Held,
+    /// The condition would mint a new binding but a bound is spent —
+    /// nothing is written; the caller records it `held` for the next
+    /// pass. `reason` names which bound: `episode_limit` (the per-tick
+    /// budget) or `work_episode_bound` (the durable
+    /// `diagnosis.work.max_episodes` cap on distinct bindings).
+    Held { reason: &'static str },
 }
 
 /// The decision-time basis the condition digest covers — built from
@@ -1340,8 +1382,15 @@ fn gather_basis(tx: &dyn TxView, det: &HaltDetection, work: &Work) -> Result<Val
     // Head/base: the adopted binding is the durable anchor for adopted
     // Work; otherwise the newest sealed round's diff target or the
     // newest adopted-artifact provenance row is the recorded head —
-    // `null` is honest content for "no durable head bound".
-    let (head, base) = recorded_head_base(tx, work);
+    // `null` is honest content for "no durable head bound". A failed
+    // read degrades to a read_error marker, never silent null.
+    let (head, base) = match recorded_head_base(tx, work) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let marker = json!({ "read_error": e.to_string() });
+            (marker.clone(), marker)
+        }
+    };
     // Finding-set digests over the work's sealed rounds.
     let finding_set: Value = match tx.rounds_for_work(&det.work_id) {
         Ok(rounds) => {
@@ -1407,19 +1456,19 @@ fn gather_basis(tx: &dyn TxView, det: &HaltDetection, work: &Work) -> Result<Val
 /// anchor first, then the newest sealed round's diff target, then the
 /// newest adopted-artifact provenance row. `null` where nothing is
 /// recorded — captured content, not a gap.
-fn recorded_head_base(tx: &dyn TxView, work: &Work) -> (Value, Value) {
+fn recorded_head_base(tx: &dyn TxView, work: &Work) -> Result<(Value, Value), StoreError> {
     // The Work's current diff target — the same derivation every
     // head comparison uses: the latest observed `ChangeHead` for the
     // bound change, so a moved head digests differently. For Work
     // without a recorded change (nothing opened yet), fall back to
     // the newest sealed round's target then the newest adopted
     // artifact's pinned object.
-    if let Ok(Some(target)) = crate::work::current_target(tx, &work.id) {
-        return (json!(target.head), json!(target.base));
+    if let Some(target) = crate::work::current_target(tx, &work.id)? {
+        return Ok((json!(target.head), json!(target.base)));
     }
-    let rounds = tx.rounds_for_work(&work.id).unwrap_or_default();
+    let rounds = tx.rounds_for_work(&work.id)?;
     let newest_round = rounds.iter().max_by_key(|r| r.seq);
-    let artifacts = tx.adopted_artifacts_for_work(&work.id).unwrap_or_default();
+    let artifacts = tx.adopted_artifacts_for_work(&work.id)?;
     let newest_artifact = artifacts.iter().max_by_key(|a| a.recorded_seq);
     let head = newest_round
         .map(|r| json!(r.target.head))
@@ -1430,7 +1479,7 @@ fn recorded_head_base(tx: &dyn TxView, work: &Work) -> (Value, Value) {
         .map(|b| json!(b))
         .or_else(|| newest_artifact.map(|a| json!(a.base)))
         .unwrap_or(Value::Null);
-    (head, base)
+    Ok((head, base))
 }
 
 /// One gather step: read the source and shape the item document, or
@@ -1442,7 +1491,13 @@ fn gather_items(
     work: &Work,
 ) -> Result<Vec<ItemDraft>, StoreError> {
     let mut items: Vec<ItemDraft> = Vec::new();
-    let required_subject_execution = det.subject_kind == SubjectKind::Execution;
+    // Execution and Deferral subjects both name an execution id —
+    // a parked deferral's evidence is that execution's record, never
+    // the work's currently-active one.
+    let required_subject_execution = matches!(
+        det.subject_kind,
+        SubjectKind::Execution | SubjectKind::Deferral
+    );
     let round_subject = matches!(det.subject_kind, SubjectKind::Round | SubjectKind::Finding);
     let writer_halt = det.halt_class == HaltClass::UnknownWriterEffect;
     let resource_halt = det.halt_class == HaltClass::ResourceAuth;
@@ -1597,42 +1652,53 @@ fn gather_items(
         None => {}
     }
 
-    // head — the durably bound head/base pair (possibly null).
-    let (head, base) = recorded_head_base(tx, work);
-    let admission_anchor = work.change_binding.as_ref().map(|b| {
-        json!({
-            "change": b.change,
-            "source_branch": b.source_branch,
-            "target_branch": b.target_branch,
-            "head": b.head,
-            "base": b.base,
-        })
-    });
-    let arm_binding = tx
-        .change_binding_for_work(&work.id)
-        .ok()
-        .flatten()
-        .map(|b| {
-            json!({
-                "change_request": b.change_request,
-                "target_branch": b.target_branch,
-                "base": b.base,
-                "target_revision": b.target_revision,
-                "provenance": b.provenance,
-            })
-        });
+    // head — the durably bound head/base pair (possibly null). A
+    // failed head/base read gaps the item; a failed binding read
+    // records a marker field — neither degrades to silent null.
+    let head_content = match recorded_head_base(tx, work) {
+        Ok((head, base)) => {
+            let admission_anchor = work.change_binding.as_ref().map(|b| {
+                json!({
+                    "change": b.change,
+                    "source_branch": b.source_branch,
+                    "target_branch": b.target_branch,
+                    "head": b.head,
+                    "base": b.base,
+                })
+            });
+            let arm_binding = match tx.change_binding_for_work(&work.id) {
+                Ok(b) => b
+                    .map(|b| {
+                        json!({
+                            "change_request": b.change_request,
+                            "target_branch": b.target_branch,
+                            "base": b.base,
+                            "target_revision": b.target_revision,
+                            "provenance": b.provenance,
+                        })
+                    })
+                    .unwrap_or(Value::Null),
+                Err(e) => json!({ "read_error": e.to_string() }),
+            };
+            ItemContent::Value(json!({
+                "head": head,
+                "base": base,
+                "admission_anchor": admission_anchor,
+                "arm_binding": arm_binding,
+            }))
+        }
+        Err(e) => ItemContent::Gap {
+            detail: e.to_string(),
+            revisit: "census re-derivation",
+        },
+    };
     items.push(ItemDraft {
         item_key: "head",
         kind: "head",
         binding: "head",
         trust: EvidenceTrust::Derived,
         required: false,
-        content: ItemContent::Value(json!({
-            "head": head,
-            "base": base,
-            "admission_anchor": admission_anchor,
-            "arm_binding": arm_binding,
-        })),
+        content: head_content,
         truncated: false,
     });
 
@@ -1643,7 +1709,16 @@ fn gather_items(
                 let total = invocations.len();
                 let mut doc = Vec::new();
                 for inv in invocations.iter().take(MAX_LIST_ITEMS) {
-                    let request = tx.request(&inv.request_id).ok().flatten();
+                    let request = match tx.request(&inv.request_id) {
+                        Ok(r) => r.map(|r| {
+                            json!({
+                                "role": r.role,
+                                "spec_revision": r.spec_revision,
+                                "resume_note": r.resume_note,
+                            })
+                        }),
+                        Err(e) => Some(json!({ "read_error": e.to_string() })),
+                    };
                     doc.push(json!({
                         "invocation_id": inv.id.0,
                         "request_id": inv.request_id,
@@ -1651,11 +1726,7 @@ fn gather_items(
                         "state": inv.state,
                         "process_identity_recorded": inv.process_identity.is_some(),
                         "descendants": inv.descendants.len(),
-                        "request": request.map(|r| json!({
-                            "role": r.role,
-                            "spec_revision": r.spec_revision,
-                            "resume_note": r.resume_note,
-                        })),
+                        "request": request,
                     }));
                 }
                 (
@@ -1699,7 +1770,17 @@ fn gather_items(
             let mut truncated = total > MAX_LIST_ITEMS;
             let mut doc = Vec::new();
             for round in rounds.iter().take(MAX_LIST_ITEMS) {
-                let judgment = tx.judgment_for_round(&round.id).ok().flatten();
+                let judgment = match tx.judgment_for_round(&round.id) {
+                    Ok(j) => j.map(|j| {
+                        json!({
+                            "id": j.id,
+                            "set_digest": j.set_digest,
+                            "actor_id": j.actor_id,
+                            "decision_count": j.decisions.len(),
+                        })
+                    }),
+                    Err(e) => Some(json!({ "read_error": e.to_string() })),
+                };
                 let occurrences = tx.occurrences(&round.id);
                 match occurrences {
                     Ok(occurrences) => {
@@ -1712,12 +1793,7 @@ fn gather_items(
                             "set_digest": round.set_digest,
                             "completeness": round.completeness,
                             "generation": round.generation,
-                            "judgment": judgment.map(|j| json!({
-                                "id": j.id,
-                                "set_digest": j.set_digest,
-                                "actor_id": j.actor_id,
-                                "decision_count": j.decisions.len(),
-                            })),
+                            "judgment": judgment,
                             "occurrences_total": occurrences.len(),
                             "occurrences": occurrences
                                 .iter()
@@ -1740,12 +1816,7 @@ fn gather_items(
                             "set_digest": round.set_digest,
                             "completeness": round.completeness,
                             "generation": round.generation,
-                            "judgment": judgment.map(|j| json!({
-                                "id": j.id,
-                                "set_digest": j.set_digest,
-                                "actor_id": j.actor_id,
-                                "decision_count": j.decisions.len(),
-                            })),
+                            "judgment": judgment,
                             "occurrences_read_error": e.to_string(),
                         }));
                     }
@@ -1909,13 +1980,18 @@ fn gather_items(
                 let mut unresolved = Vec::new();
                 for inv in &invocations {
                     if inv.state.is_unresolved_writer() {
-                        let stop = tx.stop_intent(&inv.id).ok().flatten();
+                        let stop = match tx.stop_intent(&inv.id) {
+                            Ok(s) => json!(s.is_some()),
+                            // An unreadable stop-intent record is
+                            // marked, never reported as "no stop".
+                            Err(e) => json!({ "read_error": e.to_string() }),
+                        };
                         unresolved.push(json!({
                             "invocation_id": inv.id.0,
                             "state": inv.state,
                             "process_identity": inv.process_identity,
                             "descendants": inv.descendants,
-                            "stop_intent": stop.is_some(),
+                            "stop_intent": stop,
                         }));
                     }
                 }
@@ -1945,69 +2021,125 @@ fn gather_items(
     });
 
     // effect_status — host effects: pending intents, recorded holds,
-    // unresolved handoffs.
-    let outbox: Vec<_> = tx
-        .action_intents()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| a.work_id == work.id)
-        .collect();
-    let holds: Vec<_> = tx
-        .outbox_holds()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|h| h.work_id == work.id)
-        .collect();
+    // unresolved handoffs. A failed source read marks its section;
+    // when the item is required the failure gaps the item so the
+    // snapshot records missing evidence.
+    let outbox_read = tx.action_intents();
+    let holds_read = tx.outbox_holds();
+    let effect_content = match (&outbox_read, &holds_read) {
+        _ if writer_halt && (outbox_read.is_err() || holds_read.is_err()) => ItemContent::Gap {
+            detail: outbox_read
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| holds_read.as_ref().err().map(|e| e.to_string()))
+                .unwrap_or_default(),
+            revisit: "census re-derivation",
+        },
+        _ => {
+            let outbox: Vec<_> = outbox_read
+                .as_ref()
+                .map(|v| v.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter(|a| a.work_id == work.id)
+                .collect();
+            let holds: Vec<_> = holds_read
+                .as_ref()
+                .map(|v| v.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter(|h| h.work_id == work.id)
+                .collect();
+            let mut doc = json!({
+                "outbox_intents": outbox
+                    .iter()
+                    .take(MAX_LIST_ITEMS)
+                    .map(|a| json!({
+                        "action_id": a.action_id,
+                        "status": a.status,
+                        "action": a.action,
+                        "payload_digest": a.payload_digest,
+                    }))
+                    .collect::<Vec<_>>(),
+                "outbox_holds": holds
+                    .iter()
+                    .map(|h| json!({
+                        "action_id": h.action_id,
+                        "kind": h.kind,
+                        "reason": h.reason,
+                        "since_seq": h.since_seq,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            if let Err(e) = &outbox_read {
+                doc["outbox_intents_read_error"] = json!(e.to_string());
+            }
+            if let Err(e) = &holds_read {
+                doc["outbox_holds_read_error"] = json!(e.to_string());
+            }
+            ItemContent::Value(doc)
+        }
+    };
+    let effect_truncated = outbox_read
+        .as_ref()
+        .map(|v| v.iter().filter(|a| a.work_id == work.id).count() > MAX_LIST_ITEMS)
+        .unwrap_or(false);
     items.push(ItemDraft {
         item_key: "effect_status",
         kind: "effect_status",
         binding: "work",
         trust: EvidenceTrust::Operator,
         required: writer_halt,
-        content: ItemContent::Value(json!({
-            "outbox_intents": outbox
-                .iter()
-                .take(MAX_LIST_ITEMS)
-                .map(|a| json!({
-                    "action_id": a.action_id,
-                    "status": a.status,
-                    "action": a.action,
-                    "payload_digest": a.payload_digest,
-                }))
-                .collect::<Vec<_>>(),
-            "outbox_holds": holds
-                .iter()
-                .map(|h| json!({
-                    "action_id": h.action_id,
-                    "kind": h.kind,
-                    "reason": h.reason,
-                    "since_seq": h.since_seq,
-                }))
-                .collect::<Vec<_>>(),
-        })),
-        truncated: outbox.len() > MAX_LIST_ITEMS,
+        content: effect_content,
+        truncated: effect_truncated,
     });
 
     // resource — capacity/auth observations: slot occupancy, the
-    // work's deferrals and holds, reservation count.
-    let slot_holders = tx.slot_holders().unwrap_or_default();
-    let slot_limit = tx.slot_limit().unwrap_or(0);
-    let deferrals: Vec<_> = tx
-        .deferrals()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| execution.as_ref().is_some_and(|e| d.execution_id == e.id))
-        .collect();
-    let reservation_count = tx.reservations().map(|r| r.len()).unwrap_or(0);
-    items.push(ItemDraft {
-        item_key: "resource",
-        kind: "resource",
-        binding: "work",
-        trust: EvidenceTrust::Derived,
-        required: resource_halt,
-        content: ItemContent::Value(json!({
+    // subject's deferrals and holds, reservation count. Each failed
+    // source read marks its section; when the item is required any
+    // source failure gaps the item so the snapshot records missing
+    // evidence instead of answering on partial reads.
+    let slot_holders_read = tx.slot_holders();
+    let slot_limit_read = tx.slot_limit();
+    let deferrals_read = tx.deferrals();
+    let reservations_read = tx.reservations();
+    let resource_read_failed = slot_holders_read.is_err()
+        || slot_limit_read.is_err()
+        || deferrals_read.is_err()
+        || reservations_read.is_err()
+        || holds_read.is_err();
+    let resource_content = if resource_halt && resource_read_failed {
+        let detail = slot_holders_read
+            .as_ref()
+            .err()
+            .or_else(|| slot_limit_read.as_ref().err())
+            .or_else(|| deferrals_read.as_ref().err())
+            .or_else(|| reservations_read.as_ref().err())
+            .or_else(|| holds_read.as_ref().err())
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        ItemContent::Gap {
+            detail,
+            revisit: "census re-derivation",
+        }
+    } else {
+        let slot_holders = slot_holders_read.as_deref().unwrap_or_default();
+        let deferrals: Vec<_> = deferrals_read
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| execution.as_ref().is_some_and(|e| d.execution_id == e.id))
+            .collect();
+        let holds: Vec<_> = holds_read
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|h| h.work_id == work.id)
+            .collect();
+        let mut doc = json!({
             "capacity": {
-                "slot_limit": slot_limit,
+                "slot_limit": slot_limit_read.as_ref().copied().unwrap_or(0),
                 "slots_held": slot_holders.len(),
                 "subject_holds_slot": execution.as_ref().is_some_and(|e| {
                     slot_holders.iter().any(|(id, _)| *id == e.id)
@@ -2022,7 +2154,7 @@ fn gather_items(
                     "since_seq": d.since_seq,
                 }))
                 .collect::<Vec<_>>(),
-            "reservations_held": reservation_count,
+            "reservations_held": reservations_read.as_ref().map(|r| r.len()).unwrap_or(0),
             "outbox_holds": holds
                 .iter()
                 .map(|h| json!({
@@ -2031,7 +2163,31 @@ fn gather_items(
                     "reason": h.reason,
                 }))
                 .collect::<Vec<_>>(),
-        })),
+        });
+        if let Err(e) = &slot_holders_read {
+            doc["slot_holders_read_error"] = json!(e.to_string());
+        }
+        if let Err(e) = &slot_limit_read {
+            doc["slot_limit_read_error"] = json!(e.to_string());
+        }
+        if let Err(e) = &deferrals_read {
+            doc["deferrals_read_error"] = json!(e.to_string());
+        }
+        if let Err(e) = &reservations_read {
+            doc["reservations_read_error"] = json!(e.to_string());
+        }
+        if let Err(e) = &holds_read {
+            doc["outbox_holds_read_error"] = json!(e.to_string());
+        }
+        ItemContent::Value(doc)
+    };
+    items.push(ItemDraft {
+        item_key: "resource",
+        kind: "resource",
+        binding: "work",
+        trust: EvidenceTrust::Derived,
+        required: resource_halt,
+        content: resource_content,
         truncated: false,
     });
 
@@ -2138,10 +2294,21 @@ pub fn materialize_episode(
         });
     }
 
+    // The durable Work bound (§8 `diagnosis.work.max_episodes`) is a
+    // hard cap on distinct bindings: a new condition past the cap is
+    // held, never written — an over-cap episode row would exist only
+    // to say the bound was spent, which the bound forbids.
+    if tx.halt_episodes_for_work(&det.work_id)?.len() >= WORK_MAX_EPISODES {
+        return Ok(MaterializeOutcome::Held {
+            reason: "work_episode_bound",
+        });
+    }
     // Only now is the outcome known to be a new binding — the bound
     // gates exactly this point, never a replay or a clearance.
     if !may_materialize {
-        return Ok(MaterializeOutcome::Held);
+        return Ok(MaterializeOutcome::Held {
+            reason: "episode_limit",
+        });
     }
 
     let drafts = gather_items(tx, det, &work)?;
@@ -2227,9 +2394,11 @@ pub fn materialize_episode(
                 } else {
                     let (sanitized, truncated) = sanitize_value(&mut value);
                     // An item whose content the sanitizer emptied
-                    // entirely is `refused`, never an empty body
-                    // masquerading as captured evidence.
-                    let emptied = sanitized && (value.is_null() || value.as_str() == Some(""));
+                    // entirely — every string leaf reduced to the
+                    // `<redacted>` marker — is `refused`, never an
+                    // all-marker body masquerading as captured
+                    // evidence.
+                    let emptied = sanitized && fully_redacted(&value);
                     let body = canonical_json(&value);
                     if emptied {
                         item.state = SnapshotItemState::Refused;
@@ -2383,16 +2552,11 @@ pub fn materialize_episode(
     let mut request_minted = false;
     if answerable && escalation.is_none() {
         // Cumulative Work bounds (§8): the diagnosis ledger is never
-        // replenished — spend is counted before the mint.
-        let episode_count = tx.halt_episodes_for_work(&det.work_id)?.len() + 1;
+        // replenished — spend is counted before the mint. The
+        // episode-binding bound already gated above; only the
+        // invocation bound can still spend here.
         let request_count = tx.diagnosis_requests_for_work(&det.work_id)?.len();
-        if episode_count > WORK_MAX_EPISODES {
-            escalation = Some(json!({
-                "reason": "bound_spent",
-                "question": "diagnosis.work.max_episodes reached — operator decision required",
-                "revisit": "operator decision",
-            }));
-        } else if request_count >= WORK_MAX_INVOCATIONS {
+        if request_count >= WORK_MAX_INVOCATIONS {
             escalation = Some(json!({
                 "reason": "bound_spent",
                 "question": "diagnosis.work.max_invocations reached — operator decision required",
@@ -2535,7 +2699,7 @@ pub fn service_halt_episodes(
             }
             Ok(MaterializeOutcome::Replayed { .. }) => report.replayed += 1,
             Ok(MaterializeOutcome::Cleared) => report.cleared += 1,
-            Ok(MaterializeOutcome::Held) => report.held.push((key, "episode_limit".into())),
+            Ok(MaterializeOutcome::Held { reason }) => report.held.push((key, reason.into())),
             Err(
                 StoreError::ConstraintConflict { .. }
                 | StoreError::StateConflict { .. }

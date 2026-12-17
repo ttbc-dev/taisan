@@ -959,10 +959,13 @@ fn credential_spans_redacted_across_token_boundaries() {
     let ghp = "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
     let sk = "sk-projAbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
     let basic = "dXNlcjpwYXNzd29yZA0KAAA=";
+    let ghp_user = "ghp_usr0name";
     let intent = format!(
         "see `code {ghp}` and https://ci:{ghp}@example.invalid/x ; \
          openai={sk} password = hunter2s3cret Authorization: Basic {basic} ; \
-         \"token\": \"{sk}\" password:col0nseek {{\"token\":\"jsonv4l\"}}"
+         \"token\": \"{sk}\" password:col0nseek {{\"token\":\"jsonv4l\"}} ; \
+         access_token=acc3ssval refresh_token:r3freshval client_secret=cl13ntsec ; \
+         api-key=apk3yval private_key=pr1v8key https://{ghp_user}@example.invalid/y"
     );
     let (work_id, eid) = submit_intent(&store, "byp", &intent);
     pause(&store, &eid, "repair: needs human");
@@ -975,7 +978,20 @@ fn credential_spans_redacted_across_token_boundaries() {
     let spec = items.iter().find(|i| i.item_key == "spec").unwrap();
     assert_eq!(spec.state, SnapshotItemState::Captured, "{spec:?}");
     assert!(spec.sanitized, "{spec:?}");
-    for secret in [ghp, sk, basic, "hunter2s3cret", "col0nseek", "jsonv4l"] {
+    for secret in [
+        ghp,
+        sk,
+        basic,
+        "hunter2s3cret",
+        "col0nseek",
+        "jsonv4l",
+        "acc3ssval",
+        "r3freshval",
+        "cl13ntsec",
+        "apk3yval",
+        "pr1v8key",
+        ghp_user,
+    ] {
         for item in &items {
             if let Some(digest) = &item.item_digest {
                 let body = store
@@ -1182,6 +1198,412 @@ fn a_spent_budget_gates_only_new_bindings() {
     let held = store
         .transact(|tx| materialize_episode(tx, &det_b, NOW, false))
         .unwrap();
-    assert_eq!(held, MaterializeOutcome::Held);
+    assert_eq!(
+        held,
+        MaterializeOutcome::Held {
+            reason: "episode_limit"
+        }
+    );
     assert!(episodes_for(&store, &work_b).is_empty());
+}
+
+#[test]
+fn paused_executions_classify_by_reason_through_the_census_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The judgment_waits census arm emits the paused-execution
+    // detection (and suppresses the execution_state leg) — it must
+    // classify by the same rule: `repair:` is provider-side, not the
+    // hard-coded review_fix.
+    let (work_a, _ea) = paused_work(&store, "cl1");
+    let det_a = detections(&store, Some(&work_a))
+        .into_iter()
+        .find(|d| d.detector == "judgment_waits")
+        .unwrap();
+    assert_eq!(det_a.halt_class, HaltClass::ProviderError, "{det_a:?}");
+
+    // A recorded operator-decision prerequisite classifies
+    // approval_spec and carries the execution leg's escalation hint.
+    let (work_b, eb) = submit(&store, "cl2");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eb)?.unwrap();
+            e.state = ExecutionState::Paused;
+            e.pause_reason = Some("awaiting an operator decision".into());
+            e.paused_since_unix_seconds = Some(NOW);
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let det_b = detections(&store, Some(&work_b))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(det_b.halt_class, HaltClass::ApprovalSpec, "{det_b:?}");
+    assert_eq!(
+        det_b.escalation_hint.as_deref(),
+        Some("a required human decision is outstanding")
+    );
+
+    // An unexplained pause classifies missing_info.
+    let (work_c, ec) = submit(&store, "cl3");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&ec)?.unwrap();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let det_c = detections(&store, Some(&work_c))
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(det_c.halt_class, HaltClass::MissingInfo, "{det_c:?}");
+
+    // The class lands on the minted episode.
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 3, "{report:?}");
+    let ep = episodes_for(&store, &work_a)
+        .into_iter()
+        .find(|e| e.halt_class == HaltClass::ProviderError)
+        .unwrap();
+    assert_eq!(ep.halt_class, HaltClass::ProviderError);
+}
+
+#[test]
+fn deferral_subjects_capture_their_own_execution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "df1");
+    store
+        .transact(|tx| {
+            // The deferred execution is terminal — `active_execution`
+            // excludes terminal rows, so only the subject's own id
+            // resolves its evidence.
+            let mut e = tx.execution(&eid)?.unwrap();
+            e.state = ExecutionState::Failed;
+            e.terminal_code = Some("aborted".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })?;
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: eid.clone(),
+                reason: "capacity_exhausted".into(),
+                diagnostic: "no free capacity slot".into(),
+            })?;
+            // Age the deferral past the census threshold.
+            for _ in 0..300 {
+                tx.alloc_seq()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let dets = detections(&store, Some(&work_id));
+    let det = dets
+        .iter()
+        .find(|d| d.subject_kind == SubjectKind::Deferral)
+        .unwrap_or_else(|| panic!("the aged deferral detects: {dets:?}"));
+    assert_eq!(det.subject_id.as_deref(), Some(eid.0.as_str()));
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+    let ep = &episodes_for(&store, &work_id)[0];
+    assert_eq!(ep.halt_class, HaltClass::ResourceAuth);
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+
+    // The execution item binds the subject's execution — a terminal
+    // one — not the work's (absent) active execution.
+    let exec_item = items
+        .iter()
+        .find(|i| i.item_key == "execution")
+        .expect("subject execution captured: {items:?}");
+    let body = store
+        .transact(|tx| {
+            tx.episode_evidence(
+                exec_item.item_digest.as_deref().unwrap(),
+                &exec_item.snapshot_digest,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
+    assert_eq!(doc["id"], eid.0);
+    assert_eq!(doc["state"], "failed");
+
+    // The resource item's deferral set is the subject's own.
+    let resource = items.iter().find(|i| i.item_key == "resource").unwrap();
+    let body = store
+        .transact(|tx| {
+            tx.episode_evidence(
+                resource.item_digest.as_deref().unwrap(),
+                &resource.snapshot_digest,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
+    assert_eq!(doc["deferrals"][0]["execution_id"], eid.0);
+}
+
+#[test]
+fn unreadable_evidence_reads_record_markers_not_empty_content() {
+    // File-backed store so a second connection can plant the
+    // undecodable rows the typed API never writes.
+    let unique = format!(
+        "taisan-episode-markers-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    // Work A halts on an unjudged round; its snapshot evidence gathers
+    // over unreadable rows in the reads the census itself tolerates.
+    let (work_a, ea) = halted_work(&store, "um1");
+    let round_a = store
+        .transact(|tx| Ok(tx.rounds_for_work(&work_a)?.pop().unwrap().id))
+        .unwrap();
+    // Work B's execution is `uncertain` — a writer-effect halt where
+    // effect_status is REQUIRED evidence.
+    let (work_b, eb) = submit(&store, "um2");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eb)?.unwrap();
+            e.state = ExecutionState::Uncertain;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The action-intent read drives both the head/base derivation
+        // and the effect_status item.
+        conn.execute("UPDATE host_action_intents SET action = X'FFFE'", [])
+            .unwrap();
+        // A valid invocation with an unreadable request, and an
+        // unreadable stop-intent record for it.
+        conn.execute(
+            "INSERT INTO invocations \
+             (id, request_id, execution_id, role, state, required_artifacts, evidence_refs) \
+             VALUES ('inv-m', 'req-m', ?1, 'coding', 'running', '[]', '[]')",
+            rusqlite::params![ea.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO invocation_requests \
+             (request_id, work_id, execution_id, role, spec_revision, payload) \
+             VALUES ('req-m', ?1, ?2, 'coding', 1, X'FFFE')",
+            rusqlite::params![work_a.0, ea.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stop_intents (invocation_id, identities, recorded_seq) \
+             VALUES ('inv-m', X'FFFE', 1)",
+            [],
+        )
+        .unwrap();
+        // An unreadable judgment row for work A's round, and an
+        // unreadable arm-binding row for the head item.
+        conn.execute(
+            "INSERT INTO round_judgments \
+             (id, work_id, round_id, set_digest, decisions, actor_id, seq) \
+             VALUES ('j-m', ?1, ?2, 'd', X'FFFE', 'a', 1)",
+            rusqlite::params![work_a.0, round_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq, base) \
+             VALUES ('r', 'c', ?1, 'cli_adopted', 1, X'FFFE')",
+            rusqlite::params![work_a.0],
+        )
+        .unwrap();
+    }
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert!(report.materialized >= 2, "{report:?}");
+
+    // Work A's review_fix episode: every unreadable secondary read is
+    // a named marker, never a silent empty field — and the failed
+    // head/base read gaps its item outright.
+    let ep_a = episodes_for(&store, &work_a)
+        .into_iter()
+        .find(|e| e.halt_class == HaltClass::ReviewFix)
+        .unwrap();
+    let items_a = items_for(&store, ep_a.latest_snapshot_digest.as_deref().unwrap());
+    let body_of = |item: &EpisodeSnapshotItem| -> serde_json::Value {
+        let body = store
+            .transact(|tx| {
+                tx.episode_evidence(item.item_digest.as_deref().unwrap(), &item.snapshot_digest)
+            })
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&body.body).unwrap()
+    };
+    let head = items_a.iter().find(|i| i.item_key == "head").unwrap();
+    assert_eq!(
+        head.state,
+        SnapshotItemState::Unavailable,
+        "the head/base read failed — the item gaps: {head:?}"
+    );
+    let effect = items_a
+        .iter()
+        .find(|i| i.item_key == "effect_status")
+        .unwrap();
+    let doc = body_of(effect);
+    assert!(doc["outbox_intents_read_error"].is_string(), "{doc}");
+    let invocations = items_a
+        .iter()
+        .find(|i| i.item_key == "invocations")
+        .unwrap();
+    let doc = body_of(invocations);
+    assert!(
+        doc["invocations"][0]["request"]["read_error"].is_string(),
+        "{doc}"
+    );
+    let process = items_a
+        .iter()
+        .find(|i| i.item_key == "process_status")
+        .unwrap();
+    let doc = body_of(process);
+    assert!(
+        doc["unresolved_writers"][0]["stop_intent"]["read_error"].is_string(),
+        "{doc}"
+    );
+    let rounds = items_a.iter().find(|i| i.item_key == "rounds").unwrap();
+    let doc = body_of(rounds);
+    assert!(
+        doc["rounds"][0]["judgment"]["read_error"].is_string(),
+        "{doc}"
+    );
+
+    // Work B's writer-effect halt makes effect_status required: the
+    // same unreadable read gaps the item, the snapshot records
+    // missing evidence, and no diagnosis request mints.
+    let ep_b = episodes_for(&store, &work_b)
+        .into_iter()
+        .find(|e| e.halt_class == HaltClass::UnknownWriterEffect)
+        .unwrap();
+    assert_eq!(ep_b.state, HaltEpisodeState::Escalated);
+    let snapshot_b = store
+        .transact(|tx| {
+            Ok(tx
+                .episode_snapshot(ep_b.latest_snapshot_digest.as_deref().unwrap())?
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(snapshot_b.answerability, Answerability::Unanswerable);
+    let missing: serde_json::Value =
+        serde_json::from_str(snapshot_b.missing_evidence.as_deref().unwrap()).unwrap();
+    assert!(
+        missing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["item_key"] == "effect_status"),
+        "{missing}"
+    );
+    let items_b = items_for(&store, &snapshot_b.snapshot_digest);
+    let effect_b = items_b
+        .iter()
+        .find(|i| i.item_key == "effect_status")
+        .unwrap();
+    assert_eq!(effect_b.state, SnapshotItemState::Unavailable);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_wholly_credential_shaped_item_is_refused_not_captured() {
+    // File-backed store: a decision row whose every string field is
+    // credential-shaped — the captured doc reduces to nothing but
+    // `<redacted>` markers and the item is refused, not captured.
+    let unique = format!(
+        "taisan-episode-refused-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = paused_work(&store, "rf1");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO recovery_decisions \
+             (id, work_id, execution_id, classification, signature, prerequisites, detail, usage_after, seq) \
+             VALUES ('ghp_dec1d1', ?1, 'sk-exec1x', 'xoxb-class1x', 'glpat-sig1x', '[]', 'AIzaDetail1x', '{}', 5)",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+    let ep = &episodes_for(&store, &work_id)[0];
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+    let decisions = items.iter().find(|i| i.item_key == "decisions").unwrap();
+    assert_eq!(
+        decisions.state,
+        SnapshotItemState::Refused,
+        "every string leaf redacted — the item carries no evidence: {decisions:?}"
+    );
+    assert!(
+        decisions.item_digest.is_none(),
+        "refused items mint no body"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_work_episode_bound_refuses_new_bindings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "wb1");
+    open_change(&store, &work_id, "sha-a", NOW);
+    pause(&store, &eid, "repair: needs human");
+
+    // Each observed head mints a distinct binding under the same
+    // detection; fill the Work's episode ledger to its cap.
+    for i in 1..=WORK_MAX_EPISODES {
+        move_head(&store, &work_id, &format!("sha-h{i}"), NOW + i as i64);
+        let report = service(&store, EPISODE_SERVICE_PER_TICK);
+        assert_eq!(report.materialized, 1, "binding {i}: {report:?}");
+    }
+    assert_eq!(episodes_for(&store, &work_id).len(), WORK_MAX_EPISODES);
+
+    // A new distinct condition past the cap is held — the durable
+    // bound names itself in the report — and nothing is written.
+    move_head(&store, &work_id, "sha-past-cap", NOW + 900);
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 0, "{report:?}");
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|(_, reason)| reason == "work_episode_bound"),
+        "{report:?}"
+    );
+    assert_eq!(
+        episodes_for(&store, &work_id).len(),
+        WORK_MAX_EPISODES,
+        "the cap on distinct bindings holds"
+    );
 }
