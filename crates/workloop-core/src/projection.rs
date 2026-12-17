@@ -287,15 +287,109 @@ fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>,
     Ok(out)
 }
 
+/// The ack scope the dispatch-stall Attention records under (#329):
+/// like a dropped arm's own id it names the condition's owner, not a
+/// Work.
+const DISPATCH_STALL_SCOPE: &str = "stall:dispatch_admission";
+
+/// How far back the stall derivation reads durable `tick_report`
+/// records for the newest unscoped pass. The read seam counts only
+/// unscoped reports, so interleaved scoped diagnostic passes can
+/// never push the deciding report out of the window — the bound is
+/// margin against malformed payloads, not reach past scoped records.
+const STALL_REPORT_SCAN_BOUND: usize = 32;
+
+/// Minimal durable tick-report shape the stall derivation reads:
+/// scope, start, the stall marker, and the phase statuses — unknown
+/// fields ignored, a malformed payload skipped as not-a-report rather
+/// than treated as evidence either way.
+#[derive(Debug, Deserialize)]
+struct StallReport {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    started_unix_seconds: i64,
+    #[serde(default)]
+    stalls: Vec<String>,
+    #[serde(default)]
+    phases: Vec<StallPhase>,
+}
+
+/// The one phase entry the derivation inspects: whether this pass's
+/// own gate evaluated it. A `skipped` entry is always a pre-gate skip
+/// (`pass_aborted`/`shutdown`) — the gate never ran, so the report's
+/// `stalls` list is carried-over streak state, not a fresh
+/// observation.
+#[derive(Debug, Deserialize)]
+struct StallPhase {
+    phase: String,
+    status: String,
+}
+
+/// The open dispatch-stall signal (#329): the newest unscoped tick
+/// report decides — one whose `stalls` names `dispatch_admission`
+/// opens the signal, a later unscoped report without the marker
+/// closes it, and no report means no signal. The stalled pass's start
+/// anchors the episode so a resolved-and-restalled condition resurfaces
+/// under a fresh attention id instead of staying under an acknowledged
+/// one.
+struct DispatchStall {
+    scope: WorkId,
+    attention_id: String,
+    started_unix_seconds: i64,
+}
+
+fn dispatch_stall(tx: &dyn ReadView) -> Result<Option<DispatchStall>, StoreError> {
+    for payload in tx.recent_unscoped_events(
+        "tick_report",
+        Some("dispatch_admission"),
+        STALL_REPORT_SCAN_BOUND,
+    )? {
+        let Ok(report) = serde_json::from_str::<StallReport>(&payload) else {
+            continue;
+        };
+        if report.scope.is_some() {
+            continue;
+        }
+        // A report whose pass never reached the phase's gate carries
+        // no evidence either way — the same rule the read seam applies
+        // to scoped reports and the resume scan applies to pre-gate
+        // skips. Its `stalls` marker is a streak left over from an
+        // earlier pass; counting it would open or re-anchor a stall
+        // the pass never observed (#329 review).
+        if report
+            .phases
+            .iter()
+            .find(|p| p.phase == "dispatch_admission")
+            .is_none_or(|p| p.status == "skipped")
+        {
+            continue;
+        }
+        return Ok(report
+            .stalls
+            .iter()
+            .any(|s| s == "dispatch_admission")
+            .then(|| DispatchStall {
+                scope: WorkId(DISPATCH_STALL_SCOPE.into()),
+                attention_id: format!(
+                    "att:{DISPATCH_STALL_SCOPE}:dispatch_starved:{}",
+                    report.started_unix_seconds
+                ),
+                started_unix_seconds: report.started_unix_seconds,
+            }));
+    }
+    Ok(None)
+}
+
 /// The unbound Attention versions the global scan derives right now,
 /// before the acknowledgement filter, each with the scope its ack
-/// records under — the arm itself. These are the only ids a work-less
-/// `acknowledge` may name, the same derivable-only rule the Work path
-/// applies.
+/// records under — the arm itself, or the stalled phase's scope.
+/// These are the only ids a work-less `acknowledge` may name, the
+/// same derivable-only rule the Work path applies.
 pub(crate) fn derivable_unbound_attention_ids(
     tx: &dyn ReadView,
 ) -> Result<Vec<(WorkId, String)>, StoreError> {
-    Ok(unbound_dropped_arms(tx)?
+    let mut out: Vec<(WorkId, String)> = unbound_dropped_arms(tx)?
         .into_iter()
         .map(|arm| {
             let closed = arm
@@ -307,7 +401,11 @@ pub(crate) fn derivable_unbound_attention_ids(
                 format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
             )
         })
-        .collect())
+        .collect();
+    if let Some(stall) = dispatch_stall(tx)? {
+        out.push((stall.scope, stall.attention_id));
+    }
+    Ok(out)
 }
 
 /// Attention derived from a decidable condition: paused human judgment,
@@ -907,7 +1005,15 @@ pub fn attention(
     work_id: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<QueryResult<Vec<AttentionView>>, StoreError> {
-    match attention_bounded(tx, work_id, now_unix_seconds, usize::MAX, 0)? {
+    match attention_bounded(
+        tx,
+        work_id,
+        now_unix_seconds,
+        usize::MAX,
+        0,
+        &mut || now_unix_seconds,
+        None,
+    )? {
         QueryResult::Found {
             value,
             as_of,
@@ -934,15 +1040,18 @@ pub struct AttentionScan {
     /// the bound cut the window.
     pub works_scanned: usize,
     pub works_total: usize,
-    /// Works deferred to a later pass by the per-pass bound, in
-    /// service order — the first entry is the Work the next window
-    /// starts at, so a caller persisting a bounded prefix keeps the
-    /// resume anchor.
+    /// Works deferred to a later pass by the per-pass bound or the
+    /// caller's maintenance window, in service order — the first
+    /// entry is the Work the next window starts at, so a caller
+    /// persisting a bounded prefix keeps the resume anchor.
     pub deferred: Vec<WorkId>,
     /// Where the next unscoped window starts — the caller owns
     /// committing it, so a scan whose reads fail never consumes a
     /// rotation window: the caller leaves its cursor where it was.
     pub next_cursor: usize,
+    /// The caller's deadline cut the window short between works —
+    /// distinct from a per-pass bound that filled the whole window.
+    pub window_cut: bool,
 }
 
 /// The bounded Attention derivation the run loop's pass uses (#721):
@@ -965,6 +1074,8 @@ pub fn attention_bounded(
     now_unix_seconds: i64,
     max_works: usize,
     cursor: usize,
+    clock: &mut dyn FnMut() -> i64,
+    deadline: Option<i64>,
 ) -> Result<QueryResult<AttentionScan>, StoreError> {
     let mut out = Vec::new();
     let works: Vec<WorkId> = match work_id {
@@ -972,40 +1083,63 @@ pub fn attention_bounded(
         None => tx.works()?.into_iter().map(|w| w.id).collect(),
     };
     let works_total = works.len();
-    let (scanned, deferred, next_cursor) = if work_id.is_some() {
-        // A scoped scan is a diagnostic detour: the rotation cursor
-        // tracks unscoped windows only, so it is left untouched.
-        (works, Vec::new(), cursor)
-    } else if works_total <= max_works {
-        (works, Vec::new(), 0)
+    // The bounded window: a scoped scan services only the named Work;
+    // an unscoped scan takes `max_works` starting at the rotation
+    // cursor (`start` is the service-order position the window opens
+    // at — 0 when the whole set fits or the scan is scoped).
+    let (scanned, start) = if work_id.is_some() || works_total <= max_works {
+        (works.clone(), 0usize)
     } else {
         let start = cursor % works_total;
-        let scanned: Vec<WorkId> = works
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(max_works)
-            .cloned()
-            .collect();
-        let next_cursor = (start + scanned.len()) % works_total;
+        (
+            works
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(max_works)
+                .cloned()
+                .collect::<Vec<WorkId>>(),
+            start,
+        )
+    };
+    let mut window_cut = false;
+    let mut derived = 0usize;
+    for w in &scanned {
+        // The caller's window is re-read per item, like every other
+        // pass item loop (#329): a scan that started inside budget
+        // can still cross it mid-derivation, and the unvisited tail
+        // defers to the next window — durable by cursor, never
+        // dropped.
+        if deadline.is_some_and(|d| clock() >= d) {
+            window_cut = true;
+            break;
+        }
+        if let Some(e) = current_execution(tx, w)? {
+            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
+        }
+        derived += 1;
+    }
+    let works_scanned = derived;
+    let (deferred, next_cursor) = if work_id.is_some() {
+        // A scoped scan is a diagnostic detour: the rotation cursor
+        // tracks unscoped windows only, so it is left untouched.
+        (Vec::new(), cursor)
+    } else if works_total == 0 {
+        (Vec::new(), 0)
+    } else {
         // The remainder in service order — wrapping from the window
         // the next pass opens at — so the first entry is itself the
         // resume anchor a restarted run re-reads from the report.
+        let next_cursor = (start + derived) % works_total;
         let deferred = works
             .iter()
             .cycle()
             .skip(next_cursor)
-            .take(works_total - scanned.len())
+            .take(works_total - derived)
             .cloned()
             .collect();
-        (scanned, deferred, next_cursor)
+        (deferred, next_cursor)
     };
-    let works_scanned = scanned.len();
-    for w in &scanned {
-        if let Some(e) = current_execution(tx, w)? {
-            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
-        }
-    }
     // D4's unbound half: a dropped review arm with no live bound Work
     // cannot ride a Work's recovery ledger — the global scan surfaces
     // the standing arm record directly. A bound drop is already
@@ -1043,6 +1177,34 @@ pub fn attention_bounded(
                         .into(),
             });
         }
+        // The dispatch stall signal (#329): consecutive full-skip
+        // passes of the selection phase are a first-class stall, read
+        // from the durable tick reports — an unbound item like the
+        // dropped-arm one above, actionable and ackable under its own
+        // scope. A lone deferral is informational only: the signal
+        // opens at the starvation bound and closes the moment a
+        // later unscoped report shows dispatch ran.
+        if let Some(stall) = dispatch_stall(tx)?
+            && !tx
+                .attention_acks(&stall.scope)?
+                .contains(&stall.attention_id)
+        {
+            out.push(AttentionView {
+                attention_id: stall.attention_id,
+                work_id: None,
+                reason: "dispatch_starved".into(),
+                evidence: vec![format!(
+                    "dispatch_admission deferred by tick.deadline through its starvation \
+                     bound; the stalled pass began at {}",
+                    stall.started_unix_seconds
+                )],
+                investigation_threshold_seconds: None,
+                next_actor: "operator".into(),
+                next_action: "investigate why ready dispatch starved: inspect the stalled \
+                    pass's tick_report and the [maintenance] sub-budgets"
+                    .into(),
+            });
+        }
     }
     Ok(QueryResult::Found {
         value: AttentionScan {
@@ -1051,6 +1213,7 @@ pub fn attention_bounded(
             works_total,
             deferred,
             next_cursor,
+            window_cut,
         },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],

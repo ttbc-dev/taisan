@@ -103,6 +103,78 @@ impl Default for RetentionConfig {
     }
 }
 
+/// Per-tick maintenance sub-budgets (#329): the seconds of wall clock
+/// one maintenance class inside a pass may consume before it
+/// checkpoints and continues on the next pass. A class whose window
+/// exhausts stops between items — the durable remainder resumes under
+/// the next pass's fresh window — so maintenance can never starve the
+/// ready-dispatch phases, which are never sub-budgeted. `None` in the
+/// file means the approved defaults. Unknown keys are refused: a
+/// misspelled budget must surface as a load error, never silently
+/// revert to a default; `0` is refused at settings resolution — a
+/// zero window is not "unlimited".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// Source refresh (pass phase `source_refresh`).
+    #[serde(default = "default_maintenance_source_refresh")]
+    pub source_refresh_seconds: u64,
+    /// Review coverage reconciler (`review_coverage`).
+    #[serde(default = "default_maintenance_review_coverage")]
+    pub review_coverage_seconds: u64,
+    /// Host outbox reconcile+apply (`host_outbox`).
+    #[serde(default = "default_maintenance_host_outbox")]
+    pub host_outbox_seconds: u64,
+    /// Deferred-arm revisit inside the timed sweep (`arm_revisit`).
+    #[serde(default = "default_maintenance_arm_revisit")]
+    pub arm_revisit_seconds: u64,
+    /// Recovery-intent consumption (`recovery_scheduling`).
+    #[serde(default = "default_maintenance_recovery_scheduling")]
+    pub recovery_scheduling_seconds: u64,
+    /// Retention body reclaim (`retention_sweep`).
+    #[serde(default = "default_maintenance_retention_sweep")]
+    pub retention_sweep_seconds: u64,
+    /// Attention derivation (`attention_derivation`).
+    #[serde(default = "default_maintenance_attention_derivation")]
+    pub attention_derivation_seconds: u64,
+}
+
+fn default_maintenance_source_refresh() -> u64 {
+    30
+}
+fn default_maintenance_review_coverage() -> u64 {
+    15
+}
+fn default_maintenance_host_outbox() -> u64 {
+    15
+}
+fn default_maintenance_arm_revisit() -> u64 {
+    10
+}
+fn default_maintenance_recovery_scheduling() -> u64 {
+    10
+}
+fn default_maintenance_retention_sweep() -> u64 {
+    15
+}
+fn default_maintenance_attention_derivation() -> u64 {
+    10
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            source_refresh_seconds: default_maintenance_source_refresh(),
+            review_coverage_seconds: default_maintenance_review_coverage(),
+            host_outbox_seconds: default_maintenance_host_outbox(),
+            arm_revisit_seconds: default_maintenance_arm_revisit(),
+            recovery_scheduling_seconds: default_maintenance_recovery_scheduling(),
+            retention_sweep_seconds: default_maintenance_retention_sweep(),
+            attention_derivation_seconds: default_maintenance_attention_derivation(),
+        }
+    }
+}
+
 /// Review coverage reconciler bounds (`docs/review-arming.md` §6).
 /// `None` in the file means the approved defaults over the managed
 /// repository set. Unknown keys are refused: a misspelled bound must
@@ -279,6 +351,10 @@ pub struct Installation {
     /// set (bound repository + selector allowlist).
     #[serde(default)]
     pub reconcile: Option<ReconcileConfig>,
+    /// Per-class maintenance sub-budgets inside a pass (#329); absent
+    /// means the approved defaults.
+    #[serde(default)]
+    pub maintenance: Option<MaintenanceConfig>,
     /// Alternate admission: the selector policy the `propose` path is
     /// bound to, held as the raw JSON it was written as. The shape is
     /// parsed at the selector boundary (`selection_policy`), never
@@ -1019,6 +1095,7 @@ fn load_or_create_with(
         loop_config: None,
         retention: None,
         reconcile: None,
+        maintenance: None,
         selector: None,
         placement: None,
         reviewer: default_reviewer(),
@@ -1058,6 +1135,42 @@ impl Installation {
     /// defaults when the file carries no `retention` section.
     pub fn retention_settings(&self) -> RetentionConfig {
         self.retention.clone().unwrap_or_default()
+    }
+
+    /// The per-class maintenance sub-budgets (#329), falling back to
+    /// the approved defaults when the file carries no `maintenance`
+    /// section. Every value is seconds of wall clock inside one pass;
+    /// `0` is refused — a zero window is not "unlimited" — and a value
+    /// past `i64::MAX` is refused, since the pass adds the budget to a
+    /// signed clock read.
+    pub fn maintenance_settings(&self) -> Result<MaintenanceConfig, String> {
+        let m = self.maintenance.clone().unwrap_or_default();
+        let budgets = [
+            m.source_refresh_seconds,
+            m.review_coverage_seconds,
+            m.host_outbox_seconds,
+            m.arm_revisit_seconds,
+            m.recovery_scheduling_seconds,
+            m.retention_sweep_seconds,
+            m.attention_derivation_seconds,
+        ];
+        if budgets.contains(&0) {
+            return Err("maintenance sub-budgets (source_refresh_seconds, \
+                 review_coverage_seconds, host_outbox_seconds, \
+                 arm_revisit_seconds, recovery_scheduling_seconds, \
+                 retention_sweep_seconds, attention_derivation_seconds) \
+                 must all be > 0"
+                .into());
+        }
+        // The pass adds a budget to a signed clock read — a value past
+        // `i64::MAX` would wrap the class deadline into the past and
+        // cut its phase on every item, so it is refused like `0`.
+        if budgets.iter().any(|b| *b > i64::MAX as u64) {
+            return Err("maintenance sub-budgets must each fit a signed \
+                 wall-clock addition"
+                .into());
+        }
+        Ok(m)
     }
 
     /// The validated coverage-reconciler settings
@@ -2637,6 +2750,86 @@ mod tests {
         assert_eq!(cfg.invariant_sets.len(), 1);
         assert_eq!(cfg.invariant_sets[0].id, "set-2");
         assert!(cfg.invariant_set_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absent `maintenance` section resolves to the approved
+    /// defaults (#329); every declared bound must be positive — `0`
+    /// is a configuration error, never "unlimited".
+    #[test]
+    fn maintenance_settings_defaults_and_rejects_zero() {
+        let (dir, mut installation) = installation("maintenance-defaults");
+        let defaults = installation.maintenance_settings().unwrap();
+        assert_eq!(defaults, MaintenanceConfig::default());
+        assert!(defaults.source_refresh_seconds > 0);
+
+        for field in [
+            "source_refresh_seconds",
+            "review_coverage_seconds",
+            "host_outbox_seconds",
+            "arm_revisit_seconds",
+            "recovery_scheduling_seconds",
+            "retention_sweep_seconds",
+            "attention_derivation_seconds",
+        ] {
+            let mut m = MaintenanceConfig::default();
+            match field {
+                "source_refresh_seconds" => m.source_refresh_seconds = 0,
+                "review_coverage_seconds" => m.review_coverage_seconds = 0,
+                "host_outbox_seconds" => m.host_outbox_seconds = 0,
+                "arm_revisit_seconds" => m.arm_revisit_seconds = 0,
+                "recovery_scheduling_seconds" => m.recovery_scheduling_seconds = 0,
+                "retention_sweep_seconds" => m.retention_sweep_seconds = 0,
+                _ => m.attention_derivation_seconds = 0,
+            }
+            installation.maintenance = Some(m);
+            assert!(
+                installation.maintenance_settings().is_err(),
+                "{field} = 0 must be a configuration error"
+            );
+        }
+
+        // A budget that cannot be added to a signed clock read would
+        // wrap the class deadline into the past and cut its phase on
+        // every item — refused like `0`, never silently bounded.
+        installation.maintenance = Some(MaintenanceConfig {
+            retention_sweep_seconds: u64::MAX,
+            ..MaintenanceConfig::default()
+        });
+        assert!(
+            installation.maintenance_settings().is_err(),
+            "a sub-budget past i64::MAX must be a configuration error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partial section defaults the entries it does not declare
+    /// (#329); an unknown key refuses the whole load — a misspelled
+    /// budget can never silently revert to a default.
+    #[test]
+    fn maintenance_section_defaults_partial_and_refuses_unknown_keys() {
+        let dir = temp_root("maintenance-partial");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"source_refresh_seconds\":5}}",
+        )
+        .unwrap();
+        let installation = read(&path).unwrap().unwrap();
+        let m = installation.maintenance_settings().unwrap();
+        assert_eq!(m.source_refresh_seconds, 5);
+        assert_eq!(
+            m.host_outbox_seconds,
+            MaintenanceConfig::default().host_outbox_seconds
+        );
+
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"bogus_seconds\":1}}",
+        )
+        .unwrap();
+        let err = read(&path).unwrap_err();
+        assert!(err.contains("bogus_seconds"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

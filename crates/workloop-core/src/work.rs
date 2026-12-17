@@ -13143,6 +13143,9 @@ pub struct RecoveryScan {
     /// Due intents the tick deadline stopped before evaluation; they
     /// fire on a later pass, never silently dropped.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped at least one intent — the phase
+    /// report names its window's cut from this flag (#329).
+    pub deadline_cut: bool,
 }
 
 /// One bounded recovery-scheduling pass (loop phase 6): consume due
@@ -13192,17 +13195,21 @@ pub fn consume_due_recovery_intents(
         if listed.due_at_unix_seconds > now {
             continue;
         }
-        if let Some(d) = deadline {
-            let tick_now = clock();
-            if tick_now >= d {
-                scan.deferred.push(listed.intent_id.clone());
-                continue;
-            }
-        }
         if evaluated >= limit {
             scan.held
                 .push((listed.intent_id.clone(), "recovery_limit".into()));
             continue;
+        }
+        // The item bound takes attribution precedence: once it has
+        // bound the pass, a later clock crossing names the remainder
+        // `recovery_limit`, never a window cut (#329 review).
+        if let Some(d) = deadline {
+            let tick_now = clock();
+            if tick_now >= d {
+                scan.deadline_cut = true;
+                scan.deferred.push(listed.intent_id.clone());
+                continue;
+            }
         }
         evaluated += 1;
         if !matches!(listed.kind.as_str(), "requeue" | "retry") {

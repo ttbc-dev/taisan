@@ -81,6 +81,10 @@ pub struct SweepReport {
     /// Eligible bodies left untouched because a pass bound stopped the
     /// sweep; the next pass continues with them.
     pub eligible_remaining: usize,
+    /// The caller's deadline stopped the pass between deletions: the
+    /// untouched tail resumes oldest-first on the next pass, the same
+    /// checkpoint a body- or byte-bound cut reports.
+    pub deadline_cut: bool,
 }
 
 impl SweepReport {
@@ -997,11 +1001,17 @@ impl SqliteStore {
     /// Reads happen in short transactions, deletions happen outside any
     /// store transaction, and each reclaim commits `reclaiming` →
     /// `reclaimed` so an interrupted pass resumes idempotently.
+    /// `deadline_unix_seconds` is the caller's maintenance window
+    /// (#329): the pass re-reads `clock` between candidates and stops
+    /// once it is crossed — never mid-delete — leaving the remainder
+    /// in `eligible_remaining` for the next pass.
     pub fn retention_sweep(
         &self,
         params: &SweepParams,
         root: &Path,
         now_unix_seconds: i64,
+        deadline_unix_seconds: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
     ) -> Result<SweepReport, StoreError> {
         if params.interval_seconds <= 0
             || params.max_bodies == 0
@@ -1121,44 +1131,74 @@ impl SqliteStore {
         // advance the bound instead of letting a pass walk the whole
         // candidate set when every attempt fails.
         let mut attempted_bodies: usize = 0;
+        // A bound that stops the pass marks the sweep unfinished
+        // regardless of what the untouched tail's states are — the
+        // cadence stamp reads this, not `eligible_remaining`, which
+        // only counts `present` candidates (#329 review).
+        let mut bound_stopped = false;
         let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
             detail: format!("retention root {}: {e}", root.display()),
         })?;
         for (index, candidate) in candidates.iter().enumerate() {
+            // The body bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // body-bound remainder — a clock crossing while counting
+            // them is never a window cut (#329 review).
             if attempted_bodies >= params.max_bodies {
+                bound_stopped = true;
                 if candidate.state == "present" {
                     report.eligible_remaining += 1;
                 }
                 continue;
             }
-            if report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes {
-                if candidate.bytes > params.max_bytes {
-                    // A body larger than the whole pass bound can
-                    // never fit any pass, so stopping here would
-                    // starve every later body forever (each pass would
-                    // trip on this same oldest candidate). Hold it
-                    // with its reason and keep the pass moving over
-                    // bodies that can fit; the operator's repair path
-                    // (raise the bound, or `retention cleanup` with an
-                    // override) reclaims it.
-                    report.held.push(HeldBody {
-                        body_id: candidate.body_id.clone(),
-                        reason: "exceeds_max_bytes".into(),
-                    });
-                    if candidate.state == "present" {
-                        report.eligible_remaining += 1;
-                    }
-                    continue;
-                }
+            // The byte bound is an item bound like the body bound:
+            // where it and the window both govern the same remainder
+            // the bound takes precedence — the stop is attributed to
+            // the bound, never a window cut (#329 review).
+            if candidate.bytes <= params.max_bytes
+                && report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes
+            {
                 // Deterministic oldest-first: the bound stops the pass;
                 // later (smaller) bodies wait for the next pass rather
                 // than reordering around this one. This candidate fits
                 // a fresh pass, so the next pass continues with it.
+                bound_stopped = true;
                 report.eligible_remaining += candidates[index..]
                     .iter()
                     .filter(|c| c.state == "present")
                     .count();
                 break;
+            }
+            // The maintenance window is re-read between deletions,
+            // never mid-delete: an exhausted window stops the pass
+            // here and the durable remainder resumes oldest-first on
+            // the next pass — the same checkpoint the body and byte
+            // bounds report.
+            if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
+                bound_stopped = true;
+                report.eligible_remaining += candidates[index..]
+                    .iter()
+                    .filter(|c| c.state == "present")
+                    .count();
+                report.deadline_cut = true;
+                break;
+            }
+            if candidate.bytes > params.max_bytes {
+                // A body larger than the whole pass bound can never
+                // fit any pass, so stopping here would starve every
+                // later body forever (each pass would trip on this
+                // same oldest candidate). Hold it with its reason and
+                // keep the pass moving over bodies that can fit; the
+                // operator's repair path (raise the bound, or
+                // `retention cleanup` with an override) reclaims it.
+                // The hold stays behind the window arm: a passed
+                // deadline stops the pass rather than walking an
+                // oversized-only tail.
+                report.held.push(HeldBody {
+                    body_id: candidate.body_id.clone(),
+                    reason: "exceeds_max_bytes".into(),
+                });
+                continue;
             }
             let managed = match managed_path(&root_abs, &candidate.path) {
                 Ok(p) => p,
@@ -1278,8 +1318,17 @@ impl SqliteStore {
         }
 
         // Phase C: stamp the completed pass so the cadence gate counts
-        // from completion, not from pass start.
-        self.stamp_last_sweep(now_unix_seconds)?;
+        // from completion, not from pass start. A bound-stopped pass —
+        // deadline, body, or byte bound — is not a completed sweep:
+        // stamping it would cadence-defer the untouched remainder for
+        // a full interval, so the remainder keeps the gate open and
+        // resumes on the next pass (#329 review). The bound flag, not
+        // `eligible_remaining`, carries that: the remainder counter
+        // sees only `present` candidates, so a stopped tail of
+        // `reclaiming` rows would otherwise stamp as if finished.
+        if !bound_stopped && report.eligible_remaining == 0 {
+            self.stamp_last_sweep(now_unix_seconds)?;
+        }
         Ok(report)
     }
 

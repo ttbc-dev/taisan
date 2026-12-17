@@ -60,7 +60,9 @@ fn an_eligible_unpinned_body_is_reclaimed_and_metadata_survives() {
     let path = register(&store, &dir, "b1", NOW - 100, Some(NOW - 10), false, 8);
     assert!(path.exists());
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(report.ran);
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(report.reclaimed[0].reason, "age_expired");
@@ -77,7 +79,9 @@ fn re_observing_a_reclaimed_body_restores_presence() {
     let dir = root("restore");
     let store = SqliteStore::in_memory(1).unwrap();
     let path = register(&store, &dir, "b1", NOW - 100, Some(NOW - 10), false, 8);
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(store.body_state("b1").unwrap().unwrap().0, "reclaimed");
 
@@ -113,16 +117,22 @@ fn the_cadence_gate_holds_a_second_pass_within_the_interval() {
     let store = SqliteStore::in_memory(1).unwrap();
     let path = register(&store, &dir, "b1", NOW - 100, Some(NOW - 10), false, 8);
 
-    let first = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let first = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(first.ran);
     assert_eq!(first.reclaimed.len(), 1);
 
-    let second = store.retention_sweep(&params(), &dir, NOW + 5).unwrap();
+    let second = store
+        .retention_sweep(&params(), &dir, NOW + 5, None, &mut || NOW)
+        .unwrap();
     assert!(!second.ran);
     assert_eq!(second.defer_reason.as_deref(), Some("cadence"));
 
     // After the interval a new pass runs again (nothing left to do).
-    let third = store.retention_sweep(&params(), &dir, NOW + 20).unwrap();
+    let third = store
+        .retention_sweep(&params(), &dir, NOW + 20, None, &mut || NOW)
+        .unwrap();
     assert!(third.ran);
     assert!(third.reclaimed.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -135,7 +145,9 @@ fn a_pinned_body_is_never_reclaimed() {
     let store = SqliteStore::in_memory(1).unwrap();
     let path = register(&store, &dir, "b1", NOW - 100, Some(NOW - 10), true, 8);
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(report.reclaimed.is_empty());
     assert!(
         report
@@ -148,7 +160,9 @@ fn a_pinned_body_is_never_reclaimed() {
 
     // Once the pin is discharged the same body becomes reclaimable.
     store.set_body_pin("b1", "registered", false).unwrap();
-    let after = store.retention_sweep(&params(), &dir, NOW + 20).unwrap();
+    let after = store
+        .retention_sweep(&params(), &dir, NOW + 20, None, &mut || NOW)
+        .unwrap();
     assert_eq!(after.reclaimed.len(), 1);
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -161,7 +175,9 @@ fn pin_creation_is_refused_once_the_body_leaves_present() {
 
     // A `reclaimed` body: the normal sweep path.
     register(&store, &dir, "gone", NOW - 100, Some(NOW - 10), false, 8);
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(store.body_state("gone").unwrap().unwrap().0, "reclaimed");
     let err = store.set_body_pin("gone", "gate:test", true).unwrap_err();
@@ -187,7 +203,9 @@ fn pin_creation_is_refused_once_the_body_leaves_present() {
         .unwrap();
     let mut p = params();
     p.interval_seconds = 1;
-    let second = store.retention_sweep(&p, &dir, NOW + 5).unwrap();
+    let second = store
+        .retention_sweep(&p, &dir, NOW + 5, None, &mut || NOW)
+        .unwrap();
     assert_eq!(
         second.failed.len(),
         1,
@@ -206,7 +224,9 @@ fn pin_creation_is_refused_once_the_body_leaves_present() {
     // Pin creation on a `present` body still succeeds and protects it.
     let live = register(&store, &dir, "live", NOW - 100, Some(NOW - 10), false, 8);
     store.set_body_pin("live", "gate:test", true).unwrap();
-    let third = store.retention_sweep(&p, &dir, NOW + 10).unwrap();
+    let third = store
+        .retention_sweep(&p, &dir, NOW + 10, None, &mut || NOW)
+        .unwrap();
     assert!(
         third
             .held
@@ -226,7 +246,9 @@ fn young_and_unattributed_bodies_are_not_eligible() {
     let young = register(&store, &dir, "young", NOW - 5, Some(NOW + 1000), false, 8);
     let unattributed = register(&store, &dir, "unattributed", NOW - 5, None, false, 8);
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(report.ran);
     assert!(report.reclaimed.is_empty());
     assert!(young.exists());
@@ -247,7 +269,9 @@ fn the_body_bound_stops_the_pass_and_reports_the_remainder() {
 
     let mut p = params();
     p.max_bodies = 2;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 2, "exactly the bound is reclaimed");
     assert_eq!(report.eligible_remaining, 1);
     // Oldest-first: a and b are gone, c waits for the next pass.
@@ -282,7 +306,9 @@ fn the_body_bound_counts_failed_delete_attempts() {
 
     let mut p = params();
     p.max_bodies = 2;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(
         report.failed.len(),
         2,
@@ -316,7 +342,9 @@ fn the_byte_bound_stops_before_paying_for_the_next_body() {
 
     let mut p = params();
     p.max_bytes = 100;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(report.bytes_reclaimed, 60);
     assert_eq!(report.eligible_remaining, 1);
@@ -354,7 +382,9 @@ fn the_byte_bound_stops_the_pass_without_reordering_to_a_smaller_body() {
 
     let mut p = params();
     p.max_bytes = 100;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(report.bytes_reclaimed, 60);
     assert_eq!(
@@ -380,7 +410,9 @@ fn a_missing_body_is_committed_as_reclaimed_missing() {
     let path = register(&store, &dir, "b1", NOW - 100, Some(NOW - 10), false, 8);
     std::fs::remove_file(&path).unwrap();
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert_eq!(report.reclaimed[0].reason, "missing");
     let (state, reason, _) = store.body_state("b1").unwrap().unwrap();
@@ -421,7 +453,9 @@ fn foreign_and_traversing_paths_are_refused_untouched() {
         })
         .unwrap();
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(report.reclaimed.is_empty());
     assert!(
         report
@@ -498,7 +532,9 @@ fn protected_installation_paths_are_held_not_reclaimed() {
     // candidate costs no attempt, so the one allowed attempt is still
     // spent on the ordinary body.
     p.max_bodies = 1;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
 
     assert_eq!(report.reclaimed.len(), 1, "the ordinary body is reclaimed");
     assert_eq!(report.reclaimed[0].body_id, "b1");
@@ -561,7 +597,9 @@ fn an_absent_sidecar_is_held_under_an_alternate_spelling() {
         alt_root.join("workloop.db-journal"),
         alt_root.join("config.json"),
     ];
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
 
     assert_eq!(
         report.reclaimed.len(),
@@ -615,7 +653,9 @@ fn an_absent_sidecar_is_held_through_a_symlinked_directory() {
         link.join("workloop.db-journal"),
         link.join("config.json"),
     ];
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
 
     assert_eq!(
         report.reclaimed.len(),
@@ -657,7 +697,9 @@ fn a_managed_directory_body_is_removed_with_its_contents() {
         })
         .unwrap();
 
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1);
     assert!(!body_dir.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -685,7 +727,9 @@ fn delete_failures_retry_then_stop_at_the_limit_without_forcing() {
     let mut p = params();
     p.interval_seconds = 1;
     for (i, at) in [NOW, NOW + 10, NOW + 20, NOW + 30].into_iter().enumerate() {
-        let report = store.retention_sweep(&p, &dir, at).unwrap();
+        let report = store
+            .retention_sweep(&p, &dir, at, None, &mut || at)
+            .unwrap();
         if i < 3 {
             assert_eq!(report.failed.len(), 1, "pass {i} records the failure");
             let (_, _, failures) = store.body_state("stuck").unwrap().unwrap();
@@ -714,13 +758,25 @@ fn zero_bounds_are_refused_before_any_work() {
     let store = SqliteStore::in_memory(1).unwrap();
     let mut p = params();
     p.max_bodies = 0;
-    assert!(store.retention_sweep(&p, &dir, NOW).is_err());
+    assert!(
+        store
+            .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+            .is_err()
+    );
     let mut p = params();
     p.max_bytes = 0;
-    assert!(store.retention_sweep(&p, &dir, NOW).is_err());
+    assert!(
+        store
+            .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+            .is_err()
+    );
     let mut p = params();
     p.interval_seconds = 0;
-    assert!(store.retention_sweep(&p, &dir, NOW).is_err());
+    assert!(
+        store
+            .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -735,7 +791,9 @@ fn two_dependencies_discharge_independently() {
     // Discharging one dependency must not drop the other's protection:
     // the ledger keeps one row per dependency, not one boolean.
     store.set_body_pin("b1", "handoff:ah-1", false).unwrap();
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(
         report.reclaimed.is_empty(),
         "the remaining dependency still protects the body"
@@ -752,7 +810,9 @@ fn two_dependencies_discharge_independently() {
 
     // Discharging the last dependency makes the body eligible again.
     store.set_body_pin("b1", "gate:judgment-1", false).unwrap();
-    let after = store.retention_sweep(&params(), &dir, NOW + 20).unwrap();
+    let after = store
+        .retention_sweep(&params(), &dir, NOW + 20, None, &mut || NOW)
+        .unwrap();
     assert_eq!(after.reclaimed.len(), 1);
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -777,7 +837,9 @@ fn an_oversized_body_is_held_without_starving_the_sweep() {
     // stopping on it would starve every later body forever.
     let mut p = params();
     p.max_bytes = 100;
-    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert_eq!(report.reclaimed.len(), 1, "the smaller body is reclaimed");
     assert_eq!(report.reclaimed[0].body_id, "small");
     assert!(
@@ -793,8 +855,9 @@ fn an_oversized_body_is_held_without_starving_the_sweep() {
         report.held
     );
     assert_eq!(
-        report.eligible_remaining, 1,
-        "the held body stays eligible for a raised bound"
+        report.eligible_remaining, 0,
+        "a held body is examined and dispositioned — not a bound-stopped \
+         remainder; the durable `present` row still sees a raised bound"
     );
     assert!(oversized.exists());
     assert!(!small.exists());
@@ -804,7 +867,9 @@ fn an_oversized_body_is_held_without_starving_the_sweep() {
     let mut p2 = params();
     p2.interval_seconds = 1;
     p2.max_bytes = 100;
-    let again = store.retention_sweep(&p2, &dir, NOW + 5).unwrap();
+    let again = store
+        .retention_sweep(&p2, &dir, NOW + 5, None, &mut || NOW)
+        .unwrap();
     assert!(again.reclaimed.is_empty());
     assert!(
         again
@@ -841,7 +906,9 @@ fn a_pre_ledger_pin_survives_the_upgrade_and_beats_an_unrelated_clear() {
     store
         .set_body_pin("legacy", "gate:unrelated", false)
         .unwrap();
-    let report = store.retention_sweep(&params(), &dir, NOW).unwrap();
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
     assert!(report.reclaimed.is_empty());
     assert!(
         report
@@ -855,8 +922,254 @@ fn a_pre_ledger_pin_survives_the_upgrade_and_beats_an_unrelated_clear() {
 
     // The reconstructed dependency discharges normally.
     store.set_body_pin("legacy", "registered", false).unwrap();
-    let after = store.retention_sweep(&params(), &dir, NOW + 20).unwrap();
+    let after = store
+        .retention_sweep(&params(), &dir, NOW + 20, None, &mut || NOW)
+        .unwrap();
     assert_eq!(after.reclaimed.len(), 1);
     assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The caller's deadline is re-checked between deletions, never
+/// mid-delete (#329): an exhausted window stops the pass at a
+/// candidate boundary, counts the untouched `present` tail into
+/// `eligible_remaining`, and the next pass resumes oldest-first —
+/// the same checkpoint a body or byte bound reports.
+#[test]
+fn a_deadline_cut_stops_between_candidates_and_the_next_pass_resumes() {
+    let dir = root("deadline-cut");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let b1 = register(&store, &dir, "d1", NOW - 300, Some(NOW - 10), false, 8);
+    let b2 = register(&store, &dir, "d2", NOW - 200, Some(NOW - 10), false, 8);
+    let b3 = register(&store, &dir, "d3", NOW - 100, Some(NOW - 10), false, 8);
+
+    // The first candidate's deadline check lands inside the window;
+    // every later check is past it.
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.ran);
+    assert!(report.deadline_cut, "the cut is reported: {report:?}");
+    assert_eq!(report.reclaimed.len(), 1);
+    assert_eq!(report.reclaimed[0].body_id, "d1");
+    assert_eq!(
+        report.eligible_remaining, 2,
+        "the untouched present tail is counted: {report:?}"
+    );
+    assert!(!b1.exists());
+    assert!(b2.exists());
+    assert!(b3.exists());
+
+    // The next pass — past the cadence gate — resumes oldest-first
+    // and drains the remainder; a pass that was not cut reports no
+    // deadline cut.
+    let again = store
+        .retention_sweep(&params(), &dir, NOW + 20, None, &mut || NOW + 20)
+        .unwrap();
+    assert!(again.ran);
+    assert!(!again.deadline_cut);
+    assert_eq!(again.reclaimed.len(), 2);
+    assert_eq!(again.eligible_remaining, 0);
+    assert!(!b2.exists());
+    assert!(!b3.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bound-stopped sweep is not a completed sweep (#329 review):
+/// `retention_last_sweep_at` records completion only, so a
+/// deadline-cut remainder keeps the cadence gate open and resumes on
+/// the next pass — inside the interval, not after it.
+#[test]
+fn a_deadline_cut_sweep_does_not_advance_the_cadence() {
+    let dir = root("cut-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let b1 = register(&store, &dir, "c1", NOW - 300, Some(NOW - 10), false, 8);
+    let b2 = register(&store, &dir, "c2", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&params(), &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert_eq!(report.eligible_remaining, 1, "{report:?}");
+
+    // Two seconds later — inside the 10 s interval — the remainder
+    // resumes instead of cadence-deferring.
+    let again = store
+        .retention_sweep(&params(), &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran, "a cut sweep keeps the gate open: {again:?}");
+    assert_eq!(again.reclaimed.len(), 1);
+    assert_eq!(again.eligible_remaining, 0);
+    assert!(!b1.exists());
+    assert!(!b2.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bound-stopped sweep is not a completed sweep even when the
+/// untouched tail carries no `present` candidates (#329 review):
+/// `eligible_remaining` counts `present` rows only, so a tail of
+/// `reclaiming` rows is invisible to it — the stop itself, not the
+/// remainder count, must keep the cadence gate open.
+#[test]
+fn a_bound_stopped_sweep_with_a_reclaiming_tail_does_not_advance_the_cadence() {
+    let dir = root("reclaiming-tail-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The older body sweeps out cleanly; the younger one's delete can
+    // never succeed (its parent is a regular file), so the first pass
+    // leaves it `reclaiming` — unfinished work that is not a `present`
+    // candidate.
+    let good = register(&store, &dir, "good", NOW - 300, Some(NOW - 10), false, 8);
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, "block").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "stuck".into(),
+            category: "cas".into(),
+            path: blocker.join("stuck.blob").to_string_lossy().into_owned(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 200,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    // Pass 1 completes: `good` is reclaimed, `stuck` fails its delete
+    // and stays `reclaiming` for a later pass to resume.
+    let first = store
+        .retention_sweep(&params(), &dir, NOW, None, &mut || NOW)
+        .unwrap();
+    assert!(first.ran);
+    assert_eq!(first.reclaimed.len(), 1);
+    assert!(!good.exists());
+    assert_eq!(store.body_state("stuck").unwrap().unwrap().0, "reclaiming");
+
+    // Pass 2 is deadline-cut on its first candidate: the tail is a
+    // `reclaiming` row, so `eligible_remaining` reads 0 even though
+    // the pass stopped before finishing.
+    let cut = store
+        .retention_sweep(&params(), &dir, NOW + 10, Some(NOW + 10), &mut || NOW + 10)
+        .unwrap();
+    assert!(cut.deadline_cut, "{cut:?}");
+    assert_eq!(cut.eligible_remaining, 0, "{cut:?}");
+
+    // Inside the interval the unfinished reclaim resumes instead of
+    // cadence-deferring for a full interval.
+    let again = store
+        .retention_sweep(&params(), &dir, NOW + 11, None, &mut || NOW + 11)
+        .unwrap();
+    assert!(
+        again.ran,
+        "a bound-stopped sweep keeps the gate open: {again:?}"
+    );
+    assert_eq!(
+        again.failed.len(),
+        1,
+        "the reclaiming row is resumed, not left for the interval: {again:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: where the byte bound and the window both govern the
+/// same remainder the item bound takes precedence — the same
+/// attribution rule the body bound already applies. A candidate that
+/// would trip both stops the pass as a bound stop: `deadline_cut`
+/// stays false, the untouched tail still counts, and the unfinished
+/// sweep keeps the cadence gate open.
+#[test]
+fn a_byte_bound_stop_past_the_window_is_not_a_deadline_cut() {
+    let dir = root("byte-bound-past-window");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let a = register(&store, &dir, "a", NOW - 300, Some(NOW - 10), false, 60);
+    let b = register(&store, &dir, "b", NOW - 200, Some(NOW - 10), false, 60);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    // The first candidate's deadline check lands inside the window;
+    // every later read is past it — the byte bound trips on `b` while
+    // the window is also closed, and the bound takes the attribution.
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(report.reclaimed.len(), 1);
+    assert!(
+        !report.deadline_cut,
+        "the byte bound, not the window, stopped the pass: {report:?}"
+    );
+    assert_eq!(
+        report.eligible_remaining, 1,
+        "the bound-held remainder still counts: {report:?}"
+    );
+    assert!(!a.exists());
+    assert!(b.exists());
+
+    // A bound stop is still an unfinished sweep: the cadence gate
+    // stays open and the remainder resumes inside the interval.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran, "{again:?}");
+    assert_eq!(again.reclaimed.len(), 1);
+    assert!(!b.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a completed sweep that examined every candidate and
+/// held the oversized one IS complete — the hold is a disposition,
+/// not an unexamined remainder. The cadence stamp records the
+/// completion so the next pass honors the interval instead of
+/// re-sweeping the same hold every pass.
+#[test]
+fn a_completed_sweep_holding_an_oversized_body_advances_the_cadence() {
+    let dir = root("oversized-cadence");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let oversized = register(
+        &store,
+        &dir,
+        "oversized",
+        NOW - 300,
+        Some(NOW - 10),
+        false,
+        200,
+    );
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, None, &mut || NOW)
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(report.reclaimed.len(), 0);
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "oversized" && h.reason == "exceeds_max_bytes"),
+        "{:?}",
+        report.held
+    );
+    assert!(oversized.exists());
+
+    // Inside the interval the next pass is cadence-deferred: the
+    // sweep completed, the held body is already dispositioned.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(
+        !again.ran && again.defer_reason.as_deref() == Some("cadence"),
+        "a completed sweep honors its interval: {again:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
