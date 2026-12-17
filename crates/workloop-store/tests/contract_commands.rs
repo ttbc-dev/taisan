@@ -2871,8 +2871,13 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
     assert_eq!(
         e.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision],
-        "the pause is a human-decision repair, not an automatic retry"
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "no unjudged findings stand on h2 — the stale seal resolves without an operator command"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the recorded continuation seals a fresh round on the moved head"
     );
     let (slots, requests) = store
         .transact(|tx| Ok((tx.slot_holders()?.len(), tx.pending_requests()?.len())))
@@ -2918,7 +2923,298 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
 }
 
-// ---- Judgment-gate reachability (issues #573, #574) ----
+// ---- Mechanical stale-seal auto-resolution (#784) ----
+
+/// Seed the judged-fix-moved-head setup shared by the #784 tests: a
+/// judgment with a `fix` disposition released on h1, then the produced
+/// head observed as h2 while the Execution waits queued — the exact
+/// stale seal w-148/e-2178 hit.
+fn seed_stale_seal(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    seed_change(store, &work_id, "h1", NOW);
+    seal_review(store, &work_id, "h1", &["f1"]);
+    force_state(store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &judge_request(
+                store,
+                &format!("{key}-j"),
+                &work_id,
+                2,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &release_request(&format!("{key}-r"), &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(store, &e1).state, ExecutionState::Queued);
+    seed_head(store, &work_id, "h2", NOW + 10);
+    (work_id, e1)
+}
+
+/// #784: a stale seal with no unjudged findings on the moved head is
+/// mechanical, not a judgment call — the pause records an automatic
+/// requeue with a `Review` continuation, the scheduled intent fires
+/// without any operator command, and the resolved mint seals the round
+/// the next judgment binds. Findings on that fresh round still pause
+/// for a human disposition.
+#[test]
+fn a_stale_seal_pause_auto_resolves_into_a_fresh_review_round() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar1");
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none(),
+                "the writer mint holds for the uncovered moved head"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a mechanical stale seal authorizes its own continuation"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    // The resolution is recorded as an attributed automatic event —
+    // which act (the admission gate's stale-seal resolution), against
+    // which head, on whose authority.
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .find(|d| d.classification == "target_moved_after_judgment")
+        .expect("the pause records its recovery decision");
+    assert_eq!(
+        recorded.prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert!(
+        recorded.detail.contains("h2") && recorded.detail.contains("automatic requeue"),
+        "the record names the moved head and the automatic authority: {}",
+        recorded.detail
+    );
+
+    // No operator command: the scheduled requeue intent fires, and the
+    // resolved Review mints the round for the moved head.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 40)?.is_some(),
+                "the resolved Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the re-review request is minted without an operator command"
+    );
+
+    // The fresh round's findings still pause for a human disposition —
+    // auto-resolution never decides a finding.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "undispositioned occurrences on the new round hold for judge-findings"
+    );
+}
+
+/// #784: a complete sealed round already covering the moved head with
+/// no undispositioned occurrences resolves the stale seal on the spot —
+/// the writer admits without an operator command, and the ledger
+/// records the attributed automatic event exactly once.
+#[test]
+fn a_complete_round_covering_the_moved_head_releases_the_stale_seal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar2");
+    seal_review(&store, &work_id, "h2", &[]);
+
+    let covering = store
+        .transact(|tx| workloop_core::work::latest_round_for_target(tx, &work_id, &target("h2")))
+        .unwrap()
+        .expect("the clean h2 round sealed");
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_some(),
+                "the clean covering round resolves the seal — the writer admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "stale_seal_auto_resolved")
+        .collect();
+    assert_eq!(recorded.len(), 1, "one attributed automatic resolution");
+    assert!(
+        recorded[0].detail.contains("h2")
+            && recorded[0].detail.contains(&covering.id)
+            && recorded[0].detail.contains("lane's authority"),
+        "the record names head, covering round, and authority: {}",
+        recorded[0].detail
+    );
+
+    // A repeated admission under the same staleness re-resolves
+    // silently — the ledger does not append a duplicate event.
+    force_state(&store, &e1, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "stale_seal_auto_resolved")
+            .count(),
+        1,
+        "the resolution dedupes on (execution, judgment, covering round)"
+    );
+}
+
+/// #784: a manual `resume` issued ahead of the automatic resolution
+/// stays valid — it fires the authorized continuation early — and the
+/// scheduled intent then retires instead of double-resolving the pause.
+#[test]
+fn a_manual_resume_ahead_of_the_automatic_resolution_is_idempotent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar3");
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The operator's resume lands first: the automatic requeue is
+    // already authorized, so the Command is eligible.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ar3-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work_id.clone(),
+                    expected_work_version: 4,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 30,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+
+    // The scheduled intent observes the resolved pause and retires —
+    // it does not requeue a second time.
+    fire_due_recovery(&store, NOW + 40);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the retired intent does not re-fire the resolved pause"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().all(|i| {
+            !(i.execution_id.as_ref() == Some(&e1)
+                && i.kind == "requeue"
+                && i.state == RecoveryIntentState::Pending)
+        }),
+        "no requeue intent stays pending past the manual resolution: {intents:?}"
+    );
+}
+
+/// #784: undispositioned occurrences on the moved head's covering round
+/// are a real judgment pause, never an automatic resolution — the
+/// writer gate keeps the operator hold.
+#[test]
+fn undispositioned_findings_on_the_moved_head_keep_the_operator_hold() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar4");
+    // A complete round seals on h2 with occurrences and no judgment —
+    // the level-triggered findings gate may already have parked the
+    // Execution; force the queued mint to exercise the writer gate.
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    force_state(&store, &e1, ExecutionState::Queued);
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unjudged occurrences on the current target keep the human hold"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sealed target")),
+        "the stale-seal pause reason is recorded: {:?}",
+        e.pause_reason
+    );
+
+    // The scheduled requeue intent holds on the operator prerequisite —
+    // firing changes nothing.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold never resolves automatically"
+    );
+}
 
 /// A 40-hex commit object spelling — the adopt binding pins exact
 /// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;

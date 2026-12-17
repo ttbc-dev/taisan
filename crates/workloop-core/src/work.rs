@@ -4564,6 +4564,56 @@ fn fix_command_id(tx: &mut dyn TxView, decision: &mut CommandDecision) {
     }
 }
 
+/// #784: the durable record of a mechanically resolved stale seal — the
+/// recorded judgment's sealed target was superseded, and the current
+/// target's complete sealed round carries no undispositioned
+/// occurrences, so the writer admission proceeds on the lane's
+/// authority with no operator command and no fabricated disposition.
+/// One record per (execution, judgment, covering round): the detail
+/// embeds those identities, so a repeated mint under the same staleness
+/// re-resolves silently rather than appending audit noise.
+fn record_stale_seal_resolution(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    judgment: &RoundJudgment,
+    round: &ReviewRound,
+    target: &DiffTarget,
+) -> Result<(), StoreError> {
+    let detail = format!(
+        "judgment {} bound to sealed round {} is superseded by the current diff target head {}; \
+         sealed round {} covers it with no undispositioned finding occurrences — the stale seal \
+         resolved automatically on the lane's authority",
+        judgment.id, judgment.round_id, target.head.object, round.id
+    );
+    let recorded = tx.recovery_decisions(&work.id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "stale_seal_auto_resolved"
+            && d.detail == detail
+    });
+    if recorded {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "stale_seal_auto_resolved".into(),
+            signature: None,
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
 /// The dispatch-time admission: `queued → ready` in one transaction —
 /// slot claim, writer-resource reservation, and the first durable request.
 /// Returns the admitted Execution, or records a deferral and returns None.
@@ -4902,21 +4952,68 @@ pub fn admit_queued_role(
     // exists to supersede (#573). The terminal-judgment suppression of a
     // requeue's resolved role lives in `admit_queued` — this seam's mints
     // are all explicit requests.
+    //
+    // A stale seal is an operator hold only while the current target still
+    // owes a human disposition — a complete sealed round on it carrying
+    // occurrences no judgment covers, the same hold
+    // `pause_for_undispositioned_findings` records. Otherwise the hold is
+    // mechanical (#784): the recorded judgment's sealed target is merely
+    // superseded and no finding awaits a decision, so it resolves without
+    // an operator command. While the current head is uncovered the pause
+    // records `AutomaticRequeue` with a `Review` continuation — the
+    // already-scheduled requeue intent fires on its own and the resolved
+    // mint seals the round the next judgment binds. Once a complete round
+    // covers the head the seal resolves on the spot: the writer mint
+    // proceeds and `record_stale_seal_resolution` leaves the attributed
+    // automatic event — head, covering round, lane authority — on the
+    // durable ledger.
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix)
         && let Some(judgment) = tx.latest_judgment(&work.id)?
         && let Some(target) = current_target(tx, &work.id)?
     {
-        let current = latest_round_for_target(tx, &work.id, &target)?
+        let covering = latest_round_for_target(tx, &work.id, &target)?;
+        let current = covering
+            .as_ref()
             .is_some_and(|round| round.id == judgment.round_id);
         if !current {
-            return pause_for_repair(
-                tx,
-                &execution,
-                "target_moved_after_judgment",
-                "the sealed target the recorded judgment binds no longer matches the current diff target; a new judgment is required",
-                vec![RepairPrerequisite::OperatorDecision],
-                now_unix_seconds,
-            );
+            let undispositioned = match &covering {
+                Some(round) if round.completeness == "complete" => {
+                    !tx.occurrences(&round.id)?.is_empty()
+                        && tx.judgment_for_round(&round.id)?.is_none()
+                }
+                _ => false,
+            };
+            if undispositioned {
+                return pause_for_repair(
+                    tx,
+                    &execution,
+                    "target_moved_after_judgment",
+                    "the sealed target the recorded judgment binds no longer matches the current diff target; a new judgment is required",
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                );
+            }
+            if let Some(round) = &covering
+                && round.completeness == "complete"
+            {
+                record_stale_seal_resolution(tx, &work, &execution, &judgment, round, &target)?;
+            } else {
+                return pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    "target_moved_after_judgment",
+                    &format!(
+                        "the sealed target the recorded judgment binds no longer matches the \
+                         current diff target and no unjudged finding occurrences stand on head \
+                         {}; a fresh sealed round is owed — automatic requeue authorized on the \
+                         lane's authority",
+                        target.head.object
+                    ),
+                    vec![RepairPrerequisite::AutomaticRequeue],
+                    Some(InvocationRole::Review),
+                    now_unix_seconds,
+                );
+            }
         }
     }
 
