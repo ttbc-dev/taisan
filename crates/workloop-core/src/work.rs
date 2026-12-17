@@ -5015,7 +5015,7 @@ pub fn admit_queued_role(
             tx,
             &endpoint.endpoint_id,
             &format!("{}:inv:{}", execution.id.0, execution.invocations_used),
-        )?
+        )
     {
         tx.apply(&Effect::RecordDeferral {
             execution_id: execution_id.clone(),

@@ -25,7 +25,9 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::placement::{BoundEndpoint, PlacementPolicy, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError, TxView};
-use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
+use workloop_core::work::{
+    HostTemplate, WorkloopConfig, admit_queued, dispatch_once, handle_command,
+};
 use workloop_core::worker_v2::WorkerRequestBody;
 use workloop_exec::bodies::BodyStore;
 use workloop_exec::remote_dispatch::{
@@ -183,7 +185,7 @@ fn git_source(root: &Path) -> (PathBuf, String, String) {
 /// — under `cfg`, returning the first request id the admission minted.
 /// The request's placement binding is the policy's stamp for the
 /// Coding role, recorded on the durable row at admission.
-fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, ExecutionId, String) {
+fn submit_queued(store: &SqliteStore, cfg: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let d = handle_command(
         store,
         cfg,
@@ -205,7 +207,7 @@ fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, Execu
         NOW,
     )
     .unwrap();
-    let (work_id, eid) = match d {
+    match d {
         CommandDecision::Accepted {
             work_id, effect, ..
         } => {
@@ -216,7 +218,11 @@ fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, Execu
             (work_id.unwrap(), eid)
         }
         other => panic!("submit rejected: {other:?}"),
-    };
+    }
+}
+
+fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, ExecutionId, String) {
+    let (work_id, eid) = submit_queued(store, cfg, key);
     let admitted = store
         .transact(|tx| admit_queued(tx, cfg, &eid, NOW))
         .unwrap();
@@ -1214,10 +1220,67 @@ fn seed_peer_start(
         .unwrap();
 }
 
+/// Regression (#781 review): a corrupt executor binding for the bound
+/// endpoint cannot abort the dispatch scan — the slot probe fails
+/// closed to `remote_slot_busy`, deferring only this endpoint's queued
+/// items, and the scan keeps visiting what comes after them.
+#[test]
+fn a_corrupt_endpoint_binding_defers_without_aborting_the_dispatch_scan() {
+    let root = tmp_root("corrupt-binding");
+    let db = root.join("store.db");
+    let cfg = config(remote_coding_policy());
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (w1, e1) = submit_queued(&store, &cfg, "corrupt-a");
+    let (_w2, e2) = submit_queued(&store, &cfg, "corrupt-b");
+
+    // A valid request row first (FK), then corruption lands past the
+    // write gate the same way real corruption does: straight on the
+    // table — the digest no longer matches the body, `verifies()` fails
+    // on read.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    request_id: "corrupt-req".into(),
+                    work_id: w1.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                },
+            })
+        })
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO executor_bindings (request_id, binding_body, binding_digest) \
+             VALUES ('corrupt-req', X'7B7D', \
+             'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff')",
+            [],
+        )
+        .unwrap();
+
+    let admitted = store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW))
+        .expect("a corrupt binding defers its item, never aborts the scan");
+    assert!(admitted.is_empty(), "the busy answer admits nothing");
+    let deferrals = store.transact(|tx| tx.deferrals()).unwrap();
+    for e in [&e1, &e2] {
+        assert!(
+            deferrals
+                .iter()
+                .any(|d| d.execution_id == *e && d.reason == "remote_slot_busy"),
+            "the scan reached {e:?} — the corrupt row defers only its endpoint's items"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The durable rows a settled dead-incarnation pending start leaves
-/// on its own admitted request: the executor binding whose recorded
-/// incarnation is dead and the recorded `start` carrying the sealed
-/// `answer` — no request row, the admitted one already stands.
 fn seed_request_start_verdict(
     store: &SqliteStore,
     request_id: &str,

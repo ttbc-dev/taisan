@@ -188,7 +188,13 @@ pub(crate) fn remote_slot_busy(
     endpoint_id: &str,
     excluding: &str,
 ) -> Result<bool, StoreError> {
-    store.transact(|tx| workloop_core::capacity::remote_slot_busy(tx, endpoint_id, excluding))
+    store.transact(|tx| {
+        Ok(workloop_core::capacity::remote_slot_busy(
+            tx,
+            endpoint_id,
+            excluding,
+        ))
+    })
 }
 
 /// What one reconcile pass did for each bound request.

@@ -23,7 +23,7 @@
 //! reports as retained-pending-proof.
 
 use crate::executor::{ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord};
-use crate::store::{ReadView, StoreError};
+use crate::store::ReadView;
 
 /// What the durable start record proves about the remote writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,16 +87,23 @@ pub fn possibly_live(state: &WriterState) -> bool {
 /// only its own pool's work. `excluding` names the caller's own
 /// request or verification id so a drive checking mid-lifecycle never
 /// fences itself.
-pub fn remote_slot_busy(
-    tx: &dyn ReadView,
-    endpoint_id: &str,
-    excluding: &str,
-) -> Result<bool, StoreError> {
+///
+/// Every read the probe cannot satisfy answers `true` — an
+/// unverifiable binding, an unparseable body, an unreadable ops or
+/// run list can never disprove a possibly-live writer, so the probe
+/// fails closed to busy rather than admit a start it cannot bound.
+/// One corrupt row therefore defers only this endpoint's queued work
+/// instead of aborting the caller's dispatch scan; a store too dead
+/// to write still fails at the caller's own deferral apply, keeping
+/// the scan's per-item versus infrastructure distinction.
+pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -> bool {
     // The endpoint-scoped read is one query, not a per-binding
     // transaction: a missing or unmappable placement comes back as a
     // same-endpoint candidate so the probe fails closed rather than
     // admit a start over a writer it cannot attribute.
-    let bindings = tx.executor_bindings_for_endpoint(endpoint_id)?;
+    let Ok(bindings) = tx.executor_bindings_for_endpoint(endpoint_id) else {
+        return true;
+    };
     // A settled cursor means the durable record proves the binding
     // can never hold a live writer — an adopted bound terminal proof,
     // a sealed never-started verdict, or a dead bound incarnation —
@@ -116,7 +123,10 @@ pub fn remote_slot_busy(
     let mut ops_by_request: std::collections::BTreeMap<String, Vec<ExecutorOperation>> =
         std::collections::BTreeMap::new();
     if !request_ids.is_empty() {
-        for op in tx.executor_operations_for_requests(&request_ids)? {
+        let Ok(ops) = tx.executor_operations_for_requests(&request_ids) else {
+            return true;
+        };
+        for op in ops {
             ops_by_request
                 .entry(op.request_id.clone())
                 .or_default()
@@ -131,25 +141,25 @@ pub fn remote_slot_busy(
             .get(&binding.request_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let fields = binding.fields().map_err(|e| StoreError::Internal {
-            detail: format!(
-                "executor binding for {} does not parse: {e}",
-                binding.request_id
-            ),
-        })?;
+        let Ok(fields) = binding.fields() else {
+            return true;
+        };
         if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return Ok(true);
+            return true;
         }
     }
-    for run in tx.live_verification_runs()? {
+    let Ok(runs) = tx.live_verification_runs() else {
+        return true;
+    };
+    for run in runs {
         if run.verification_id == excluding || run.endpoint_id != endpoint_id {
             continue;
         }
         if run_holds_execution_slot(&run) {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 /// Whether one peer binding's recorded operations hold the endpoint's
