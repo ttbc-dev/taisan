@@ -1038,19 +1038,29 @@ fn record_class_count(
             })
             .count()),
         "stop_intents" => {
-            // Recorded intents still awaiting their stop proof: an
-            // intent whose invocation already resolved is discharged
-            // bookkeeping — the tombstone set the supervision pass
-            // re-proves is the unresolved-invocation join.
-            let unresolved: std::collections::HashSet<crate::domain::InvocationId> = tx
+            // Recorded intents still awaiting their stop proof — and
+            // the obligation outlives the invocation's resolution:
+            // the settle pass re-proves the recorded identities on
+            // resolved invocations of every non-terminal Execution,
+            // and an unproven one blocks that settle. The drain rule
+            // is the unresolved-invocation join OR the bound
+            // Execution's own terminal transition — only a resolved
+            // invocation under a settled Execution is discharged
+            // bookkeeping.
+            let mut awaiting: std::collections::HashSet<crate::domain::InvocationId> = tx
                 .unresolved_invocations()?
                 .iter()
                 .map(|i| i.id.clone())
                 .collect();
+            for execution in tx.nonterminal_executions()? {
+                for invocation in tx.invocations_for_execution(&execution.id)? {
+                    awaiting.insert(invocation.id);
+                }
+            }
             Ok(tx
                 .stop_intents()?
                 .iter()
-                .filter(|i| unresolved.contains(&i.invocation_id))
+                .filter(|i| awaiting.contains(&i.invocation_id))
                 .count())
         }
         "artifact_handoffs" => Ok(tx.incomplete_handoffs()?.len()),

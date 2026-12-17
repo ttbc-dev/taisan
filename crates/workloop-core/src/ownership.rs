@@ -162,7 +162,7 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "stop_intents",
         tables: &["stop_intents"],
-        non_terminal: "recorded intent still awaiting its stop proof",
+        non_terminal: "recorded intent still awaiting its stop proof — invocation unresolved or its execution still non-terminal",
         owner: Reconciler::InFlightSupervision,
         revisit: &[Revisit::EveryPass],
     },

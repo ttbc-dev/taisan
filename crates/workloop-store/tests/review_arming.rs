@@ -7241,3 +7241,74 @@ fn a_delayed_terminal_duplicate_never_blocks_retirement() {
     assert_eq!(arm.state, ArmState::Skipped);
     assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
 }
+
+/// INV-001 (round-6 finding): the arm's own head-claim record is a
+/// producer too — a merge is irreversible, so once the newest
+/// lifecycle evidence is the recorded merge the claim is dead-lane
+/// data: the request still records its arm and decision rows, but
+/// mints no `ChangeHead`, and the pending event retires
+/// `skipped{change_terminal}` on evaluation. A post-merge event
+/// emitted *after* the merge is the poison case — its claim would
+/// stamp newer than the merge and arm the dead subject.
+#[test]
+fn a_post_merge_event_mints_no_head_claim_and_retires() {
+    let store = store();
+    let (work, execution) = submit(&store, "pm-claim");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    // A head read and the merge at the same stamp — the later
+    // insertion index makes the merge the terminal-newest evidence.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("tied-head"),
+        },
+        NOW + 10,
+    );
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeMerged {
+            change: change(),
+            head: rev("merged"),
+            base: rev("merged-base"),
+            target_branch: "main".into(),
+        },
+        NOW + 10,
+    );
+
+    // A pull_request event emitted after the recorded merge: the
+    // claim must not mint, or it outranks the merge.
+    let mut req = request(None, "post-merge-head");
+    req.emitted_at_unix_seconds = Some(NOW + 20);
+    let outcome = arm_review(&store, &config(), &req, NOW + 20).unwrap();
+    let ArmOutcome::Recorded { .. } = outcome else {
+        panic!("the post-merge event records its arm: {outcome:?}")
+    };
+
+    // No live head claim was minted for the dead lane.
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change()))
+        .unwrap();
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == rev("post-merge-head")
+        )),
+        "the merged lane mints no head claim: {obs:?}"
+    );
+
+    let report = service(&store, NOW + 20 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "a merged subject never arms");
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+}

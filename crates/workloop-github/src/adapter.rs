@@ -809,9 +809,32 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         if matches!(&delivery.fact, WebhookFact::ChangeHead { .. })
             && pull.as_ref().is_some_and(|p| p.merged)
         {
-            return Ok(IngestReceipt::Rejected(
-                "the delivered head is dead-lane data: the pull is merged".into(),
-            ));
+            // At-least-once dedup outranks the dead-lane gate: a
+            // redelivery of a delivery recorded before the merge
+            // answers Duplicate — the recorded row is the replay's
+            // proof. The gate still refuses first-time deliveries,
+            // and a delivery id reused with different content stays
+            // refused.
+            let recorded = store.transact(|tx| {
+                tx.observation_for_delivery(&DeliveryId {
+                    scope: DeliveryScope::Host {
+                        host: change.repository.host.clone(),
+                    },
+                    source: "github.webhook".into(),
+                    event_id: delivery.event_id.clone(),
+                })
+            })?;
+            let same_fact = recorded.is_some_and(|existing| {
+                canonical_json(&serde_json::to_value(&existing.fact).unwrap_or_default())
+                    == canonical_json(&serde_json::to_value(&fact).unwrap_or_default())
+            });
+            return Ok(if same_fact {
+                IngestReceipt::Duplicate
+            } else {
+                IngestReceipt::Rejected(
+                    "the delivered head is dead-lane data: the pull is merged".into(),
+                )
+            });
         }
         // Evidence ranks by the time GitHub stamped on the event,
         // clamped to the delivery time — a delayed delivery cannot

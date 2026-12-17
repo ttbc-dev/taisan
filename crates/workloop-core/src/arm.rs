@@ -403,8 +403,32 @@ pub(crate) fn arm_review_tx(
         .map(|t| t.min(now_unix_seconds))
         .unwrap_or(now_unix_seconds);
     let claim_work = resolve_change_work(tx, &req.change)?;
-    let claim_seen_at = tx
-        .observations_for_change(&req.change)?
+    let observations = tx.observations_for_change(&req.change)?;
+    // A merge is irreversible: once the newest lifecycle evidence is
+    // the recorded merge the lane is dead, and the arm's own head
+    // claim is dead-lane data like every other producer's (#330) —
+    // minting it would stamp a head read newer than the merge and
+    // defeat `change_terminal`'s retirement of this pending event. A
+    // close keeps the claim: among the routed pull_request actions
+    // only `reopened` reaches a closed lane, and its fresh claim is
+    // the documented reopen path.
+    let mut live: Option<(i64, usize)> = None;
+    let mut merged: Option<(i64, usize)> = None;
+    for (index, o) in observations.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. } if c == &req.change => {
+                live = live.max(Some((o.observed_unix_seconds, index)));
+            }
+            ObservationFact::ChangeMerged { change: c, .. } if c == &req.change => {
+                merged = merged.max(Some((o.observed_unix_seconds, index)));
+            }
+            _ => {}
+        }
+    }
+    // The same (stamp, index) latest-wins rule `change_terminal`
+    // applies — a tied merge recorded after a head read is terminal.
+    let dead_lane = merged.is_some_and(|m| live.is_none_or(|l| l < m));
+    let claim_seen_at = observations
         .iter()
         .filter(|o| {
             matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
@@ -415,7 +439,7 @@ pub(crate) fn arm_review_tx(
         })
         .map(|o| o.observed_unix_seconds)
         .max();
-    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
+    if !dead_lane && !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
         tx.apply(&Effect::InsertObservation {
             observation: Observation {
                 // No delivery linkage: replay dedup already runs at

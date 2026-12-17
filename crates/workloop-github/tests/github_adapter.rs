@@ -4089,3 +4089,66 @@ fn a_held_outbox_intent_leaves_a_durable_hold_record() {
     assert_eq!(second.since_seq, first.since_seq);
     assert!(second.last_seen_seq > first.last_seen_seq);
 }
+
+/// Round-6 finding: at-least-once dedup outranks the dead-lane gate —
+/// a redelivery of a `ChangeHead` webhook recorded before the merge
+/// answers `Duplicate`, never `Rejected`: the recorded row is the
+/// replay's proof. A first-time head delivery post-merge stays
+/// refused dead-lane.
+#[test]
+fn a_prerecorded_head_delivery_deduplicates_after_the_merge() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (_work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "dedup-mrg");
+    let delivery = WebhookDelivery {
+        event_id: "head-delivery-pre-merge".into(),
+        emitted_at: NOW,
+        fact: WebhookFact::ChangeHead {
+            change: change.clone(),
+            head: rev("pre-merge-head"),
+        },
+    };
+    assert_eq!(
+        adapter
+            .deliver_webhook(&store, &config, &delivery, NOW)
+            .unwrap(),
+        IngestReceipt::Recorded
+    );
+
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+
+    // The identical redelivery deduplicates — the merge must not
+    // turn a replay of recorded evidence into a rejection.
+    let receipt = adapter
+        .deliver_webhook(&store, &config, &delivery, NOW + 10)
+        .unwrap();
+    assert_eq!(
+        receipt,
+        IngestReceipt::Duplicate,
+        "a replay of the recorded delivery deduplicates"
+    );
+
+    // A first-time head delivery stays refused dead-lane.
+    let fresh = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "fresh-head-post-merge".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change.clone(),
+                    head: rev("post-merge-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert!(
+        matches!(fresh, IngestReceipt::Rejected(_)),
+        "a first-time post-merge head stays refused: {fresh:?}"
+    );
+}

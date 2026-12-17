@@ -1316,6 +1316,20 @@ fn the_reconciler_census_counts_every_record_store() {
         }],
     );
     let (w, eid) = submit(&store, "w");
+    // A settled Execution carries the discharged stop-intent row
+    // below: a resolved invocation under it re-proves nothing once
+    // the Execution is terminal — the intent is bookkeeping only.
+    let (_w_settled, e_settled) = submit(&store, "w-settled");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e_settled)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
     let request_id = format!("{}:inv:0", eid.0);
     let invocation_id = InvocationId("inv-pending".into());
     store
@@ -1359,14 +1373,14 @@ fn the_reconciler_census_counts_every_record_store() {
                     recorded_seq: seqs.next().unwrap(),
                 },
             })?;
-            // A resolved invocation's stop intent: the stop proof
-            // already landed, so the row is discharged bookkeeping —
-            // the class count must still read only the pending one.
+            // A resolved invocation's stop intent under a settled
+            // Execution: its proof obligation ended with the settle —
+            // discharged bookkeeping the class count skips.
             tx.apply(&Effect::InsertInvocation {
                 invocation: Invocation {
                     id: InvocationId("inv-done".into()),
                     request_id: format!("{}:inv:8", eid.0),
-                    execution_id: eid.clone(),
+                    execution_id: e_settled.clone(),
                     role: InvocationRole::Coding,
                     state: InvocationState::Done,
                     process_identity: None,
@@ -2109,5 +2123,85 @@ fn uncovered_coverage_rows_count() {
         class_count(&c, "review_coverage").count,
         Some(5),
         "every non-covered coverage row counts: {c:?}"
+    );
+}
+
+/// Round-6 finding: a resolved invocation's stop intent is still
+/// awaiting its proof while the bound Execution is non-terminal —
+/// the settle pass re-proves the recorded identities on resolved
+/// invocations, and an unproven one blocks that settle. Only a
+/// resolved invocation under a terminal Execution is discharged.
+#[test]
+fn a_resolved_invocations_intent_counts_until_the_execution_settles() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit(&store, "si-live");
+    let (_w2, e_dead) = submit(&store, "si-dead");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e_dead)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let live_seq = tx.alloc_seq()?;
+            let dead_seq = tx.alloc_seq()?;
+            // A resolved invocation under the still-settling
+            // Execution — its intent is still awaiting proof.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-live".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-live".into()),
+                    identities: vec![],
+                    recorded_seq: live_seq,
+                },
+            })?;
+            // A resolved invocation under a terminal Execution —
+            // discharged bookkeeping, never counted.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-settled".into()),
+                    request_id: format!("{}:inv:0", e_dead.0),
+                    execution_id: e_dead.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-settled".into()),
+                    identities: vec![],
+                    recorded_seq: dead_seq,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "stop_intents").count,
+        Some(1),
+        "only the still-settling execution's intent counts: {c:?}"
     );
 }
