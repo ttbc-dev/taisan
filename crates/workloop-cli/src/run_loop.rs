@@ -1605,16 +1605,28 @@ fn retention_phase(report: SweepReport) -> PhaseReport {
         let reason = report.defer_reason.as_deref().unwrap_or("cadence");
         return PhaseReport::skipped(PHASES[7], reason);
     }
-    p.processed = report.reclaimed.len();
+    let plan_reclaimed: usize = report.plans.iter().map(|e| e.reclaimed.len()).sum();
+    let plan_bytes: u64 = report.plans.iter().map(|e| e.bytes_reclaimed).sum();
+    let plans_completed = report.plans.iter().filter(|e| e.completed).count();
+    p.processed = report.reclaimed.len() + plan_reclaimed;
     p.held = report
         .held
         .iter()
         .chain(report.failed.iter())
+        .chain(report.plans.iter().flat_map(|e| {
+            e.held
+                .iter()
+                .chain(e.failed.iter())
+                .chain(e.unavailable.iter())
+        }))
         .map(|h| format!("{}:{}", h.body_id, h.reason))
         .collect();
     p.reason = Some(format!(
-        "bytes_reclaimed={} eligible_remaining={}",
-        report.bytes_reclaimed, report.eligible_remaining
+        "bytes_reclaimed={} eligible_remaining={} plans_run={} plans_completed={}",
+        report.bytes_reclaimed + plan_bytes,
+        report.eligible_remaining,
+        report.plans.len(),
+        plans_completed
     ));
     p
 }

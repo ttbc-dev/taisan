@@ -789,6 +789,28 @@ pub struct RecoveryIntent {
     pub scheduled_seq: EventSequence,
 }
 
+/// One held run-lease row — the durable record the lease acquire path
+/// re-proves against owner liveness (`owner_pid`/`owner_started_at`/
+/// `owner_nonce`). A held row whose recorded owner is dead is reclaimed
+/// on the next acquire attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLeaseRow {
+    pub lease_key: String,
+    pub owner_pid: i64,
+    pub owner_started_at: String,
+    pub owner_nonce: String,
+    pub acquired_unix_seconds: i64,
+}
+
+/// The reclaim-plan backlog the timed sweep and `retention cleanup`
+/// reconcile against (#330): plans still `open` and entries still
+/// awaiting an outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ReclaimBacklog {
+    pub open_plans: u64,
+    pub pending_entries: u64,
+}
+
 /// One durable command decision reduced to what a read-only census needs:
 /// the Command kind and Work/Execution target parsed from the canonical
 /// payload, whether the decision was accepted, and the committed
@@ -937,6 +959,12 @@ pub trait ReadView {
     fn issue_refs(&self, work_id: &WorkId) -> Result<Vec<IssueRef>, StoreError>;
     /// The Work holding an active claim on this issue, if any.
     fn issue_claim(&self, issue: &IssueRef) -> Result<Option<WorkId>, StoreError>;
+    /// Every live issue claim — the table holds only active claims, so
+    /// this is the whole set. Stores that cannot enumerate them
+    /// return none.
+    fn issue_claims(&self) -> Result<Vec<(IssueRef, WorkId)>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// The Work's durable usage accounting row.
     fn work_usage(&self, work_id: &WorkId) -> Result<Option<WorkUsage>, StoreError>;
@@ -987,6 +1015,12 @@ pub trait ReadView {
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;
+    /// Every recorded stop intent — the tombstone set the supervision
+    /// pass re-proves until each carries its stop proof. Stores that
+    /// cannot enumerate them return none.
+    fn stop_intents(&self) -> Result<Vec<StopIntent>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// The durable handoff record for one artifact id; `None` = absent.
     fn artifact_handoff(&self, artifact_id: &str) -> Result<Option<ArtifactHandoff>, StoreError>;
@@ -1002,6 +1036,12 @@ pub trait ReadView {
         &self,
         _work_id: &WorkId,
     ) -> Result<Vec<AdoptedArtifact>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every adopted-head provenance row — the census's record-class
+    /// enumeration (#330). Stores that cannot enumerate them return
+    /// none.
+    fn adopted_artifacts(&self) -> Result<Vec<AdoptedArtifact>, StoreError> {
         Ok(Vec::new())
     }
     /// The durable WorkerRequest export recorded for a deterministic
@@ -1022,6 +1062,13 @@ pub trait ReadView {
         &self,
         request_id: &str,
     ) -> Result<Option<crate::worker_v2::WorkerRequestBody>, StoreError>;
+    /// Every recorded WorkerRequest export — the census's record-class
+    /// enumeration (#330); `exported`-never-`bound` rows are the
+    /// stranded residue it counts. Stores that cannot enumerate them
+    /// return none.
+    fn worker_request_exports(&self) -> Result<Vec<WorkerRequestExport>, StoreError> {
+        Ok(Vec::new())
+    }
     /// The immutable executor binding recorded for a remote request;
     /// `None` = absent (the request is local-bound or predates remote
     /// placement). A corrupt row is an error, never silently absent —
@@ -1045,6 +1092,12 @@ pub trait ReadView {
         _request_id: &str,
     ) -> Result<Option<crate::executor::ExecutorReconcile>, StoreError> {
         Ok(None)
+    }
+    /// Every durable reconcile cursor — the census's record-class
+    /// enumeration (#330). Stores that cannot enumerate them return
+    /// none.
+    fn executor_reconciles(&self) -> Result<Vec<crate::executor::ExecutorReconcile>, StoreError> {
+        Ok(Vec::new())
     }
     /// The durable operation record for one command identity;
     /// `None` = absent. Replay and reconciliation read this before any
@@ -1076,6 +1129,12 @@ pub trait ReadView {
             ops.extend(self.executor_operations_for_request(request_id)?);
         }
         Ok(ops)
+    }
+    /// Every durable operation record across all bound requests — the
+    /// census's record-class enumeration (#330). Stores that cannot
+    /// enumerate them return none.
+    fn executor_operations(&self) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError> {
+        Ok(Vec::new())
     }
     /// The executor bindings whose recorded request placement names
     /// `endpoint_id` — the endpoint-scoped admission set (contract
@@ -1329,6 +1388,12 @@ pub trait ReadView {
     ) -> Result<Vec<crate::coverage::ReviewCoverage>, StoreError> {
         Ok(Vec::new())
     }
+    /// Every coverage row across repositories — the census's
+    /// record-class enumeration (#330). Stores that cannot enumerate
+    /// them return none.
+    fn review_coverages(&self) -> Result<Vec<crate::coverage::ReviewCoverage>, StoreError> {
+        Ok(Vec::new())
+    }
     /// The repository's coverage-scan service stamp — the
     /// repository-level least-recently-serviced cursor. `None` = never
     /// serviced; stores without the table return none.
@@ -1351,6 +1416,31 @@ pub trait ReadView {
 
     /// All recorded recovery intents; Core filters by state/due time.
     fn recovery_intents(&self) -> Result<Vec<RecoveryIntent>, StoreError>;
+
+    /// Every held run-lease row — the census's record-class
+    /// enumeration (#330). Stores that cannot enumerate them return
+    /// none.
+    fn run_leases(&self) -> Result<Vec<RunLeaseRow>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The reclaim-plan backlog — open plans and still-pending plan
+    /// entries — the census's record-class enumeration (#330). Stores
+    /// that cannot enumerate it return zeroes.
+    fn reclaim_backlog(&self) -> Result<ReclaimBacklog, StoreError> {
+        Ok(ReclaimBacklog {
+            open_plans: 0,
+            pending_entries: 0,
+        })
+    }
+
+    /// Every retained-body catalogue row — the census's record-class
+    /// enumeration (#330). Transactional readers see the catalogue the
+    /// [`BodyCatalog`] port serves to producers; stores that cannot
+    /// enumerate it return none.
+    fn body_entries(&self) -> Result<Vec<BodyCatalogEntry>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// One intake run by id.
     fn intake_run(&self, run_id: &str) -> Result<Option<IntakeRun>, StoreError>;
@@ -1606,6 +1696,11 @@ pub trait BodyCatalog {
         category: &str,
         path: &str,
     ) -> Result<Option<BodyCatalogEntry>, StoreError>;
+    /// Every catalogue row — the census's record-class enumeration
+    /// (#330). Catalogues that cannot enumerate return none.
+    fn body_entries(&self) -> Result<Vec<BodyCatalogEntry>, StoreError> {
+        Ok(Vec::new())
+    }
     /// Register a produced body. Re-registering identical metadata is
     /// a replay; conflicting metadata for the same `body_id` is a
     /// `ConstraintConflict` — a content address never changes.

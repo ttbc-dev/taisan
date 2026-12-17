@@ -969,6 +969,20 @@ fn gate(
         _ => arm.event_head.clone(),
     });
 
+    // Terminal-subject retirement (AC3, #330): the newest lifecycle
+    // evidence for this change is a merge or a host-reported close —
+    // the pending external event retires instead of arming, binding,
+    // or dispatching against a dead subject. A close-then-reopen
+    // sequence leaves a newer live-head read, so the obligation
+    // reopens through the coverage scan's fresh arm; this is a skip,
+    // not a drop — merged/closed subjects are normal endings, not
+    // attention-worthy anomalies.
+    if change_terminal(tx, &arm.change)? {
+        return Ok(Eval::Skipped {
+            reason: "change_terminal".into(),
+        });
+    }
+
     // Decision-time coverage re-check (#626): the record-time dedup in
     // `arm_review_tx` sees only what existed when the event landed.
     // Coverage that lands while the arm holds open — a sibling
@@ -1110,6 +1124,33 @@ fn gate(
 
     // The D3 dispatch vehicle.
     dispatch(tx, config, &work, &execution, arm, now_unix_seconds)
+}
+
+/// Whether the newest lifecycle evidence for one change names a
+/// terminal subject (AC3, #330): a `ChangeMerged` or `ChangeClosed`
+/// recorded after the latest `ChangeHead` read. Ordered by
+/// `(observed_unix_seconds, index)` across every observation on the
+/// change — the same latest-wins rule `change_currently_closed`
+/// uses, scoped per-change because arm evidence can attach to any
+/// Work.
+fn change_terminal(tx: &mut dyn TxView, change: &ChangeRequestRef) -> Result<bool, StoreError> {
+    let mut live: Option<(i64, usize)> = None;
+    let mut terminal: Option<(i64, usize)> = None;
+    for (index, o) in tx.observations_for_change(change)?.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. } if c == change => {
+                live = Some((o.observed_unix_seconds, index));
+            }
+            ObservationFact::ChangeMerged { change: c, .. }
+            | ObservationFact::ChangeClosed { change: c }
+                if c == change =>
+            {
+                terminal = Some((o.observed_unix_seconds, index));
+            }
+            _ => {}
+        }
+    }
+    Ok(terminal.is_some_and(|t| live.is_none_or(|live| live < t)))
 }
 
 enum Liveness {

@@ -7017,3 +7017,97 @@ fn a_restart_while_waiting_for_an_unstarted_review_mints_no_duplicate_request() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- #330: a pending external event retires on terminal evidence ----
+
+/// AC3/INV-003: the newest lifecycle evidence for the change names a
+/// terminal subject — a host-reported close newer than the latest
+/// live-head read retires the pending arm `skipped{change_terminal}`
+/// on the next evaluation instead of arming, binding, or dispatching
+/// against the dead subject. A close-then-reopen sequence leaves a
+/// newer live-head read, so the obligation reopens through a fresh
+/// arm — the retirement is a skip, not a drop.
+#[test]
+fn a_pending_arm_retires_when_its_change_goes_terminal() {
+    let store = store();
+    let (work, execution) = submit(&store, "term");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    // The change closes out-of-band before the quiet window elapses.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeClosed { change: change() },
+        NOW + 10,
+    );
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.armed, 0, "a terminal subject never arms");
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no request mints for a dead subject"
+    );
+    assert!(
+        decisions(&store, &arm.arm_id)
+            .iter()
+            .any(|d| d.decision == "skipped" && d.reason.as_deref() == Some("change_terminal")),
+        "the retirement reason is recorded: {:?}",
+        decisions(&store, &arm.arm_id)
+    );
+
+    // Close-then-reopen: the fresh live-head read is newer than the
+    // close, so the next event records a fresh arm and arms normally.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("reopened"),
+        },
+        NOW + 20,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "reopened"), NOW + 30).unwrap();
+    let ArmOutcome::Recorded { .. } = outcome else {
+        panic!("a reopened change records a fresh arm: {outcome:?}")
+    };
+    let report = service(&store, NOW + 30 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 1, "the reopened obligation arms");
+
+    // Merge evidence retires the same way on the next event's arm.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeMerged {
+            change: change(),
+            head: rev("merged"),
+            base: rev("merged-base"),
+            target_branch: "main".into(),
+        },
+        NOW + 40,
+    );
+    let outcome = arm_review(&store, &config(), &request(None, "post-merge"), NOW + 50).unwrap();
+    let ArmOutcome::Recorded { .. } = outcome else {
+        panic!("the post-merge event records an arm: {outcome:?}")
+    };
+    let report = service(&store, NOW + 50 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "a merged subject never arms");
+    let latest = arms_for_change(&store)
+        .into_iter()
+        .last()
+        .expect("the post-merge arm stays durable");
+    assert_eq!(latest.state, ArmState::Skipped);
+    assert_eq!(latest.closed_reason.as_deref(), Some("change_terminal"));
+}

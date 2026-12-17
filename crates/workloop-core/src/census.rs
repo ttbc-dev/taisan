@@ -133,6 +133,34 @@ pub struct AnomalyCensus {
     /// Pending outbox intents the last drain pass did not attempt,
     /// each with the recorded hold verdict (#516).
     pub outbox_holds: DetectorSection<HeldOutboxIntent>,
+    /// The reconciler inventory (#330): every durable record class,
+    /// its owning reconciler and revisit path, and its non-terminal
+    /// row count at `as_of` — counted across every record store, so a
+    /// record on a non-primary board or scope is never invisible.
+    pub record_classes: DetectorSection<RecordClassItem>,
+}
+
+/// One `record_classes` item (#330): the ownership-inventory entry
+/// with its live non-terminal count at `as_of`. `count` is `None`
+/// and `error` carries the read failure when the class's own read
+/// failed — one unreadable record class fails only its own count,
+/// never the census.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordClassItem {
+    /// The inventory class name (`ownership::RECORD_CLASSES`).
+    pub class: String,
+    /// The reconciler that owns this class's revisit.
+    pub owner: crate::ownership::Reconciler,
+    /// The revisit path(s) the owner takes.
+    pub revisit: Vec<crate::ownership::Revisit>,
+    /// The non-terminal shape counted.
+    pub shape: String,
+    /// Rows in the non-terminal shape at `as_of`; `None` when the
+    /// class's read itself failed.
+    pub count: Option<usize>,
+    /// Why the count is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One `judgment_waits` finding.
@@ -652,6 +680,12 @@ pub fn anomaly_census(
             }
         }
     }
+    // Sealed non-empty rounds with no covering judgment — the
+    // `unjudged_rounds` record-class count (#330).
+    let unjudged_round_count = judgment_items
+        .iter()
+        .filter(|i| matches!(i, JudgmentWaitItem::UnjudgedRound { .. }))
+        .count();
     let judgment_waits = section(
         true,
         None,
@@ -915,6 +949,30 @@ pub fn anomaly_census(
     });
     let outbox_holds = section(true, None, hold_items, limit, Some(hold_context));
 
+    // --- Record-class census (#330) -----------------------------------
+    // The ownership inventory, counted. Each class's non-terminal rows
+    // are enumerated across every record store — a record with no Work
+    // attachment is still counted. A class whose read fails reports
+    // `error` instead of a count; the rest still count.
+    let record_class_items: Vec<RecordClassItem> = crate::ownership::RECORD_CLASSES
+        .iter()
+        .map(|class| {
+            let (count, error) = match record_class_count(tx, class, unjudged_round_count) {
+                Ok(n) => (Some(n), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            RecordClassItem {
+                class: class.name.into(),
+                owner: class.owner,
+                revisit: class.revisit.to_vec(),
+                shape: class.non_terminal.into(),
+                count,
+                error,
+            }
+        })
+        .collect();
+    let record_classes = section(true, None, record_class_items, limit, None);
+
     Ok(AnomalyCensus {
         as_of,
         judgment_waits,
@@ -924,5 +982,114 @@ pub fn anomaly_census(
         stale_spec_halts,
         source_gate_holds,
         outbox_holds,
+        record_classes,
     })
+}
+
+/// The non-terminal row count for one record class — the shape the
+/// class's inventory entry names, read across the whole store.
+/// `unjudged_round_count` carries the per-Work scan's already-computed
+/// value for `unjudged_rounds`.
+fn record_class_count(
+    tx: &dyn ReadView,
+    class: &crate::ownership::RecordClass,
+    unjudged_round_count: usize,
+) -> Result<usize, StoreError> {
+    match class.name {
+        "works_source_gate" => Ok(tx
+            .works()?
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.source_gate,
+                    SourceGate::NeedsCheck | SourceGate::Changed | SourceGate::Unavailable
+                )
+            })
+            .count()),
+        "executions_nonterminal" => Ok(tx.nonterminal_executions()?.len()),
+        "invocations_unresolved" => Ok(tx.unresolved_invocations()?.len()),
+        "invocation_requests_pending" => Ok(tx.pending_requests()?.len()),
+        "resource_reservations_held" => Ok(tx.reservations()?.len()),
+        "capacity_slots_held" => Ok(tx.slot_holders()?.len()),
+        "outbox_holds" => Ok(tx.outbox_holds()?.len()),
+        "host_action_intents" => Ok(tx
+            .action_intents()?
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    crate::observation::HostActionStatus::Pending
+                        | crate::observation::HostActionStatus::Unknown { .. }
+                )
+            })
+            .count()),
+        "stop_intents" => Ok(tx.stop_intents()?.len()),
+        "artifact_handoffs" => Ok(tx.incomplete_handoffs()?.len()),
+        "adopted_artifacts" => Ok(tx
+            .adopted_artifacts()?
+            .iter()
+            .filter(|a| a.verification_placement.is_none())
+            .count()),
+        "deferrals" => Ok(tx.deferrals()?.len()),
+        "run_lease" => Ok(tx.run_leases()?.len()),
+        "recovery_intents" => Ok(tx
+            .recovery_intents()?
+            .iter()
+            .filter(|i| i.state == crate::store::RecoveryIntentState::Pending)
+            .count()),
+        "body_catalog" => Ok(tx
+            .body_entries()?
+            .iter()
+            .filter(|e| e.state == "present" || e.state == "reclaiming")
+            .count()),
+        "worker_request_exports" => Ok(tx
+            .worker_request_exports()?
+            .iter()
+            .filter(|e| e.state == crate::worker::WorkerRequestExportState::Exported)
+            .count()),
+        "bound_requests" => Ok(tx
+            .executor_operations()?
+            .iter()
+            .filter(|op| op.receipt_body.is_none())
+            .count()),
+        "executor_collections" => Ok(tx.incomplete_executor_collections()?.len()),
+        "executor_reconcile_cursors" => Ok(tx.executor_reconciles()?.len()),
+        "verification_runs" => Ok(tx.live_verification_runs()?.len()),
+        "reclaim_plans" => {
+            let backlog = tx.reclaim_backlog()?;
+            Ok((backlog.open_plans + backlog.pending_entries) as usize)
+        }
+        "intake_runs" => Ok(tx
+            .intake_runs()?
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    crate::store::IntakeRunState::Open | crate::store::IntakeRunState::Admitting
+                )
+            })
+            .count()),
+        "intake_candidates" => Ok(tx
+            .intake_candidates_by_status(&[
+                crate::store::IntakeCandidateStatus::Pending,
+                crate::store::IntakeCandidateStatus::Unknown,
+                crate::store::IntakeCandidateStatus::CapacityDeferred,
+            ])?
+            .len()),
+        "review_arms" => Ok(tx.open_arms()?.len()),
+        "review_coverage" => Ok(tx
+            .review_coverages()?
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.class,
+                    crate::coverage::CoverageClass::NeverRun
+                        | crate::coverage::CoverageClass::InFlight
+                )
+            })
+            .count()),
+        "issue_claims" => Ok(tx.issue_claims()?.len()),
+        "unjudged_rounds" => Ok(unjudged_round_count),
+        _ => Ok(0),
+    }
 }

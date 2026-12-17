@@ -81,6 +81,11 @@ pub struct SweepReport {
     /// Eligible bodies left untouched because a pass bound stopped the
     /// sweep; the next pass continues with them.
     pub eligible_remaining: usize,
+    /// Open reclaim plans this pass drove toward completion (AC2,
+    /// #330): `retention cleanup` and the timed sweep share the same
+    /// resumable execute path, so a plan that stalled mid-run resumes
+    /// here instead of waiting for an operator.
+    pub plans: Vec<ReclaimExecution>,
 }
 
 impl SweepReport {
@@ -1277,7 +1282,27 @@ impl SqliteStore {
             }
         }
 
-        // Phase C: stamp the completed pass so the cadence gate counts
+        // Phase C (AC2, #330): reconcile the open reclaim plan through
+        // the same resumable execute path `retention cleanup` uses. A
+        // plan that stalled mid-run — the cleanup command crashed, or
+        // its entries waited on a pass bound — is picked up here and
+        // driven to completion instead of stranding its pending
+        // entries outside every revisitor. Entries resolve against
+        // the post-sweep catalogue: a body this pass already reclaimed
+        // records `unavailable:already_reclaimed`, a pin or protected
+        // path records `held`, and the plan completes once every
+        // entry carries an outcome.
+        if let Some(execution) = self.reclaim_plan_execute(
+            &CategorySettings::new(),
+            &root_abs,
+            &params.protected,
+            params.delete_error_limit,
+            now_unix_seconds,
+        )? {
+            report.plans.push(execution);
+        }
+
+        // Phase D: stamp the completed pass so the cadence gate counts
         // from completion, not from pass start.
         self.stamp_last_sweep(now_unix_seconds)?;
         Ok(report)
@@ -3091,6 +3116,33 @@ impl workloop_core::store::BodyCatalog for SqliteStore {
         path: &str,
     ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
         self.catalogue_entry_at(category, path)
+    }
+
+    fn body_entries(&self) -> Result<Vec<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT body_id, category, path, bytes, state, pinned \
+                 FROM body_catalog ORDER BY body_id",
+            )
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(map_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?;
+        Ok(rows)
     }
 
     fn register_body(&self, body: &workloop_core::store::NewCatalogBody) -> Result<(), StoreError> {

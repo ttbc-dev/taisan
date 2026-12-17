@@ -12,7 +12,7 @@ use workloop_core::identity::*;
 use workloop_core::store::Store;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_store::retention::{
-    CategoryLimits, CategorySettings, PinState, PlanBounds, RetainedBody,
+    CatalogBody, CategoryLimits, CategorySettings, PinState, PlanBounds, RetainedBody, SweepParams,
 };
 use workloop_store::sqlite::SqliteStore;
 
@@ -1099,4 +1099,143 @@ fn report_exposes_pressure_metrics_and_unavailable_list() {
     assert_eq!(unavailable.reclaim_reason.as_deref(), Some("age_expired"));
     assert_eq!(unavailable.size_bytes, 10);
     assert!(!report.unavailable_truncated);
+}
+
+/// #330 AC2/INV-007: an open reclaim plan's pending entries reconcile
+/// on the timed retention sweep — the same resumable execute path
+/// `retention cleanup` takes — so an interrupted plan can never
+/// strand its pending entries outside every revisitor. Entries
+/// resolve against the post-sweep catalogue: a body the plan's own
+/// execute deletes records `reclaimed`, a pin or protected path
+/// records `held`, a body already reclaimed records `unavailable`,
+/// and the plan completes once every entry carries an outcome.
+#[test]
+fn the_timed_sweep_closes_out_an_open_plan() {
+    let fixture = Fixture::new("sweep-plan");
+    let store = SqliteStore::in_memory(1).unwrap();
+    // Bodies older than the documented 'cas' max_age (90d), so the
+    // sweep's own default-settings execute can reclaim them — the
+    // operator plan was created under an aggressive policy.
+    for name in ["body-a", "body-b"] {
+        let rel = fixture.write_body(name, 16);
+        register(&store, name, NOW - 8_500_000, 16, PinState::None, &rel);
+    }
+    // A body pinned after planning: the execute must hold it.
+    let rel_c = fixture.write_body("body-c", 16);
+    register(
+        &store,
+        "body-c",
+        NOW - 8_500_000,
+        16,
+        PinState::None,
+        &rel_c,
+    );
+    // A body whose path is declared protected only at sweep time:
+    // planned while unprotected, held at execute.
+    let protected = fixture.root.join("store.sqlite");
+    std::fs::write(&protected, b"db").unwrap();
+    store
+        .register_retained_body(&RetainedBody {
+            body_id: "body-d".into(),
+            category: "cas".into(),
+            size_bytes: 4,
+            created_at: NOW - 8_500_000,
+            pin_state: PinState::None,
+            path: "store.sqlite".into(),
+        })
+        .unwrap();
+    // A body the sweep's own delete pass reaches first: its pending
+    // entry resolves `unavailable`, never a double reclaim.
+    let rel_e = fixture.write_body("body-e", 8);
+    store
+        .register_body(&CatalogBody {
+            body_id: "body-e".into(),
+            category: "cas".into(),
+            path: rel_e.clone(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 8_500_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    let plan = store
+        .reclaim_plan_create(
+            &settings(Some(100), None),
+            &bounds(),
+            &fixture.root,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    let plan_id = plan.plan_id.clone();
+    assert_eq!(plan.status, "open");
+    assert_eq!(plan.entries.len(), 5);
+
+    // Simulate a cleanup process that dies after its first entry:
+    // body-a's outcome is recorded, the rest stay pending.
+    let first = store
+        .reclaim_plan_entry(
+            &plan_id,
+            "body-a",
+            &settings(Some(100), None),
+            &fixture.root,
+            &[],
+            3,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(first.reclaimed.len(), 1);
+    store.set_body_pin("body-c", "gate:hold", true).unwrap();
+
+    // The timed sweep reconciles the open plan through the same
+    // resumable execute path.
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 256,
+                max_bytes: 1 << 30,
+                delete_error_limit: 3,
+                protected: vec![protected.clone()],
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    assert!(report.ran);
+    let execution = report
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan_id)
+        .expect("the sweep ran the open plan");
+    assert!(execution.completed, "{execution:?}");
+    assert_eq!(
+        execution.already_recorded, 1,
+        "body-a's recorded outcome is skipped"
+    );
+
+    let recorded = store.reclaim_plan(&plan_id).unwrap().unwrap();
+    assert_eq!(recorded.status, "completed");
+    let outcome = |id: &str| {
+        let entry = recorded.entries.iter().find(|e| e.body_id == id).unwrap();
+        (entry.outcome.as_deref(), entry.outcome_reason.as_deref())
+    };
+    assert_eq!(outcome("body-a"), (Some("reclaimed"), Some("age_expired")));
+    assert_eq!(outcome("body-b"), (Some("reclaimed"), Some("age_expired")));
+    assert_eq!(outcome("body-c"), (Some("held"), Some("pinned")));
+    assert_eq!(outcome("body-d"), (Some("held"), Some("protected_path")));
+    assert_eq!(
+        outcome("body-e"),
+        (Some("unavailable"), Some("already_reclaimed"))
+    );
+    assert!(
+        recorded.entries.iter().all(|e| e.outcome.is_some()),
+        "every pending entry closed"
+    );
+    // The bodies themselves match their recorded outcomes.
+    assert!(!fixture.root.join("bodies/body-b").exists());
+    assert!(fixture.root.join("bodies/body-c").exists());
+    assert!(protected.exists());
+    assert!(!fixture.root.join(&rel_e).exists());
 }

@@ -2365,6 +2365,14 @@ fn handoff_from_row(row: &rusqlite::Row<'_>) -> Result<ArtifactHandoff, rusqlite
 const WORKER_REQUEST_EXPORT_COLS: &str =
     "invocation_id, request_id, profile_id, workspace_root, digest, state, process_identity";
 
+fn stop_intent_from_row(row: &rusqlite::Row<'_>) -> Result<StopIntent, rusqlite::Error> {
+    Ok(StopIntent {
+        invocation_id: InvocationId(row.get::<_, String>(0)?),
+        identities: de_row(&row.get::<_, String>(1)?)?,
+        recorded_seq: row.get(2)?,
+    })
+}
+
 fn worker_request_export_from_row(
     row: &rusqlite::Row<'_>,
 ) -> Result<WorkerRequestExport, rusqlite::Error> {
@@ -3371,6 +3379,15 @@ impl ReadView for Tx<'_> {
             .map(|(_, work_id)| work_id))
     }
 
+    fn issue_claims(&self) -> Result<Vec<(workloop_core::identity::IssueRef, WorkId)>, StoreError> {
+        self.query_all("SELECT issue, work_id FROM issue_claims", [], |row| {
+            Ok((
+                de_row::<workloop_core::identity::IssueRef>(&row.get::<_, String>(0)?)?,
+                WorkId(row.get::<_, String>(1)?),
+            ))
+        })
+    }
+
     fn work_usage(&self, work_id: &WorkId) -> Result<Option<WorkUsage>, StoreError> {
         self.query_opt(
             &format!("SELECT {USAGE_COLS} FROM work_usage WHERE work_id=?1"),
@@ -3586,13 +3603,16 @@ impl ReadView for Tx<'_> {
             "SELECT invocation_id, identities, recorded_seq \
              FROM stop_intents WHERE invocation_id=?1",
             params![invocation_id.0],
-            |row| {
-                Ok(StopIntent {
-                    invocation_id: InvocationId(row.get::<_, String>(0)?),
-                    identities: de_row(&row.get::<_, String>(1)?)?,
-                    recorded_seq: row.get(2)?,
-                })
-            },
+            stop_intent_from_row,
+        )
+    }
+
+    fn stop_intents(&self) -> Result<Vec<StopIntent>, StoreError> {
+        self.query_all(
+            "SELECT invocation_id, identities, recorded_seq \
+             FROM stop_intents ORDER BY recorded_seq",
+            params![],
+            stop_intent_from_row,
         )
     }
 
@@ -3606,6 +3626,14 @@ impl ReadView for Tx<'_> {
                  WHERE request_id=?1"
             ),
             params![request_id],
+            worker_request_export_from_row,
+        )
+    }
+
+    fn worker_request_exports(&self) -> Result<Vec<WorkerRequestExport>, StoreError> {
+        self.query_all(
+            &format!("SELECT {WORKER_REQUEST_EXPORT_COLS} FROM worker_request_exports"),
+            params![],
             worker_request_export_from_row,
         )
     }
@@ -3748,6 +3776,32 @@ impl ReadView for Tx<'_> {
         Ok(operations)
     }
 
+    fn executor_operations(
+        &self,
+    ) -> Result<Vec<workloop_core::executor::ExecutorOperation>, StoreError> {
+        let operations = self.query_all(
+            &format!(
+                "SELECT {EXECUTOR_OPERATION_COLS} FROM executor_operations \
+                 ORDER BY request_id, rowid"
+            ),
+            params![],
+            executor_operation_from_row,
+        )?;
+        // Same integrity rule as the per-request reads — one corrupt
+        // row fails the enumeration, never silently drops.
+        for operation in &operations {
+            if !operation.verifies() {
+                return Err(StoreError::Internal {
+                    detail: format!(
+                        "executor operation {}/{} failed integrity verification",
+                        operation.request_id, operation.operation_id
+                    ),
+                });
+            }
+        }
+        Ok(operations)
+    }
+
     fn executor_bindings_for_endpoint(
         &self,
         endpoint_id: &str,
@@ -3809,6 +3863,16 @@ impl ReadView for Tx<'_> {
                 "SELECT {EXECUTOR_RECONCILE_COLS} FROM executor_reconcile WHERE request_id=?1"
             ),
             params![request_id],
+            executor_reconcile_from_row,
+        )
+    }
+
+    fn executor_reconciles(
+        &self,
+    ) -> Result<Vec<workloop_core::executor::ExecutorReconcile>, StoreError> {
+        self.query_all(
+            &format!("SELECT {EXECUTOR_RECONCILE_COLS} FROM executor_reconcile"),
+            params![],
             executor_reconcile_from_row,
         )
     }
@@ -3969,6 +4033,14 @@ impl ReadView for Tx<'_> {
                  WHERE work_id=?1 ORDER BY recorded_seq"
             ),
             params![work_id.0],
+            adopted_artifact_from_row,
+        )
+    }
+
+    fn adopted_artifacts(&self) -> Result<Vec<AdoptedArtifact>, StoreError> {
+        self.query_all(
+            &format!("SELECT {ADOPTED_ARTIFACT_COLS} FROM adopted_artifacts ORDER BY recorded_seq"),
+            params![],
             adopted_artifact_from_row,
         )
     }
@@ -4349,6 +4421,17 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn review_coverages(&self) -> Result<Vec<workloop_core::coverage::ReviewCoverage>, StoreError> {
+        self.query_all(
+            "SELECT repository, change_request, \"change\", head, class, \
+             decision, work_id, arm_id, observed_unix_seconds, recorded_seq \
+             FROM review_coverage \
+             ORDER BY recorded_seq",
+            params![],
+            review_coverage_from_row,
+        )
+    }
+
     fn review_repository_service(
         &self,
         repository: &RepositoryRef,
@@ -4450,6 +4533,56 @@ impl ReadView for Tx<'_> {
                     retirement_reason: row.get(8)?,
                     retirement_generation: row.get::<_, Option<i64>>(9)?.map(|g| g as u64),
                     scheduled_seq: row.get(10)?,
+                })
+            },
+        )
+    }
+
+    fn run_leases(&self) -> Result<Vec<workloop_core::store::RunLeaseRow>, StoreError> {
+        self.query_all(
+            "SELECT lease_key, owner_pid, owner_started_at, owner_nonce, \
+             acquired_unix_seconds FROM run_lease",
+            [],
+            |row| {
+                Ok(workloop_core::store::RunLeaseRow {
+                    lease_key: row.get(0)?,
+                    owner_pid: row.get(1)?,
+                    owner_started_at: row.get(2)?,
+                    owner_nonce: row.get(3)?,
+                    acquired_unix_seconds: row.get(4)?,
+                })
+            },
+        )
+    }
+
+    fn reclaim_backlog(&self) -> Result<workloop_core::store::ReclaimBacklog, StoreError> {
+        self.query_opt(
+            "SELECT (SELECT count(*) FROM reclaim_plans WHERE status='open'), \
+             (SELECT count(*) FROM reclaim_plan_entries WHERE outcome IS NULL)",
+            [],
+            |row| {
+                Ok(workloop_core::store::ReclaimBacklog {
+                    open_plans: row.get::<_, i64>(0)? as u64,
+                    pending_entries: row.get::<_, i64>(1)? as u64,
+                })
+            },
+        )
+        .map(|b| b.unwrap_or_default())
+    }
+
+    fn body_entries(&self) -> Result<Vec<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        self.query_all(
+            "SELECT body_id, category, path, bytes, state, pinned \
+             FROM body_catalog ORDER BY body_id",
+            [],
+            |row| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: row.get(0)?,
+                    category: row.get(1)?,
+                    path: row.get(2)?,
+                    bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                    state: row.get(4)?,
+                    pinned: row.get::<_, i64>(5)? != 0,
                 })
             },
         )
@@ -7195,5 +7328,35 @@ mod tests {
             expected.into_iter().map(String::from).collect(),
             "EXPECTED_TABLES drifted from schema.sql"
         );
+    }
+
+    /// #330: every durable table is either claimed by a record class in
+    /// the ownership inventory or listed terminal-on-record — a schema
+    /// addition that lands outside both is an unowned record class and
+    /// a test failure, not a silent inventory gap.
+    #[test]
+    fn every_schema_table_is_classified() {
+        let mut claimed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for class in workloop_core::ownership::RECORD_CLASSES {
+            claimed.extend(class.tables.iter().copied());
+        }
+        let terminal: std::collections::BTreeSet<&str> = workloop_core::ownership::TERMINAL_TABLES
+            .iter()
+            .copied()
+            .collect();
+        for table in EXPECTED_TABLES {
+            assert!(
+                claimed.contains(table) || terminal.contains(table),
+                "{table} is neither a record class's table nor listed terminal-on-record"
+            );
+        }
+        // The classified set must not name tables the schema lacks —
+        // a renamed table would silently unclassify the real one.
+        for table in claimed.union(&terminal) {
+            assert!(
+                EXPECTED_TABLES.contains(table),
+                "ownership inventory names {table}, which schema.sql does not declare"
+            );
+        }
     }
 }
