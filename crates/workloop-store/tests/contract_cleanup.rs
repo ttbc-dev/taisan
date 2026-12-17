@@ -1618,3 +1618,86 @@ fn an_over_bound_plan_entry_stays_pending_for_the_operator() {
     assert_eq!(recorded.status, "completed");
     assert!(!fixture.root.join(&rel_big).exists());
 }
+
+/// INV-001 (round-4 finding): a transient over-bound hold consumes no
+/// body slot — the candidate phase is seeded by the attempts the plan
+/// phase actually made, so a permanently-pending oversize entry can
+/// never starve free candidates behind a tight `max_bodies`.
+#[test]
+fn a_transient_over_bound_hold_does_not_starve_free_candidates() {
+    let fixture = Fixture::new("sweep-over-bound-starve");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let rel_big = fixture.write_body("body-big", 100);
+    register(
+        &store,
+        "body-big",
+        NOW - 10_000,
+        100,
+        PinState::None,
+        &rel_big,
+    );
+    let plan = store
+        .reclaim_plan_create(
+            &settings(Some(100), None),
+            &PlanBounds {
+                max_bodies: 256,
+                max_bytes: 1024,
+            },
+            &fixture.root,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    let plan_id = plan.plan_id.clone();
+    assert_eq!(plan.entries.len(), 1);
+
+    let rel_free = fixture.write_body("free-1", 8);
+    store
+        .register_body(&CatalogBody {
+            body_id: "free-1".into(),
+            category: "cas".into(),
+            path: rel_free.clone(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 10_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    // A body bound of 1: if the transient hold counted as an attempt,
+    // the free candidate would starve every pass. It must not.
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 1,
+                max_bytes: 50,
+                delete_error_limit: 3,
+                protected: Vec::new(),
+                settings: settings(Some(100), None),
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    let execution = report
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan_id)
+        .expect("the sweep ran the open plan");
+    assert!(!execution.completed);
+    assert_eq!(execution.attempted_bodies, 0, "{execution:?}");
+    assert!(
+        execution
+            .held
+            .iter()
+            .any(|h| h.body_id == "body-big" && h.reason == "exceeds_max_bytes"),
+        "{execution:?}"
+    );
+    assert_eq!(report.reclaimed.len(), 1, "{report:?}");
+    assert!(!fixture.root.join(&rel_free).exists());
+    assert!(fixture.root.join(&rel_big).exists());
+    let recorded = store.reclaim_plan(&plan_id).unwrap().unwrap();
+    assert_eq!(recorded.status, "open");
+    assert_eq!(recorded.entries[0].outcome, None, "{recorded:?}");
+}

@@ -1089,10 +1089,12 @@ impl SqliteStore {
             now_unix_seconds,
             Some(&budget),
         )? {
-            attempted_bodies = execution.reclaimed.len()
-                + execution.held.len()
-                + execution.failed.len()
-                + execution.unavailable.len();
+            // Seed the candidate phase with the attempts the plan
+            // actually made — not outcome-list lengths: a transient
+            // over-bound hold consumed no slot, and counting it would
+            // let a permanently-pending entry starve every candidate
+            // under a tight body bound.
+            attempted_bodies = execution.attempted_bodies;
             pass_bytes = execution.bytes_reclaimed;
             report.plans.push(execution);
         }
@@ -1816,6 +1818,11 @@ pub struct ReclaimExecution {
     /// Entries whose outcome was already recorded when the resume began;
     /// their bodies were not touched again.
     pub already_recorded: usize,
+    /// Entries the pass actually attempted — each drove through the
+    /// bound gates into `execute_entry`. The caller charges this count
+    /// against its body bound; a transient over-bound hold records no
+    /// outcome and consumes no slot.
+    pub attempted_bodies: usize,
 }
 
 /// One category's storage-pressure accounting for `retention report`.
@@ -2462,6 +2469,7 @@ impl SqliteStore {
                 &mut execution,
             )?;
         }
+        execution.attempted_bodies = attempted_bodies;
         self.maybe_complete_plan(&plan.plan_id, now_unix_seconds, &mut execution)?;
         Ok(Some(execution))
     }
