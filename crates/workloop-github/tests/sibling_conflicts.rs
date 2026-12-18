@@ -2294,6 +2294,75 @@ fn a_live_merge_check_outranks_equally_overdue_dead_subjects() {
     );
 }
 
+/// #794: liveness is the primary ordering class, not a same-key
+/// tiebreak — a live pair already serviced once still leads a queue
+/// of never-serviced (`i64::MIN`) dead candidates, so terminal
+/// works accumulating faster than the per-pass bound can never
+/// starve the live merge check.
+#[test]
+fn a_live_merge_check_outranks_never_serviced_dead_subjects() {
+    let store = SqliteStore::in_memory(32).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    let live = submit(&store, &config, "svc-live");
+    api.seed_branch(&repo(), "work/svc-live", "svc-live-head");
+    api.seed_branch(&repo(), "main", "main-base");
+    let live_pull = api
+        .open_pull(&repo(), "work/svc-live", "main", "svc-live", "")
+        .unwrap();
+    let live_change = change(&live_pull.id);
+    record_change(&store, &live, &live_change);
+    ingest_head(&store, &config, &live, &live_change, "svc-live-head");
+
+    let mut adapter = GitHubAdapter::new(api);
+    // First pass services the live pair alone, stamping its service
+    // cursor above `i64::MIN` — the position a liveness-tiebreak
+    // ordering would lose to every never-serviced dead candidate.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        merge_check_facts(&store, &live),
+        1,
+        "the live pair was serviced once, its cursor is stamped"
+    );
+
+    // Dead works arrive after the live pair was serviced: every one
+    // holds the never-serviced `i64::MIN` key that would out-rank the
+    // live pair's stamped cursor under cursor-primary ordering.
+    let dead = unmerged_works(
+        &store,
+        &config,
+        adapter.client_mut(),
+        "svc-dead",
+        MAX_MERGE_CHECKS_PER_PASS + 1,
+    );
+
+    let report = adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+
+    assert!(
+        merge_check_positions(&store, &live)
+            .iter()
+            .all(|(observed, _)| *observed == NOW + 1),
+        "the live pair leads the queue again despite every dead candidate holding a smaller cursor: {:?}",
+        merge_check_positions(&store, &live)
+    );
+    assert_eq!(report.merge_detections, MAX_MERGE_CHECKS_PER_PASS);
+    let deferred_checks = report
+        .deferred
+        .iter()
+        .filter(|d| d.starts_with("merge-check:"))
+        .count();
+    assert_eq!(
+        dead.len() + 1 - MAX_MERGE_CHECKS_PER_PASS,
+        deferred_checks,
+        "only the dead remainder is deferred: {:?}",
+        report.deferred
+    );
+}
+
 /// #794: an `unavailable` observation carries the failure the
 /// transport actually reported — a lost response, a refusal, a read
 /// deadline — appended to the endpoint label, never a bare label

@@ -2033,8 +2033,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Liveness is read once per pass: a candidate whose every
         // bound Work is terminal is dead-Work maintenance — kept in
         // the worklist (its change can still merge, and the recorded
-        // merge feeds live sibling rechecks) but deprioritized below
-        // every live-bound candidate (#794).
+        // merge feeds live sibling rechecks) but sharing the per-pass
+        // bound with live-bound candidates only through the interleave
+        // below, where the live lane leads (#794).
         let live: HashSet<WorkId> = store.transact(|tx| {
             Ok(tx
                 .nonterminal_executions()?
@@ -2081,16 +2082,33 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
             }
         }
-        // Within one service class the queue stays
-        // least-recently-serviced: the primary key is the service
-        // cursor so a deferred change still rotates to the head in
-        // bounded passes and no liveness class can starve. The
-        // tiebreak is liveness — a live lane's candidate out-ranks an
-        // equally overdue dead-Work one (#794) — so a newly bound
-        // live Work (never serviced, `i64::MIN`) leads every dead
-        // candidate sharing that class, while dead candidates keep
-        // rotating once their oldest keys out-rank stamped live ones.
-        candidates.sort_by_key(|c| (c.key, !c.members.iter().any(|m| live.contains(&m.work_id))));
+        // Neither liveness class may starve (#794): each class is
+        // ordered least-recently-serviced and the two queues are
+        // interleaved, live leading, so terminal works accumulating
+        // as never-serviced `i64::MIN` keys can never push a live
+        // merge check past the per-pass bound, and a live flood can
+        // never starve the dead-Work detections that feed sibling
+        // rechecks. Both classes advance every pass; once a class
+        // drains the other takes the whole bound.
+        candidates.sort_by_key(|c| c.key);
+        let (live_candidates, dead_candidates): (Vec<MergeCandidate>, Vec<MergeCandidate>) =
+            candidates
+                .into_iter()
+                .partition(|c| c.members.iter().any(|m| live.contains(&m.work_id)));
+        let mut live_iter = live_candidates.into_iter();
+        let mut dead_iter = dead_candidates.into_iter();
+        let mut candidates: Vec<MergeCandidate> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    candidates.push(live);
+                    candidates.push(dead);
+                }
+                (Some(live), None) => candidates.push(live),
+                (None, Some(dead)) => candidates.push(dead),
+                (None, None) => break,
+            }
+        }
         let check_epoch = new_id("merge-check");
         for MergeCandidate {
             change, members, ..

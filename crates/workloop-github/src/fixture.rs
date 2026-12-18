@@ -2619,16 +2619,28 @@ impl FixtureGithub {
                 merged: self.merged_changes.contains(change_id.as_str()),
             });
         }
-        // The same ordering the production adapter applies: the
-        // service cursor is the primary key so no liveness class can
-        // starve, and liveness breaks the tie — a live-bound service
-        // out-ranks an equally overdue all-terminal one (#794).
-        merge_services.sort_by_key(|service| {
-            (
-                service.key,
-                !service.members.iter().any(|member| live.contains(member)),
-            )
-        });
+        // The same ordering the production adapter applies: each
+        // liveness class is ordered least-recently-serviced and the
+        // two classes are interleaved, live leading — neither class
+        // can starve the other past the per-pass bound (#794).
+        merge_services.sort_by_key(|service| service.key);
+        let (live_services, dead_services): (Vec<MergeService>, Vec<MergeService>) = merge_services
+            .into_iter()
+            .partition(|service| service.members.iter().any(|member| live.contains(member)));
+        let mut live_iter = live_services.into_iter();
+        let mut dead_iter = dead_services.into_iter();
+        let mut merge_services: Vec<MergeService> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    merge_services.push(live);
+                    merge_services.push(dead);
+                }
+                (Some(live), None) => merge_services.push(live),
+                (None, Some(dead)) => merge_services.push(dead),
+                (None, None) => break,
+            }
+        }
         let mut detections = 0usize;
         for MergeService {
             change,
