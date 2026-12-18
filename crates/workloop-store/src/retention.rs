@@ -77,6 +77,9 @@ pub struct HeldBody {
 
 /// The outcome of one sweep pass. `ran == false` with `defer_reason`
 /// set means the cadence gate held the pass; nothing was touched.
+/// `reclaimed`, `failed`, `held`, and `bytes_reclaimed` are pass
+/// totals — they include the open-plan phase's outcomes, not only the
+/// candidate phase's — while `plans` keeps the per-plan breakdown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub ran: bool,
@@ -91,7 +94,9 @@ pub struct SweepReport {
     /// Open reclaim plans this pass drove toward completion (AC2,
     /// #330): `retention cleanup` and the timed sweep share the same
     /// resumable execute path, so a plan that stalled mid-run resumes
-    /// here instead of waiting for an operator.
+    /// here instead of waiting for an operator. Each execution's
+    /// `unavailable` list stays plan-scoped — it is bookkeeping about
+    /// an entry whose body was already gone, not a body the pass held.
     pub plans: Vec<ReclaimExecution>,
 }
 
@@ -1081,6 +1086,11 @@ impl SqliteStore {
             spent_bodies: 0,
             spent_bytes: 0,
         };
+        // Bodies the plan phase already reported this pass. They never
+        // re-enter the candidate phase: the pass decides each body
+        // once, so a plan-held or plan-failed body is neither
+        // re-reported nor re-attempted below.
+        let mut plan_reported: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(execution) = self.reclaim_plan_execute(
             &params.settings,
             &root_abs,
@@ -1096,6 +1106,23 @@ impl SqliteStore {
             // under a tight body bound.
             attempted_bodies = execution.attempted_bodies;
             pass_bytes = execution.bytes_reclaimed;
+            // The report's totals describe the whole pass: the plan
+            // phase's outcomes roll up into the top-level lists, and
+            // `plans` keeps the per-plan breakdown. `unavailable`
+            // stays plan-scoped — it is bookkeeping about an entry
+            // whose body was already gone, not a body the pass held.
+            report.bytes_reclaimed += execution.bytes_reclaimed;
+            report.reclaimed.extend(execution.reclaimed.iter().cloned());
+            report.held.extend(execution.held.iter().cloned());
+            report.failed.extend(execution.failed.iter().cloned());
+            plan_reported = execution
+                .reclaimed
+                .iter()
+                .map(|r| r.body_id.clone())
+                .chain(execution.held.iter().map(|h| h.body_id.clone()))
+                .chain(execution.failed.iter().map(|h| h.body_id.clone()))
+                .chain(execution.unavailable.iter().map(|h| h.body_id.clone()))
+                .collect();
             report.plans.push(execution);
         }
 
@@ -1172,12 +1199,18 @@ impl SqliteStore {
             (candidates, pinned, erroring)
         };
         for body_id in erroring {
+            if plan_reported.contains(&body_id) {
+                continue;
+            }
             report.held.push(HeldBody {
                 body_id,
                 reason: "delete_error_limit".into(),
             });
         }
         for body_id in pinned_eligible {
+            if plan_reported.contains(&body_id) {
+                continue;
+            }
             report.held.push(HeldBody {
                 body_id,
                 reason: "pinned".into(),
@@ -1189,6 +1222,9 @@ impl SqliteStore {
         // advance the bound instead of letting a pass walk the whole
         // candidate set when every attempt fails.
         for (index, candidate) in candidates.iter().enumerate() {
+            if plan_reported.contains(&candidate.body_id) {
+                continue;
+            }
             if attempted_bodies >= params.max_bodies {
                 if candidate.state == "present" {
                     report.eligible_remaining += 1;

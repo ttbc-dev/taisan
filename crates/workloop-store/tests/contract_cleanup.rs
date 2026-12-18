@@ -1240,9 +1240,16 @@ fn the_timed_sweep_closes_out_an_open_plan() {
     assert!(!fixture.root.join(&rel_e).exists());
     // The candidate phase ran on the post-plan catalogue: body-e was
     // reclaimed exactly once, by the plan, and is not re-reported as a
-    // stale candidate or a concurrent-pass hold.
-    assert!(
-        !report.reclaimed.iter().any(|r| r.body_id == "body-e"),
+    // stale candidate or a concurrent-pass hold. The plan phase's
+    // outcomes roll up into the pass totals, so body-e appears exactly
+    // once in `report.reclaimed`.
+    assert_eq!(
+        report
+            .reclaimed
+            .iter()
+            .filter(|r| r.body_id == "body-e")
+            .count(),
+        1,
         "{report:?}"
     );
     assert!(
@@ -1484,7 +1491,9 @@ fn the_timed_sweep_revisits_an_open_plan_before_free_candidates() {
         .expect("the sweep ran the open plan");
     assert!(execution.completed, "{execution:?}");
     assert_eq!(execution.reclaimed.len(), 2);
-    assert!(report.reclaimed.is_empty(), "{report:?}");
+    // The plan phase's reclaims roll up into the pass totals.
+    assert_eq!(report.reclaimed.len(), 2, "{report:?}");
+    assert_eq!(report.bytes_reclaimed, 32, "{report:?}");
     assert_eq!(report.eligible_remaining, 3, "{report:?}");
     for name in ["free-1", "free-2", "free-3"] {
         assert!(fixture.root.join(format!("bodies/{name}")).exists());
@@ -1628,14 +1637,20 @@ fn a_transient_over_bound_hold_does_not_starve_free_candidates() {
     let fixture = Fixture::new("sweep-over-bound-starve");
     let store = SqliteStore::in_memory(1).unwrap();
     let rel_big = fixture.write_body("body-big", 100);
-    register(
-        &store,
-        "body-big",
-        NOW - 10_000,
-        100,
-        PinState::None,
-        &rel_big,
-    );
+    // Registered with a sweep-eligible marker so it is also a Phase C
+    // candidate — the same body both the plan entry and the candidate
+    // query can select.
+    store
+        .register_body(&CatalogBody {
+            body_id: "body-big".into(),
+            category: "cas".into(),
+            path: rel_big.clone(),
+            bytes: 100,
+            registered_unix_seconds: NOW - 10_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
     let plan = store
         .reclaim_plan_create(
             &settings(Some(100), None),
@@ -1694,10 +1709,98 @@ fn a_transient_over_bound_hold_does_not_starve_free_candidates() {
             .any(|h| h.body_id == "body-big" && h.reason == "exceeds_max_bytes"),
         "{execution:?}"
     );
+    // The transient plan hold rolls up once — the candidate phase
+    // must not re-report the same body or count it as remaining work.
+    assert_eq!(
+        report
+            .held
+            .iter()
+            .filter(|h| h.body_id == "body-big")
+            .count(),
+        1,
+        "{report:?}"
+    );
+    assert_eq!(report.eligible_remaining, 0, "{report:?}");
     assert_eq!(report.reclaimed.len(), 1, "{report:?}");
     assert!(!fixture.root.join(&rel_free).exists());
     assert!(fixture.root.join(&rel_big).exists());
     let recorded = store.reclaim_plan(&plan_id).unwrap().unwrap();
     assert_eq!(recorded.status, "open");
     assert_eq!(recorded.entries[0].outcome, None, "{recorded:?}");
+}
+
+/// Round-8 finding: a body the plan phase already declined must not
+/// re-enter the candidate phase. A pin that lands between planning
+/// and the sweep records a durable `pinned` outcome — the body stays
+/// `present` — and a sweep-eligible marker would otherwise let the
+/// candidate phase's pinned list report the same hold a second time.
+#[test]
+fn a_plan_held_body_is_reported_once_per_pass() {
+    let fixture = Fixture::new("sweep-plan-held-once");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let rel = fixture.write_body("body-held", 16);
+    store
+        .register_body(&CatalogBody {
+            body_id: "body-held".into(),
+            category: "cas".into(),
+            path: rel.clone(),
+            bytes: 16,
+            registered_unix_seconds: NOW - 10_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+    let plan = store
+        .reclaim_plan_create(
+            &settings(Some(100), None),
+            &bounds(),
+            &fixture.root,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    // The pin lands after planning: the plan phase re-proves it and
+    // records the hold.
+    store.set_body_pin("body-held", "gate:hold", true).unwrap();
+
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 256,
+                max_bytes: 1 << 30,
+                delete_error_limit: 3,
+                protected: Vec::new(),
+                settings: settings(Some(100), None),
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    let execution = report
+        .plans
+        .iter()
+        .find(|e| e.plan_id == plan.plan_id)
+        .expect("the sweep ran the open plan");
+    assert!(
+        execution
+            .held
+            .iter()
+            .any(|h| h.body_id == "body-held" && h.reason == "pinned"),
+        "{execution:?}"
+    );
+    // Reported exactly once across the whole pass — the candidate
+    // phase's pinned list does not re-report it.
+    assert_eq!(
+        report
+            .held
+            .iter()
+            .filter(|h| h.body_id == "body-held")
+            .count(),
+        1,
+        "{report:?}"
+    );
+    assert_eq!(report.eligible_remaining, 0, "{report:?}");
+    assert!(fixture.root.join(&rel).exists());
 }
