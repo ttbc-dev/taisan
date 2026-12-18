@@ -343,6 +343,15 @@ struct RunDetail {
     /// digests lands `lost` — never a silently repaired seal.
     #[serde(default)]
     limits: Option<ExecutorLimits>,
+    /// The endpoint's execution-slot bound the run minted under —
+    /// sealed once, then read on every resumed pass's slot probe
+    /// (#696): a config reload after mint never rebinds a live run's
+    /// admission. `None` is a record minted before the field existed;
+    /// those runs bound the documented single-slot default, so `None`
+    /// resolves to exactly 1 — the same backfill `BoundEndpoint`'s
+    /// serde default gives a pre-field record.
+    #[serde(default)]
+    max_concurrent_invocations: Option<u32>,
     /// The coordinator-side staging bound the `bound` phase refuses
     /// against (#738): staging time is priced from the staged byte
     /// count at mint and never borrows from the verify window the
@@ -374,6 +383,13 @@ impl RunDetail {
     /// pre-#670 record.
     fn sealed_limits(&self) -> ExecutorLimits {
         self.limits.clone().unwrap_or_default()
+    }
+
+    /// The execution-slot bound this run's slot probe admits under —
+    /// the mint-time seal, or the documented single-slot default for
+    /// a pre-#696 record.
+    fn sealed_max_concurrent_invocations(&self) -> u32 {
+        self.max_concurrent_invocations.unwrap_or(1)
     }
 }
 
@@ -913,6 +929,9 @@ fn mint_run(
         // Mint is the only point live-config limits are read — every
         // resumed pass re-derives from this seal (#670, D8).
         limits: Some(remote.limits.clone()),
+        // The slot bound seals the same way — a config reload never
+        // rebinds a live run's admission (#696).
+        max_concurrent_invocations: Some(remote.endpoint.max_concurrent_invocations),
         note: refusal.clone(),
         // A material refusal derives identically on every attempt —
         // the refusal is durable knowledge, not a retryable fault.
@@ -1772,13 +1791,33 @@ fn drive_run(
                 // coordinator-side (docs/remote-executor.md §2.3), so
                 // possibly-live peers at the bound's limit defer this
                 // start to a later pass rather than spending a durable
-                // refused receipt on it.
-                if crate::remote_reconcile::remote_slot_busy(
-                    store,
-                    &run.endpoint_id,
-                    &run.verification_id,
-                    remote.endpoint.max_concurrent_invocations,
-                )? {
+                // refused receipt on it. The bound is the run's
+                // mint-time seal, not the drive's live descriptor: a
+                // config reload never rebinds an in-flight run's
+                // admission (#670's rule, #696). A run that already
+                // spent a start op must not defer — its endpoint
+                // record may sit `live_unknown`, which peers already
+                // count as a held slot, so gating the resend would
+                // wait on itself forever; the fresh-ordinal start is
+                // a second start ID for the same Invocation the
+                // endpoint answers with the recorded start state, and
+                // that wire verdict is the only thing that resolves
+                // the record (the worker dispatch path bypasses the
+                // probe on a recorded start for the same reason, #756).
+                let start_spent = detail
+                    .op_counts
+                    .get(OperationKind::Start.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 0;
+                if !start_spent
+                    && crate::remote_reconcile::remote_slot_busy(
+                        store,
+                        &run.endpoint_id,
+                        &run.verification_id,
+                        detail.sealed_max_concurrent_invocations(),
+                    )?
+                {
                     // The wait is typed knowledge, not a silent pass:
                     // a `slot_busy` deferred marker records why the
                     // live run is not advancing — transient
