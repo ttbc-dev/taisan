@@ -211,9 +211,9 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "worker_request_exports",
         tables: &["worker_request_exports"],
-        non_terminal: "state = exported (never bound)",
+        non_terminal: "state = exported (never bound); the row binds at launch or orphan re-bind, and a terminal-subject row is residue — counted, never retired",
         owner: Reconciler::InFlightSupervision,
-        revisit: &[Revisit::TerminalSubject, Revisit::EveryPass],
+        revisit: &[Revisit::EveryPass],
     },
     RecordClass {
         name: "bound_requests",
