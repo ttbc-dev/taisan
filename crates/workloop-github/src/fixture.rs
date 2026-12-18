@@ -2450,6 +2450,18 @@ impl FixtureGithub {
                 }
             }
         }
+        // A Work with no nonterminal Execution is terminal for the
+        // read queue: the head poll below owes reads to live Works
+        // only, and the merge services order live-bound candidates
+        // first — the same scope the production adapter applies
+        // (#794).
+        let live: BTreeSet<WorkId> = store.transact(|tx| {
+            Ok(tx
+                .nonterminal_executions()?
+                .into_iter()
+                .map(|execution| execution.work_id)
+                .collect())
+        })?;
         // A Work whose change head was already observed is managed even
         // if its opening intent has aged out of the retained outbox:
         // record the pair so merge detection and sibling re-checks still
@@ -2466,7 +2478,21 @@ impl FixtureGithub {
             }
         }
         for (change_id, head) in &self.changes {
-            let Some((work_id, change)) = owners.get(change_id) else {
+            let Some((_, change)) = owners.get(change_id) else {
+                continue;
+            };
+            // A change whose bound Works are all terminal is never a
+            // head-poll subject: it holds no queue position and no
+            // deferred slot, exactly like the production adapter's
+            // active-execution scope. The merge services below still
+            // see it — a terminal Work's open change can still merge —
+            // deprioritized below every live-bound candidate (#794).
+            let Some(work_id) = members
+                .get(change_id)
+                .expect("every owned change carries its member list")
+                .iter()
+                .find(|member| live.contains(*member))
+            else {
                 continue;
             };
             if let Some(d) = deadline {
@@ -2593,7 +2619,16 @@ impl FixtureGithub {
                 merged: self.merged_changes.contains(change_id.as_str()),
             });
         }
-        merge_services.sort_by_key(|service| service.key);
+        // The same ordering the production adapter applies: the
+        // service cursor is the primary key so no liveness class can
+        // starve, and liveness breaks the tie — a live-bound service
+        // out-ranks an equally overdue all-terminal one (#794).
+        merge_services.sort_by_key(|service| {
+            (
+                service.key,
+                !service.members.iter().any(|member| live.contains(member)),
+            )
+        });
         let mut detections = 0usize;
         for MergeService {
             change,

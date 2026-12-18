@@ -20,7 +20,8 @@ use workloop_core::mergeability::{
     MergeabilityState,
 };
 use workloop_core::observation::{
-    DeliveryId, DeliveryScope, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact,
+    Completeness, DeliveryId, DeliveryScope, HostActionStatus, NormalizedEffectFact, Observation,
+    ObservationFact,
 };
 use workloop_core::store::{Effect, HostAction, HostActionIntent, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
@@ -2152,4 +2153,294 @@ fn one_merge_detection_services_every_work_bound_to_the_change() {
             "the shared service stamps every bound Work's cursor"
         );
     }
+}
+
+/// #794: a store seeded with terminal Works' declared sources must
+/// not starve a live Work's read. Dead pairs hold no queue position
+/// and consume none of the read window — the liveness check runs
+/// before the deadline accounting — so the live head poll observes
+/// the live target revision inside one pass even when every dead
+/// subject would have expired the deadline first.
+#[test]
+fn terminal_works_never_starve_a_live_works_head_read() {
+    let store = SqliteStore::in_memory(32).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    let dead = unmerged_works(
+        &store,
+        &config,
+        &mut api,
+        "starve-dead",
+        MAX_MERGE_CHECKS_PER_PASS + 1,
+    );
+
+    // One live Work, submitted after every dead pair: queue order
+    // alone would put its read last.
+    let live = submit(&store, &config, "starve-live");
+    api.seed_branch(&repo(), "work/starve-live", "live-head");
+    api.seed_branch(&repo(), "main", "main-base");
+    let live_pull = api
+        .open_pull(&repo(), "work/starve-live", "main", "starve-live", "")
+        .unwrap();
+    let live_change = change(&live_pull.id);
+    record_change(&store, &live, &live_change);
+
+    let mut adapter = GitHubAdapter::new(api);
+    // The pass's opening clock read and the first queue position's
+    // deadline check are inside the window, every later read is past
+    // it: a queue that lets terminal pairs consume clock calls
+    // expires before the live pair is ever reached. With the liveness
+    // skip the dead pairs hold no position, so the live pair's
+    // deadline check is the second clock read of the pass.
+    let mut ticks = 0u32;
+    let report = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                ticks += 1;
+                if ticks <= 2 { NOW } else { NOW + 60 }
+            },
+            Some(NOW + 30),
+            None,
+        )
+        .unwrap();
+
+    let heads: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&live)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::ChangeHead { head, .. } => Some(head.object.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert!(
+        heads.contains(&"live-head".to_string()),
+        "the live work's head is observed inside the window: {heads:?}"
+    );
+    assert!(
+        report.deferred.iter().all(|d| !d.contains(live.0.as_str())),
+        "the live pair was never deferred: {:?}",
+        report.deferred
+    );
+    // A terminal Work's pair is not even a deferred subject: it
+    // holds no queue position to report.
+    assert!(
+        !report
+            .deferred
+            .iter()
+            .any(|d| dead.iter().any(|w| d.contains(w.0.as_str()))),
+        "no terminal pair occupies the queue: {:?}",
+        report.deferred
+    );
+}
+
+/// #794: within one pass a live lane's merge check is scheduled
+/// before every equally overdue dead-Work subject. The shared
+/// least-recently-serviced ordering still bounds the queue — the
+/// deferred dead tail rotates on later passes — but the liveness
+/// tiebreak puts the live candidate ahead of a dead set the bound
+/// cannot fully cover.
+#[test]
+fn a_live_merge_check_outranks_equally_overdue_dead_subjects() {
+    let store = SqliteStore::in_memory(32).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    let dead = unmerged_works(
+        &store,
+        &config,
+        &mut api,
+        "lrs-dead",
+        MAX_MERGE_CHECKS_PER_PASS + 1,
+    );
+    let live = submit(&store, &config, "lrs-live");
+    api.seed_branch(&repo(), "work/lrs-live", "lrs-live-head");
+    api.seed_branch(&repo(), "main", "main-base");
+    let live_pull = api
+        .open_pull(&repo(), "work/lrs-live", "main", "lrs-live", "")
+        .unwrap();
+    let live_change = change(&live_pull.id);
+    record_change(&store, &live, &live_change);
+    ingest_head(&store, &config, &live, &live_change, "lrs-live-head");
+
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+
+    // Every candidate is never-serviced (`i64::MIN` keys): the live
+    // one leads its key class, so the bound services it in the first
+    // pass instead of the dead majority ahead of it in pair order.
+    assert_eq!(
+        merge_check_facts(&store, &live),
+        1,
+        "the live pair was serviced this pass"
+    );
+    assert_eq!(report.merge_detections, MAX_MERGE_CHECKS_PER_PASS);
+    let deferred_checks = report
+        .deferred
+        .iter()
+        .filter(|d| d.starts_with("merge-check:"))
+        .count();
+    assert_eq!(
+        dead.len() + 1 - MAX_MERGE_CHECKS_PER_PASS,
+        deferred_checks,
+        "the dead remainder is deferred, never silently dropped: {:?}",
+        report.deferred
+    );
+}
+
+/// #794: an `unavailable` observation carries the failure the
+/// transport actually reported — a lost response, a refusal, a read
+/// deadline — appended to the endpoint label, never a bare label
+/// that drops the cause.
+#[test]
+fn an_unavailable_review_records_the_typed_transport_error() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let work = submit(&store, &config, "unavail-reason");
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "work/unavail-reason", "work-head");
+    api.seed_branch(&repo(), "main", "main-base");
+    let pull = api
+        .open_pull(&repo(), "work/unavail-reason", "main", "unavail-reason", "")
+        .unwrap();
+    let change = change(&pull.id);
+    record_change(&store, &work, &change);
+    ingest_head(&store, &config, &work, &change, "work-head");
+    api.lose_response("reviews");
+
+    let mut adapter = GitHubAdapter::new(api);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+
+    let reasons: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::Review {
+                        completeness: Completeness::Unavailable { reason },
+                        ..
+                    } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        reasons.len(),
+        1,
+        "one unavailable review recorded: {reasons:?}"
+    );
+    assert!(
+        reasons[0].contains("reviews read failed"),
+        "the endpoint label is kept: {:?}",
+        reasons[0]
+    );
+    assert!(
+        reasons[0].contains("response lost"),
+        "the typed transport error is carried: {:?}",
+        reasons[0]
+    );
+
+    // A steady failure mode still deduplicates: re-arm the identical
+    // transport error and re-run the pass — the recorded reason is
+    // identical, so no second unavailable fact is minted.
+    adapter.client_mut().lose_response("reviews");
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+    let reasons_after: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::Review {
+                        completeness: Completeness::Unavailable { reason },
+                        ..
+                    } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        reasons_after.len(),
+        1,
+        "a steady failure mode records one unavailable fact, not one per pass: {reasons_after:?}"
+    );
+}
+
+/// #794 fixture mirror: the in-memory host applies the same liveness
+/// scope — terminal Works' changes hold no head-poll position and the
+/// live Work's head is observed inside the window.
+#[test]
+fn the_fixture_never_starves_a_live_works_head_read() {
+    let store = SqliteStore::in_memory(32).unwrap();
+    let config = config();
+    let mut fixture = FixtureGithub::new();
+    // Terminal Works whose change ids sort ahead of the live one in
+    // the fixture's poll order — the positions that used to consume
+    // the window first.
+    for index in 0..(MAX_MERGE_CHECKS_PER_PASS + 1) {
+        let work = submit(&store, &config, &format!("fix-dead-{index}"));
+        let change = change(&format!("cr-dead-{index}"));
+        record_change(&store, &work, &change);
+        fixture.set_change_head(&change, &format!("dead-head-{index}"), &actor());
+        ingest_head(
+            &store,
+            &config,
+            &work,
+            &change,
+            &format!("dead-head-{index}"),
+        );
+        finish_execution(&store, &work);
+    }
+    let live = submit(&store, &config, "fix-live");
+    let live_change = change("cr-live");
+    record_change(&store, &live, &live_change);
+    fixture.set_change_head(&live_change, "live-head", &actor());
+
+    // Same window arithmetic the production test applies: the pass's
+    // opening read plus the first queue position's deadline check are
+    // inside it; dead subjects ahead of the live change would consume
+    // those calls and expire the window first.
+    let mut ticks = 0u32;
+    fixture
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                ticks += 1;
+                if ticks <= 2 { NOW } else { NOW + 60 }
+            },
+            Some(NOW + 30),
+            None,
+        )
+        .unwrap();
+
+    let heads: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&live)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::ChangeHead { head, .. } => Some(head.object.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert!(
+        heads.contains(&"live-head".to_string()),
+        "the live work's head is observed inside the window: {heads:?}"
+    );
 }
