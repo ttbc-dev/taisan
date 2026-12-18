@@ -9152,6 +9152,7 @@ fn a_terminal_executions_live_verification_run_is_still_driven() {
             coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
             limits: ExecutorLimits::default(),
+            max_concurrent_invocations: 1,
         },
         limits: ExecutorLimits {
             max_input_bytes: 64 * 1024 * 1024,
@@ -10201,6 +10202,7 @@ fn a_live_run_on_a_superseded_adopted_head_is_still_driven() {
             coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
             limits: ExecutorLimits::default(),
+            max_concurrent_invocations: 1,
         },
         limits: ExecutorLimits {
             max_input_bytes: 64 * 1024 * 1024,

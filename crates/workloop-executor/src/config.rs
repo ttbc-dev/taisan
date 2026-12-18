@@ -50,6 +50,13 @@ pub struct EndpointConfig {
     /// inputs plus produced output may not exceed it (bounded storage).
     #[serde(default = "default_max_state_bytes")]
     pub max_state_bytes: u64,
+    /// The number of execution slots this endpoint admits at once
+    /// (#696, contract §4): how many Invocations — Worker and
+    /// `verify-task/1` share the one pool — may hold a live request
+    /// record at the same time. Absent means 1, the historical
+    /// single-slot semantics; a present 0 refuses at load.
+    #[serde(default = "default_max_concurrent_invocations")]
+    pub max_concurrent_invocations: u32,
     /// The endpoint-side worker model-API egress allowlist (contract
     /// §7): a launch's declared `model_api_hosts` must be a subset —
     /// an unlisted host refuses the request at prepare, the same gate
@@ -138,6 +145,10 @@ fn default_max_state_bytes() -> u64 {
     256 * 1024 * 1024
 }
 
+fn default_max_concurrent_invocations() -> u32 {
+    1
+}
+
 /// Errors in endpoint configuration are fatal at load — a helper that
 /// cannot prove its configured identity never serves a session.
 #[derive(Debug)]
@@ -188,6 +199,13 @@ impl EndpointConfig {
         }
         if self.supported_protocols.is_empty() {
             return Err(malformed("supported_protocols is empty".into()));
+        }
+        if self.max_concurrent_invocations == 0 {
+            return Err(malformed(
+                "max_concurrent_invocations is 0 — a bound that admits no Invocation \
+                 can never be honored"
+                    .into(),
+            ));
         }
         if self.profile().is_none() {
             return Err(malformed(format!(
@@ -418,8 +436,55 @@ impl CoordinatorEndpoint {
 
 #[cfg(test)]
 mod tests {
-    use super::CoordinatorEndpoint;
+    use super::{CoordinatorEndpoint, EndpointConfig};
     use workloop_core::placement::BoundEndpoint;
+
+    /// The absent-member default keeps the pre-#696 single-slot
+    /// semantics — a config written before the member existed binds
+    /// exactly the bound it ran under.
+    #[test]
+    fn an_absent_concurrency_bound_defaults_to_one() {
+        let config: EndpointConfig = toml::from_str(
+            r#"
+            installation_id           = "inst-1"
+            endpoint_id               = "edge-1"
+            state_root                = "/var/lib/ep"
+            socket_path               = "/var/lib/ep.sock"
+            endpoint_credential_file  = "/etc/ep.cred"
+            coordinator_credential_file = "/etc/coord.cred"
+            worker_argv               = ["worker"]
+            isolation_profile_id      = "fixture-worker-v0.1"
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(config.max_concurrent_invocations, 1);
+    }
+
+    /// A spelling the grammar cannot carry — zero and negative —
+    /// refuses at parse or validation, never silently defaults (#696).
+    #[test]
+    fn an_invalid_concurrency_bound_refuses() {
+        let base = r#"
+            installation_id           = "inst-1"
+            endpoint_id               = "edge-1"
+            state_root                = "/var/lib/ep"
+            socket_path               = "/var/lib/ep.sock"
+            endpoint_credential_file  = "/etc/ep.cred"
+            coordinator_credential_file = "/etc/coord.cred"
+            worker_argv               = ["worker"]
+            isolation_profile_id      = "fixture-worker-v0.1"
+        "#;
+        // Negative does not decode into u32 at all.
+        assert!(
+            toml::from_str::<EndpointConfig>(&format!("{base}\nmax_concurrent_invocations = -1\n"))
+                .is_err()
+        );
+        // Zero decodes but fails validation.
+        let config: EndpointConfig =
+            toml::from_str(&format!("{base}\nmax_concurrent_invocations = 0\n"))
+                .expect("zero decodes");
+        assert!(config.validate().is_err());
+    }
 
     /// A mode-0600 credential file — the shape `file:` resolution
     /// requires (owner-only permissions, effective-user owned).
@@ -446,6 +511,7 @@ mod tests {
             coordinator_credential_ref: coordinator_ref,
             allowed_protocols: vec!["taisan.executor/1".into()],
             limits: workloop_core::executor::ExecutorLimits::default(),
+            max_concurrent_invocations: 1,
         }
     }
 

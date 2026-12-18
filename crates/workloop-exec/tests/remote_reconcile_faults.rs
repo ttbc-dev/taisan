@@ -1642,6 +1642,51 @@ fn ensure_started_replays_an_unreceipted_start() {
     assert_eq!(transport.sent.len(), 1);
 }
 
+/// A stored `refused`/`limit_exceeded` start answer naming a bound
+/// other than `execution_slots` is the operation's durable verdict —
+/// contract §4 scopes the transient busy answer to the execution-slot
+/// bound alone: `ensure_started` replays the sealed receipt verbatim
+/// instead of stripping it and re-running admission over the wire
+/// (#696 review). The outcome stays `Unknown` — an ambiguous refusal
+/// cannot prove the writer never ran.
+#[test]
+fn ensure_started_replays_a_foreign_scope_refusal_verbatim() {
+    let store = rig("ensure-foreign-scope");
+    let seeded = seed(&store, "ensure-foreign-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(
+        &store,
+        &seeded,
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        transport.sent.is_empty(),
+        "the sealed durable verdict replays verbatim — nothing resends: {:?}",
+        transport.sent
+    );
+    assert!(
+        matches!(outcome, StartOutcome::Unknown { .. }),
+        "an ambiguous refusal stays possibly-live, never a settled refusal: {outcome:?}"
+    );
+    assert!(
+        ops(&store, &seeded.request_id)
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .is_some_and(|o| o.receipt_body.is_some()),
+        "the durable verdict is never stripped"
+    );
+}
+
 /// A start under a foreign incarnation is refused before any send —
 /// the reconcile pass owns the fencing decision.
 #[test]
@@ -2522,6 +2567,88 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
     assert!(
         !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
         "a verdict that cannot prove never-started never settles"
+    );
+}
+
+/// A resend answered `refused:limit_exceeded` naming a bound other
+/// than `execution_slots`: contract §4 scopes the transient busy
+/// answer to the execution-slot bound alone, so a foreign-scope
+/// answer is a durable verdict — and one that cannot prove the start
+/// never ran. The possibly-live writer fences rather than parking on
+/// `awaiting_dispatch` for a resend the endpoint will answer the same
+/// way forever (#696 review).
+#[test]
+fn a_dead_incarnation_pending_start_foreign_scope_refusal_fences() {
+    let store = rig("dead-foreign-scope");
+    let seeded = seed_pending(&store, "dead-foreign-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        }))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert!(
+        report.awaiting_dispatch.is_empty(),
+        "a durable verdict is never parked for a resend: {:?}",
+        report.awaiting_dispatch
+    );
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "an ambiguous refusal fences rather than settling"
+    );
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a verdict that cannot prove never-started never settles"
+    );
+}
+
+/// The scope check's other half: a resend answered
+/// `refused:limit_exceeded` naming `execution_slots` itself is the
+/// transient busy answer — unreachable from a real dead-incarnation
+/// endpoint, which never runs admission, but if it ever lands the
+/// row is parked for the next pass's resend rather than fenced as a
+/// verdict (#696 review).
+#[test]
+fn a_dead_incarnation_pending_start_slot_scope_answer_awaits_dispatch() {
+    let store = rig("dead-slot-scope");
+    let seeded = seed_pending(&store, "dead-slot-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "execution_slots"
+        }))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        report.awaiting_dispatch,
+        vec![seeded.request_id.clone()],
+        "a slot-scoped busy answer stays transient — never a verdict"
+    );
+    assert!(report.fenced.is_empty());
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the transient answer seals nothing — the next pass resends"
     );
 }
 

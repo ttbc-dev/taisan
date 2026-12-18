@@ -16,8 +16,8 @@
 //! and launches `run --request <path> --out <dir>` through the same
 //! v0.3 containment profile and negative preflight the local
 //! supervisor uses, reusing `workloop-exec` components. The executor
-//! selects nothing about the work — it executes one bound request at
-//! a time under one execution slot.
+//! selects nothing about the work — it executes bound requests under
+//! the configured bound on concurrent execution slots.
 
 pub mod adapter;
 pub mod auth;

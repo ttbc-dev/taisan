@@ -5543,7 +5543,12 @@ impl TxView for Tx<'_> {
                         // operation's verdict (fresh writes record no
                         // receipt for it at all — this arm covers rows
                         // sealed before that rule), so re-admission's
-                        // real answer replaces it.
+                        // real answer replaces it. The scope check is
+                        // the shared one: only the execution-slot
+                        // bound's answer (or a pre-#696 scope-less
+                        // row) is supersedeable — a `limit_exceeded`
+                        // naming any other bound is a recorded
+                        // verdict and refuses.
                         let supersedable =
                             workloop_core::executor::ExecutorCommandV1::parse(&command_body)
                                 .ok()
@@ -5553,10 +5558,9 @@ impl TxView for Tx<'_> {
                                 })
                                 && workloop_core::executor::ExecutorReceiptV1::parse(stored)
                                     .map(|receipt| {
-                                        receipt.result.get("status").and_then(|s| s.as_str())
-                                            == Some("refused")
-                                            && receipt.result.get("reason").and_then(|r| r.as_str())
-                                                == Some("limit_exceeded")
+                                        workloop_core::executor::receipt_is_slot_saturation(
+                                            &receipt,
+                                        )
                                     })
                                     .unwrap_or(false);
                         if !supersedable {
@@ -5611,14 +5615,15 @@ impl TxView for Tx<'_> {
             } => {
                 // Un-answer is the resend half of the transient rule:
                 // only a `start` receipt stored `refused:limit_exceeded`
-                // — the resendable busy status a pre-upgrade build
-                // could seal — may leave the row. Stripping it before
-                // the wire send keeps a surviving stored receipt
-                // meaning "the endpoint's last answer", so the stale-
-                // receipt shape can never mask a spawn the re-admission
-                // committed (#756). Any other stored answer is a
-                // recorded verdict and refuses — the ledger never
-                // un-answers one.
+                // on the execution-slot bound — the resendable busy
+                // status a pre-upgrade build could seal — may leave the
+                // row. Stripping it before the wire send keeps a
+                // surviving stored receipt meaning "the endpoint's
+                // last answer", so the stale-receipt shape can never
+                // mask a spawn the re-admission committed (#756). Any
+                // other stored answer — including a `limit_exceeded`
+                // naming another bound — is a recorded verdict and
+                // refuses: the ledger never un-answers one.
                 type OpRow = (Vec<u8>, Option<Vec<u8>>);
                 let existing: Option<OpRow> = self.query_opt(
                     "SELECT command_body, receipt_body FROM executor_operations \
@@ -5645,9 +5650,7 @@ impl TxView for Tx<'_> {
                     })
                     && workloop_core::executor::ExecutorReceiptV1::parse(&stored)
                         .map(|receipt| {
-                            receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-                                && receipt.result.get("reason").and_then(|r| r.as_str())
-                                    == Some("limit_exceeded")
+                            workloop_core::executor::receipt_is_slot_saturation(&receipt)
                         })
                         .unwrap_or(false);
                 if !clearable {

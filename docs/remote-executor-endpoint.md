@@ -4,7 +4,8 @@ Status: reference implementation of #377, the Linux-side executor endpoint
 of the transport contract in
 [executor transport contract](executor-transport-contract.md) and the
 boundary in [remote executor boundary](remote-executor.md). It is one
-static endpoint: one configured coordinator, one execution slot, no
+static endpoint: one configured coordinator, one bounded execution-slot
+pool (`max_concurrent_invocations`, one slot by default), no
 provisioning, no multi-tenancy, no deployment tooling.
 
 The implementation lives in `crates/workloop-executor` and adds exactly
@@ -15,7 +16,7 @@ one executable, `taisan-executor`. Every other surface is reused from
 
 | Component | Kind | Why it exists |
 | --- | --- | --- |
-| `taisan-executor serve` | foreground/durable helper executable (new) | Holds the incarnation identity, the durable state root, the one execution slot, and the supervisor calls. These must outlive any one transport session; a library cannot own them. |
+| `taisan-executor serve` | foreground/durable helper executable (new) | Holds the incarnation identity, the durable state root, the bounded execution-slot pool, and the supervisor calls. These must outlive any one transport session; a library cannot own them. |
 | `taisan-executor connect` | stdio↔socket bridge in the same executable | The restricted-SSH forced-command shape: the remote command reads a bounded frame from stdin, hands it to the durable service over the unix socket, and writes the framed receipt to stdout. It holds no state, so one executable covers both roles. |
 | `ExecutorService` (`service.rs`) | library server | hello plus the six fixed operations, replay fences, one-start slot, incarnation fencing. |
 | `RemoteExecutor` (`adapter.rs`) | coordinator-side transport adapter | Session mutual authentication, hello binding check, framed command send, sealed receipt verification. It never emits a shell string. |
@@ -150,7 +151,11 @@ content-addressed items under `prepared/`. The request body must be
 well-formed JSON; item digests use the executor's content tag so a
 tampered body is refused before staging.
 
-`start` enforces the one-start slot and the single execution slot,
+`start` enforces the one-start slot and the bounded execution-slot
+pool — the `max_concurrent_invocations` count of live request records
+one endpoint admits across Worker and `verify-task/1` invocations
+(#696); a saturated pool answers `refused`/`limit_exceeded` carrying
+`limit_scope: "execution_slots"` —
 runs negative preflight (`containment::gate`), probes the Worker's v2
 `describe` declaration and checks the pinned binding (adapter,
 adapter version, runtime version, capability digest), builds the mount
@@ -299,6 +304,14 @@ max_clock_offset_ms  = 30000
 max_one_way_delay_ms = 2000
 max_state_bytes      = 268435456
 
+# Optional (#696): how many request records may hold live execution
+# slots at once — Worker and `verify-task/1` invocations share the one
+# pool, and every live record counts under any incarnation. Absent
+# binds 1 (the pre-#696 single-slot semantics); 0 refuses at load.
+# Raise only when the endpoint's containment profile can isolate
+# concurrent Workers from each other.
+# max_concurrent_invocations = 1
+
 # Optional: the worker model-API egress allowlist (contract §7, #562).
 # A launch's declared `model_api_hosts` must be a subset — an unlisted
 # host refuses the request at prepare. Sorted, lowercase, deduplicated;
@@ -359,7 +372,7 @@ host-management authority.
 table (`ScriptedProcessControl`) and a `UnixStream` session pair — no
 live remote host, per the milestone's fixture rule. Covered: the full
 lifecycle over one session, byte-for-byte replay, conflicting replay,
-durable stop-intent fencing, the single execution slot, reconnect
+durable stop-intent fencing, the bounded execution-slot pool, reconnect
 recovery, restart/incarnation change (typed `unknown`, preserved
 stop proofs), capability and identity refusals, collect/acknowledge
 authorization, session-credential rejection, credential delivery,

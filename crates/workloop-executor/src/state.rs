@@ -241,7 +241,7 @@ impl RequestRecord {
     }
 
     /// Whether the Invocation may still be executing remotely —
-    /// occupies the single execution slot.
+    /// occupies one of the endpoint's bounded execution slots.
     pub fn is_live(&self) -> bool {
         matches!(self.state.as_str(), "started" | "live_unknown")
     }

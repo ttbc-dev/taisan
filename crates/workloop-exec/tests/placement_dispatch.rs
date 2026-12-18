@@ -78,6 +78,7 @@ fn bound_endpoint() -> BoundEndpoint {
         coordinator_credential_ref: "env:TAISAN_COORDINATOR_KEY".into(),
         allowed_protocols: vec!["taisan.executor/1".into()],
         limits: workloop_core::executor::ExecutorLimits::default(),
+        max_concurrent_invocations: 1,
     }
 }
 
@@ -90,6 +91,16 @@ fn remote_coding_policy() -> PlacementPolicy {
         coding: PlacementTarget::Remote,
         ..PlacementPolicy::default()
     };
+    policy.config_digest = policy.digest();
+    policy
+}
+
+/// The same policy with the endpoint's `max_concurrent_invocations`
+/// raised — the bound admission stamps onto every request's placement
+/// binding, so the probe enforces the sealed descriptor (#696).
+fn remote_coding_policy_bounded(max_concurrent_invocations: u32) -> PlacementPolicy {
+    let mut policy = remote_coding_policy();
+    policy.endpoint.as_mut().unwrap().max_concurrent_invocations = max_concurrent_invocations;
     policy.config_digest = policy.digest();
     policy
 }
@@ -907,6 +918,247 @@ fn a_held_remote_slot_defers_the_dispatch_without_a_refusal() {
     );
 }
 
+/// Bounded concurrent invocations (#696): the slot probe is a count
+/// against the bound endpoint's sealed `max_concurrent_invocations`,
+/// not a binary sensor — one possibly-live peer holding one of two
+/// slots leaves the second slot free, and the queued request reaches
+/// the driver instead of deferring. The limit the probe enforces is
+/// the descriptor admission stamped, never live config.
+#[test]
+fn a_second_live_invocation_admits_under_the_configured_bound() {
+    let root = tmp_root("bound-admit");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy_bounded(2));
+    let (w, e, rid) = admit(&store, "bound-admit", &cfg);
+    // One possibly-live peer on the same endpoint: a bound start
+    // answered `started` under the live incarnation — it holds one of
+    // the two slots.
+    seed_slot_holder(&store, &w, &e, "held-peer", "inc-live");
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        1,
+        "one held slot under a bound of two still admits the dispatch"
+    );
+    assert!(
+        !pending_ids(&store).contains(&rid),
+        "the scripted commit consumes the request"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e),
+        "a free slot records no remote_slot_busy deferral"
+    );
+}
+
+/// The same probe still defers once every slot the bound admits is
+/// held: two possibly-live peers saturate a
+/// `max_concurrent_invocations = 2` endpoint, and the queued request
+/// keeps its recoverable `remote_slot_busy` wait. Releasing one slot —
+/// a settled reconcile cursor is the durable proof a binding can no
+/// longer hold a writer — admits the same request on the next pass
+/// (#696).
+#[test]
+fn a_saturated_bounded_endpoint_still_defers_the_queued_request() {
+    let root = tmp_root("bound-sat");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy_bounded(2));
+    let (w, e, rid) = admit(&store, "bound-sat", &cfg);
+    for holder in ["held-a", "held-b"] {
+        seed_slot_holder(&store, &w, &e, holder, "inc-live");
+    }
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "every slot the bound admits is held — the start never races"
+    );
+    assert!(
+        pending_ids(&store).contains(&rid),
+        "the saturated endpoint leaves the request pending"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e && d.reason == "remote_slot_busy"),
+        "the pass visited the request — the deferral is recorded"
+    );
+
+    // One holder's settled cursor frees its slot: the next pass
+    // dispatches the queued request through the port.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: "held-a".to_string(),
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                    settled: true,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        1,
+        "a freed slot under the bound admits the deferred dispatch"
+    );
+}
+
+/// The bounded pool is shared across dispatch kinds (#696): a live
+/// verification run and a possibly-live bound request each hold one
+/// slot, so both saturate a `max_concurrent_invocations = 2` endpoint
+/// exactly as two worker writers would — the queued request defers on
+/// `remote_slot_busy`.
+#[test]
+fn a_verify_run_and_a_bound_request_share_the_bounded_pool() {
+    let root = tmp_root("bound-mixed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy_bounded(2));
+    let (w, e, rid) = admit(&store, "bound-mixed", &cfg);
+    // One possibly-live bound request holds the first slot.
+    seed_slot_holder(&store, &w, &e, "held-peer", "inc-live");
+    // A remote verification run in `started` holds the second — the
+    // same durable shape `a_held_remote_slot_...` seeds.
+    let artifact_id = "inv-prev/artifact.json".to_string();
+    let verification_id = format!("verify/{artifact_id}");
+    store
+        .transact(|tx| {
+            let prev_request = format!("{}:inv:prev", e.0);
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: prev_request.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-prev".into()),
+                    request_id: prev_request.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let handoff_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: artifact_id.clone(),
+                    invocation_id: InvocationId("inv-prev".into()),
+                    request_id: prev_request,
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: "b".repeat(40),
+                    produced: Some("p".repeat(40)),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: handoff_seq,
+                },
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: verification_id.clone(),
+                    artifact_id: artifact_id.clone(),
+                    endpoint_id: "edge-1".into(),
+                    bound_incarnation_id: "inc-1".into(),
+                    endpoint_identity_digest: "e".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "0".repeat(64),
+                    launch_config_digest: "0".repeat(64),
+                    request_digest: "0".repeat(64),
+                    deadline_unix_seconds: NOW + 3600,
+                    phase: "started".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a verify run and a bound request saturate the bound of two"
+    );
+    assert!(
+        pending_ids(&store).contains(&rid),
+        "the saturated endpoint leaves the request pending"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e && d.reason == "remote_slot_busy"),
+        "the shared pool's saturation records the same deferral"
+    );
+}
+
 /// The coordinator-side slot probe is conservative over recorded
 /// state, so the endpoint can still answer a start
 /// `refused:limit_exceeded` — transient backpressure, never a verdict:
@@ -1287,6 +1539,58 @@ fn seed_request_start_verdict(
             Ok(())
         })
         .unwrap();
+}
+
+/// A slot-holder under a bound endpoint (#696): a non-pending peer —
+/// its own request row plus a `Done` Invocation so the consume pass
+/// never re-dispatches it — whose recorded start answered `started`
+/// under the bound incarnation. The probe counts it one held slot.
+fn seed_slot_holder(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    incarnation: &str,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.to_string(),
+                    work_id: work_id.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(format!("inv-{request_id}")),
+                    request_id: request_id.to_string(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    seed_request_start_verdict(
+        store,
+        request_id,
+        incarnation,
+        serde_json::json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }),
+    );
 }
 
 /// A binding whose bound request carries no placement and no recorded

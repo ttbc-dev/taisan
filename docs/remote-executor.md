@@ -96,12 +96,15 @@ a first-class, transport-carried operation.
 The endpoint is static and declared: one configured address plus its
 authentication binding in the installation record. There is no
 discovery, pooling, balancing, or autoscaling. The reference executor
-runs at most one execution slot; capacity admission stays entirely
-coordinator-side. Admission serializes *starts* against the slot:
-while another bound request may still hold a live writer on the
-endpoint, or a remote verification run on it is mid-flight, the next
-start mint defers to a later pass — the pending request or run row is
-untouched, and no `limit_exceeded` refusal is recorded. The deferral
+runs a bounded set of execution slots — the endpoint-configured
+`max_concurrent_invocations` bound (one when absent) that Worker and
+`verify-task/1` invocations share; capacity admission stays entirely
+coordinator-side. Admission serializes *starts* against the pool:
+while possibly-live peers could still hold every slot the bound
+admits — bound requests with live writers, or remote verification
+runs on it mid-flight — the next start mint defers to a later pass —
+the pending request or run row is untouched, and no `limit_exceeded`
+refusal is recorded. The deferral
 is recorded (`Deferral` on the deferred request's Execution; a
 `slot_busy` deferred marker for a waiting verification run), so the
 capacity surface can always explain the stall. The deferral binds
@@ -109,9 +112,9 @@ only a *first* start mint, though: a request that already carries its
 recorded start resends the same operation id and re-runs the
 endpoint's own admission — spending no new record — so it never
 defers on the probe; two pending peers holding each other's
-possibly-live residue would otherwise deadlock the slot.
+possibly-live residue would otherwise deadlock the pool.
 
-A possibly-live peer holds the slot for as long as it stays
+A possibly-live peer holds its slot for as long as it stays
 possibly-live: indefinite deferral is the intended fail-closed
 behavior, not a leak — an `UnreceiptedStart`/`UnknownStart`/`Live`
 binding admits no automatic takeover, since an unproven writer may

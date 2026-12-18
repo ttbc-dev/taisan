@@ -210,22 +210,27 @@ pub(crate) fn possibly_live(state: &WriterState) -> bool {
     )
 }
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether the bound endpoint's execution slots may all still be
 /// occupied — the coordinator-side capacity admission `docs/
 /// remote-executor.md` §2.3 assigns to every start mint. A peer bound
 /// request whose recorded ops still admit a possibly-live writer, or
 /// a live verification run bound to the same endpoint in a
-/// slot-holding phase, occupies it. The check is conservative over
-/// recorded state on purpose: deferring a start costs a pass, while
-/// racing the slot spends the one start record a request admits
-/// (`executor_operations` uniqueness) on a busy answer the reconcile
-/// pass must then re-drive.
+/// slot-holding phase, each occupies one slot; the endpoint is busy
+/// once `limit` or more holders are counted (#696). `limit` is the
+/// caller's bound `max_concurrent_invocations` — the same
+/// sealed-descriptor source `ExecutorLimits` resolve under.
+/// The check is conservative over recorded state on purpose:
+/// deferring a start costs a pass, while racing the slot spends the
+/// one start record a request admits (`executor_operations`
+/// uniqueness) on a busy answer the reconcile pass must then
+/// re-drive.
 /// `excluding` names the caller's own request or verification id so a
 /// drive checking mid-lifecycle never fences itself.
 pub(crate) fn remote_slot_busy(
     store: &impl Store,
     endpoint_id: &str,
     excluding: &str,
+    limit: u32,
 ) -> Result<bool, StoreError> {
     // The endpoint-scoped read is one query, not a per-binding
     // transaction: a missing or unmappable placement comes back as a
@@ -259,6 +264,7 @@ pub(crate) fn remote_slot_busy(
                 .push(op);
         }
     }
+    let mut occupied = 0u64;
     for binding in &bindings {
         if binding.request_id == excluding {
             continue;
@@ -274,7 +280,7 @@ pub(crate) fn remote_slot_busy(
             ),
         })?;
         if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return Ok(true);
+            occupied += 1;
         }
     }
     for run in store.transact(|tx| tx.live_verification_runs())? {
@@ -282,14 +288,14 @@ pub(crate) fn remote_slot_busy(
             continue;
         }
         if crate::remote_verify::run_holds_execution_slot(&run) {
-            return Ok(true);
+            occupied += 1;
         }
     }
-    Ok(false)
+    Ok(occupied >= u64::from(limit))
 }
 
-/// Whether one peer binding's recorded operations hold the endpoint's
-/// single execution slot — the probe's reading of the same durable
+/// Whether one peer binding's recorded operations hold one of the
+/// endpoint's execution slots — the probe's reading of the same durable
 /// start record `writer_state` interprets for the owning request's
 /// dispatch. The probe is simply `possibly_live` (#756): a stored
 /// `refused:limit_exceeded` start receipt leaves the start unanswered
@@ -572,11 +578,11 @@ pub fn ensure_started(
         },
         "refused" => {
             let reason = receipt_reason(receipt.as_ref());
-            // A `limit_exceeded` answer is the slot's transient
-            // backpressure — the start question stays open, so the
-            // outcome reads as unproven, never a durable refusal.
-            // `conflicting_replay` and the ambiguous refusals read
-            // the same way: none can prove the start never ran
+            // A slot-scoped `limit_exceeded` answer is the slot's
+            // transient backpressure — the start question stays open,
+            // so the outcome reads as unproven, never a durable
+            // refusal. `conflicting_replay` and the ambiguous refusals
+            // read the same way: none can prove the start never ran
             // (`writer_state` classifies them possibly-live too), so
             // reporting them `Refused` would let a caller close the
             // writer question on a masked spawn (#756 review).
@@ -622,11 +628,13 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
                 op.request_id, op.operation_id
             ))
         })?;
-        // A recorded `limit_exceeded` start answer is resendable —
-        // it was never the operation's verdict, only a busy status
-        // (pre-upgrade rows can hold one): replaying the command
-        // re-runs the endpoint's admission rather than settling on a
-        // refusal the request could never outlive.
+        // A recorded `limit_exceeded` start answer scoped to the
+        // execution slots is resendable — it was never the operation's
+        // verdict, only a busy status (pre-upgrade rows can hold one):
+        // replaying the command re-runs the endpoint's admission
+        // rather than settling on a refusal the request could never
+        // outlive. A foreign-scope refusal is a durable verdict and
+        // replays verbatim above.
         if !transient_admission_refusal(op.operation_kind, &receipt) {
             return Ok(Answer::Receipt(Box::new(receipt)));
         }
@@ -662,20 +670,20 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     }
 }
 
-/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
-/// backpressure (docs/remote-executor.md §2.3), never the operation's
-/// verdict: neither ledger stores it — the endpoint leaves the
-/// operation unanswered too — so the next replay re-runs admission
-/// under the same start identity instead of replaying a busy answer
-/// the request could never outlive (`executor_one_start` admits
-/// exactly one start record per request).
+/// A `start` answer `refused`/`limit_exceeded` scoped to the
+/// execution-slot bound is the slot's transient backpressure
+/// (docs/remote-executor.md §2.3), never the operation's verdict:
+/// neither ledger stores it — the endpoint leaves the operation
+/// unanswered too — so the next replay re-runs admission under the
+/// same start identity instead of replaying a busy answer the request
+/// could never outlive (`executor_one_start` admits exactly one start
+/// record per request). A `limit_exceeded` naming any other bound is
+/// a durable verdict — both ledgers store and replay it (contract §4).
 pub(crate) fn transient_admission_refusal(
     kind: OperationKind,
     receipt: &ExecutorReceiptV1,
 ) -> bool {
-    kind == OperationKind::Start
-        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+    kind == OperationKind::Start && receipt_is_slot_saturation(receipt)
 }
 
 /// The `refused` reasons that prove the start never ran — under any
@@ -1295,11 +1303,17 @@ fn reconcile_one_inner(
                             report,
                         );
                     }
-                    // A transient busy answer — unreachable under a
-                    // dead incarnation, which never runs admission —
-                    // is never a verdict: the row stays unanswered for
-                    // the next pass's resend.
-                    (Some("refused"), Some("limit_exceeded")) => {
+                    // A slot-scoped transient busy answer —
+                    // unreachable under a dead incarnation, which
+                    // never runs admission — is never a verdict: the
+                    // row stays unanswered for the next pass's
+                    // resend. A `limit_exceeded` naming any other
+                    // bound is a durable verdict that cannot prove
+                    // the start never ran — it fences with every
+                    // other ambiguous refusal below (contract §4).
+                    (Some("refused"), Some("limit_exceeded"))
+                        if receipt_is_slot_saturation(&receipt) =>
+                    {
                         report.awaiting_dispatch.push(request_id.clone());
                         return reset_cursor(store, &request_id, &prior);
                     }
@@ -1915,6 +1929,18 @@ pub(crate) fn receipt_reason(receipt: Option<&ExecutorReceiptV1>) -> String {
         .and_then(|r| r.result.get("reason").and_then(|x| x.as_str()))
         .unwrap_or("unknown")
         .to_string()
+}
+
+/// Whether a `refused` start-leg receipt is the endpoint's
+/// execution-slot saturation answer (#696) — transient backpressure
+/// the dispatch and verify paths wait out, never a terminal verdict.
+/// The classification lives in `workloop_core::executor` so every
+/// ledger layer applies the identical rule: `limit_scope` naming
+/// `execution_slots`, or the absent member a pre-#696 endpoint
+/// minted, is transient; a foreign scope names a different bound and
+/// stays terminal.
+pub(crate) fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    workloop_core::executor::receipt_is_slot_saturation(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]

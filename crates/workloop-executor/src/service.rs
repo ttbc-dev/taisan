@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1, ExecutorHelloReplyV1,
-    ExecutorHelloV1, ExecutorReceiptV1, ExecutorTransferV1, OperationKind,
-    endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EXECUTION_SLOTS_LIMIT_SCOPE, EnvelopeError, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1, ExecutorReceiptV1,
+    ExecutorTransferV1, OperationKind, endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
@@ -102,7 +102,8 @@ struct LaunchGate {
 }
 
 /// The executor service: one configured endpoint identity, one
-/// incarnation, one execution slot, a durable receipt store.
+/// incarnation, a bounded set of execution slots, a durable receipt
+/// store.
 pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
@@ -115,8 +116,8 @@ pub struct ExecutorService {
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
     incarnation: String,
-    /// Serializes durable-state access — the single execution slot is
-    /// a fact about this lock, not about the session count.
+    /// Serializes durable-state access — the bounded execution slots
+    /// are a fact about this lock, not about the session count.
     lock: Mutex<()>,
 }
 
@@ -344,20 +345,17 @@ impl ExecutorService {
                                 detail: "stored receipt body does not decode".into(),
                             }
                         })?;
-                        // A stored `limit_exceeded` start answer is a
-                        // busy status, not the operation's verdict —
-                        // re-run admission rather than replay it
-                        // forever (fresh records store no receipt for
-                        // it at all; this arm covers records written
-                        // before that rule).
+                        // A stored `limit_exceeded` start answer scoped
+                        // to the execution-slot bound is a busy status,
+                        // not the operation's verdict — re-run
+                        // admission rather than replay it forever
+                        // (fresh records store no receipt for it at
+                        // all; this arm covers records written before
+                        // that rule). Any other scope is a durable
+                        // verdict and replays verbatim.
                         let transient = command.operation_kind == OperationKind::Start
                             && ExecutorReceiptV1::parse(&bytes)
-                                .map(|r| {
-                                    r.result.get("status").and_then(|s| s.as_str())
-                                        == Some("refused")
-                                        && r.result.get("reason").and_then(|s| s.as_str())
-                                            == Some("limit_exceeded")
-                                })
+                                .map(|r| workloop_core::executor::receipt_is_slot_saturation(&r))
                                 .unwrap_or(false);
                         if !transient {
                             return Ok(bytes);
@@ -408,16 +406,18 @@ impl ExecutorService {
         command: &ExecutorCommandV1,
         result: serde_json::Value,
     ) -> Result<Vec<u8>, EnvelopeError> {
-        // A `start` refused `limit_exceeded` is the exception to
-        // receipt storage: the slot's busy answer is transient
-        // backpressure, not the operation's verdict — the command
-        // stays recorded but unanswered so a replay re-runs admission
-        // (a `prepared` record proves the effect never ran) instead of
-        // replaying a busy answer the request could never outlive.
-        // The returned receipt still carries the answer to the caller.
+        // A `start` refused `limit_exceeded` on the execution-slot
+        // bound is the exception to receipt storage: the slot's busy
+        // answer is transient backpressure, not the operation's
+        // verdict — the command stays recorded but unanswered so a
+        // replay re-runs admission (a `prepared` record proves the
+        // effect never ran) instead of replaying a busy answer the
+        // request could never outlive. A `limit_exceeded` naming any
+        // other bound is a durable verdict and stores like every other
+        // answer (contract §4). The returned receipt still carries the
+        // answer to the caller.
         let transient = command.operation_kind == OperationKind::Start
-            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
-            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
+            && workloop_core::executor::result_is_slot_saturation(&result);
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
@@ -1536,28 +1536,40 @@ impl ExecutorService {
                 "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
-        // One execution slot: another live Invocation refuses a start.
-        // The check fails closed — an enumeration error (one corrupt
-        // binding record aborts the scan) cannot skip the guard and
-        // admit a second live Invocation.
+        // Bounded execution slots (#696): a start admitted while
+        // `max_concurrent_invocations` other request records already
+        // hold a live state refuses. The check fails closed — an
+        // enumeration error (one corrupt binding record aborts the
+        // scan) cannot skip the guard and admit one Invocation too
+        // many. Occupancy counts `started` and `live_unknown` (the
+        // durable start intent — a spawn may already exist) across
+        // every incarnation: a dead incarnation's live record still
+        // holds its slot.
         // `limit_exceeded` is transient backpressure, not a terminal
         // answer: the staged credential stays (the record remains
         // `prepared`, so its retention bound is unchanged) and the
         // busy answer is never sealed as the operation's receipt — a
-        // replay re-runs this admission instead.
+        // replay re-runs this admission instead. `limit_scope`
+        // distinguishes slot saturation from any other
+        // `limit_exceeded` refusal the vocabulary carries.
         match self.state.requests() {
-            Ok(requests)
-                if requests
+            Ok(requests) => {
+                let occupied = requests
                     .iter()
-                    .any(|r| r.request_id != record.request_id && r.is_live()) =>
-            {
-                return json!({
-                    "status": "refused",
-                    "reason": "limit_exceeded",
-                    "diagnostic": "the endpoint's single execution slot is occupied",
-                });
+                    .filter(|r| r.request_id != record.request_id && r.is_live())
+                    .count() as u64;
+                if occupied >= u64::from(self.config.max_concurrent_invocations) {
+                    return json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": EXECUTION_SLOTS_LIMIT_SCOPE,
+                        "diagnostic": format!(
+                            "the endpoint's execution slots are occupied ({} of {})",
+                            occupied, self.config.max_concurrent_invocations
+                        ),
+                    });
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 release_staged(&record);
                 return json!({
