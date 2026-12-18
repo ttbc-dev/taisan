@@ -195,6 +195,21 @@ pub enum Effect {
         candidate: IntakeCandidate,
         expected_status: IntakeCandidateStatus,
     },
+    /// Appends an immutable proposal-pin release record (#789,
+    /// `docs/intake-identity-storage.md`). The store enforces the
+    /// release's structural truth inside the applying transaction:
+    /// `released_key` must be the family's current effective replay
+    /// key (`base_key` with no prior release, `base_key#r<N>` after
+    /// N), `generation` must equal the family's prior release count +
+    /// 1, and `released_command_id` must name the decision stored
+    /// under `released_key` for `(origin, actor)` — a release never
+    /// supersedes a pin that is not the live one, never skips or
+    /// shares a generation, and never points at a decision from
+    /// another identity. The released pin's saved decision is never
+    /// deleted: replay under it stays verbatim forever.
+    ReleaseProposalPin {
+        release: IntakePinRelease,
+    },
     /// Why a queued Execution was deferred at dispatch; surfaced by the
     /// `capacity` Query.
     RecordDeferral {
@@ -711,6 +726,66 @@ pub struct IntakeCandidate {
     pub recorded_seq: EventSequence,
 }
 
+/// One operator release of a proposal replay pin (#789,
+/// `docs/intake-identity-storage.md`). A proposal family's replay
+/// identity starts at `proposal/<selector_id>:<proposal_key>`; the
+/// ledger row the pin replays is append-only, so the release instead
+/// advances the family's *effective* replay key to
+/// `base_key#r<generation>` — the key the next identical proposal
+/// submits under, which holds no saved decision and is decided
+/// fresh. Rows are append-only and immutable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntakePinRelease {
+    /// Unique release record id.
+    pub release_id: String,
+    /// The ledger origin the pinned decisions live under (`selector`
+    /// for intake).
+    pub origin: Origin,
+    /// The actor the pinned decisions were recorded under.
+    pub actor: Actor,
+    /// The family's base replay identity
+    /// `proposal/<selector_id>:<proposal_key>` — never carries `#`.
+    pub base_key: String,
+    /// The pin this release supersedes: `base_key` for generation 1,
+    /// `base_key#r<generation-1>` after.
+    pub released_key: String,
+    /// 1 + the number of releases already recorded for `base_key`.
+    pub generation: u64,
+    /// The durable command whose saved decision the released pin
+    /// replays.
+    pub released_command_id: CommandId,
+    /// The Work the pinned decision minted, when it accepted.
+    pub released_work_id: Option<WorkId>,
+    pub recorded_seq: EventSequence,
+    pub recorded_unix_seconds: i64,
+}
+
+/// The replay identity a proposal family submits under after
+/// `releases` recorded pin releases: `base` itself before any
+/// release, `base#r<N>` after N (#789). The released pin's saved
+/// decision is never deleted — replay under it stays verbatim — but
+/// no new submission uses a superseded key.
+pub fn released_replay_key(base: &str, releases: u64) -> String {
+    if releases == 0 {
+        base.to_string()
+    } else {
+        format!("{base}#r{releases}")
+    }
+}
+
+/// The base replay identity `key` belongs to — `key` itself unless it
+/// carries the release suffix `#r<digits>`. A `#<digest>`
+/// idempotency-conflict key returns itself: its suffix is the command
+/// payload's hex digest, never `r<digits>` alone.
+pub fn release_base_key(key: &str) -> &str {
+    match key.rfind("#r") {
+        Some(i) if !key[i + 2..].is_empty() && key[i + 2..].chars().all(|c| c.is_ascii_digit()) => {
+            &key[..i]
+        }
+        _ => key,
+    }
+}
+
 /// A dispatch deferral: why a queued Execution was not admitted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Deferral {
@@ -911,6 +986,34 @@ pub trait ReadView {
         _limit: u32,
     ) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// The pin releases recorded for one replay-identity family,
+    /// oldest first — generation order. The family's current effective
+    /// replay key is `base_key` when the list is empty,
+    /// `base_key#r<len>` otherwise (#789). The default has no release
+    /// ledger to report; the SQLite store overrides it.
+    fn pin_releases(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _base_key: &str,
+    ) -> Result<Vec<IntakePinRelease>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `proposal/` replay identity whose saved decision minted
+    /// `work_id` for `(origin, actor)`, if one exists — the `--work`
+    /// resolution a pin release performs. Selector pins only: a Work
+    /// a manual submit minted resolves to none. The default reports
+    /// none.
+    fn decision_key_for_work(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _work_id: &WorkId,
+    ) -> Result<Option<(String, CommandDecision)>, StoreError> {
+        Ok(None)
     }
 
     fn command_decision(

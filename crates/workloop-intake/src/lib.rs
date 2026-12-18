@@ -18,6 +18,7 @@
 //! driver ticks every 60 seconds — process-local by design; durable
 //! truth stays in the store.
 
+pub mod pin_release;
 pub mod scheduler;
 
 use std::path::Path;
@@ -31,7 +32,7 @@ use workloop_core::identity::{IssueRef, RepositoryRef};
 use workloop_core::ports::{ProcessControlPort, ProcessEvidence};
 use workloop_core::store::{
     Effect, IntakeCandidate, IntakeCandidateStatus, IntakeRun, IntakeRunState, IntakeTrigger,
-    Store, StoreError,
+    Store, StoreError, released_replay_key,
 };
 use workloop_core::work::{DEFAULT_PENDING_QUEUE_LIMIT, WorkloopConfig, handle_command};
 use workloop_exec::bounded::{self, ExchangeError, SELECTOR_EXCHANGE_BOUNDS};
@@ -654,6 +655,7 @@ fn admit_batch(
     proposals: &[Proposal],
 ) -> Result<(), StoreError> {
     store.transact(|tx| {
+        let origin = Origin(admission::SELECTOR_ORIGIN.into());
         let mut rows = Vec::with_capacity(proposals.len());
         for (index, proposal) in proposals.iter().enumerate() {
             let payload = canonical_json(&proposal_semantic_json(
@@ -664,11 +666,23 @@ fn admit_batch(
                 &proposal.task,
                 &proposal.required_permissions,
             ));
+            // The recorded replay key is the family's effective key at
+            // batch time (#789): the base identity until an operator
+            // release supersedes it, `base#r<N>` after N releases —
+            // under which no saved decision exists, so the released
+            // proposal decides fresh. Recorded now and immutable, so
+            // admission and ledger reconciliation always resolve the
+            // same identity.
+            let base_key = admission::replay_key(proposal);
+            let replay_key = released_replay_key(
+                &base_key,
+                tx.pin_releases(&origin, params.actor, &base_key)?.len() as u64,
+            );
             rows.push(IntakeCandidate {
                 run_id: run_id.to_string(),
                 ordinal: index as u32,
                 proposal_key: proposal.key.clone(),
-                replay_key: admission::replay_key(proposal),
+                replay_key,
                 payload_digest: proposal.key.clone(),
                 payload,
                 status: IntakeCandidateStatus::Pending,
@@ -697,7 +711,14 @@ fn admit_one(
     proposal: &Proposal,
     now: i64,
 ) -> Result<AdmitStep, IntakeError> {
-    let command = admission::submit_command(proposal, params.actor.clone());
+    // The row's recorded replay key is authoritative — the effective
+    // key the batch committed (#789), never a recomputation a mid-run
+    // release could skew.
+    let Some(replay_key) = recorded_replay_key(store, run_id, ordinal)? else {
+        return Ok(AdmitStep::Halted);
+    };
+    let command =
+        admission::submit_command_with_replay_key(proposal, params.actor.clone(), replay_key);
     let digest = payload_digest(
         &command.origin,
         &command.actor,
@@ -807,7 +828,11 @@ fn resolve_or_defer(
     ordinal: u32,
     proposal: &Proposal,
 ) -> Result<AdmitStep, IntakeError> {
-    let command = admission::submit_command(proposal, params.actor.clone());
+    let Some(replay_key) = recorded_replay_key(store, run_id, ordinal)? else {
+        return Ok(AdmitStep::Halted);
+    };
+    let command =
+        admission::submit_command_with_replay_key(proposal, params.actor.clone(), replay_key);
     let digest = payload_digest(
         &command.origin,
         &command.actor,
@@ -838,6 +863,23 @@ fn resolve_or_defer(
         true => Ok(AdmitStep::Deferred),
         false => Ok(AdmitStep::Halted),
     }
+}
+
+/// The replay identity the candidate row recorded at batch time —
+/// the effective key a released family submits under (#789). Absent
+/// row means the caller halts rather than inventing an identity.
+fn recorded_replay_key(
+    store: &SqliteStore,
+    run_id: &str,
+    ordinal: u32,
+) -> Result<Option<String>, StoreError> {
+    store.transact_deferred(|tx| {
+        Ok(tx
+            .intake_candidates(run_id)?
+            .into_iter()
+            .find(|c| c.ordinal == ordinal)
+            .map(|c| c.replay_key))
+    })
 }
 
 /// Whether the decision is the transient capacity refusal — the one
