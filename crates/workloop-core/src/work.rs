@@ -7599,13 +7599,14 @@ fn admit_queued_role_with_review_credit(
             tx,
             &endpoint.endpoint_id,
             &format!("{}:inv:{}", execution.id.0, execution.invocations_used),
+            endpoint.max_concurrent_invocations,
         )
     {
         tx.apply(&Effect::RecordDeferral {
             execution_id: execution_id.clone(),
             reason: "remote_slot_busy".into(),
             diagnostic: format!(
-                "endpoint {} execution slot occupied by a possibly-live writer",
+                "endpoint {} execution slots occupied by possibly-live writers",
                 endpoint.endpoint_id
             ),
         })?;

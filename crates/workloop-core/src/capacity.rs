@@ -7,13 +7,15 @@
 //! - The **global** pool is the `capacity_slots` table; which
 //!   [`crate::domain::ExecutionState`]s hold a row is the single rule
 //!   [`crate::domain::ExecutionState::holds_capacity`] names.
-//! - The **endpoint** pool is the bound executor's single execution
-//!   slot (`docs/remote-executor.md` §2.3): occupied while any peer
-//!   binding's recorded operations admit a possibly-live writer, or a
-//!   live verification run bound to the same endpoint stands in a
-//!   slot-holding phase. [`remote_slot_busy`] is that probe, run inside
-//!   the caller's own transaction so an admission decides the global
-//!   claim and the endpoint cap on one ledger snapshot.
+//! - The **endpoint** pool is the bound executor's bounded set of
+//!   execution slots (`docs/remote-executor.md` §2.3, sized by the
+//!   sealed `max_concurrent_invocations`, one when absent): a slot is
+//!   occupied by each peer binding whose recorded operations admit a
+//!   possibly-live writer, or each live verification run bound to the
+//!   same endpoint in a slot-holding phase. [`remote_slot_busy`] is
+//!   that probe, run inside the caller's own transaction so an
+//!   admission decides the global claim and the endpoint cap on one
+//!   ledger snapshot.
 //!
 //! Writer liveness is never taken from a status label: [`writer_state`]
 //! reads only durable operation records — a `stopped` receipt whose
@@ -75,14 +77,16 @@ pub fn possibly_live(state: &WriterState) -> bool {
     )
 }
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether every execution slot the bound endpoint admits may still be
 /// occupied — the coordinator-side capacity admission `docs/
-/// remote-executor.md` §2.3 assigns to every start mint. A peer bound
-/// request whose recorded ops still admit a possibly-live writer, or
-/// a live verification run bound to the same endpoint in a
-/// slot-holding phase, occupies it. The check is conservative over
-/// recorded state on purpose: deferring a start costs a pass, while
-/// racing the slot spends the one start record a request admits
+/// remote-executor.md` §2.3 assigns to every start mint. Each peer
+/// bound request whose recorded ops still admit a possibly-live
+/// writer, and each live verification run bound to the same endpoint
+/// in a slot-holding phase, occupies one slot; the pool is busy once
+/// `limit` (the bound `max_concurrent_invocations`) or more holders
+/// are counted (#696). The check is conservative over recorded state
+/// on purpose: deferring a start costs a pass, while racing the pool
+/// spends the one start record a request admits
 /// (`executor_operations` uniqueness) on a busy answer the reconcile
 /// pass must then re-drive.
 ///
@@ -97,11 +101,21 @@ pub fn possibly_live(state: &WriterState) -> bool {
 /// unverifiable binding, an unparseable body, an unreadable ops or
 /// run list can never disprove a possibly-live writer, so the probe
 /// fails closed to busy rather than admit a start it cannot bound.
-/// One corrupt row therefore defers only this endpoint's queued work
-/// instead of aborting the caller's dispatch scan; a store too dead
-/// to write still fails at the caller's own deferral apply, keeping
-/// the scan's per-item versus infrastructure distinction.
-pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -> bool {
+/// A zero bound can admit no slot and also answers `true` (validation
+/// refuses it at configuration load). One corrupt row therefore
+/// defers only this endpoint's queued work instead of aborting the
+/// caller's dispatch scan; a store too dead to write still fails at
+/// the caller's own deferral apply, keeping the scan's per-item versus
+/// infrastructure distinction.
+pub fn remote_slot_busy(
+    tx: &dyn ReadView,
+    endpoint_id: &str,
+    excluding: &str,
+    limit: u32,
+) -> bool {
+    if limit == 0 {
+        return true;
+    }
     // The endpoint-scoped read is one query, not a per-binding
     // transaction: a missing or unmappable placement comes back as a
     // same-endpoint candidate so the probe fails closed rather than
@@ -138,6 +152,7 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
                 .push(op);
         }
     }
+    let mut occupied = 0u64;
     for binding in &bindings {
         if binding.request_id == excluding {
             continue;
@@ -150,7 +165,7 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
             return true;
         };
         if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return true;
+            occupied += 1;
         }
     }
     let Ok(runs) = tx.live_verification_runs() else {
@@ -161,10 +176,10 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
             continue;
         }
         if run_holds_execution_slot(&run) {
-            return true;
+            occupied += 1;
         }
     }
-    false
+    occupied >= u64::from(limit)
 }
 
 /// Whether one peer binding's recorded operations hold the endpoint's
@@ -205,6 +220,8 @@ pub fn slot_holds_writer(ops: &[ExecutorOperation], bound_incarnation_id: &str) 
 #[allow(dead_code)]
 struct RunSlotDetail {
     prepared_id: Option<String>,
+    max_concurrent_invocations: Option<u32>,
+    pending_start_command_body: Option<String>,
     stop_receipt: Option<String>,
     collection_id: Option<String>,
     op_counts: std::collections::BTreeMap<String, u64>,
@@ -408,17 +425,29 @@ pub fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
     }
 }
 
-/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
-/// backpressure (docs/remote-executor.md §2.3), never the operation's
-/// verdict: neither ledger stores it — the endpoint leaves the
-/// operation unanswered too — so the next replay re-runs admission
-/// under the same start identity instead of replaying a busy answer
-/// the request could never outlive (`executor_one_start` admits
-/// exactly one start record per request).
+/// The execution-slot bound one verification run sealed at mint —
+/// the same mint-time seal the verify drive reads (#696), or the
+/// documented single-slot default for a pre-#696 or undecodable
+/// record.
+pub fn run_max_concurrent_invocations(run: &VerificationRunRecord) -> u32 {
+    run.detail
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RunSlotDetail>(raw).ok())
+        .and_then(|detail| detail.max_concurrent_invocations)
+        .unwrap_or(1)
+}
+
+/// A `start` answer `refused`/`limit_exceeded` scoped to the
+/// execution-slot bound is the slot's transient backpressure
+/// (docs/remote-executor.md §2.3), never the operation's verdict:
+/// neither ledger stores it — the endpoint leaves the operation
+/// unanswered too — so the next replay re-runs admission under the
+/// same start identity instead of replaying a busy answer the request
+/// could never outlive (`executor_one_start` admits exactly one start
+/// record per request). A `limit_exceeded` naming any other bound is a
+/// durable verdict — both ledgers store and replay it (contract §4).
 pub fn transient_admission_refusal(kind: OperationKind, receipt: &ExecutorReceiptV1) -> bool {
-    kind == OperationKind::Start
-        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+    kind == OperationKind::Start && crate::executor::receipt_is_slot_saturation(receipt)
 }
 
 /// The `refused` reasons that prove the start never ran — under any

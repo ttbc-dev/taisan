@@ -131,7 +131,7 @@ pub struct RemoteDispatchOutcome {
 /// §2.3 transient slot verdict, and `IncarnationDrift` is the #756
 /// dead-incarnation residue reconcile disambiguates: `Unavailable` is
 /// the terminal bound verdict for this `request_id`, `Busy` is the
-/// endpoint's single execution slot answering `limit_exceeded`,
+/// endpoint's bounded execution slots answering `limit_exceeded`,
 /// `IncarnationDrift` parks the request on reconcile's verdict, and
 /// `Fault` is coordinator-side infrastructure the next pass resumes
 /// from the durable executor rows under.
@@ -144,8 +144,9 @@ pub enum RemoteDispatchError {
     /// started. The caller records a `placement_unavailable` dispatch
     /// refusal — a named Attention, never a local re-dispatch.
     Unavailable { detail: String },
-    /// The endpoint's single execution slot answered `limit_exceeded`
-    /// for the recorded start — transient backpressure, never a
+    /// The endpoint's bounded execution slots answered
+    /// `limit_exceeded` for the recorded start — transient
+    /// backpressure, never a
     /// refusal: the answer is not sealed on the operation (the
     /// endpoint stores no receipt for it either), so the request
     /// stays pending and the next pass replays the same start
