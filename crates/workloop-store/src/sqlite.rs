@@ -11,7 +11,7 @@
 //! intervened rather than waiting on the lock.
 //!
 //! `PRAGMA user_version` is the format gate: `35` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `34`
+//! (see `FORMAT_VERSION`). A file stamped `1` through `35`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
