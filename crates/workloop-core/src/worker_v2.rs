@@ -933,11 +933,18 @@ pub enum DispatchRefusal {
     /// this `request_id` (#379): an unavailable endpoint is never a
     /// silent local re-dispatch under the same request identity.
     PlacementUnavailable { detail: String },
+    /// The reviewer identity's required permission set could not be
+    /// confirmed on the bound repository before a Review launch
+    /// (#321): the bound credential lacks a grant the review lane
+    /// needs, or the probe could not prove it. `capability` names the
+    /// first unconfirmed permission; the launch never happens.
+    ReviewerPermissionUnavailable { capability: String },
 }
 
 impl DispatchRefusal {
-    /// The `request.*` reason code the `dispatch_refused` fact and any
-    /// retained diagnostic carry.
+    /// The reason code the `dispatch_refused` fact and any retained
+    /// diagnostic carry — `request.*` for request-integrity refusals,
+    /// the named lane class for identity/permission refusals (#321).
     pub fn code(&self) -> &'static str {
         match self {
             Self::SnapshotMissing { .. } => "request.snapshot_missing",
@@ -959,6 +966,7 @@ impl DispatchRefusal {
             Self::BodyCorrupt { .. } => "request.body_corrupt",
             Self::RequestInvalid { .. } => "request.invalid",
             Self::PlacementUnavailable { .. } => "request.placement_unavailable",
+            Self::ReviewerPermissionUnavailable { .. } => "reviewer_permission_unavailable",
         }
     }
 
@@ -985,6 +993,7 @@ impl DispatchRefusal {
             | Self::BodyCorrupt { detail }
             | Self::RequestInvalid { detail }
             | Self::PlacementUnavailable { detail } => detail.as_str(),
+            Self::ReviewerPermissionUnavailable { capability } => capability.as_str(),
         }
     }
 }

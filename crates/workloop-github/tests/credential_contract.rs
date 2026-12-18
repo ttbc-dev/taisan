@@ -600,12 +600,13 @@ fn change() -> ChangeRequestRef {
     }
 }
 
-/// S-5 (#149): under the reviewer-App configuration a review intent
-/// resolves the review role's own credential slot and authenticates as
-/// the configured App slug — the produced review carries that identity.
-/// A credential that authenticates as the generic automation bot is an
-/// `actor_mismatch`: the review is never applied under
-/// `github-actions[bot]`.
+/// S-5 (#149, #321): under the reviewer-App configuration a review
+/// intent resolves the review role's own credential slot and
+/// authenticates as the configured App slug — the produced review
+/// carries that identity. A credential that authenticates as the
+/// generic automation bot is refused as `reviewer_actor_mismatch`:
+/// review effects publish only under the dedicated reviewer actor,
+/// so the review is never applied under `github-actions[bot]`.
 #[test]
 fn review_feedback_binds_the_configured_reviewer_app_identity() {
     let reviewer = actor("s1-reviewer[bot]");
@@ -670,8 +671,9 @@ fn review_feedback_binds_the_configured_reviewer_app_identity() {
     );
 
     // A credential slot rotated to authenticate as the generic bot is
-    // an actor mismatch: the outstanding review stays pending and is
-    // never applied under `github-actions[bot]`.
+    // refused as `reviewer_actor_mismatch` (#321): the outstanding
+    // review stays pending and is never applied under
+    // `github-actions[bot]`.
     let book = fixture.credentials_mut().unwrap();
     book.seat_env("TAISAN_TEST_REVIEW_APP_CRED", "bot-token");
     book.seat_actor("bot-token", bot);
@@ -683,13 +685,145 @@ fn review_feedback_binds_the_configured_reviewer_app_identity() {
         report.credential_blocked,
         vec![workloop_github::fixture::CredentialBlock {
             action_id: second.clone(),
-            code: "credential.actor_mismatch",
+            code: "reviewer_actor_mismatch",
         }]
     );
     let blocked = intent(&store, &second);
     assert_eq!(blocked.status, HostActionStatus::Pending);
     assert_eq!(blocked.authenticated_actor, None);
     assert_eq!(blocked.actor, reviewer);
+    // The refusal is durable: the outbox hold records the typed class
+    // so a held review intent cannot starve invisibly.
+    let hold = store
+        .transact(|tx| {
+            Ok(tx
+                .outbox_holds()?
+                .into_iter()
+                .find(|hold| hold.action_id == second))
+        })
+        .unwrap()
+        .expect("the refused review leaves a durable hold");
+    assert_eq!(hold.kind, OutboxHoldKind::CredentialBlocked);
+    assert_eq!(hold.reason, "reviewer_actor_mismatch");
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+/// A receipt authenticated as a foreign identity can never settle a
+/// review-lane intent — the durable ingest names the violation
+/// `reviewer_actor_mismatch` (#321): whatever status the receipt
+/// claims, the intent stays outstanding, never `applied`.
+#[test]
+fn a_foreign_identity_receipt_records_reviewer_actor_mismatch() {
+    let reviewer = actor("s1-reviewer[bot]");
+    let bot = actor("github-actions[bot]");
+    let config = config_with(vec![
+        role_binding(
+            ActorRole::Publication,
+            "pub-agent",
+            "env:TAISAN_TEST_PUBLICATION_CRED",
+        ),
+        role_binding(
+            ActorRole::Review,
+            "s1-reviewer[bot]",
+            "env:TAISAN_TEST_REVIEW_APP_CRED",
+        ),
+    ]);
+
+    let store_dir = temp_dir("reviewer-receipt");
+    let store = SqliteStore::open(&store_dir.join("store.db"), 4).unwrap();
+    let work_id = submit(&store, &config, "reviewer-receipt-1");
+    let gh = FixtureGithub::new();
+
+    let action_id = insert_intent(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer,
+        HostAction::PublishReviewFeedback {
+            change: change(),
+            head: rev("head-1"),
+            body: "ship it".into(),
+        },
+    );
+
+    // A receipt claiming `applied` under the automation identity is
+    // invalid evidence: the verdict never counts as published under
+    // the reviewer actor.
+    gh.emit(
+        &store,
+        &config,
+        Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: action_id.clone(),
+                authenticated_actor: Some(bot.clone()),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ReviewPublished {
+                    change: change(),
+                    review_id: "r-1".into(),
+                    head: rev("head-1"),
+                    body_digest: "digest".into(),
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let recorded = intent(&store, &action_id);
+    assert_eq!(
+        recorded.status,
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-identity receipt never settles the review intent"
+    );
+    assert_eq!(recorded.authenticated_actor, Some(bot.clone()));
+    assert_eq!(recorded.actor, reviewer);
+
+    // The same foreign-identity claim against a publication intent
+    // keeps the generic class — the reviewer name is scoped to the
+    // dedicated reviewer identity lanes.
+    let publication = insert_intent(
+        &store,
+        &work_id,
+        ActorRole::Publication,
+        &publisher(),
+        HostAction::PostComment {
+            change: change(),
+            expected_head: rev("head-1"),
+            marker: "m".into(),
+            body: "note".into(),
+        },
+    );
+    gh.emit(
+        &store,
+        &config,
+        Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: publication.clone(),
+                authenticated_actor: Some(bot),
+                status: HostActionStatus::Applied,
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        intent(&store, &publication).status,
+        HostActionStatus::Unknown {
+            reason: "actor_mismatch".into()
+        }
+    );
 
     let _ = std::fs::remove_dir_all(&store_dir);
 }

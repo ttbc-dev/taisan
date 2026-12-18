@@ -4570,6 +4570,10 @@ mod tests {
     }
 
     impl GitHubApi for FakeGitHub {
+        fn configured_host_instance(&self) -> HostInstanceId {
+            HostInstanceId::trusted("github.com")
+        }
+
         fn read_repository(
             &mut self,
             _repository: &RepositoryRef,

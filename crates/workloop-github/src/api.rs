@@ -19,7 +19,9 @@
 //!   blindly.
 
 use std::time::Instant;
-use workloop_core::identity::{ChangeRequestId, HostActorRef, IssueRef, RepositoryRef};
+use workloop_core::identity::{
+    ChangeRequestId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+};
 use workloop_core::mergeability::MergeabilityState;
 use workloop_core::observation::{CheckConclusion, IssueState};
 
@@ -452,10 +454,19 @@ pub trait GitHubApi {
         })
     }
 
+    /// The canonical host instance this transport answers for — the
+    /// transport's own configured identity, independent of whatever
+    /// host instance a caller pins a read to. A read whose pinned host
+    /// differs is a foreign context the transport must never confirm.
+    fn configured_host_instance(&self) -> HostInstanceId;
+
     /// The host-side login the transport's ambient credential acts
     /// as — `None` when the transport cannot prove an identity. A
     /// write receipt is only ever stamped with this proven identity,
-    /// never the intent's configured actor.
+    /// never the intent's configured actor. The login alone is never
+    /// the full actor: pair it with
+    /// [`configured_host_instance`](Self::configured_host_instance)
+    /// for the proven `HostActorRef`.
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         Ok(None)
     }

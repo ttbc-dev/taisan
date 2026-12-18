@@ -249,13 +249,31 @@ fn output_at(root: &Path, args: &[&str]) -> Output {
 
 /// Setup rows resolve their profile and state through the fixed
 /// flag → env → XDG precedence (never the ambient working directory).
+/// `check --probe` wires the github adapter's probe backend (#321), so
+/// a `gh` stub that fails every call sits first on `PATH` — the probe
+/// fails closed deterministically, never touching the ambient `gh`
+/// session or the network.
 fn setup_output(root: &Path, args: &[String]) -> Output {
+    let fakebin = root.join("fakebin");
+    std::fs::create_dir_all(&fakebin).unwrap();
+    let gh = fakebin.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = match std::env::var("PATH") {
+        Ok(existing) => format!("{}:{existing}", fakebin.display()),
+        Err(_) => fakebin.display().to_string(),
+    };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     Command::new(bin())
         .args(&refs)
         .env("TAISAN_CONFIG", root.join("config.toml"))
         .env("TAISAN_STATE_DIR", root.join("state"))
         .env("TAISAN_TEST_TOKEN", "matrix-credential-value")
+        .env("PATH", path)
         .output()
         .expect("taisan runs")
 }

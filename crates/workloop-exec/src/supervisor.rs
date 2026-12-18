@@ -16,13 +16,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
+use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{
-    ProbeOutcome, ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError,
-    StopReceipt, WorkerEnv,
+    CapabilityGrant, CapabilityRead, CapabilitySupport, ProbeOutcome, ProbePort,
+    ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError, StopReceipt,
+    WorkerEnv,
 };
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::worker::{
@@ -1459,6 +1461,25 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// `request.placement_unavailable`, the bound verdict, rather than
     /// ever taking the local launch path.
     pub remote_dispatch: Option<std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>>,
+    /// The reviewer-identity permission probe a Review-role request
+    /// runs before its Invocation exists (#321): the dedicated
+    /// reviewer credential must authenticate as the Work's bound
+    /// reviewer actor and hold every grant the review lane needs on
+    /// the bound repository, or the request refuses
+    /// `reviewer_permission_unavailable` and never launches. `None`
+    /// cannot prove the set — the gate fails closed.
+    pub reviewer_probe: Option<Mutex<Box<dyn ProbePort + Send>>>,
+    /// The deployment's configured `capabilities_required.review`
+    /// floor (#321): the launch gate checks this set on top of the
+    /// review lane's structural minimum — a deployment extends its
+    /// requirement, never weakens it.
+    pub review_capability_floor: std::collections::BTreeSet<HostCapability>,
+    /// The `capabilities_required.discussion` counterpart (#321): a
+    /// Work whose dedicated reviewer identity is bound under the
+    /// discussion role proves the same structural minimum composed
+    /// with this floor — the bound identity is what the review
+    /// lane's discussion effects publish under.
+    pub discussion_capability_floor: std::collections::BTreeSet<HostCapability>,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1474,6 +1495,22 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// Invocation resolves.
     incomplete_scans: Mutex<HashMap<String, u32>>,
 }
+
+/// The structural permission floor a Review-role launch must prove
+/// on the bound repository before its Invocation exists (#321) —
+/// what the review lane's effects mechanically require: read the
+/// repository and the change request, post the verdict, and work the
+/// review threads. The deployment's configured
+/// `[capabilities.required].review` floor composes on top — the
+/// launch gate checks the union.
+const REVIEW_REQUIRED_CAPABILITIES: [&str; 6] = [
+    "repository_read",
+    "branch_read",
+    "review_feedback",
+    "inline_comment",
+    "thread_reply",
+    "thread_resolve",
+];
 
 impl<P: ProcessControlPort> Supervisor<P> {
     pub fn new(
@@ -1494,6 +1531,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
             runtime_boundary: None,
             body_store: None,
             remote_dispatch: None,
+            reviewer_probe: None,
+            review_capability_floor: std::collections::BTreeSet::new(),
+            discussion_capability_floor: std::collections::BTreeSet::new(),
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1570,6 +1610,38 @@ impl<P: ProcessControlPort> Supervisor<P> {
         port: std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>,
     ) -> Self {
         self.remote_dispatch = Some(port);
+        self
+    }
+
+    /// Install the reviewer-identity permission probe a Review-role
+    /// launch runs before its Invocation exists (#321). With no probe
+    /// the gate fails closed: a Review request under a bound reviewer
+    /// identity cannot be proven permission-complete, so it refuses
+    /// `reviewer_permission_unavailable`.
+    pub fn with_reviewer_probe(mut self, probe: Box<dyn ProbePort + Send>) -> Self {
+        self.reviewer_probe = Some(Mutex::new(probe));
+        self
+    }
+
+    /// Install the deployment's configured review capability floor
+    /// (#321) — the `capabilities_required.review` list the launch
+    /// gate composes with the lane's structural minimum.
+    pub fn with_review_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.review_capability_floor = floor;
+        self
+    }
+
+    /// Install the configured `capabilities_required.discussion`
+    /// floor (#321) — composed with the lane's structural minimum for
+    /// a Work whose bound reviewer identity is the discussion role.
+    pub fn with_discussion_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.discussion_capability_floor = floor;
         self
     }
 
@@ -3086,6 +3158,127 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// The pre-launch reviewer permission probe (#321): a Review
+    /// request launches only after every dedicated reviewer identity
+    /// its Work binds — the frozen `review` and `discussion` actors
+    /// and credential slots recorded at acceptance — proves every
+    /// required capability supported and granted on the bound
+    /// repository. Both roles are the review lane's dedicated
+    /// identities: a Work whose reviewer identity is bound under
+    /// `discussion` alone, or that carries both roles on separate
+    /// credential slots, launches nothing until that identity's own
+    /// binding is proven. Any shortfall refuses the request
+    /// `reviewer_permission_unavailable`, naming the first
+    /// unconfirmed permission; the Execution pauses for an operator
+    /// decision and no Invocation ever exists.
+    ///
+    /// A Work carrying no reviewer binding skips the gate: with no
+    /// dedicated identity recorded there is nothing to prove, and the
+    /// effects that binding would have authorized fail closed at
+    /// mint. Every other shortfall — no probe wired, an unresolvable
+    /// credential slot, a credential authenticating as a foreign
+    /// identity, a failed permission read, an unconfirmed or denied
+    /// grant — refuses closed.
+    fn reviewer_preflight(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+    ) -> Result<Option<DispatchRefusal>, StoreError> {
+        let unavailable = |capability: &str| {
+            Some(DispatchRefusal::ReviewerPermissionUnavailable {
+                capability: capability.to_string(),
+            })
+        };
+        let work = store.transact(|tx| tx.work(&request.work_id))?;
+        let Some(work) = work else {
+            // A request whose Work is absent is an integrity fault the
+            // request-integrity refusals report — the probe has
+            // nothing to ask.
+            return Ok(None);
+        };
+        // The review lane binds dedicated identities under both the
+        // `review` and `discussion` roles — the publish path and the
+        // `reviewer_actor_mismatch` class treat them alike. Every
+        // bound one must prove itself; an unproven bound identity is
+        // never a skipped question.
+        let reviewers: Vec<&RoleBinding> = work
+            .binding
+            .actors
+            .iter()
+            .filter(|binding| matches!(binding.role, ActorRole::Review | ActorRole::Discussion))
+            .collect();
+        if reviewers.is_empty() {
+            return Ok(None);
+        }
+        // The question set is the lane's structural floor composed
+        // with the deployment's configured `capabilities_required
+        // .<role>` floor for the binding under test — a deployment
+        // extends its requirement, never weakens what the lane's
+        // effects need.
+        let question_set = |role: ActorRole| -> Vec<String> {
+            let mut required: Vec<String> = REVIEW_REQUIRED_CAPABILITIES
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            let floor = match role {
+                ActorRole::Review => &self.review_capability_floor,
+                ActorRole::Discussion => &self.discussion_capability_floor,
+                ActorRole::Publication => {
+                    unreachable!("the review-lane filter admits no publication binding")
+                }
+            };
+            for capability in floor {
+                let name = capability.name().to_string();
+                if !required.contains(&name) {
+                    required.push(name);
+                }
+            }
+            required
+        };
+        let Some(probe) = &self.reviewer_probe else {
+            // No probe is wired — the reviewer identity's permissions
+            // cannot be proven, and unproven never launches.
+            return Ok(unavailable(&question_set(reviewers[0].role)[0]));
+        };
+        for reviewer in reviewers {
+            let required = question_set(reviewer.role);
+            // The read pins exactly what the publish path resolves:
+            // the bound role, its recorded actor, its own credential
+            // slot, and the Work's bound repository.
+            let observation = probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_capabilities(&CapabilityRead {
+                    role: reviewer.role.name().to_string(),
+                    actor: reviewer.actor.actor.as_str().to_string(),
+                    host_instance: work.binding.repository.host.as_str().to_string(),
+                    repository: work.binding.repository.repository.as_str().to_string(),
+                    credential_ref: Some(reviewer.credential_ref.as_str().to_string()),
+                    capabilities: required.clone(),
+                });
+            let statuses = match observation {
+                Ok(observation) => observation.statuses,
+                Err(_) => return Ok(unavailable(&required[0])),
+            };
+            for capability in &required {
+                // A capability the probe did not answer, or answered as
+                // unsupported/unknown/denied, is unconfirmed — never an
+                // empty pass.
+                let confirmed = statuses
+                    .iter()
+                    .find(|status| status.capability == *capability)
+                    .is_some_and(|status| {
+                        status.support == CapabilitySupport::Supported
+                            && status.grant == CapabilityGrant::Allowed
+                    });
+                if !confirmed {
+                    return Ok(unavailable(capability));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn reconcile_or_start(
         &self,
         store: &impl Store,
@@ -3152,6 +3345,28 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
             return Ok(());
+        }
+
+        // The reviewer permission preflight (#321): a Review launch
+        // starts only when the Work's dedicated reviewer identity
+        // provably holds every grant the review lane needs on the
+        // bound repository — proven before the Invocation exists, so
+        // a shortfall refuses the request rather than surfacing as a
+        // denied publish downstream. Remote-placed requests left
+        // through `dispatch_remote` above run the same gate inside
+        // that path — the credential that publishes review effects
+        // resolves coordinator-side no matter where the worker runs.
+        if request.role == InvocationRole::Review
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
+                now_unix_seconds,
+            );
         }
 
         // The v2 consume path materializes the immutable request body
@@ -3688,6 +3903,25 @@ impl<P: ProcessControlPort> Supervisor<P> {
                              can never dispatch it again"
                         .into(),
                 },
+                now_unix_seconds,
+            );
+        }
+
+        // The reviewer permission preflight applies to remote launches
+        // the same as local ones (#321): the reviewer credential that
+        // publishes review effects resolves coordinator-side, so the
+        // coordinator's probe proves the grant set before the remote
+        // dispatch records anything. A bound request already past
+        // dispatch is the reconcile driver's, never this gate's.
+        if request.role == InvocationRole::Review
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
                 now_unix_seconds,
             );
         }

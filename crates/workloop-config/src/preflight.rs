@@ -1581,6 +1581,7 @@ fn stage_probe(
             actor: actor.into(),
             host_instance: endpoint.clone(),
             repository: repository.clone(),
+            credential_ref: role.credential_ref.clone(),
         });
         let observed = match observed {
             Ok(observed) => observed,
@@ -1647,6 +1648,7 @@ fn stage_probe(
                 .get(role_name)
                 .map(|evidence| evidence.repository.clone())
                 .unwrap_or_default(),
+            credential_ref: role.credential_ref.clone(),
             capabilities: capability_names.clone(),
         }) {
             Ok(observation) => observation,
@@ -1678,7 +1680,7 @@ fn stage_probe(
                 (workloop_core::ports::CapabilitySupport::Unsupported, _) => Some((
                     "capability.unsupported",
                     format!(
-                        "required capability '{wanted}' for role '{role_name}' is unsupported by the host"
+                        "required capability '{wanted}' for role '{role_name}' is unsupported by the bound adapter"
                     ),
                 )),
                 (_, workloop_core::ports::CapabilityGrant::Denied) => Some((

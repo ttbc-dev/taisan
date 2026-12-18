@@ -21,7 +21,7 @@ use std::fmt;
 use std::path::Path;
 
 use workloop_core::credential::CredentialProvider;
-use workloop_core::identity::{CredentialRef, HostActorRef};
+use workloop_core::identity::{ActorRole, CredentialRef, HostActorRef};
 
 /// A bounded tail of provider output kept in a failure reason — a noisy
 /// provider cannot flood diagnostics.
@@ -57,6 +57,23 @@ impl CredentialError {
             Self::Unresolvable { .. } => "credential.unresolvable",
             Self::Expired { .. } => "credential.expired",
             Self::ActorMismatch { .. } => "credential.actor_mismatch",
+        }
+    }
+
+    /// The outbox hold code a refused attempt records (#321): an
+    /// `ActorMismatch` against a review-lane binding (`review` or
+    /// `discussion` — the dedicated reviewer identities) names
+    /// `reviewer_actor_mismatch`, since review effects publish only
+    /// under that identity; every other lane keeps the generic
+    /// `credential.*` class.
+    pub fn blocked_code(&self, role: ActorRole) -> &'static str {
+        match self {
+            Self::ActorMismatch { .. }
+                if matches!(role, ActorRole::Review | ActorRole::Discussion) =>
+            {
+                "reviewer_actor_mismatch"
+            }
+            _ => self.code(),
         }
     }
 

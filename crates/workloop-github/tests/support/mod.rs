@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use workloop_core::identity::{ChangeRequestId, HostActorRef, IssueRef, RepositoryRef};
+use workloop_core::identity::{
+    ChangeRequestId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+};
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
     ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
@@ -108,6 +110,9 @@ pub struct InMemoryGitHub {
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
     active_credential: Option<String>,
+    /// The canonical host instance `configured_host_instance`
+    /// reports — github.com unless a test serves another endpoint.
+    host_instance: Option<HostInstanceId>,
     /// `set_credential(None)` calls since construction — the ambient-
     /// identity reset an ambient read performs before listing.
     credential_resets: usize,
@@ -156,6 +161,12 @@ impl InMemoryGitHub {
     /// capability report's authorization axis reads.
     pub fn set_permissions(&mut self, push: bool, pull: bool) {
         self.permissions = RepositoryPermissions { push, pull };
+    }
+
+    /// Test control: the canonical host instance this remote serves —
+    /// a GitHub Enterprise endpoint instead of github.com.
+    pub fn set_host_instance(&mut self, canonical: &str) {
+        self.host_instance = Some(HostInstanceId::trusted(canonical));
     }
 
     /// The mutation history, in order — what the adapter's receipts
@@ -494,6 +505,12 @@ impl InMemoryGitHub {
 }
 
 impl GitHubApi for InMemoryGitHub {
+    fn configured_host_instance(&self) -> HostInstanceId {
+        self.host_instance
+            .clone()
+            .unwrap_or_else(|| HostInstanceId::trusted("github.com"))
+    }
+
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         if let Some(err) = self.take_refusal("viewer") {
             return Err(err);
