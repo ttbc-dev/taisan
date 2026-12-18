@@ -22,7 +22,9 @@
 //! writer keeps both slots and is what the leak/attention surface
 //! reports as retained-pending-proof.
 
-use crate::executor::{ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord};
+use crate::executor::{
+    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord,
+};
 use crate::store::ReadView;
 
 /// What the durable start record proves about the remote writer.
@@ -179,17 +181,41 @@ pub fn slot_holds_writer(ops: &[ExecutorOperation], bound_incarnation_id: &str) 
     possibly_live(&writer_state(ops, bound_incarnation_id))
 }
 
-/// The run-detail members the endpoint-slot probe reads — the subset
-/// of the verify drive's durable `detail` contract that proves a run's
-/// hold: a recorded stop receipt ends it, and a `bound`/`prepared`
-/// run holds only once its start ordinal was spent. The owning record
-/// keeps the full fields; this view never fails on members it does
-/// not read.
+/// The verify drive's durable run `detail`, mirrored member-for-member
+/// from `remote_verify::RunDetail` — the owning schema lives in
+/// `workloop-exec`, which depends on this crate, so the probe's decode
+/// contract is kept here. The decision consumes only `stop_receipt`
+/// and `op_counts`, but the gate it serves — an undecodable detail
+/// fails closed to holding the endpoint slot — is defined over the
+/// record's whole schema: a member malformed under the owning schema
+/// must not turn an undecodable record into a decodable one, or a
+/// corrupt `started`/`prepared` row could release the slot over a
+/// possibly-live verifier (the fail-closed rewrite
+/// docs/security/reviews/issue-686-smoke-replay-2026-12-11.md pins).
+/// Unknown members are tolerated exactly as the owning schema
+/// tolerates them — a record minted by a schema-superset build decodes
+/// here as it decodes for the drive. A member added, renamed, or
+/// retyped in `RunDetail` must be mirrored here;
+/// `remote_verify::slot_hold_tests` binds the two member-for-member.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
+#[allow(dead_code)]
 struct RunSlotDetail {
+    prepared_id: Option<String>,
     stop_receipt: Option<String>,
+    collection_id: Option<String>,
     op_counts: std::collections::BTreeMap<String, u64>,
+    timeout_ms: u64,
+    output_cap: u64,
+    note: Option<String>,
+    deterministic_refusal: bool,
+    prepare_offsets: std::collections::BTreeMap<String, u64>,
+    collect_pull: bool,
+    conflict: Vec<String>,
+    evidence_fault: Option<String>,
+    limits: Option<ExecutorLimits>,
+    prepare_deadline_unix_seconds: Option<i64>,
+    refused_before_remote_start: bool,
 }
 
 /// Whether the run's endpoint request record may still hold the

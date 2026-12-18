@@ -294,6 +294,12 @@ impl std::fmt::Debug for RemoteVerifyDrive {
 /// re-mints a spent operation id), and the sealed per-command bounds a
 /// resumed run must re-derive byte-identically. Terminal phases reuse
 /// `note` for the bounded refusal/loss reason.
+///
+/// `workloop_core::capacity`'s endpoint-slot probe decodes this record
+/// under a member-for-member mirror kept in that crate (its decode
+/// direction forbids depending on this one) — a member added, renamed,
+/// or retyped here must be mirrored there; `slot_hold_tests` binds
+/// the two.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct RunDetail {
@@ -3179,11 +3185,31 @@ mod slot_hold_tests {
             ("stopping", Some("{}"), true),
             ("started", Some(r#"{"stop_receipt":"rcpt"}"#), false),
             ("stopping", Some(r#"{"stop_receipt":"rcpt"}"#), false),
+            // A detail malformed under the owning schema is
+            // undecodable — members the probe does not consume still
+            // gate the decode, so wrong-typed `timeout_ms` or a
+            // nonconforming `limits` (ExecutorLimits is
+            // deny_unknown_fields) holds the slot closed.
+            (
+                "started",
+                Some(r#"{"stop_receipt":"rcpt","timeout_ms":"bad"}"#),
+                true,
+            ),
+            (
+                "stopping",
+                Some(r#"{"stop_receipt":"rcpt","limits":{"bogus":1}}"#),
+                true,
+            ),
             ("prepared", None, true),
             ("prepared", Some("not json"), true),
             ("prepared", Some("{}"), false),
             ("prepared", Some(r#"{"op_counts":{"prepare":1}}"#), false),
             ("prepared", Some(r#"{"op_counts":{"start":1}}"#), true),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"start":0},"output_cap":"bad"}"#),
+                true,
+            ),
             ("collected", None, false),
             ("acknowledged", Some("not json"), false),
             ("lost", None, false),
@@ -3193,6 +3219,53 @@ mod slot_hold_tests {
                 workloop_core::capacity::run_holds_execution_slot(&run(phase, detail)),
                 want,
                 "phase={phase} detail={detail:?}"
+            );
+        }
+    }
+
+    /// The core-side probe decodes the run detail under a
+    /// member-for-member mirror of `RunDetail`
+    /// (`workloop_core::capacity::RunSlotDetail`) — the fail-closed
+    /// gate is only as strong as the mirror's coverage, so every
+    /// member this record can carry must be type-checked there. A
+    /// member added, renamed, or retyped here without updating the
+    /// mirror fails this test; the public probe is the oracle, no
+    /// cross-crate schema link exists.
+    #[test]
+    fn slot_probe_detail_mirror_covers_run_detail() {
+        let schema = serde_json::to_value(RunDetail::default()).unwrap();
+        // `to_value` emits every member — `Option` members serialize
+        // as `null`, never omitted (the schema carries no
+        // `skip_serializing_if`) — so the enumeration exercises every
+        // member the record can carry, including future `Option`
+        // members. Pin the premise so a `skip_serializing_if` ever
+        // added to the schema fails here instead of silently
+        // shrinking the mirror check.
+        for member in [
+            "prepared_id",
+            "collection_id",
+            "note",
+            "evidence_fault",
+            "limits",
+            "prepare_deadline_unix_seconds",
+        ] {
+            assert!(
+                schema.as_object().unwrap().contains_key(member),
+                "RunDetail member {member} is not serialized — the mirror enumeration is broken"
+            );
+        }
+        for member in schema.as_object().unwrap().keys() {
+            // A JSON array is wrong-typed under every member the record
+            // schema declares: a mirror that knows the member refuses
+            // the detail and the probe holds — a `started` record with
+            // a recorded stop receipt would otherwise release.
+            let mut detail = serde_json::Map::new();
+            detail.insert("stop_receipt".to_string(), json!("rcpt"));
+            detail.insert(member.clone(), json!([0]));
+            let raw = serde_json::Value::Object(detail).to_string();
+            assert!(
+                workloop_core::capacity::run_holds_execution_slot(&run("started", Some(&raw))),
+                "RunDetail member {member} is unchecked by the slot probe's detail mirror"
             );
         }
     }
