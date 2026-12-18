@@ -2060,3 +2060,236 @@ fn the_basis_item_records_its_sanitize_flags() {
         "the sanitized basis never carries the secret"
     );
 }
+
+#[test]
+fn secrets_rejoined_after_quote_close_and_scheme_form_are_redacted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // Two sanitizer holes: a whitespace-spanned quoted credential that
+    // closes inside a token (`"a b"token=...`) must re-sanitize the
+    // rest of that token instead of appending it verbatim, and the
+    // spaced `key =<scheme>` form must redact the token after the
+    // scheme keyword (the same rule as `key=<scheme>`).
+    let ghp = "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd";
+    let bearer_secret = "hunt3r-bearer-tail";
+    let intent =
+        format!("password = \"a b\"token={ghp} end1 ; api_key =Bearer {bearer_secret} end2");
+    let (work_id, eid) = submit_intent(&store, "qc", &intent);
+    pause(&store, &eid, "repair: needs human");
+    let report = service(&store, EPISODE_SERVICE_PER_TICK);
+    assert_eq!(report.materialized, 1, "{report:?}");
+    let ep = &episodes_for(&store, &work_id)[0];
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+    for secret in [ghp, bearer_secret] {
+        for item in &items {
+            if let Some(digest) = &item.item_digest {
+                let body = store
+                    .transact(|tx| tx.episode_evidence(digest, &item.snapshot_digest))
+                    .unwrap()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body.body);
+                assert!(
+                    !text.contains(secret),
+                    "secret leaked through {} evidence: {text}",
+                    item.item_key
+                );
+            }
+        }
+    }
+    // Non-secret text rejoined after the closing quote survives.
+    let spec = items.iter().find(|i| i.item_key == "spec").unwrap();
+    let body = store
+        .transact(|tx| {
+            tx.episode_evidence(spec.item_digest.as_deref().unwrap(), &spec.snapshot_digest)
+        })
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&body.body);
+    assert!(text.contains("end1"), "{text}");
+}
+
+#[test]
+fn a_changed_outbox_hold_clears_the_stale_detection() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "oh1");
+
+    // Control: an untouched hold materializes.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordOutboxHold {
+                action_id: "act-0".into(),
+                work_id: work_id.clone(),
+                hold_kind: OutboxHoldKind::CredentialBlocked,
+                reason: "credential.missing".into(),
+            })
+        })
+        .unwrap();
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "outbox_holds")
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert!(
+        matches!(outcome, MaterializeOutcome::Materialized { .. }),
+        "an unchanged hold materializes: {outcome:?}"
+    );
+
+    // A hold re-recorded under another kind between detection and
+    // materialization is a different condition: the stale detection
+    // clears, never commits the old class/basis.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordOutboxHold {
+                action_id: "act-1".into(),
+                work_id: work_id.clone(),
+                hold_kind: OutboxHoldKind::CredentialBlocked,
+                reason: "credential.missing".into(),
+            })
+        })
+        .unwrap();
+    let det = detections(&store, Some(&work_id))
+        .into_iter()
+        .find(|d| d.detector == "outbox_holds" && d.condition_key.contains("act-1"))
+        .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordOutboxHold {
+                action_id: "act-1".into(),
+                work_id: work_id.clone(),
+                hold_kind: OutboxHoldKind::Deferred,
+                reason: "tick deadline".into(),
+            })
+        })
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        MaterializeOutcome::Cleared,
+        "kind changed — the stale detection must clear"
+    );
+
+    // A hold cleared and recreated under the same kind is still a new
+    // hold generation (fresh since_seq): also clears.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClearOutboxHold {
+                action_id: "act-1".into(),
+            })?;
+            tx.apply(&Effect::RecordOutboxHold {
+                action_id: "act-1".into(),
+                work_id: work_id.clone(),
+                hold_kind: OutboxHoldKind::Deferred,
+                reason: "tick deadline".into(),
+            })
+        })
+        .unwrap();
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        MaterializeOutcome::Cleared,
+        "recreated hold with a fresh since_seq — the stale detection must clear"
+    );
+    assert_eq!(episodes_for(&store, &work_id).len(), 1);
+}
+
+#[test]
+fn an_over_cap_basis_is_refused_not_stored_oversized() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = paused_work(&store, "cap1");
+    // Enough sealed rounds that `finding_set_digests` alone pushes the
+    // basis document over the per-item byte cap — the bound is
+    // enforced by refusing the item, never by storing an oversized
+    // body and never by cutting the digest list (the digest binds
+    // replay identity).
+    store
+        .transact(|tx| {
+            for i in 0..1100 {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertReviewRound {
+                    round: ReviewRound {
+                        id: format!("r-{i}"),
+                        work_id: work_id.clone(),
+                        target: target("sha-x"),
+                        source: "reviewer".into(),
+                        source_revision: None,
+                        completeness: "complete".into(),
+                        set_digest: format!("{i:064x}"),
+                        generation: 1,
+                        seq,
+                    },
+                    occurrences: vec![],
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let det = detections(&store, Some(&work_id))
+        .pop()
+        .expect("the paused execution reports a detection");
+    let outcome = store
+        .transact(|tx| materialize_episode(tx, &det, NOW, true))
+        .unwrap();
+    let MaterializeOutcome::Materialized {
+        episode_id,
+        answerable,
+        escalated,
+        ..
+    } = outcome
+    else {
+        panic!("expected materialization: {outcome:?}");
+    };
+    assert!(!answerable, "an over-cap basis is an answerability gap");
+    assert!(escalated, "an unanswerable snapshot escalates");
+    let _ = eid;
+    let ep = episodes_for(&store, &work_id)
+        .into_iter()
+        .find(|e| e.episode_id == episode_id)
+        .unwrap();
+    let items = items_for(&store, ep.latest_snapshot_digest.as_deref().unwrap());
+    let basis = items.iter().find(|i| i.item_key == "basis").unwrap();
+    assert_eq!(basis.state, SnapshotItemState::Refused, "{basis:?}");
+    assert_eq!(basis.item_digest, None);
+    // Every stored body honors the per-item cap and the snapshot bound.
+    let mut total = 0i64;
+    for item in &items {
+        assert!(item.bytes <= 64 * 1024, "{}: {item:?}", item.item_key);
+        total += item.bytes;
+    }
+    assert!(total <= 512 * 1024, "{total}");
+    let snapshot = store
+        .transact(|tx| {
+            Ok(tx
+                .episode_snapshot(ep.latest_snapshot_digest.as_deref().unwrap())?
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(snapshot.answerability, Answerability::Unanswerable);
+    // A refused basis is not re-embedded: the snapshot document and the
+    // episode's basis column carry a bounded refusal marker, never the
+    // over-cap document itself.
+    let snapshot_doc: serde_json::Value = serde_json::from_slice(&snapshot.canonical_body).unwrap();
+    assert!(
+        snapshot_doc["basis"].get("refused").is_some(),
+        "{snapshot_doc}"
+    );
+    assert!(snapshot_doc["basis"].get("finding_set_digests").is_none());
+    assert!(
+        ep.basis.contains("refused") && !ep.basis.contains("finding_set_digests"),
+        "episode.basis stores the refusal, not the oversized document"
+    );
+    let missing: serde_json::Value =
+        serde_json::from_str(snapshot.missing_evidence.as_deref().unwrap()).unwrap();
+    assert!(
+        missing
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["item_key"] == "basis"),
+        "{missing}"
+    );
+}

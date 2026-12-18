@@ -33,7 +33,8 @@ use crate::census::{
     ParkedDeferral, ReleasedWaitBlock, SourceGateItem,
 };
 use crate::domain::{
-    ExecutionId, ExecutionState, RepairPrerequisite, Work, WorkId, canonical_json, sha256_hex,
+    EventSequence, ExecutionId, ExecutionState, RepairPrerequisite, Work, WorkId, canonical_json,
+    sha256_hex,
 };
 use crate::identity::{HostInstanceId, SourceGate};
 use crate::store::{OutboxHoldKind, ReadView, Store, StoreError, TxView};
@@ -494,8 +495,17 @@ enum Revalidate {
     OrphanedFinding { round_id: String },
     /// The deferral row for the Execution is still recorded.
     DeferralHeld { execution_id: ExecutionId },
-    /// The outbox hold for the action is still recorded.
-    OutboxHeld { action_id: String },
+    /// The outbox hold is still recorded with the same identity the
+    /// detection saw: `action_id` alone is not enough — a re-recorded
+    /// kind, another Work binding, or a clear+recreate (fresh
+    /// `since_seq`) is a different condition, and the stale detection
+    /// clears rather than committing its class and basis.
+    OutboxHeld {
+        action_id: String,
+        work_id: WorkId,
+        kind: OutboxHoldKind,
+        since_seq: EventSequence,
+    },
     /// The Work's source gate still holds.
     SourceGateHeld,
     /// The Execution still waits on `human_judgment`.
@@ -824,6 +834,9 @@ pub fn detect_halt_conditions(
                 .then(|| "credential/permission authority is human-gated".into()),
             revalidate: Revalidate::OutboxHeld {
                 action_id: action_id.clone(),
+                work_id: work_id.clone(),
+                kind: *kind,
+                since_seq: *since_seq,
             },
         });
     }
@@ -1014,9 +1027,19 @@ fn condition_holds(tx: &dyn ReadView, det: &HaltDetection) -> Result<bool, Store
         Revalidate::DeferralHeld { execution_id } => tx
             .deferrals()
             .map(|d| d.iter().any(|d| d.execution_id == *execution_id)),
-        Revalidate::OutboxHeld { action_id } => tx
-            .outbox_holds()
-            .map(|h| h.iter().any(|h| h.action_id == *action_id)),
+        Revalidate::OutboxHeld {
+            action_id,
+            work_id,
+            kind,
+            since_seq,
+        } => tx.outbox_holds().map(|h| {
+            h.iter().any(|h| {
+                h.action_id == *action_id
+                    && h.work_id == *work_id
+                    && h.kind == *kind
+                    && h.since_seq == *since_seq
+            })
+        }),
         Revalidate::SourceGateHeld => tx.work(&det.work_id).map(|w| {
             w.is_some_and(|w| matches!(w.source_gate, SourceGate::Changed | SourceGate::NeedsCheck))
         }),
@@ -1280,6 +1303,86 @@ fn value_tail(token: &str) -> Option<Option<char>> {
     }
 }
 
+/// Emit one token under the running redaction state: a bare
+/// credential span, a `key=value`/`key:` pair, a scheme keyword, or
+/// plain text. The same checks apply to a whole whitespace token and
+/// to the remainder left after a quoted credential run closes
+/// mid-token — a quote closing inside a token never appends the rest
+/// verbatim.
+fn emit_token(
+    out: &mut String,
+    trimmed: &str,
+    sanitized: &mut bool,
+    redact_next: &mut bool,
+    pending_key: &mut bool,
+    redact_tail: &mut Option<Option<char>>,
+) {
+    *pending_key = false;
+    if scheme_keyword(trimmed) {
+        out.push_str(trimmed);
+        *redact_next = true;
+        *sanitized = true;
+    } else if trimmed.contains(['=', ':']) {
+        // `key=value` / `key:value` — the separator may sit
+        // mid-token (`password:hunter2`) or behind structural
+        // punctuation (`{"token":"s3cret"}`), and every
+        // separator is a candidate boundary: a URL scheme's
+        // ':' or an earlier non-secret `foo=` does not shield
+        // a later `token=`. An empty value means the
+        // credential is the next token; a scheme keyword
+        // pushes it one token further.
+        let mut handled = false;
+        let mut pos = 0;
+        while let Some(rel) = trimmed[pos..].find(['=', ':']) {
+            let sep = pos + rel;
+            let key = key_at(trimmed, sep);
+            let value = &trimmed[sep + 1..];
+            if secret_key(key) {
+                out.push_str(&trimmed[..=sep]);
+                *sanitized = true;
+                if value.is_empty() {
+                    *redact_next = true;
+                } else if scheme_keyword(value) {
+                    out.push_str(value);
+                    *redact_next = true;
+                } else {
+                    out.push_str("<redacted>");
+                    *redact_tail = quoted_tail(value);
+                }
+                handled = true;
+                break;
+            } else if credential_shaped(value) {
+                out.push_str(&trimmed[..=sep]);
+                out.push_str("<redacted>");
+                *sanitized = true;
+                *redact_tail = quoted_tail(value);
+                handled = true;
+                break;
+            }
+            pos = sep + 1;
+        }
+        if !handled {
+            if credential_shaped(trimmed) {
+                out.push_str("<redacted>");
+                *sanitized = true;
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+    } else if secret_key(key_at(trimmed, trimmed.len())) {
+        // A bare secret-key word — the `=`/`:` may arrive as
+        // its own token (`password = x`).
+        out.push_str(trimmed);
+        *pending_key = true;
+    } else if credential_shaped(trimmed) {
+        out.push_str("<redacted>");
+        *sanitized = true;
+        *redact_tail = quoted_tail(trimmed);
+    } else {
+        out.push_str(trimmed);
+    }
+}
+
 /// Sanitize one free-text field: credential-shaped spans redact to
 /// `<redacted>`, `key=value`/`key:` secrets redact their value, and
 /// the result is cut at `MAX_TEXT_BYTES` on a UTF-8 boundary. An
@@ -1311,8 +1414,18 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                 Some(q) => {
                     if let Some(i) = trimmed.find(q) {
                         out.push_str("<redacted>");
-                        out.push_str(&trimmed[i..]);
                         redact_tail = None;
+                        // The run closed inside the token: the rest
+                        // goes through the same checks — it may carry
+                        // another `key=secret` or credential span.
+                        emit_token(
+                            &mut out,
+                            &trimmed[i..],
+                            &mut sanitized,
+                            &mut redact_next,
+                            &mut pending_key,
+                            &mut redact_tail,
+                        );
                     } else {
                         out.push_str("<redacted>");
                     }
@@ -1347,74 +1460,27 @@ fn sanitize_text(raw: &str) -> SanitizedText {
                 redact_next = true;
             } else {
                 out.push(trimmed.chars().next().unwrap());
-                out.push_str("<redacted>");
-                redact_tail = quoted_tail(&trimmed[1..]);
+                // `key =Bearer <x>` — the spaced form's scheme
+                // keyword introduces the credential like `key=Bearer`
+                // does; the token after it is the secret.
+                let value = &trimmed[1..];
+                if scheme_keyword(value) {
+                    out.push_str(value);
+                    redact_next = true;
+                } else {
+                    out.push_str("<redacted>");
+                    redact_tail = quoted_tail(value);
+                }
             }
         } else {
-            pending_key = false;
-            if scheme_keyword(trimmed) {
-                out.push_str(trimmed);
-                redact_next = true;
-                sanitized = true;
-            } else if trimmed.contains(['=', ':']) {
-                // `key=value` / `key:value` — the separator may sit
-                // mid-token (`password:hunter2`) or behind structural
-                // punctuation (`{"token":"s3cret"}`), and every
-                // separator is a candidate boundary: a URL scheme's
-                // ':' or an earlier non-secret `foo=` does not shield
-                // a later `token=`. An empty value means the
-                // credential is the next token; a scheme keyword
-                // pushes it one token further.
-                let mut handled = false;
-                let mut pos = 0;
-                while let Some(rel) = trimmed[pos..].find(['=', ':']) {
-                    let sep = pos + rel;
-                    let key = key_at(trimmed, sep);
-                    let value = &trimmed[sep + 1..];
-                    if secret_key(key) {
-                        out.push_str(&trimmed[..=sep]);
-                        sanitized = true;
-                        if value.is_empty() {
-                            redact_next = true;
-                        } else if scheme_keyword(value) {
-                            out.push_str(value);
-                            redact_next = true;
-                        } else {
-                            out.push_str("<redacted>");
-                            redact_tail = quoted_tail(value);
-                        }
-                        handled = true;
-                        break;
-                    } else if credential_shaped(value) {
-                        out.push_str(&trimmed[..=sep]);
-                        out.push_str("<redacted>");
-                        sanitized = true;
-                        redact_tail = quoted_tail(value);
-                        handled = true;
-                        break;
-                    }
-                    pos = sep + 1;
-                }
-                if !handled {
-                    if credential_shaped(trimmed) {
-                        out.push_str("<redacted>");
-                        sanitized = true;
-                    } else {
-                        out.push_str(trimmed);
-                    }
-                }
-            } else if secret_key(key_at(trimmed, trimmed.len())) {
-                // A bare secret-key word — the `=`/`:` may arrive as
-                // its own token (`password = x`).
-                out.push_str(trimmed);
-                pending_key = true;
-            } else if credential_shaped(trimmed) {
-                out.push_str("<redacted>");
-                sanitized = true;
-                redact_tail = quoted_tail(trimmed);
-            } else {
-                out.push_str(trimmed);
-            }
+            emit_token(
+                &mut out,
+                trimmed,
+                &mut sanitized,
+                &mut redact_next,
+                &mut pending_key,
+                &mut redact_tail,
+            );
         }
         out.push_str(trailing);
     }
@@ -2516,9 +2582,48 @@ pub fn materialize_episode(
     let mut total_bytes: usize = 0;
     let mut missing: Vec<Value> = Vec::new();
 
-    // The basis item is always derivable — digest, never a gap.
-    {
-        let basis_body = canonical_json(&basis);
+    // The basis item is always derivable — digest, never a gap — but
+    // it is held to the same item-body byte cap as every other body:
+    // an over-cap basis is refused and recorded missing (the snapshot
+    // goes unanswerable and escalates), never stored oversized and
+    // never cut down — the digest list binds the replay identity.
+    let basis_body = canonical_json(&basis);
+    let basis_over_cap = basis_body.len() > MAX_ITEM_BODY_BYTES;
+    // A refused basis is not re-embedded anywhere else: the
+    // snapshot document and the episode's basis column carry this
+    // bounded refusal marker instead of the over-cap document —
+    // the condition digest still binds what the detector saw.
+    let basis_refusal = json!({
+        "refused": "basis body exceeds byte cap",
+        "bytes": basis_body.len(),
+    });
+    if basis_over_cap {
+        items.push(EpisodeSnapshotItem {
+            snapshot_digest: String::new(),
+            item_key: "basis".into(),
+            kind: "basis".into(),
+            binding: "episode".into(),
+            trust: EvidenceTrust::Derived,
+            state: SnapshotItemState::Refused,
+            item_digest: None,
+            bytes: 0,
+            truncated: basis_truncated,
+            sanitized: basis_sanitized,
+            detail: Some(format!(
+                "basis body exceeds {}-byte cap ({} bytes)",
+                MAX_ITEM_BODY_BYTES,
+                basis_body.len()
+            )),
+            revisit: Some("operator decision".into()),
+            required: true,
+        });
+        missing.push(json!({
+            "item_key": "basis",
+            "state": "refused",
+            "detail": "basis body exceeds byte cap",
+            "revisit": "operator decision",
+        }));
+    } else {
         let basis_digest = sha256_hex(EVIDENCE_TAG, &basis_body);
         total_bytes += basis_body.len();
         items.push(EpisodeSnapshotItem {
@@ -2699,7 +2804,11 @@ pub fn materialize_episode(
         "work_id": det.work_id.0,
         "halt_class": det.halt_class.as_str(),
         "condition_digest": condition_digest,
-        "basis": basis,
+        "basis": if basis_over_cap {
+            basis_refusal.clone()
+        } else {
+            basis
+        },
         "answerability": if answerable { "answerable" } else { "unanswerable" },
         "missing_evidence": missing_doc,
         "items": manifest,
@@ -2791,7 +2900,11 @@ pub fn materialize_episode(
         subject_kind: det.subject_kind.as_str().to_string(),
         subject_id: det.subject_id.clone(),
         condition_digest,
-        basis: String::from_utf8_lossy(&basis_canonical).into_owned(),
+        basis: if basis_over_cap {
+            String::from_utf8_lossy(&canonical_json(&basis_refusal)).into_owned()
+        } else {
+            String::from_utf8_lossy(&basis_canonical).into_owned()
+        },
         failed_stage,
         latest_snapshot_digest: Some(snapshot_digest.clone()),
         state: if escalation.is_some() {
