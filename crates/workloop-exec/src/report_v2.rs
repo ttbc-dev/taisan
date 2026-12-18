@@ -447,7 +447,12 @@ pub fn collect(
 /// The approved-set ids a parsed report claimed `violates` (#772) —
 /// parsed under the same closed member grammar the classifier applies,
 /// so the durable fact enumerates exactly the items a negative
-/// judgment binds. Malformed member sets enumerate nothing.
+/// judgment claims. Malformed member sets enumerate nothing. The ids
+/// are claims, not adjudicated verdicts: a `violates` claim citing no
+/// `refs` also lands in `inconclusive_ids` (#793) — the intersection
+/// marks the unsubstantiated claims, and only
+/// `violated_ids − inconclusive_ids` is a violation the lane can
+/// pause or discharge on.
 pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
     parse_invariant_members(&report.invariant_items)
         .map(|items| {
@@ -460,16 +465,22 @@ pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The approved-set ids a parsed report claimed `inconclusive` (#772) —
-/// the sibling "could not prove" items a discharged violation leaves
-/// standing; the pending-publish gate settles them `unproven` rather
-/// than publishing on the discharge alone.
+/// The approved-set ids a parsed report settles as unproven evidence
+/// (#772, #793): every `inconclusive` member — the sibling "could not
+/// prove" items a discharged violation leaves standing — plus every
+/// `violates` member citing no `refs`, an unsubstantiated violation
+/// claim the lane adjudicates inconclusive rather than pausing on.
+/// The pending-publish gate settles these `unproven` rather than
+/// publishing on the discharge alone.
 pub(crate) fn inconclusive_ids_of(report: &WorkerReportV2) -> Vec<String> {
     parse_invariant_members(&report.invariant_items)
         .map(|items| {
             items
                 .iter()
-                .filter(|i| i.verdict == ReportItemVerdict::Inconclusive)
+                .filter(|i| {
+                    i.verdict == ReportItemVerdict::Inconclusive
+                        || (i.verdict == ReportItemVerdict::Violates && i.refs.is_empty())
+                })
                 .map(|i| i.id.clone())
                 .collect()
         })

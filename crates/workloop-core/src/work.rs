@@ -2687,11 +2687,12 @@ fn check_report_violated_ids(
 
 /// The `Inconclusive` item ids one check Invocation's judgment still
 /// carries (#772): the accepted report's enumerable
-/// `inconclusive_ids` plus the bound assessment's `Inconclusive`
-/// verdict items. A mixed `Negative` + `Inconclusive` judgment keeps
-/// the report's `negative` class, so a discharge that empties the
-/// violated set must consult the items — never the classification
-/// alone — before it releases the publish.
+/// `inconclusive_ids` — which also enumerates refs-empty `violates`
+/// claims adjudicated unproven (#793) — plus the bound assessment's
+/// `Inconclusive` verdict items. A mixed `Negative` + `Inconclusive`
+/// judgment keeps the report's `negative` class, so a discharge that
+/// empties the violated set must consult the items — never the
+/// classification alone — before it releases the publish.
 fn check_inconclusive_ids(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -2773,10 +2774,20 @@ fn standing_violations(
             CheckSubject::PendingProduced | CheckSubject::CurrentHead
         )
     {
-        standing
-            .entry(produced)
-            .or_default()
-            .extend(check_report_violated_ids(tx, &execution.id, check)?);
+        // Only a substantiated claim stands: a `violates` claim citing
+        // no `refs` adjudicates inconclusive (#793) — it enumerates
+        // under both id sets on the fact, so the standing set is the
+        // claims minus the unproven side, never an overrideable or
+        // fix-binding violation.
+        let inconclusive: BTreeSet<String> =
+            check_inconclusive_ids(tx, &work.id, &execution.id, check)?
+                .into_iter()
+                .collect();
+        standing.entry(produced).or_default().extend(
+            check_report_violated_ids(tx, &execution.id, check)?
+                .into_iter()
+                .filter(|id| !inconclusive.contains(id)),
+        );
     }
     // Machine-derived negatives stand the same way the lane's next
     // settle pass would pause on them: the live mechanical resolution
@@ -10088,31 +10099,58 @@ fn invariant_lane_gate(
                         // produced revision (#772). An unenumerable
                         // violation (a report predating item-level
                         // records) is fail-closed: it stays a pause.
+                        // A `violates` claim citing no `refs` is
+                        // adjudicated inconclusive at collection
+                        // (#793): `inconclusive_ids` carries it, so the
+                        // substantiated set is what the claims minus
+                        // the unproven side leaves.
                         {
                             let produced = check_bound_produced(tx, check)?;
                             let violated = check_report_violated_ids(tx, &execution.id, check)?;
+                            let inconclusive =
+                                check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
+                            let inconclusive_set: BTreeSet<&str> =
+                                inconclusive.iter().map(String::as_str).collect();
+                            let violated_set: BTreeSet<&str> =
+                                violated.iter().map(String::as_str).collect();
+                            let substantiated: Vec<String> = violated
+                                .iter()
+                                .filter(|id| !inconclusive_set.contains(id.as_str()))
+                                .cloned()
+                                .collect();
                             let discharged = match &produced {
                                 Some(p) => invariant_overrides_for(tx, work, p)?,
                                 None => BTreeSet::new(),
                             };
-                            let uncovered: Vec<String> = violated
+                            let uncovered: Vec<String> = substantiated
                                 .iter()
                                 .filter(|id| !discharged.contains(*id))
                                 .cloned()
                                 .collect();
                             if !violated.is_empty() && uncovered.is_empty() {
-                                // Every violated item is discharged —
-                                // but a sibling `Inconclusive` claim on
-                                // the same bound assessment is settled
+                                // Every substantiated violated item is
+                                // discharged — or there is none. What
+                                // remains inconclusive splits two ways
+                                // (#772 vs #793): an honest
+                                // `inconclusive` member is settled
                                 // "could not prove" evidence on this
-                                // revision (#772): the lane settles the
+                                // revision — the lane settles the
                                 // `invariant_unproven` terminal a
                                 // completed-unproven report takes
                                 // rather than publishing a revision the
-                                // set never proved.
-                                let inconclusive =
-                                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
-                                if !inconclusive.is_empty() {
+                                // set never proved. A `violates` claim
+                                // citing no `refs` is unfalsifiable
+                                // (#793): it re-drives the bounded
+                                // recheck like any unsettled judgment,
+                                // and bound exhaustion names the
+                                // assessment disposition, never
+                                // `invariant_violation`.
+                                let unproven_members: Vec<String> = inconclusive
+                                    .iter()
+                                    .filter(|id| !violated_set.contains(id.as_str()))
+                                    .cloned()
+                                    .collect();
+                                if !unproven_members.is_empty() {
                                     if evidence_pending {
                                         return Ok(false);
                                     }
@@ -10122,14 +10160,33 @@ fn invariant_lane_gate(
                                         "invariant_unproven",
                                         &format!(
                                             "invariant check completed but unproven on the pending revision; inconclusive items: {}",
-                                            inconclusive.join(", ")
+                                            unproven_members.join(", ")
                                         ),
                                     )?;
                                     return Ok(false);
                                 }
+                                if !inconclusive.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    return recheck_invariant_lane(
+                                        tx,
+                                        config,
+                                        work,
+                                        execution,
+                                        producing,
+                                        trailing,
+                                        "invariant_assessment_incomplete",
+                                        &format!(
+                                            "invariant check report classified negative without evidence refs; unsubstantiated items: {}",
+                                            inconclusive.join(", ")
+                                        ),
+                                        now_unix_seconds,
+                                    );
+                                }
                                 return Ok(true);
                             }
-                            let detail = if uncovered.len() < violated.len() {
+                            let detail = if uncovered.len() < substantiated.len() {
                                 format!(
                                     "invariant check report classified negative — \
                                      still violated: {}",
