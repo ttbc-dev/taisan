@@ -5878,14 +5878,21 @@ pub fn handle_observation(
             Ok(IngestReceipt::Recorded)
         });
     }
-    // A host-reported mergeability verdict is untrusted input: its path
-    // list and reason text reach durable records and the worker prompt,
-    // so the fact is normalized at the ingest boundary — covering every
-    // producer, not only adapters that bound their own construction.
+    // Host-reported free text is untrusted input: mergeability verdict
+    // paths/reasons, completeness reasons, and host action result
+    // reasons reach durable records and the worker prompt, so the fact
+    // is normalized at the ingest boundary — covering every producer,
+    // not only adapters that bound their own construction.
     let normalized;
-    let obs = if matches!(obs.fact, ObservationFact::Mergeability { .. }) {
+    let obs = if matches!(
+        obs.fact,
+        ObservationFact::Mergeability { .. }
+            | ObservationFact::Review { .. }
+            | ObservationFact::HostRead { .. }
+            | ObservationFact::HostActionResult { .. }
+    ) {
         let mut fact_obs = obs.clone();
-        normalize_mergeability_fact(&mut fact_obs.fact);
+        normalize_observation_fact(&mut fact_obs.fact);
         normalized = fact_obs;
         &normalized
     } else {
@@ -6990,20 +6997,42 @@ fn escalate_conflict(
     Ok(())
 }
 
-/// Bound a mergeability fact's host-controlled free text at the ingest
-/// boundary: the stored row, the repair request payload, and the worker
-/// prompt all read only the bounded form.
-fn normalize_mergeability_fact(fact: &mut ObservationFact) {
-    if let ObservationFact::Mergeability {
-        conflicting_paths,
-        reason,
-        ..
-    } = fact
-    {
-        *conflicting_paths = bound_conflict_paths(conflicting_paths);
-        if let Some(reason) = reason {
+/// Bound a fact's host-controlled free text at the ingest boundary:
+/// the stored row, the repair request payload, and the worker prompt
+/// all read only the bounded form. A completeness reason is the same
+/// class of text — the transport detail an `unavailable` read carries
+/// is host-supplied up to the capture bound, never trusted verbatim.
+fn normalize_observation_fact(fact: &mut ObservationFact) {
+    match fact {
+        ObservationFact::Mergeability {
+            conflicting_paths,
+            reason,
+            ..
+        } => {
+            *conflicting_paths = bound_conflict_paths(conflicting_paths);
+            if let Some(reason) = reason {
+                *reason = bound_reason_text(reason);
+            }
+        }
+        ObservationFact::Review { completeness, .. }
+        | ObservationFact::HostRead { completeness, .. } => {
+            if let Completeness::Partial { reason } | Completeness::Unavailable { reason } =
+                completeness
+            {
+                *reason = bound_reason_text(reason);
+            }
+        }
+        ObservationFact::HostActionResult {
+            status:
+                HostActionStatus::Failed { reason }
+                | HostActionStatus::Unsupported { reason }
+                | HostActionStatus::Unknown { reason }
+                | HostActionStatus::Retired { reason },
+            ..
+        } => {
             *reason = bound_reason_text(reason);
         }
+        _ => {}
     }
 }
 

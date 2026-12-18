@@ -5359,7 +5359,7 @@ mod tests {
             Some((
                 "head-9".into(),
                 Completeness::Unavailable {
-                    reason: "reviews read failed".into()
+                    reason: "reviews read failed: outage".into()
                 }
             )),
             "a review endpoint failure is unavailable evidence at the exact head"
@@ -5757,7 +5757,7 @@ mod tests {
         assert_eq!(
             review_facts(&store, &w).last().unwrap().1,
             Completeness::Unavailable {
-                reason: "reviews read failed".into()
+                reason: "reviews read failed: outage".into()
             },
             "the outage is the latest recorded review evidence"
         );
@@ -5791,7 +5791,7 @@ mod tests {
         assert_eq!(
             review_facts(&store, &w).last().unwrap().1,
             Completeness::Unavailable {
-                reason: "reviews read failed".into()
+                reason: "reviews read failed: outage".into()
             },
             "the second identical outage is recorded too"
         );
