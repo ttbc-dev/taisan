@@ -17,9 +17,11 @@ use workloop_core::identity::{
 };
 use workloop_core::mergeability::{
     ConflictDisposition, ConflictEpisode, ConflictFixRequest, MAX_CONFLICT_PATH_CHARS,
-    MAX_CONFLICT_PATHS, MergeabilityState, plan_conflict,
+    MAX_CONFLICT_PATHS, MAX_MERGEABILITY_REASON_CHARS, MergeabilityState, plan_conflict,
 };
-use workloop_core::observation::{DeliveryId, DeliveryScope, Observation, ObservationFact};
+use workloop_core::observation::{
+    Completeness, DeliveryId, DeliveryScope, Observation, ObservationFact, ReadSubject,
+};
 use workloop_core::projection;
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
@@ -1035,6 +1037,121 @@ fn a_stored_mergeability_fact_is_bounded_at_the_ingest_boundary() {
         Some(MAX_CONFLICT_PATH_CHARS),
         "the stored reason is truncated at the ingest boundary"
     );
+}
+
+#[test]
+fn a_stored_review_or_host_read_reason_is_bounded_at_the_ingest_boundary() {
+    // The ingest boundary — not the producer — is the choke point for
+    // completeness reasons too: gh-derived ApiError detail runs to
+    // 64 MiB of raw stdout/stderr including control characters, and a
+    // Review/HostRead fact carrying it must be stored only in bounded
+    // form, whatever producer delivered it (#795 shadow verdict).
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "completeness-sink-bound");
+    let hostile = format!(
+        "read failed: {}\nforged-line",
+        "r".repeat(MAX_MERGEABILITY_REASON_CHARS * 2)
+    );
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: None,
+        target_revision: None,
+    };
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "conflict-test".into(),
+                event_id: "review-unavail-1".into(),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target.clone(),
+                source: "github.reviews".into(),
+                source_revision: None,
+                completeness: Completeness::Unavailable {
+                    reason: hostile.clone(),
+                },
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "conflict-test".into(),
+                event_id: "host-read-unavail-1".into(),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostRead {
+                subject: ReadSubject::Head {
+                    repository: repo(),
+                    branch: "work/completeness-sink-bound".into(),
+                },
+                revision: None,
+                subject_version: 0,
+                actor: HostActorRef {
+                    host: host(),
+                    actor: HostActorId::trusted("github.poll"),
+                },
+                completeness: Completeness::Partial {
+                    reason: hostile.clone(),
+                },
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+
+    let stored = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let reasons: Vec<String> = stored
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::Review { completeness, .. }
+            | ObservationFact::HostRead { completeness, .. } => match completeness {
+                Completeness::Partial { reason } | Completeness::Unavailable { reason } => {
+                    Some(reason.clone())
+                }
+                Completeness::Complete => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons.len(),
+        2,
+        "one Review and one HostRead reason recorded: {stored:?}"
+    );
+    for reason in &reasons {
+        assert!(
+            reason.chars().count() <= MAX_MERGEABILITY_REASON_CHARS,
+            "the stored reason is truncated at the ingest boundary: {} chars",
+            reason.chars().count()
+        );
+        assert!(
+            !reason.chars().any(|c| c.is_control()),
+            "the stored reason carries no control characters: {reason:?}"
+        );
+        assert!(
+            reason.starts_with("read failed: "),
+            "the bounded reason keeps the endpoint label: {reason:?}"
+        );
+    }
 }
 
 #[test]
