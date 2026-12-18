@@ -1173,3 +1173,204 @@ fn a_completed_sweep_holding_an_oversized_body_advances_the_cadence() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #329 review: a bound-stopped pass persists a resume checkpoint, so
+/// the next pass continues at the first unserviced candidate — a held
+/// prefix the previous pass already dispositioned is not re-walked
+/// under the next window. Without the checkpoint a persistent held
+/// prefix could consume every pass's window while reclaimable bodies
+/// behind it starve and the cadence gate stays open forever.
+#[test]
+fn a_deadline_cut_resumes_the_unserviced_remainder_past_held_bodies() {
+    let dir = root("resume-past-held");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let oversized = register(
+        &store,
+        &dir,
+        "oversized",
+        NOW - 300,
+        Some(NOW - 10),
+        false,
+        200,
+    );
+    let t1 = register(&store, &dir, "tail1", NOW - 200, Some(NOW - 10), false, 8);
+    let t2 = register(&store, &dir, "tail2", NOW - 100, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+
+    // Pass 1: the window covers the oversized hold, then closes before
+    // the reclaimable tail — the cut persists the checkpoint at tail1.
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert_eq!(report.eligible_remaining, 2, "{report:?}");
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "oversized" && h.reason == "exceeds_max_bytes"),
+        "{:?}",
+        report.held
+    );
+
+    // Pass 2 — inside the interval on the open gate — resumes at the
+    // checkpoint: the tail is reclaimed and the already-held prefix is
+    // not re-examined under this pass's window.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(!again.deadline_cut);
+    assert_eq!(again.reclaimed.len(), 2, "{again:?}");
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "oversized"),
+        "the serviced prefix is not re-walked on the resumed pass: {:?}",
+        again.held
+    );
+    assert!(!t1.exists());
+    assert!(!t2.exists());
+
+    // The resumed pass completed the sweep, so the checkpoint cleared:
+    // after the interval a fresh pass re-examines the held prefix
+    // from the head instead of skipping it forever.
+    let fresh = store
+        .retention_sweep(&p, &dir, NOW + 30, None, &mut || NOW + 30)
+        .unwrap();
+    assert!(fresh.ran);
+    assert!(
+        fresh
+            .held
+            .iter()
+            .any(|h| h.body_id == "oversized" && h.reason == "exceeds_max_bytes"),
+        "the next rotation re-examines the held body: {:?}",
+        fresh.held
+    );
+    assert!(oversized.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The resume checkpoint is durable state, not an in-process cursor:
+/// a store closed and reopened between passes resumes at the recorded
+/// position exactly as a restarted loop would.
+#[test]
+fn the_resume_checkpoint_survives_a_store_reopen() {
+    let dir = root("resume-reopen");
+    let db = dir.join("store.db");
+    let oversized = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let oversized = register(
+            &store,
+            &dir,
+            "oversized",
+            NOW - 300,
+            Some(NOW - 10),
+            false,
+            200,
+        );
+        let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+        let mut p = params();
+        p.max_bytes = 100;
+        let mut calls = 0u32;
+        let report = store
+            .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+                calls += 1;
+                if calls == 1 { NOW } else { NOW + 10 }
+            })
+            .unwrap();
+        assert!(report.deadline_cut, "{report:?}");
+        assert!(tail.exists());
+        oversized
+    };
+
+    // A reopened store resumes at the persisted checkpoint: the tail
+    // is reclaimed without re-examining the held prefix.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let mut p = params();
+    p.max_bytes = 100;
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert_eq!(again.reclaimed.len(), 1, "{again:?}");
+    assert_eq!(again.reclaimed[0].body_id, "tail");
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "oversized"),
+        "the checkpoint survives the reopen: {:?}",
+        again.held
+    );
+    assert!(oversized.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A corrupt or undecodable checkpoint degrades to a full pass — it
+/// re-scans the head rather than skipping unserviced work (#329).
+#[test]
+fn a_corrupt_resume_checkpoint_falls_back_to_a_full_pass() {
+    let dir = root("resume-corrupt");
+    let db = dir.join("store.db");
+    let oversized;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        oversized = register(
+            &store,
+            &dir,
+            "oversized",
+            NOW - 300,
+            Some(NOW - 10),
+            false,
+            200,
+        );
+        register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+        let mut p = params();
+        p.max_bytes = 100;
+        let mut calls = 0u32;
+        let report = store
+            .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+                calls += 1;
+                if calls == 1 { NOW } else { NOW + 10 }
+            })
+            .unwrap();
+        assert!(report.deadline_cut, "{report:?}");
+    }
+
+    // Corrupt the persisted checkpoint value directly.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE store_meta SET value='not json' \
+             WHERE key='retention_sweep_resume'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // The undecodable checkpoint falls back to a full oldest-first
+    // pass: the held prefix is re-examined and the tail reclaimed in
+    // the same pass.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let mut p = params();
+    p.max_bytes = 100;
+    let report = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(report.ran);
+    assert_eq!(report.reclaimed.len(), 1, "{report:?}");
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "oversized" && h.reason == "exceeds_max_bytes"),
+        "a corrupt checkpoint re-scans, never skips: {:?}",
+        report.held
+    );
+    assert!(oversized.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

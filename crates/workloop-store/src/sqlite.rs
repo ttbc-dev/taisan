@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `33` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `32`
+//! `PRAGMA user_version` is the format gate: `34` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `33`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0

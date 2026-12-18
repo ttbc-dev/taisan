@@ -79,11 +79,12 @@ pub struct SweepReport {
     pub held: Vec<HeldBody>,
     pub bytes_reclaimed: u64,
     /// Eligible bodies left untouched because a pass bound stopped the
-    /// sweep; the next pass continues with them.
+    /// sweep; the next pass continues with them from the persisted
+    /// resume checkpoint.
     pub eligible_remaining: usize,
     /// The caller's deadline stopped the pass between deletions: the
-    /// untouched tail resumes oldest-first on the next pass, the same
-    /// checkpoint a body- or byte-bound cut reports.
+    /// untouched tail resumes from the durable checkpoint on the next
+    /// pass, the same checkpoint a body- or byte-bound cut reports.
     pub deadline_cut: bool,
 }
 
@@ -102,6 +103,30 @@ struct Candidate {
     path: String,
     bytes: u64,
     state: String,
+    registered: i64,
+}
+
+/// The durable position a bound-stopped pass resumes from (#329): the
+/// walk key of the first candidate the pass left unserviced. A pure
+/// ordering key — a body that left the candidate set before the next
+/// pass never blocks the resume.
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct SweepResume {
+    state: String,
+    registered: i64,
+    body_id: String,
+}
+
+/// The candidate walk's ordering: `reclaiming` rows first (resumed
+/// deletes), then `present` rows — each oldest-first by
+/// (`registered_unix_seconds`, `body_id`). The rank is the Phase A
+/// build order, not a stored column.
+fn walk_rank(state: &str) -> u8 {
+    if state == "reclaiming" { 0 } else { 1 }
+}
+
+fn walk_key<'a>(state: &str, registered: i64, body_id: &'a str) -> (u8, i64, &'a str) {
+    (walk_rank(state), registered, body_id)
 }
 
 /// One managed body as its producer registers it: durable metadata in
@@ -1004,7 +1029,11 @@ impl SqliteStore {
     /// `deadline_unix_seconds` is the caller's maintenance window
     /// (#329): the pass re-reads `clock` between candidates and stops
     /// once it is crossed — never mid-delete — leaving the remainder
-    /// in `eligible_remaining` for the next pass.
+    /// in `eligible_remaining` for the next pass. A bound-stopped pass
+    /// persists a resume checkpoint in `store_meta`: the next pass
+    /// continues from the first unserviced candidate instead of
+    /// re-walking the already-serviced prefix, so a persistent held
+    /// prefix cannot consume every pass's window.
     pub fn retention_sweep(
         &self,
         params: &SweepParams,
@@ -1023,8 +1052,9 @@ impl SqliteStore {
             });
         }
 
-        // Phase A: read cadence + candidates (no fs work under a lock).
-        let (last_sweep_at, candidates, pinned_eligible, erroring) = {
+        // Phase A: read cadence + resume checkpoint + candidates (no
+        // fs work under a lock).
+        let (last_sweep_at, resume_at, mut candidates, pinned_eligible, erroring) = {
             let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
                 detail: "store lock poisoned".into(),
             })?;
@@ -1040,11 +1070,26 @@ impl SqliteStore {
                 .optional()
                 .map_err(map_err)?;
             let last_sweep_at = last.and_then(|s| s.parse::<i64>().ok());
+            let resume_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key='retention_sweep_resume'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_err)?;
+            // A checkpoint that does not decode or names a state outside
+            // the walk's two classes degrades to a full pass — a corrupt
+            // checkpoint re-scans, it never skips unserviced work.
+            let resume_at = resume_raw
+                .and_then(|s| serde_json::from_str::<SweepResume>(&s).ok())
+                .filter(|r| r.state == "reclaiming" || r.state == "present");
             let mut candidates = Vec::new();
             for state in ["reclaiming", "present"] {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT body_id, path, bytes, delete_failures \
+                        "SELECT body_id, path, bytes, delete_failures, \
+                         registered_unix_seconds \
                          FROM body_catalog WHERE state=?1 AND \
                          ((?1 = 'reclaiming') OR \
                           (pinned=0 AND eligible_after_unix_seconds IS NOT NULL \
@@ -1052,15 +1097,15 @@ impl SqliteStore {
                          ORDER BY registered_unix_seconds, body_id",
                     )
                     .map_err(map_err)?;
-                let rows: Vec<(String, String, i64, i64)> = stmt
+                let rows: Vec<(String, String, i64, i64, i64)> = stmt
                     .query_map(params![state, now_unix_seconds], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .map_err(map_err)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(map_err)?;
                 drop(stmt);
-                for (body_id, path, bytes, failures) in rows {
+                for (body_id, path, bytes, failures, registered) in rows {
                     if failures >= params.delete_error_limit as i64 {
                         continue; // reported once via the erroring list
                     }
@@ -1069,6 +1114,7 @@ impl SqliteStore {
                         path,
                         bytes: bytes.max(0) as u64,
                         state: state.to_string(),
+                        registered,
                     });
                 }
             }
@@ -1099,8 +1145,18 @@ impl SqliteStore {
                 .map_err(map_err)?;
             drop(stmt);
             drop(tx);
-            (last_sweep_at, candidates, pinned, erroring)
+            (last_sweep_at, resume_at, candidates, pinned, erroring)
         };
+
+        // A bound-stopped pass left a durable resume checkpoint (#329):
+        // this pass walks the unserviced remainder, not the prefix a
+        // previous pass already dispositioned — the rotation the other
+        // bounded passes carry, so a persistent held prefix cannot
+        // consume every pass's window while the tail starves.
+        if let Some(resume_at) = &resume_at {
+            let resume_key = walk_key(&resume_at.state, resume_at.registered, &resume_at.body_id);
+            candidates.retain(|c| walk_key(&c.state, c.registered, &c.body_id) >= resume_key);
+        }
 
         if let Some(last) = last_sweep_at
             && now_unix_seconds.saturating_sub(last) < params.interval_seconds
@@ -1134,8 +1190,11 @@ impl SqliteStore {
         // A bound that stops the pass marks the sweep unfinished
         // regardless of what the untouched tail's states are — the
         // cadence stamp reads this, not `eligible_remaining`, which
-        // only counts `present` candidates (#329 review).
+        // only counts `present` candidates (#329 review). `stop_index`
+        // is the first candidate the stopping bound left unserviced —
+        // the position the durable resume checkpoint records.
         let mut bound_stopped = false;
+        let mut stop_index: Option<usize> = None;
         let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
             detail: format!("retention root {}: {e}", root.display()),
         })?;
@@ -1146,6 +1205,7 @@ impl SqliteStore {
             // them is never a window cut (#329 review).
             if attempted_bodies >= params.max_bodies {
                 bound_stopped = true;
+                stop_index.get_or_insert(index);
                 if candidate.state == "present" {
                     report.eligible_remaining += 1;
                 }
@@ -1161,8 +1221,9 @@ impl SqliteStore {
                 // Deterministic oldest-first: the bound stops the pass;
                 // later (smaller) bodies wait for the next pass rather
                 // than reordering around this one. This candidate fits
-                // a fresh pass, so the next pass continues with it.
+                // a fresh pass, so the resume checkpoint points at it.
                 bound_stopped = true;
+                stop_index.get_or_insert(index);
                 report.eligible_remaining += candidates[index..]
                     .iter()
                     .filter(|c| c.state == "present")
@@ -1171,11 +1232,12 @@ impl SqliteStore {
             }
             // The maintenance window is re-read between deletions,
             // never mid-delete: an exhausted window stops the pass
-            // here and the durable remainder resumes oldest-first on
-            // the next pass — the same checkpoint the body and byte
-            // bounds report.
+            // here and the durable remainder resumes at the persisted
+            // checkpoint on the next pass — the same checkpoint the
+            // body and byte bounds report.
             if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
                 bound_stopped = true;
+                stop_index.get_or_insert(index);
                 report.eligible_remaining += candidates[index..]
                     .iter()
                     .filter(|c| c.state == "present")
@@ -1325,11 +1387,68 @@ impl SqliteStore {
         // resumes on the next pass (#329 review). The bound flag, not
         // `eligible_remaining`, carries that: the remainder counter
         // sees only `present` candidates, so a stopped tail of
-        // `reclaiming` rows would otherwise stamp as if finished.
-        if !bound_stopped && report.eligible_remaining == 0 {
-            self.stamp_last_sweep(now_unix_seconds)?;
+        // `reclaiming` rows would otherwise stamp as if finished. The
+        // stopped pass also persists its resume checkpoint — the walk
+        // key of the first unserviced candidate — so the next pass
+        // continues there instead of re-walking the serviced prefix;
+        // a completed pass clears it before stamping.
+        if bound_stopped {
+            if let Some(first_unserviced) = stop_index.and_then(|i| candidates.get(i)) {
+                self.write_sweep_resume(first_unserviced)?;
+            }
+        } else {
+            self.clear_sweep_resume()?;
+            if report.eligible_remaining == 0 {
+                self.stamp_last_sweep(now_unix_seconds)?;
+            }
         }
         Ok(report)
+    }
+
+    /// Persist the position a bound-stopped pass resumes from — the
+    /// first candidate it never reached. Written under the same
+    /// immediate-transaction discipline as the cadence stamp; a crash
+    /// before the write leaves the previous checkpoint or none, and
+    /// either resumable state re-scans rather than skipping work.
+    fn write_sweep_resume(&self, first_unserviced: &Candidate) -> Result<(), StoreError> {
+        let value = serde_json::to_string(&SweepResume {
+            state: first_unserviced.state.clone(),
+            registered: first_unserviced.registered,
+            body_id: first_unserviced.body_id.clone(),
+        })
+        .map_err(|e| StoreError::Internal {
+            detail: format!("retention resume checkpoint encode: {e}"),
+        })?;
+        let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('retention_sweep_resume', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value=?1",
+            params![value],
+        )
+        .map_err(map_err)?;
+        tx.commit().map_err(internal)?;
+        Ok(())
+    }
+
+    fn clear_sweep_resume(&self) -> Result<(), StoreError> {
+        let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        tx.execute(
+            "DELETE FROM store_meta WHERE key='retention_sweep_resume'",
+            [],
+        )
+        .map_err(map_err)?;
+        tx.commit().map_err(internal)?;
+        Ok(())
     }
 
     fn stamp_last_sweep(&self, now_unix_seconds: i64) -> Result<(), StoreError> {
