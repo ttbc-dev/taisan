@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1, ExecutorHelloReplyV1,
-    ExecutorHelloV1, ExecutorReceiptV1, ExecutorTransferV1, OperationKind,
-    endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EXECUTION_SLOTS_LIMIT_SCOPE, EnvelopeError, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1, ExecutorReceiptV1,
+    ExecutorTransferV1, OperationKind, endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
@@ -366,12 +366,7 @@ impl ExecutorService {
                         // before that rule).
                         let transient = command.operation_kind == OperationKind::Start
                             && ExecutorReceiptV1::parse(&bytes)
-                                .map(|r| {
-                                    r.result.get("status").and_then(|s| s.as_str())
-                                        == Some("refused")
-                                        && r.result.get("reason").and_then(|s| s.as_str())
-                                            == Some("limit_exceeded")
-                                })
+                                .map(|r| workloop_core::executor::receipt_is_slot_saturation(&r))
                                 .unwrap_or(false);
                         if !transient {
                             return Ok(bytes);
@@ -430,8 +425,7 @@ impl ExecutorService {
         // replaying a busy answer the request could never outlive.
         // The returned receipt still carries the answer to the caller.
         let transient = command.operation_kind == OperationKind::Start
-            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
-            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
+            && workloop_core::executor::result_is_slot_saturation(&result);
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
@@ -1699,7 +1693,7 @@ impl ExecutorService {
                     return json!({
                         "status": "refused",
                         "reason": "limit_exceeded",
-                        "limit_scope": "execution_slots",
+                        "limit_scope": EXECUTION_SLOTS_LIMIT_SCOPE,
                         "diagnostic": format!(
                             "the endpoint's execution slots are occupied ({} of {})",
                             occupied, self.config.max_concurrent_invocations

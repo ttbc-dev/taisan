@@ -763,6 +763,178 @@ fn a_clear_unanswers_only_the_transient_start_answer() {
     assert!(matches!(err, StoreError::ConstraintConflict { .. }));
 }
 
+/// The transient rule is scoped to the execution-slot bound (contract
+/// §4): a `refused`/`limit_exceeded` start answer naming any other
+/// bound is a recorded verdict — `ClearExecutorReceipt` never
+/// un-answers it and no different receipt supersedes it. A stored
+/// answer naming `execution_slots` itself stays resendable exactly
+/// like the pre-#696 scope-less shape (#696 review).
+#[test]
+fn a_foreign_scope_start_answer_is_never_cleared_nor_superseded() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let receipt_for = |cmd: &ExecutorCommandV1, result: serde_json::Value| {
+        ExecutorReceiptV1::new(
+            ExecutorIdentity {
+                installation_id: cmd.installation_id.clone(),
+                endpoint_id: cmd.endpoint_id.clone(),
+                endpoint_identity_digest: cmd.endpoint_identity_digest.clone(),
+                bound_incarnation_id: cmd.bound_incarnation_id.clone(),
+                request_id: cmd.request_id.clone(),
+                invocation_id: cmd.invocation_id.clone(),
+                request_digest: cmd.request_digest.clone(),
+            },
+            cmd.bound_incarnation_id.clone(),
+            cmd.operation_id.clone(),
+            cmd.operation_kind,
+            cmd.payload_digest.clone(),
+            cmd.command_digest.clone(),
+            result,
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap()
+    };
+    // One request holds exactly one start record (contract §4), so the
+    // two scope cases each get their own bound request.
+    let seed_start = |key: &str| {
+        let request_id = seeded_request(&store, key);
+        apply_effects(
+            &store,
+            &[Effect::InsertExecutorBinding {
+                binding: binding(&request_id),
+            }],
+        );
+        let cmd = command(&request_id, "op-start", OperationKind::Start);
+        (request_id, cmd)
+    };
+
+    // A stored foreign-scope refusal is a durable verdict: clearing
+    // refuses, and the fresh answer cannot supersede it.
+    let (request_id, cmd) = seed_start("rcpt-scope-a");
+    apply_effects(
+        &store,
+        &[
+            Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&cmd).unwrap(),
+            },
+            Effect::RecordExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-start".into(),
+                receipt_body: receipt_for(
+                    &cmd,
+                    serde_json::json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": "verify_task_bytes"
+                    }),
+                ),
+            },
+        ],
+    );
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::ClearExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-start".into(),
+            })
+        })
+        .expect_err("clearing a foreign-scope verdict conflicts");
+    assert!(matches!(err, StoreError::ConstraintConflict { .. }));
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-start".into(),
+                receipt_body: started_receipt(&cmd).to_canonical_bytes().unwrap(),
+            })
+        })
+        .expect_err("superseding a foreign-scope verdict conflicts");
+    assert!(matches!(err, StoreError::ConstraintConflict { .. }));
+    // The verdict survives untouched.
+    let read = store
+        .transact(|tx| tx.executor_operation(&request_id, "op-start"))
+        .unwrap()
+        .unwrap();
+    let stored = ExecutorReceiptV1::parse(&read.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        stored.result.get("limit_scope").and_then(|s| s.as_str()),
+        Some("verify_task_bytes")
+    );
+
+    // `execution_slots` names the resendable bound itself: the stored
+    // answer clears and supersedes exactly like the scope-less shape.
+    let (request_id2, cmd2) = seed_start("rcpt-scope-b");
+    apply_effects(
+        &store,
+        &[
+            Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&cmd2).unwrap(),
+            },
+            Effect::RecordExecutorReceipt {
+                request_id: request_id2.clone(),
+                operation_id: "op-start".into(),
+                receipt_body: receipt_for(
+                    &cmd2,
+                    serde_json::json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": "execution_slots"
+                    }),
+                ),
+            },
+        ],
+    );
+    apply_effects(
+        &store,
+        &[Effect::ClearExecutorReceipt {
+            request_id: request_id2.clone(),
+            operation_id: "op-start".into(),
+        }],
+    );
+    let read = store
+        .transact(|tx| tx.executor_operation(&request_id2, "op-start"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        read.receipt_body.is_none(),
+        "the slot-scoped busy status strips for the resend"
+    );
+    // And a fresh answer supersedes it the same way.
+    apply_effects(
+        &store,
+        &[Effect::RecordExecutorReceipt {
+            request_id: request_id2.clone(),
+            operation_id: "op-start".into(),
+            receipt_body: receipt_for(
+                &cmd2,
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "execution_slots"
+                }),
+            ),
+        }],
+    );
+    apply_effects(
+        &store,
+        &[Effect::RecordExecutorReceipt {
+            request_id: request_id2.clone(),
+            operation_id: "op-start".into(),
+            receipt_body: started_receipt(&cmd2).to_canonical_bytes().unwrap(),
+        }],
+    );
+    let read = store
+        .transact(|tx| tx.executor_operation(&request_id2, "op-start"))
+        .unwrap()
+        .unwrap();
+    let stored = ExecutorReceiptV1::parse(&read.receipt_body.unwrap()).unwrap();
+    assert_eq!(
+        stored.result.get("status").and_then(|s| s.as_str()),
+        Some("started"),
+        "the slot-scoped busy status is superseded by the real answer"
+    );
+}
+
 /// A receipt whose echo fields name a different request, incarnation,
 /// operation, or digest is foreign evidence — refused, never recorded.
 #[test]
