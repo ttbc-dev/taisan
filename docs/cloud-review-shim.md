@@ -120,7 +120,11 @@ remotely — the capture is built from the supervisor-bound checkout
 Only `disposition == "finding"` verdict members map to `findings[]`:
 `key = path:line:category` (bounded 256), `summary = claim` (bounded
 4096), `severity = category`, `position = path:line`.
-`inconclusive` candidates are logged, never claimed.
+`inconclusive` candidates are logged, never claimed. The member's
+`disposition` value passes through to the report member verbatim
+(#787) — a `finding` claim becomes the sealed occurrence's
+producer-decidability mark the auto-disposition gate consumes; the
+closed member grammar judges any out-of-vocabulary spelling at parse.
 
 ## Endpoint configuration (Track B)
 

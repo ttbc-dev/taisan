@@ -310,6 +310,9 @@ impl ReadView for FailingTx<'_> {
     fn rounds_for_work(&self, _work_id: &WorkId) -> Result<Vec<ReviewRound>, StoreError> {
         unimplemented!()
     }
+    fn finding_decisions(&self, _round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError> {
+        unimplemented!()
+    }
     fn occurrences(&self, _round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
         unimplemented!()
     }

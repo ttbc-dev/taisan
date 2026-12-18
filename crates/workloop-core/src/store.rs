@@ -124,6 +124,14 @@ pub enum Effect {
     InsertRoundJudgment {
         judgment: RoundJudgment,
     },
+    /// Appends one per-occurrence decision record to the sealed round's
+    /// append-only decision log (#787): the machine's auto-disposition
+    /// for a producer-decidable occurrence, or a human decision a
+    /// `JudgeFindings` submission recorded. A re-decision appends a
+    /// newer row; the latest row per occurrence wins.
+    InsertFindingDecision {
+        decision: FindingDecisionRecord,
+    },
     /// Takes active issue claims for a Work (submit/retry). Conflicts
     /// surface as `ConstraintConflict`.
     InsertIssueClaims {
@@ -1450,6 +1458,9 @@ pub trait ReadView {
 
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
+    /// The append-only per-occurrence decision records of one sealed
+    /// round, oldest first (#787).
+    fn finding_decisions(&self, round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError>;
     /// The judgment recorded for one sealed round, if any.
     fn judgment_for_round(&self, round_id: &str) -> Result<Option<RoundJudgment>, StoreError>;
     /// The Work's most recent recorded round judgment.

@@ -640,6 +640,11 @@ pub struct OccurrenceInput {
     /// that carry no prose.
     #[serde(default)]
     pub summary: Option<String>,
+    /// The producer's own decidability claim (#787). Absent on facts
+    /// recorded before the field existed and on sources that never
+    /// mark it — an unmarked finding always keeps the human gate.
+    #[serde(default)]
+    pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

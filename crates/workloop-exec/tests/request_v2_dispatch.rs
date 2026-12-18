@@ -827,6 +827,7 @@ fn judged_round(
                     position: None,
                     thread_id: None,
                     summary: Some(format!("summary for {key}")),
+                    disposition: None,
                 })
                 .collect();
             let judgment = RoundJudgment {

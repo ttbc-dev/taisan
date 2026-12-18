@@ -1761,6 +1761,7 @@ fn parse_findings(body: &str) -> Result<Vec<OccurrenceInput>, String> {
                 } else {
                     Some(summary.to_string())
                 },
+                disposition: None,
             }
         })
         .collect())

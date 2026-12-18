@@ -2421,7 +2421,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 35, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 36, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2510,7 +2510,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 35,
+            version, 36,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2588,7 +2588,7 @@ fn a_v32_store_widens_the_binding_provenance_check() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 35, "the v32 upgrade lands on the current format");
+    assert_eq!(version, 36, "the v32 upgrade lands on the current format");
     let migrated = store
         .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
         .unwrap()
@@ -3060,6 +3060,7 @@ fn all_dismiss_judgment_release_settles_a_review_arm_work() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             },
             observed_unix_seconds: NOW + 500,
@@ -4463,6 +4464,7 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,
@@ -4645,6 +4647,7 @@ fn a_resume_after_findings_seal_never_re_reviews_the_same_head() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,
@@ -4772,6 +4775,7 @@ fn a_recorded_review_on_a_now_covered_head_discharges_without_a_mint() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,

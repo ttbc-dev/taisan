@@ -7898,6 +7898,7 @@ mod tests {
                             position: None,
                             thread_id: None,
                             summary: Some("a finding".into()),
+                            disposition: None,
                         }],
                     })
                 })

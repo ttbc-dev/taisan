@@ -4218,6 +4218,7 @@ fn review_occurrences(
             position: None,
             thread_id: None,
             summary: Some(finding.body.clone()),
+            disposition: None,
         })
         .chain(
             reviews
@@ -4233,6 +4234,7 @@ fn review_occurrences(
                     position: None,
                     thread_id: None,
                     summary: Some(review.body.clone()),
+                    disposition: None,
                 }),
         )
         .collect();
