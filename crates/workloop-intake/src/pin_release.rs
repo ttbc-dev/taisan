@@ -217,6 +217,19 @@ pub fn release_proposal_pin(
     let key_for_conflict = released_key.clone();
     let release = store
         .transact(|tx| {
+            // Re-checked inside the write transaction, before the
+            // release id and event tick are allocated: a Retry that
+            // committed a new Execution between the pre-check above
+            // and this transaction's begin is visible here, so the
+            // race lands the same typed refusal — and the refusal
+            // commits nothing, no counter bump or phantom tick.
+            if let Some(work_id) = &released_work_id
+                && tx.active_execution(work_id)?.is_some()
+            {
+                return Ok(Err(PinReleaseError::WorkLive {
+                    work_id: work_id.clone(),
+                }));
+            }
             let release = IntakePinRelease {
                 release_id: tx.alloc_id("pin-release")?,
                 origin: origin.clone(),
@@ -229,18 +242,6 @@ pub fn release_proposal_pin(
                 recorded_seq: tx.alloc_seq()?,
                 recorded_unix_seconds: now_unix_seconds,
             };
-            // Re-checked inside the write transaction: a Retry that
-            // committed a new Execution between the pre-check above
-            // and this transaction's begin is visible here, so the
-            // race lands the same typed refusal rather than unpinning
-            // a Work that is live again.
-            if let Some(work_id) = &release.released_work_id {
-                if tx.active_execution(work_id)?.is_some() {
-                    return Ok(Err(PinReleaseError::WorkLive {
-                        work_id: work_id.clone(),
-                    }));
-                }
-            }
             tx.apply(&Effect::ReleaseProposalPin {
                 release: release.clone(),
             })?;

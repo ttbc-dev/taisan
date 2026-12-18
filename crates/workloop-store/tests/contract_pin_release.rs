@@ -336,7 +336,7 @@ fn a_release_refuses_a_work_still_live_at_apply() {
     assert!(matches!(
         apply_release(
             &store,
-            release_record(base, base, 1, command_id.clone(), Some(work_id.clone()),),
+            release_record(base, base, 1, command_id.clone(), Some(work_id.clone())),
         ),
         Err(StoreError::ConstraintConflict { .. })
     ));
