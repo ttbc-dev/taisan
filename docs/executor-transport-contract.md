@@ -202,12 +202,23 @@ The executor also keeps one start slot keyed by installation, request, and
 Invocation. A second start ID for that Invocation returns the recorded start
 state or a conflict. It never creates another process. Start and stop intents
 serialize on that slot. Once stop intent is durable, a delayed start is
-refused. A `start` answer `refused`/`limit_exceeded` is the single exception
-to receipt durability: it is transient slot backpressure, not the operation's
-verdict, so neither side stores it — the operation stays recorded-but-
+refused.
+
+Separately, the endpoint admits a bounded pool of execution slots sized by
+its configured `max_concurrent_invocations` (absent: 1): the count of request
+records holding a live state — `started`, or `live_unknown` holding only
+durable start intent — across every incarnation. A start arriving while the
+pool is full is refused `limit_exceeded` with `limit_scope` naming the bound
+— `execution_slots`. That answer is the single exception to receipt
+durability: it is transient slot backpressure, not the operation's verdict,
+so neither side stores it — the operation stays recorded-but-
 unanswered, the request stays `prepared` with its staged credential, and a
 replay of the identical command re-runs admission (a `prepared` record proves
-the start effect never ran, since start intent commits before spawn). A
+the start effect never ran, since start intent commits before spawn). A busy
+answer from a build predating `limit_scope` carries no member and classifies
+the same way; a `refused`/`limit_exceeded` carrying any other `limit_scope`
+is a different bound's verdict and stores as the operation's answer like any
+other refused verdict. A
 coordinator row sealed before this rule may still hold the busy answer, and a
 resend of such a command strips the stored receipt durably before the wire
 send, so the operation reads unanswered through the re-admission window. But a
