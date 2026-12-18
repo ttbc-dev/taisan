@@ -12136,6 +12136,11 @@ fn assessment_unsubstantiated_claims(
     )
 }
 
+/// The durable actor id stamped on every machine-recorded finding
+/// decision and on a judgment the lane materializes from machine
+/// records alone (#787) — distinct from any operator's external id.
+const AUTO_DISPOSITION_ACTOR: &str = "auto-disposition";
+
 /// The human-judgment gate is level-triggered: a sealed complete
 /// round on the current target whose occurrences carry no recorded
 /// judgment pauses the Execution for human disposition. Findings
@@ -12145,11 +12150,6 @@ fn assessment_unsubstantiated_claims(
 /// A round carrying any recorded judgment is dispositioned: its
 /// continuation belongs to `release_judgment`, not to a second
 /// pause. Returns `true` when the gate paused the Execution.
-/// The durable actor id stamped on every machine-recorded finding
-/// decision and on a judgment the lane materializes from machine
-/// records alone (#787) — distinct from any operator's external id.
-const AUTO_DISPOSITION_ACTOR: &str = "auto-disposition";
-
 fn pause_for_undispositioned_findings(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,

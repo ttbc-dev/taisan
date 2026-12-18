@@ -157,7 +157,7 @@ struct FindingOccurrence {
     severity: ReportedSeverity,
     position: Option<DiffPosition>,
     thread: Option<HostThreadRef>,
-    decidability: Option<ProducerDecidability>, // #787: `finding` auto-disposables vs human gate
+    disposition: Option<FindingDecidability>, // #787: `finding` auto-disposables vs human gate
 }
 struct Judgment {
     id: JudgmentId,
@@ -189,7 +189,7 @@ A complete snapshot means the requested immutable report or all required source 
 
 `Fix`/`Wait` remain unresolved. An operator's explicit Dismiss/Accept judgment requires current exact coverage and retained rationale; neither means the code was fixed or a host thread resolved. Review on runs bounded fix/re-review for actionable findings and routes remaining unresolved findings to Attention. It does not automatically accept findings when budget expires or silently invent permission for higher-risk operations. Human disposition authority and CLI representation follow the configured operator identity from the [installation configuration](installation-config.md) and the [execution loop](execution-loop.md); arbitrary reviewer text cannot grant it.
 
-One bounded delegation exists (#787): an occurrence whose sealed `decidability` is producer-confirmed `finding` earns a machine-recorded `Fix` decision — stamped with a distinct machine actor — at the pause gate, and a round whose occurrences all carry that mark proceeds to the repair gate without a human judgment Command. The machine never records Dismiss/Accept/Wait; an unmarked or `inconclusive` occurrence keeps the human gate for the undecidable subset, and an operator re-decision appends to the same history and supersedes the machine row. Auto-dispositions draw on the same bounded fix account and repair prerequisites as operator ones — they spend, never extend.
+One bounded delegation exists (#787): an occurrence whose sealed `disposition` claim is producer-confirmed `finding` earns a machine-recorded `Fix` decision — stamped with a distinct machine actor — at the pause gate, and a round whose occurrences all carry that mark proceeds to the repair gate without a human judgment Command. The machine never records Dismiss/Accept/Wait; an unmarked or `inconclusive` occurrence keeps the human gate for the undecidable subset, and an operator re-decision appends to the same history and supersedes the machine row. Auto-dispositions draw on the same bounded fix account and repair prerequisites as operator ones — they spend, never extend.
 
 ### Same-head growth and exact-set guards
 
