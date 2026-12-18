@@ -7312,3 +7312,65 @@ fn a_post_merge_event_mints_no_head_claim_and_retires() {
     assert_eq!(arm.state, ArmState::Skipped);
     assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
 }
+
+/// INV-001 (round-9 finding): a closed lane is the same dead lane —
+/// the delivery stamp is receiver time, so a routed head event's
+/// claim always ties or outranks the recorded close and would defeat
+/// `change_terminal`. The event mints no claim and retires; a reopen
+/// revives through a fresh live-head read, never through this claim.
+#[test]
+fn a_post_close_head_event_mints_no_claim_and_retires() {
+    let store = store();
+    let (work, execution) = submit(&store, "pc-claim");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    // A head read and the close at the same stamp — the later
+    // insertion index makes the close the terminal-newest evidence.
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("tied-head"),
+        },
+        NOW + 10,
+    );
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeClosed { change: change() },
+        NOW + 10,
+    );
+
+    // A routed head event delivered after the recorded close — its
+    // claim would stamp receiver time and revive the dead lane.
+    let mut req = request(None, "post-close-head");
+    req.emitted_at_unix_seconds = Some(NOW + 20);
+    let outcome = arm_review(&store, &config(), &req, NOW + 20).unwrap();
+    let ArmOutcome::Recorded { .. } = outcome else {
+        panic!("the post-close event records its arm: {outcome:?}")
+    };
+
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change()))
+        .unwrap();
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == rev("post-close-head")
+        )),
+        "the closed lane mints no head claim: {obs:?}"
+    );
+
+    let report = service(&store, NOW + 20 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "a closed subject never arms");
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+}

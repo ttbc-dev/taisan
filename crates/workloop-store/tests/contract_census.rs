@@ -2029,6 +2029,83 @@ fn an_unreadable_round_table_surfaces_as_a_class_error() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Round-9 finding: the unjudged_rounds class counts over three
+/// tables — a failed read of `finding_occurrences` or
+/// `round_judgments` for a scanned round makes the count unprovable
+/// the same way an unreadable `review_rounds` table does, so the
+/// class reports error, never a numeric count.
+#[test]
+fn an_unreadable_occurrence_or_judgment_surfaces_as_a_class_error() {
+    let unique = format!(
+        "taisan-census-perround-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit(&store, "pr-occ");
+    let (work_id2, _eid2) = submit(&store, "pr-judg");
+    seal_round_raw(&store, &work_id, "obj-occ", "complete", &["k1"]);
+    seal_round_raw(&store, &work_id2, "obj-judg", "complete", &["k1"]);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // A BLOB in a TEXT-typed column defeats the typed read of the
+        // occurrence row — `occurrences` for this round fails.
+        conn.execute(
+            "UPDATE finding_occurrences SET source_key = x'00ff' \
+             WHERE round_id IN (SELECT id FROM review_rounds WHERE work_id = ?1)",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+        // A non-JSON `decisions` payload defeats the typed judgment
+        // read for this round.
+        let round_id2: String = conn
+            .query_row(
+                "SELECT id FROM review_rounds WHERE work_id = ?1",
+                rusqlite::params![work_id2.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO round_judgments (id, work_id, round_id, \
+             set_digest, decisions, actor_id, seq) VALUES \
+             ('judg-bad', ?1, ?2, 'd', 'not-json', 'actor', 999997)",
+            rusqlite::params![work_id2.0, round_id2],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "finding_occurrences"
+        )),
+        "the unreadable occurrence read is reported: {c:?}"
+    );
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "round_judgments"
+        )),
+        "the unreadable judgment read is reported: {c:?}"
+    );
+    let class = class_count(&c, "unjudged_rounds");
+    assert!(class.count.is_none(), "{class:?}");
+    assert!(
+        class.error.is_some(),
+        "a per-round read failure reports as a class error, never a count: {class:?}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// INV-002 (round-3 finding): `source_gate = unavailable` is a hold
 /// state — "a hold, not proof of unchanged content" per the
 /// SourceGate docs — so the works_source_gate record class counts it

@@ -409,25 +409,31 @@ pub(crate) fn arm_review_tx(
     // claim is dead-lane data like every other producer's (#330) —
     // minting it would stamp a head read newer than the merge and
     // defeat `change_terminal`'s retirement of this pending event. A
-    // close keeps the claim: among the routed pull_request actions
-    // only `reopened` reaches a closed lane, and its fresh claim is
-    // the documented reopen path.
+    // close is the same dead lane: the delivery stamp is receiver
+    // time, so a routed head event on a closed lane always ties or
+    // outranks the recorded close. A reopen revives through a fresh
+    // live-head read (the host reports the reopened pull Open), never
+    // through this claim.
     let mut live: Option<(i64, usize)> = None;
-    let mut merged: Option<(i64, usize)> = None;
+    let mut terminal: Option<(i64, usize)> = None;
     for (index, o) in observations.iter().enumerate() {
         match &o.fact {
             ObservationFact::ChangeHead { change: c, .. } if c == &req.change => {
                 live = live.max(Some((o.observed_unix_seconds, index)));
             }
-            ObservationFact::ChangeMerged { change: c, .. } if c == &req.change => {
-                merged = merged.max(Some((o.observed_unix_seconds, index)));
+            ObservationFact::ChangeMerged { change: c, .. }
+            | ObservationFact::ChangeClosed { change: c }
+                if c == &req.change =>
+            {
+                terminal = terminal.max(Some((o.observed_unix_seconds, index)));
             }
             _ => {}
         }
     }
     // The same (stamp, index) latest-wins rule `change_terminal`
-    // applies — a tied merge recorded after a head read is terminal.
-    let dead_lane = merged.is_some_and(|m| live.is_none_or(|l| l < m));
+    // applies — a tied terminal record seen after a head read is
+    // terminal.
+    let dead_lane = terminal.is_some_and(|t| live.is_none_or(|l| l < t));
     let claim_seen_at = observations
         .iter()
         .filter(|o| {

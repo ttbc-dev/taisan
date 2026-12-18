@@ -1612,7 +1612,6 @@ fn retention_phase(report: SweepReport) -> PhaseReport {
         .held
         .iter()
         .chain(report.failed.iter())
-        .chain(report.plans.iter().flat_map(|e| e.unavailable.iter()))
         .map(|h| format!("{}:{}", h.body_id, h.reason))
         .collect();
     p.reason = Some(format!(

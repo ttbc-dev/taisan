@@ -686,8 +686,18 @@ pub fn anomaly_census(
     // reports the read failure instead of a partial count — the same
     // "a class whose read fails reports `error`" rule every other
     // class follows.
-    let unreadable_round_tables = scans.iter().filter(|s| s.rounds.is_none()).count();
-    let unjudged_round_count = if unreadable_round_tables == 0 {
+    let unreadable_round_reads = scans
+        .iter()
+        .filter(|s| {
+            s.rounds.is_none()
+                || s.rounds.as_ref().is_some_and(|rounds| {
+                    rounds
+                        .iter()
+                        .any(|r| r.occurrences.is_none() || r.judgment_unreadable)
+                })
+        })
+        .count();
+    let unjudged_round_count = if unreadable_round_reads == 0 {
         Ok(judgment_items
             .iter()
             .filter(|i| matches!(i, JudgmentWaitItem::UnjudgedRound { .. }))
@@ -695,7 +705,7 @@ pub fn anomaly_census(
     } else {
         Err(StoreError::Internal {
             detail: format!(
-                "review_rounds unreadable for {unreadable_round_tables} work(s); \
+                "review round tables unreadable for {unreadable_round_reads} work(s); \
                  the unjudged count is unprovable"
             ),
         })

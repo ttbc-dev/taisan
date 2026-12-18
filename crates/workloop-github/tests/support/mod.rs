@@ -205,6 +205,30 @@ impl InMemoryGitHub {
         );
     }
 
+    /// Test control: the host already carries `change_id` as an open
+    /// pull — an adopted lane's pre-existing request.
+    pub fn seed_pull(&mut self, repository: &RepositoryRef, change_id: &str, head: &str) {
+        self.note_object(repository, head);
+        self.pulls.insert(
+            (repository.to_string(), change_id.to_string()),
+            PullRecord {
+                id: change_id.to_string(),
+                display_number: 1,
+                head_sha: head.to_string(),
+                source_branch: "feat-adopted".into(),
+                target_branch: "main".into(),
+                title: "t".into(),
+                body: String::new(),
+                base_sha: String::new(),
+                state: PullState::Open,
+                merged: false,
+                mergeable: Some(true),
+                mergeable_state: "clean".into(),
+                conflicting_paths: vec![],
+            },
+        );
+    }
+
     /// Test control: a comment the remote already stores — what a
     /// reconciliation read returns for the marker without this
     /// adapter having written it.

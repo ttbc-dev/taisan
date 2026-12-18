@@ -781,6 +781,9 @@ fn webhook_facts_follow_the_live_re_adoption_binding() {
     let (dead, dead_eid) = adopt(&store, "k-adopt-old", 'a');
     finish_execution(&store, &dead_eid);
     let (live, _live_eid) = adopt(&store, "k-adopt-new", 'c');
+    // The adopted lane's pull exists on the host — the dead-lane
+    // gate reads it open.
+    adapter.client_mut().seed_pull(&repo(), "cr-1", &hex40('c'));
 
     let receipt = adapter
         .deliver_webhook(
@@ -4150,5 +4153,97 @@ fn a_prerecorded_head_delivery_deduplicates_after_the_merge() {
     assert!(
         matches!(fresh, IngestReceipt::Rejected(_)),
         "a first-time post-merge head stays refused: {fresh:?}"
+    );
+}
+
+/// Round-9 finding: the dead-lane gate fails closed — a transient
+/// pull read error aborts the delivery instead of swallowing the
+/// read and ingesting a head it cannot prove live. Nothing is
+/// recorded, so the retried delivery can prove the lane then.
+#[test]
+fn a_failed_pull_read_refuses_the_delivery_instead_of_failing_open() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (_work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "rd-fail");
+    adapter.client_mut().lose_response("read_pull");
+
+    let delivery = WebhookDelivery {
+        event_id: "head-during-outage".into(),
+        emitted_at: NOW,
+        fact: WebhookFact::ChangeHead {
+            change: change.clone(),
+            head: rev("outage-head"),
+        },
+    };
+    assert!(
+        adapter
+            .deliver_webhook(&store, &config, &delivery, NOW)
+            .is_err(),
+        "a read failure surfaces as an error, never a silent ingest"
+    );
+    let recorded = store
+        .transact(|tx| {
+            tx.observation_for_delivery(&DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: change.repository.host.clone(),
+                },
+                source: "github.webhook".into(),
+                event_id: delivery.event_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        recorded.is_none(),
+        "the delivery recorded nothing: {recorded:?}"
+    );
+
+    // Once the host answers again, the same delivery records
+    // normally — the error path minted no durable refusal.
+    let receipt = adapter
+        .deliver_webhook(&store, &config, &delivery, NOW + 10)
+        .unwrap();
+    assert!(
+        matches!(receipt, IngestReceipt::Recorded),
+        "the retry ingests: {receipt:?}"
+    );
+
+    // A definite refusal (pull not found) aborts the same way —
+    // the gate fails closed on every read_pull error class, not
+    // just transient loss. The adopted lane binds `change()` (cr-1)
+    // but the host never carried that pull — read_pull refuses.
+    let (_adopted, _adopted_eid) = adopt(&store, "k-adopt-nopull", 'a');
+    let refused = WebhookDelivery {
+        event_id: "head-while-refused".into(),
+        emitted_at: NOW + 20,
+        fact: WebhookFact::ChangeHead {
+            change: ChangeRequestRef {
+                repository: repo(),
+                change_request: ChangeRequestId::trusted("cr-1"),
+                display_number: Some(1),
+            },
+            head: rev("refused-head"),
+        },
+    };
+    assert!(
+        adapter
+            .deliver_webhook(&store, &config, &refused, NOW + 20)
+            .is_err(),
+        "a refused pull read aborts too — never a silent ingest"
+    );
+    let recorded = store
+        .transact(|tx| {
+            tx.observation_for_delivery(&DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: repo().host.clone(),
+                },
+                source: "github.webhook".into(),
+                event_id: refused.event_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        recorded.is_none(),
+        "the refused delivery recorded nothing: {recorded:?}"
     );
 }

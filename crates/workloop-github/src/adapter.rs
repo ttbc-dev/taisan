@@ -801,14 +801,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // behind it alike. A merged pull's head is dead-lane data,
         // never live evidence: stamped at the event's emitted time it
         // can outrank the recorded merge and defeat the arm's
-        // terminal-subject retirement (change_terminal, #330).
+        // terminal-subject retirement (change_terminal, #330). A read
+        // failure fails closed — the gate cannot prove the lane's life,
+        // so nothing is ingested and the delivery retries instead of
+        // the gate failing open onto a merged lane.
         let pull = self
             .client
             .read_pull(&change.repository, &change.change_request)
-            .ok();
-        if matches!(&delivery.fact, WebhookFact::ChangeHead { .. })
-            && pull.as_ref().is_some_and(|p| p.merged)
-        {
+            .map_err(|e| StoreError::Internal {
+                detail: format!("change read failed: {}", api_reason(&e)),
+            })?;
+        if matches!(&delivery.fact, WebhookFact::ChangeHead { .. }) && pull.merged {
             // At-least-once dedup outranks the dead-lane gate: a
             // redelivery of a delivery recorded before the merge
             // answers Duplicate — the recorded row is the replay's
@@ -889,8 +892,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // the merge pass's tuple is the terminal record and its
         // revisit path.
         match &pull {
-            Some(pull) if pull.merged => {}
-            Some(pull) if pull.state == PullState::Closed => {
+            pull if pull.merged => {}
+            pull if pull.state == PullState::Closed => {
                 self.ingest(
                     store,
                     config,
@@ -912,7 +915,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     now_unix_seconds,
                 )?;
             }
-            Some(pull) => {
+            pull => {
                 let head = CommitRevision::new(change.repository.clone(), pull.head_sha.clone())
                     .map_err(|detail| StoreError::Internal { detail })?;
                 // The read is keyed by the delivery that triggered it, not
@@ -943,7 +946,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     now_unix_seconds,
                 )?;
             }
-            None => {}
         }
         Ok(receipt)
     }
