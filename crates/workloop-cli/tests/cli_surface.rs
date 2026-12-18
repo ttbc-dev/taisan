@@ -427,3 +427,67 @@ fn a_full_pending_queue_rejects_without_a_recorded_decision() {
     );
     assert!(lookup["result"].is_null(), "{lookup}");
 }
+
+/// A live claim's `ineligible` refusal is transient (#326): the
+/// envelope carries no recorded command id and `command-result` under
+/// the refused key finds nothing — the same non-persisted contract a
+/// capacity refusal already kept.
+#[test]
+fn a_claim_conflict_rejects_without_a_recorded_decision() {
+    let root = root("claimref");
+    run_at(
+        &root,
+        &[
+            "submit",
+            "--intent",
+            "holder",
+            "--issue",
+            "ops:7",
+            "--issue-revision",
+            "r7",
+            "--issue-digest",
+            "d7",
+            "--idempotency-key",
+            "k-holder",
+        ],
+    );
+
+    let (code, env) = fail_at(
+        &root,
+        &[
+            "submit",
+            "--intent",
+            "overlapping",
+            "--issue",
+            "ops:7",
+            "--issue-revision",
+            "r7",
+            "--issue-digest",
+            "d7",
+            "--idempotency-key",
+            "k-overlap",
+        ],
+    );
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "ineligible", "{env}");
+    assert!(
+        env["command"]["id"].is_null(),
+        "no phantom command id for an unpersisted refusal: {env}"
+    );
+    assert_eq!(env["command"]["idempotency_key"], "k-overlap");
+
+    // Nothing was recorded under the refused key — a resubmit after
+    // the claim clears decides fresh.
+    let lookup = run_at(
+        &root,
+        &[
+            "command-result",
+            "--origin",
+            "cli",
+            "--replay-key",
+            "k-overlap",
+        ],
+    );
+    assert!(lookup["result"].is_null(), "{lookup}");
+}

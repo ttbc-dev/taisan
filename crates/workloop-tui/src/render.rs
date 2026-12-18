@@ -253,13 +253,14 @@ pub fn decision_frame(decision: &CommandDecision) -> String {
             reason,
             current_version,
             evidence,
+            transient,
             ..
         } => {
-            // A capacity refusal persisted no decision: its allocated
+            // A transient refusal persisted no decision: its allocated
             // command id names no ledger row, so the frame reports the
             // deferral without it — the same omission the CLI envelope
             // and the propose batch apply.
-            let head = if *reason == RejectionCode::CapacityExhausted {
+            let head = if *transient || *reason == RejectionCode::CapacityExhausted {
                 "deferred".to_string()
             } else {
                 format!("rejected {}", command_id.0)

@@ -190,17 +190,22 @@ pub fn handle_command(
 
         let decision = decide_attempts(tx, config, req, now_unix_seconds)?;
 
-        // A capacity refusal is transient, not a decision about facts:
-        // persisting it under the caller's idempotency key would replay
-        // the refusal forever — for a selector candidate the key is the
-        // proposal's replay key, and deferral requires the lookup to
-        // find nothing so a later proposal is decided fresh against
-        // then-current capacity (docs/intake-identity-storage.md). Every
-        // other outcome, accepted or rejected, keeps its durable record.
+        // A refusal of a re-checkable condition — capacity, or the
+        // `transient` flag marking an exclusion-marker rejection (#326)
+        // — is not a decision about facts: persisting it under the
+        // caller's idempotency key would replay the refusal forever —
+        // for a selector candidate the key is the proposal's replay
+        // key, and deferral requires the lookup to find nothing so a
+        // later proposal is decided fresh against then-current state
+        // (docs/intake-identity-storage.md). Every other outcome,
+        // accepted or rejected, keeps its durable record.
         if !matches!(
             decision,
             CommandDecision::Rejected {
                 reason: RejectionCode::CapacityExhausted,
+                ..
+            } | CommandDecision::Rejected {
+                transient: true,
                 ..
             }
         ) {
@@ -462,6 +467,49 @@ fn rejected_now(
         current_version: current.map(|w| w.version),
         evidence,
         committed_at: tx.last_seq().unwrap_or(0),
+        transient: false,
+    }
+}
+
+/// A refusal of a re-checkable marker state — like a capacity refusal,
+/// not a decision about facts (#326). `handle_command` does not persist
+/// it under the caller's idempotency key, so an identical resubmission
+/// is decided fresh against then-current exclusion state rather than
+/// replaying a refusal whose marker may since have been superseded.
+fn rejected_transient(
+    tx: &mut dyn TxView,
+    code: RejectionCode,
+    work_id: Option<WorkId>,
+    evidence: Vec<String>,
+) -> CommandDecision {
+    let mut decision = rejected_now(tx, code, work_id, evidence);
+    if let CommandDecision::Rejected { transient, .. } = &mut decision {
+        *transient = true;
+    }
+    decision
+}
+
+/// Re-check a recorded issue claim's liveness before it excludes
+/// anything (#326): the `issue_claims` row is the "one owner per
+/// issue" marker, but the marker holds only while its owner has a
+/// non-terminal Execution. A row that outlived its owner is residue
+/// — released in-transaction rather than trusted — so a dead or
+/// archived Work's leftover marker can never suppress admission.
+/// Returns the still-holding claimant and its live Execution's state
+/// for diagnostics.
+fn live_issue_claim(
+    tx: &mut dyn TxView,
+    issue: &IssueRef,
+) -> Result<Option<(WorkId, ExecutionState)>, StoreError> {
+    let Some(owner) = tx.issue_claim(issue)? else {
+        return Ok(None);
+    };
+    match tx.active_execution(&owner)? {
+        Some(execution) => Ok(Some((owner, execution.state))),
+        None => {
+            tx.apply(&Effect::ReleaseIssueClaims { work_id: owner })?;
+            Ok(None)
+        }
     }
 }
 
@@ -504,6 +552,7 @@ fn check_work(
             current_version: None,
             evidence: vec!["unknown work_id".into()],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if work.version != expected_version {
@@ -514,6 +563,7 @@ fn check_work(
             current_version: Some(work.version),
             evidence: vec![],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     Ok(Ok(work))
@@ -1169,19 +1219,32 @@ fn decide_submit(
         ));
     }
     // A source issue already claimed by live Work is a conflict — the
-    // overlap rule that keeps one owner per issue.
+    // overlap rule that keeps one owner per issue. The claim row is a
+    // marker that is re-checked against the claimant's live state
+    // (#326): a row whose owner holds no non-terminal Execution is
+    // released, never trusted — a dead Work's leftover cannot refuse.
+    // A live claim names every claimed member of the group and the
+    // holder's current Execution state, so a parked holder is told
+    // apart from live contention, and the refusal is a re-checkable
+    // condition — never a replayable decision.
+    let mut claimed: Vec<String> = Vec::new();
+    let mut claimed_by: Option<WorkId> = None;
     for s in sources {
-        if let Some(owner) = tx.issue_claim(&s.issue)? {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(owner.clone()),
-                    vec![format!("issue {} already claimed by {}", s.issue, owner.0)],
-                ),
-                vec![],
+        if let Some((owner, state)) = live_issue_claim(tx, &s.issue)? {
+            claimed_by.get_or_insert(owner.clone());
+            claimed.push(format!(
+                "issue {} already claimed by {} (execution {})",
+                s.issue,
+                owner.0,
+                execution_state_name(&state)
             ));
         }
+    }
+    if !claimed.is_empty() {
+        return Ok((
+            rejected_transient(tx, RejectionCode::Ineligible, claimed_by, claimed),
+            vec![],
+        ));
     }
     // Source issue membership must be unique within the submission.
     let seen: BTreeSet<&IssueRef> = sources.iter().map(|s| &s.issue).collect();
@@ -1211,7 +1274,7 @@ fn decide_submit(
     let pending = tx.pending_queue_count()?;
     if pending >= u64::from(pending_limit) {
         return Ok((
-            rejected_now(
+            rejected_transient(
                 tx,
                 RejectionCode::CapacityExhausted,
                 None,
@@ -1416,7 +1479,11 @@ fn decide_adopt(
     }
     // One owner per change: a live Work already bound to this change
     // request owns its convergence. `current_work_id` returns the
-    // existing owner so the caller can inspect or release it.
+    // existing owner so the caller can inspect or release it. The
+    // bound marker is re-checked against the holder's live state — a
+    // live conflict is a re-checkable condition (#326), never a
+    // replayable decision: once the bound Work settles the same
+    // adoption re-decides fresh.
     let live: Vec<WorkId> = tx
         .nonterminal_executions()?
         .iter()
@@ -1428,7 +1495,7 @@ fn decide_adopt(
         };
         if binding.change == *change && live.contains(&other.id) {
             return Ok((
-                rejected_now(
+                rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
                     Some(other.id.clone()),
@@ -1444,7 +1511,8 @@ fn decide_adopt(
     // The durable `change_bindings` row carries the same one-owner
     // contract on the arm side (#599): it can name a lane or
     // review-arm Work the `change_binding` column never carries, so a
-    // live bound Work refuses adoption the same way. A row naming a
+    // live bound Work refuses adoption the same way — the same
+    // re-checkable condition, never a durable refusal. A row naming a
     // terminal Work does not refuse — the acceptance commit re-binds
     // the row to the admitted Work below.
     let bound_row = tx.change_binding(&change.repository, change.change_request.as_str())?;
@@ -1452,7 +1520,7 @@ fn decide_adopt(
         && live.contains(&existing.work_id)
     {
         return Ok((
-            rejected_now(
+            rejected_transient(
                 tx,
                 RejectionCode::Ineligible,
                 Some(existing.work_id.clone()),
@@ -1543,18 +1611,28 @@ fn decide_adopt(
             vec![],
         ));
     }
+    // Same claim liveness re-check submit applies (#326): a claim row
+    // whose owner holds no non-terminal Execution is released, never
+    // trusted; a live claim refuses the whole group with the holder's
+    // current Execution state named per member.
+    let mut claimed: Vec<String> = Vec::new();
+    let mut claimed_by: Option<WorkId> = None;
     for s in sources {
-        if let Some(owner) = tx.issue_claim(&s.issue)? {
-            return Ok((
-                rejected_now(
-                    tx,
-                    RejectionCode::Ineligible,
-                    Some(owner.clone()),
-                    vec![format!("issue {} already claimed by {}", s.issue, owner.0)],
-                ),
-                vec![],
+        if let Some((owner, state)) = live_issue_claim(tx, &s.issue)? {
+            claimed_by.get_or_insert(owner.clone());
+            claimed.push(format!(
+                "issue {} already claimed by {} (execution {})",
+                s.issue,
+                owner.0,
+                execution_state_name(&state)
             ));
         }
+    }
+    if !claimed.is_empty() {
+        return Ok((
+            rejected_transient(tx, RejectionCode::Ineligible, claimed_by, claimed),
+            vec![],
+        ));
     }
     let seen: BTreeSet<&IssueRef> = sources.iter().map(|s| &s.issue).collect();
     if seen.len() != sources.len() {
@@ -1578,7 +1656,7 @@ fn decide_adopt(
     let pending = tx.pending_queue_count()?;
     if pending >= u64::from(pending_limit) {
         return Ok((
-            rejected_now(
+            rejected_transient(
                 tx,
                 RejectionCode::CapacityExhausted,
                 None,
@@ -2179,18 +2257,28 @@ fn decide_retry(
     }
     // The successor Execution re-acquires the Work's source claims;
     // they were released at terminal settlement. A newer Work owning
-    // any of them blocks the retry.
+    // any of them blocks the retry. The claim row is re-checked
+    // against its owner's live state (#326): a leftover claim of a
+    // Work with no non-terminal Execution — including this Work's own
+    // residue after the failed Execution's release — is released
+    // in-transaction rather than trusted, and a live claim is a
+    // re-checkable condition, not a replayable decision.
     let issue_refs = tx.issue_refs(work_id)?;
     for issue in &issue_refs {
-        if let Some(owner) = tx.issue_claim(issue)?
+        if let Some((owner, state)) = live_issue_claim(tx, issue)?
             && &owner != work_id
         {
             return Ok((
-                rejected_now(
+                rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
                     Some(owner.clone()),
-                    vec![format!("issue {} now owned by {}", issue, owner.0)],
+                    vec![format!(
+                        "issue {} now owned by {} (execution {})",
+                        issue,
+                        owner.0,
+                        execution_state_name(&state)
+                    )],
                 ),
                 vec![],
             ));
@@ -4202,6 +4290,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec![format!("no observed change target for {}", work_id.0)],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if &target.head != expected_head {
@@ -4212,6 +4301,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec![format!("current head {}", target.head)],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     let rounds = tx.rounds_for_work(work_id)?;
@@ -4237,6 +4327,7 @@ fn current_round_for(
             current_version: None,
             evidence,
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     };
     if !round.completeness.starts_with("complete") {
@@ -4247,6 +4338,7 @@ fn current_round_for(
             current_version: None,
             evidence: vec!["latest review round is incomplete".into()],
             committed_at: tx.last_seq()?,
+            transient: false,
         }));
     }
     Ok(Ok((round.clone(), tx.occurrences(&round.id)?)))
@@ -4545,6 +4637,56 @@ fn fix_command_id(tx: &mut dyn TxView, decision: &mut CommandDecision) {
                 .unwrap_or_else(|_| "cmd-unknown".to_string()),
         );
     }
+}
+
+/// #784: the durable record of a mechanically resolved stale seal — the
+/// recorded judgment's sealed target was superseded, and the current
+/// target's complete sealed round carries no undispositioned
+/// occurrences, so the writer admission proceeds on the lane's
+/// authority with no operator command and no fabricated disposition.
+/// One record per (execution, judgment, covering round): the detail
+/// embeds those identities, so a repeated mint under the same staleness
+/// re-resolves silently rather than appending audit noise.
+fn record_stale_seal_resolution(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    judgment: &RoundJudgment,
+    round: &ReviewRound,
+    target: &DiffTarget,
+) -> Result<(), StoreError> {
+    let detail = format!(
+        "judgment {} bound to sealed round {} is superseded by the current diff target head {}; \
+         sealed round {} covers it with no undispositioned finding occurrences — the stale seal \
+         resolved automatically on the lane's authority",
+        judgment.id, judgment.round_id, target.head.object, round.id
+    );
+    let recorded = tx.recovery_decisions(&work.id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "stale_seal_auto_resolved"
+            && d.detail == detail
+    });
+    if recorded {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "stale_seal_auto_resolved".into(),
+            signature: None,
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
 }
 
 /// The dispatch-time admission: `queued → ready` in one transaction —
@@ -4885,21 +5027,68 @@ pub fn admit_queued_role(
     // exists to supersede (#573). The terminal-judgment suppression of a
     // requeue's resolved role lives in `admit_queued` — this seam's mints
     // are all explicit requests.
+    //
+    // A stale seal is an operator hold only while the current target still
+    // owes a human disposition — a complete sealed round on it carrying
+    // occurrences no judgment covers, the same hold
+    // `pause_for_undispositioned_findings` records. Otherwise the hold is
+    // mechanical (#784): the recorded judgment's sealed target is merely
+    // superseded and no finding awaits a decision, so it resolves without
+    // an operator command. While the current head is uncovered the pause
+    // records `AutomaticRequeue` with a `Review` continuation — the
+    // already-scheduled requeue intent fires on its own and the resolved
+    // mint seals the round the next judgment binds. Once a complete round
+    // covers the head the seal resolves on the spot: the writer mint
+    // proceeds and `record_stale_seal_resolution` leaves the attributed
+    // automatic event — head, covering round, lane authority — on the
+    // durable ledger.
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix)
         && let Some(judgment) = tx.latest_judgment(&work.id)?
         && let Some(target) = current_target(tx, &work.id)?
     {
-        let current = latest_round_for_target(tx, &work.id, &target)?
+        let covering = latest_round_for_target(tx, &work.id, &target)?;
+        let current = covering
+            .as_ref()
             .is_some_and(|round| round.id == judgment.round_id);
         if !current {
-            return pause_for_repair(
-                tx,
-                &execution,
-                "target_moved_after_judgment",
-                "the sealed target the recorded judgment binds no longer matches the current diff target; a new judgment is required",
-                vec![RepairPrerequisite::OperatorDecision],
-                now_unix_seconds,
-            );
+            let undispositioned = match &covering {
+                Some(round) if round.completeness == "complete" => {
+                    !tx.occurrences(&round.id)?.is_empty()
+                        && tx.judgment_for_round(&round.id)?.is_none()
+                }
+                _ => false,
+            };
+            if undispositioned {
+                return pause_for_repair(
+                    tx,
+                    &execution,
+                    "target_moved_after_judgment",
+                    "the sealed target the recorded judgment binds no longer matches the current diff target; a new judgment is required",
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                );
+            }
+            if let Some(round) = &covering
+                && round.completeness == "complete"
+            {
+                record_stale_seal_resolution(tx, &work, &execution, &judgment, round, &target)?;
+            } else {
+                return pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    "target_moved_after_judgment",
+                    &format!(
+                        "the sealed target the recorded judgment binds no longer matches the \
+                         current diff target and no unjudged finding occurrences stand on head \
+                         {}; a fresh sealed round is owed — automatic requeue authorized on the \
+                         lane's authority",
+                        target.head.object
+                    ),
+                    vec![RepairPrerequisite::AutomaticRequeue],
+                    Some(InvocationRole::Review),
+                    now_unix_seconds,
+                );
+            }
         }
     }
 
@@ -4967,8 +5156,9 @@ pub fn admit_queued_role(
             })?;
         }
     }
-    // A paused/resumed Execution also retains its capacity slot; only a
-    // fresh admission must find a free one.
+    // A `waiting` Execution re-admitting under this seam (a Review or
+    // InvariantCheck mint) already holds its slot; anything else is a
+    // fresh admission and must find a free one.
     let holds_slot = tx
         .slot_holders()?
         .iter()
@@ -4978,6 +5168,34 @@ pub fn admit_queued_role(
             execution_id: execution_id.clone(),
             reason: "capacity_exhausted".into(),
             diagnostic: "no free capacity slot".into(),
+        })?;
+        return Ok(None);
+    }
+
+    // The bound endpoint's single execution slot is the one per-pool cap
+    // (remote-executor.md §2.3) — probed here, inside the same
+    // transaction that decides the global claim, so both caps read one
+    // ledger snapshot (#324). A busy endpoint defers this Execution
+    // while it is still `queued`: it claims no global slot, so a
+    // saturated endpoint stalls only its own pool's work. The probe
+    // excludes the request id this mint would write — the id is unique
+    // per attempt, so nothing bound can ever name it, and a never-yet
+    // minted request can never fence itself.
+    let binding = placement.binding_for(&role);
+    if let Some(endpoint) = &binding.endpoint
+        && crate::capacity::remote_slot_busy(
+            tx,
+            &endpoint.endpoint_id,
+            &format!("{}:inv:{}", execution.id.0, execution.invocations_used),
+        )
+    {
+        tx.apply(&Effect::RecordDeferral {
+            execution_id: execution_id.clone(),
+            reason: "remote_slot_busy".into(),
+            diagnostic: format!(
+                "endpoint {} execution slot occupied by a possibly-live writer",
+                endpoint.endpoint_id
+            ),
         })?;
         return Ok(None);
     }
@@ -5033,7 +5251,7 @@ pub fn admit_queued_role(
         // schema version/config digest the decision resolved under —
         // records with the request and is immutable. A configuration
         // reload binds only requests admitted after it.
-        placement: Some(placement.binding_for(&role)),
+        placement: Some(binding),
         resume_note,
     };
     let mut next = execution.clone();
@@ -5058,6 +5276,16 @@ pub fn admit_queued_role(
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
         next.resume_note = None;
     }
+    // The claim lands before the state transition: `UpdateExecution`'s
+    // bound claim would otherwise see no held row and take a second one
+    // — the bound arm only fills a genuinely unheld holding-state
+    // resident, so the explicit claim must already stand when it runs
+    // (#324 review).
+    if !holds_slot {
+        tx.apply(&Effect::ClaimSlot {
+            execution_id: execution_id.clone(),
+        })?;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next.clone(),
         expected_state: execution.state.clone(),
@@ -5079,11 +5307,6 @@ pub fn admit_queued_role(
         usage.fix_invocations_used += 1;
     }
     tx.apply(&Effect::UpdateWorkUsage { usage })?;
-    if !holds_slot {
-        tx.apply(&Effect::ClaimSlot {
-            execution_id: execution_id.clone(),
-        })?;
-    }
     for res in resources {
         // Resources this Execution already holds stay held.
         if tx.reservation(&res.key())?.is_some() {
@@ -6689,7 +6912,7 @@ fn trigger_conflict_repair(
     }
     let issue_refs = tx.issue_refs(work_id)?;
     for issue in &issue_refs {
-        if let Some(owner) = tx.issue_claim(issue)?
+        if let Some((owner, _)) = live_issue_claim(tx, issue)?
             && &owner != work_id
         {
             return escalate_conflict(
@@ -10903,6 +11126,16 @@ fn terminal_report_outcome(
             && invocation_id == &invocation.id
         {
             return Ok(match classification {
+                // `commit_screen_refused` is orchestrator-retryable by
+                // contract (#780 / coding-worker #560): the custody
+                // screen refused the staged diff, so the produce is
+                // terminally empty and #577's bounded requeue — never
+                // this settle — owns the retry under the invocation and
+                // fix budgets. Returning `None` keeps the report the
+                // lane's own evidence question; a refused report over a
+                // produce that somehow landed artifacts keeps its
+                // ordinary reading either way.
+                ReportClassification::Failure { code } if code == "commit_screen_refused" => None,
                 ReportClassification::Failure { code } => Some(TerminalReport::Failure {
                     code: "worker_report_failure",
                     detail: format!("worker report classified failure ({code})"),
@@ -11059,6 +11292,12 @@ fn classify_review_failure(
             | "max_turns_reached"
             | "output_limit_reached"
             | "internal_error" => ReviewFailureClass::Transient,
+            // The managed-commit custody refusal is orchestrator-
+            // retryable by contract (#780): the worker never retries
+            // in-run, but a subsequent Invocation carrying the refusal
+            // evidence can fix forward — so it spends the same bounded
+            // account, never a deterministic park.
+            "commit_screen_refused" => ReviewFailureClass::Transient,
             // `provider_refused`, `invalid_request`, `unsupported_role`
             // — and any future code: a deterministic verdict parks
             // rather than retrying blind.
@@ -13824,6 +14063,17 @@ mod lifecycle_tests {
                     code: "internal_error".into(),
                 },
                 Some("internal_error"),
+                Some(FC::Transient),
+            ),
+            // The custody-screen refusal is orchestrator-retryable by
+            // contract (#780): a subsequent Invocation carrying the
+            // refusal evidence fixes forward, so it spends the bounded
+            // account like every other transient.
+            (
+                &RC::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                Some("commit_screen_refused"),
                 Some(FC::Transient),
             ),
             (

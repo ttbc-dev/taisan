@@ -27,7 +27,7 @@ use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
-    ProcessStateFact, RefRelation,
+    ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::ProcessControlPort;
@@ -14425,6 +14425,326 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
             "{key}: the sweep pass mints no re-drive request"
         );
     }
+}
+
+/// #780: `commit_screen_refused` is the one `failed` verdict the
+/// orchestrator retries — the managed-commit custody screen refused
+/// the staged diff, so the produce settles terminally empty and
+/// #577's bounded requeue owns the re-drive, never the
+/// `worker_report_failure` settle. The retried request carries the
+/// report's bounded `reason.refusal` evidence as the marked
+/// `commit-screen-refusal:` `constraints` entry — rendered into the
+/// retained goal body the same way the resume note is.
+#[test]
+fn a_commit_screen_refused_report_requeues_with_refusal_evidence() {
+    let root = tmp_root("refusal-retry");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    // The retained report bytes a collection keeps: `reason.refusal`
+    // carries closed pattern-class labels and flagged coordinates —
+    // never the matched literals themselves.
+    let report_json = serde_json::json!({
+        "claimed_checks": [],
+        "claimed_head": null,
+        "continuation": {"report_refs": [], "workspace_commit": null},
+        "findings": [],
+        "format_version": "taisan.worker.report/2",
+        "invariant_items": [],
+        "invocation_id": "inv-current",
+        "reason": {
+            "code": "commit_screen_refused",
+            "refusal": {
+                "locations": [
+                    {"file": "src/config.ts", "line": 42, "pattern_class": "private_key_block"},
+                    {"pattern_class": "token_assignment"}
+                ],
+                "pattern_classes": ["private_key_block", "token_assignment"],
+                "sentinel_form": "sk-ant-sentinel-<label>"
+            }
+        },
+        "report_digest": "d".repeat(64),
+        "request_digest": "d".repeat(64),
+        "request_id": rid,
+        "role": "coding",
+        "status": "failed"
+    });
+    let report_bytes = serde_json::to_vec(&report_json).unwrap();
+    let bodies = BodyStore::new(state_root.to_path_buf());
+    let body_id = bodies
+        .retain(store.body_catalog(), CAS_CATEGORY, &report_bytes, NOW, None)
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-current".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: Some(WorkerReportEvidence {
+                    body_id,
+                    bytes: report_bytes.len() as u64,
+                    truncated: false,
+                }),
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The custody refusal is orchestrator-retryable: the parked
+    // Execution re-drives the producing role through the ordinary
+    // admission seam, never the `worker_report_failure` settle.
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "a refused empty produce requeues, never settles: {exec:?}"
+    );
+    assert_eq!(exec.terminal_code, None, "no terminal outcome: {exec:?}");
+    let retry = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e && r.request_id != rid)
+        .expect("the requeue minted a producing request");
+
+    // The retry's request context carries the bounded refusal
+    // evidence as the marked trailing constraint — identical inside
+    // the retained goal body.
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &retry,
+        "inv-retry",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding {
+        goal, constraints, ..
+    } = &wire.task
+    else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    let entry = constraints
+        .iter()
+        .find(|c| c.starts_with(REFUSAL_CONSTRAINT_PREFIX))
+        .expect("the retry carries the marked refusal entry");
+    assert!(
+        entry.contains("sk-ant-sentinel-<label>")
+            && entry.contains("private_key_block@src/config.ts:42")
+            && entry.contains("token_assignment (unattributed)"),
+        "coordinates and the sentinel form forward: {entry}"
+    );
+    assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+    let resolved = bodies
+        .resolve_at(store.body_catalog(), CAS_CATEGORY, &goal.body_ref)
+        .unwrap()
+        .expect("goal body resolves");
+    let goal_text = String::from_utf8(resolved.bytes).unwrap();
+    assert!(
+        goal_text.contains(entry.as_str()),
+        "the retained goal renders the same entry: {goal_text}"
+    );
+}
+
+/// The marker still forwards when the retained report carried no
+/// `reason.refusal` member — or the fact kept no bytes at all: the
+/// durable classification, not the body, is the evidence a refusal
+/// happened, and the retry is told to re-check its diff (#780).
+#[test]
+fn a_commit_screen_refused_report_without_evidence_forwards_the_bare_marker() {
+    let root = tmp_root("refusal-bare");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-bare", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-current".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let retry = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e && r.request_id != rid)
+        .expect("the requeue minted a producing request");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &retry,
+        "inv-retry",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    let entry = constraints
+        .iter()
+        .find(|c| c.starts_with(REFUSAL_CONSTRAINT_PREFIX))
+        .expect("the retry carries the bare refusal marker");
+    assert!(
+        entry.contains("carried no refusal evidence"),
+        "the fallback marker names the missing evidence: {entry}"
+    );
+}
+
+/// The refusal evidence binds the freshest producing outcome only: a
+/// successor whose accepted report is anything else forwards nothing —
+/// an older refusal is consumed context, never a permanent rider on
+/// every later request (#780).
+#[test]
+fn a_later_non_refusal_report_forwards_no_refusal_evidence() {
+    let root = tmp_root("refusal-stale");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-stale", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-refused", &rid, InvocationState::Done);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-refused".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // The retried writer then finished without a report — the newest
+    // producing outcome is `absent`, so the consumed refusal forwards
+    // nothing.
+    insert_writer(
+        &store,
+        &e,
+        "inv-retried",
+        "req-retried",
+        InvocationState::Done,
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-retried".into()),
+                request_id: "req-retried".into(),
+                classification: ReportClassification::Absent,
+                reason_code: None,
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let request = store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("the admitted request row exists");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-fresh",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert!(
+        constraints
+            .iter()
+            .all(|c| !c.starts_with(REFUSAL_CONSTRAINT_PREFIX)),
+        "a consumed refusal forwards nothing: {constraints:?}"
+    );
 }
 
 /// The empty-produce requeue drains behind the same outstanding-outbox

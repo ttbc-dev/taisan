@@ -1,6 +1,6 @@
--- workloop v33 store: current-state tables enforcing structural
+-- workloop v35 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 33` marks the format; a stamped older file with
+-- `PRAGMA user_version = 35` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -61,7 +61,13 @@
 -- anchoring the no-progress clock at the latest dispatch commit (#748);
 -- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
 -- the CLI `adopt` acceptance commit's re-bind names its own write path
--- instead of sharing `adopted` with the review-arm gate's D2 adoption.
+-- instead of sharing `adopted` with the review-arm gate's D2 adoption;
+-- v34 releases parked live-marker `ineligible` refusals (issue claim
+-- or change binding) persisted before the `transient` flag existed —
+-- the ledger rows delete and their linked intake candidates repair to
+-- `capacity_deferred` (#326); v35 adds the intake_pin_releases
+-- append-only operator pin-release record (#789,
+-- docs/intake-identity-storage.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -76,8 +82,9 @@ CREATE TABLE IF NOT EXISTS id_counters (
 -- Append-only; seq is the global EventSequence (queue order, snapshot
 -- as_of, resume position). alloc_seq inserts a 'tick' row; each applied
 -- effect appends a row too, so positions interleave but stay monotonic —
--- except release_slot, which is recorded exactly when a held row is
--- freed (the log records the mutation, not the attempt).
+-- except release_slot and the transition-bound claim_free_slot, which
+-- are recorded exactly when they mutate the table (the log records the
+-- mutation, not the attempt).
 CREATE TABLE IF NOT EXISTS event_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -813,6 +820,33 @@ CREATE TABLE IF NOT EXISTS intake_settings (
     pending_queue_limit INTEGER NOT NULL CHECK (pending_queue_limit > 0),
     recorded_seq INTEGER NOT NULL
 );
+
+-- One operator release of a proposal replay pin (#789,
+-- docs/intake-identity-storage.md): append-only and immutable. The
+-- released pin's commands row is never deleted; the release advances
+-- the family's effective replay key to `base_key#r<generation>`,
+-- which the next identical proposal submits under and is decided
+-- fresh. `base_key` never carries `#` — the release suffix is the
+-- only `#` a proposal family's derived keys ever gain.
+CREATE TABLE IF NOT EXISTS intake_pin_releases (
+    release_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    base_key TEXT NOT NULL,
+    released_key TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    released_command_id TEXT NOT NULL REFERENCES commands(command_id),
+    released_work_id TEXT REFERENCES works(id),
+    recorded_seq INTEGER NOT NULL,
+    recorded_unix_seconds INTEGER NOT NULL
+);
+
+-- One release per family generation — the durable half of the
+-- single-generation-at-a-time guard the effect's apply-time check
+-- makes transactional.
+CREATE UNIQUE INDEX IF NOT EXISTS intake_pin_releases_family
+    ON intake_pin_releases (origin, actor_kind, actor_id, base_key, generation);
 
 -- ---------------------------------------------------------------------------
 -- Review-arming gate (#311, docs/review-arming.md)

@@ -1,4 +1,5 @@
 pub mod arm;
+pub mod capacity;
 pub mod census;
 pub mod command;
 pub mod coverage;

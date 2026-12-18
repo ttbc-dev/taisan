@@ -35,11 +35,12 @@ use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
-    IssueBodyRef, IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities,
-    ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef,
-    ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence,
-    VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository,
-    WorkerRequestBody, WorkerRequestV2, goal_body_bytes, goal_body_digest,
+    IssueBodyRef, IssueSnapshotBody, REFUSAL_CONSTRAINT_PREFIX, RequestBase, RequestBudget,
+    RequiredCapabilities, ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence,
+    ReviewSourceRef, ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT,
+    VerificationEvidence, VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue,
+    WireRepository, WorkerReportV2, WorkerRequestBody, WorkerRequestV2, goal_body_bytes,
+    goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -736,6 +737,12 @@ struct Durable {
     /// freshness check instead of letting the spec-recorded token go
     /// stale under a `Matches` gate (#703).
     effective_sources: Vec<(String, String)>,
+    /// The newest producing Invocation's accepted report when it
+    /// carried `commit_screen_refused` (#780): `Some` marks the retry
+    /// context owes the bounded refusal evidence — the retained
+    /// report's CAS id, or `None` when the fact kept no bytes (the
+    /// marker still forwards, its coordinates absent).
+    refusal_evidence: Option<Option<String>>,
 }
 
 fn gather(
@@ -823,6 +830,15 @@ fn gather(
         .collect();
     let adopted_binding = if work.provenance == WorkProvenance::Adopted {
         tx.change_binding_for_work(&work.id)?
+    } else {
+        None
+    };
+
+    // The custody-refusal evidence (#780) is producing-lane context
+    // only: Coding and Fix requests scope the newest producing
+    // attempt's accepted report; read-only roles never mint one.
+    let refusal_evidence = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
+        refused_commit_evidence(tx, &work.id)?
     } else {
         None
     };
@@ -945,7 +961,77 @@ fn gather(
         verification,
         adopted_binding,
         effective_sources,
+        refusal_evidence,
     })
+}
+
+/// The newest producing Invocation's first-accepted WorkerReport fact
+/// when it carried `commit_screen_refused` (#780) — the outer `Some`
+/// marks the refusal, the inner carries the retained report's CAS id
+/// (`None` when the fact kept no bytes). Any other verdict — or no
+/// verdict at all — forwards nothing: the retry binds the freshest
+/// producing outcome, never an older refusal a successor already
+/// consumed. "Newest" is the last Coding/Fix Invocation across the
+/// Work's executions in record order; first-accepted wins inside one
+/// Invocation, the same rule `terminal_report_outcome` reads.
+fn refused_commit_evidence(
+    tx: &dyn ReadView,
+    work_id: &workloop_core::domain::WorkId,
+) -> Result<Option<Option<String>>, StoreError> {
+    let mut newest: Option<Option<Option<String>>> = None;
+    for execution in tx.executions_for_work(work_id)? {
+        let mut accepted: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
+        for observation in tx.observations_for_execution(&execution.id)? {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                reason_code,
+                report,
+                ..
+            } = &observation.fact
+            {
+                accepted.entry(invocation_id.0.clone()).or_insert_with(|| {
+                    (reason_code.as_deref() == Some("commit_screen_refused"))
+                        .then(|| report.as_ref().map(|e| e.body_id.clone()))
+                });
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            ) {
+                newest = Some(accepted.get(&invocation.id.0).cloned().flatten());
+            }
+        }
+    }
+    Ok(newest.flatten())
+}
+
+/// Render the `commit_screen_refused` retry context (#780): resolve
+/// the retained report body, parse `reason.refusal`, and bound it to
+/// the marked `constraints` entry the worker contract names — or the
+/// bare marker when the fact kept no bytes or the bytes no longer
+/// resolve or parse. The marker still forwards either way: the durable
+/// fact, not the body, is the evidence a refusal happened, and
+/// forwarding context is never a dispatch refusal.
+fn refusal_constraint(
+    bodies: &BodyStore,
+    catalog: &dyn BodyCatalog,
+    body_id: Option<&str>,
+) -> String {
+    let refusal = body_id
+        .and_then(|id| bodies.resolve(catalog, id).ok().flatten())
+        .and_then(|resolved| serde_json::from_slice::<WorkerReportV2>(&resolved.bytes).ok())
+        .and_then(|report| report.reason.refusal);
+    match refusal {
+        Some(refusal) => refusal.constraint_entry(),
+        None => format!(
+            "{REFUSAL_CONSTRAINT_PREFIX} the previous attempt's managed commit was refused — \
+             the staged diff carried credential-shaped literals. The report carried no refusal \
+             evidence; re-check the staged diff for credential-shaped literals before \
+             re-committing."
+        ),
+    }
 }
 
 /// Build the durable v2 request body for one pending `InvocationRequest`.
@@ -1010,6 +1096,18 @@ pub fn build_request_body(
     // places and the retained goal digest binds it too. Absent a note
     // the list is the spec's constraints verbatim.
     let mut constraints = durable.spec.payload.constraints.clone();
+    // The custody-refusal evidence (#780) rides the same marked
+    // constraints member the resume note uses — the task's closed
+    // member set admits nothing else, and the entry renders into the
+    // retained goal body, so the retry receives it identically in
+    // both places.
+    if let Some(body_id) = &durable.refusal_evidence {
+        constraints.push(refusal_constraint(
+            &dispatch.bodies,
+            catalog,
+            body_id.as_deref(),
+        ));
+    }
     if let Some(note) = &request.resume_note {
         constraints.push(format!("operator-resume-note: {note}"));
     }

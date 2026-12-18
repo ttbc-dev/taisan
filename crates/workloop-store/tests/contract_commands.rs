@@ -194,6 +194,18 @@ fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
         .collect()
 }
 
+/// The `claim_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution took a slot row.
+fn claim_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ClaimSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -2971,8 +2983,13 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
     assert_eq!(
         e.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision],
-        "the pause is a human-decision repair, not an automatic retry"
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "no unjudged findings stand on h2 — the stale seal resolves without an operator command"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the recorded continuation seals a fresh round on the moved head"
     );
     let (slots, requests) = store
         .transact(|tx| Ok((tx.slot_holders()?.len(), tx.pending_requests()?.len())))
@@ -3018,7 +3035,298 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
 }
 
-// ---- Judgment-gate reachability (issues #573, #574) ----
+// ---- Mechanical stale-seal auto-resolution (#784) ----
+
+/// Seed the judged-fix-moved-head setup shared by the #784 tests: a
+/// judgment with a `fix` disposition released on h1, then the produced
+/// head observed as h2 while the Execution waits queued — the exact
+/// stale seal w-148/e-2178 hit.
+fn seed_stale_seal(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    seed_change(store, &work_id, "h1", NOW);
+    seal_review(store, &work_id, "h1", &["f1"]);
+    force_state(store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &judge_request(
+                store,
+                &format!("{key}-j"),
+                &work_id,
+                2,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &release_request(&format!("{key}-r"), &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(store, &e1).state, ExecutionState::Queued);
+    seed_head(store, &work_id, "h2", NOW + 10);
+    (work_id, e1)
+}
+
+/// #784: a stale seal with no unjudged findings on the moved head is
+/// mechanical, not a judgment call — the pause records an automatic
+/// requeue with a `Review` continuation, the scheduled intent fires
+/// without any operator command, and the resolved mint seals the round
+/// the next judgment binds. Findings on that fresh round still pause
+/// for a human disposition.
+#[test]
+fn a_stale_seal_pause_auto_resolves_into_a_fresh_review_round() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar1");
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none(),
+                "the writer mint holds for the uncovered moved head"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a mechanical stale seal authorizes its own continuation"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    // The resolution is recorded as an attributed automatic event —
+    // which act (the admission gate's stale-seal resolution), against
+    // which head, on whose authority.
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .find(|d| d.classification == "target_moved_after_judgment")
+        .expect("the pause records its recovery decision");
+    assert_eq!(
+        recorded.prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert!(
+        recorded.detail.contains("h2") && recorded.detail.contains("automatic requeue"),
+        "the record names the moved head and the automatic authority: {}",
+        recorded.detail
+    );
+
+    // No operator command: the scheduled requeue intent fires, and the
+    // resolved Review mints the round for the moved head.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 40)?.is_some(),
+                "the resolved Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the re-review request is minted without an operator command"
+    );
+
+    // The fresh round's findings still pause for a human disposition —
+    // auto-resolution never decides a finding.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "undispositioned occurrences on the new round hold for judge-findings"
+    );
+}
+
+/// #784: a complete sealed round already covering the moved head with
+/// no undispositioned occurrences resolves the stale seal on the spot —
+/// the writer admits without an operator command, and the ledger
+/// records the attributed automatic event exactly once.
+#[test]
+fn a_complete_round_covering_the_moved_head_releases_the_stale_seal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar2");
+    seal_review(&store, &work_id, "h2", &[]);
+
+    let covering = store
+        .transact(|tx| workloop_core::work::latest_round_for_target(tx, &work_id, &target("h2")))
+        .unwrap()
+        .expect("the clean h2 round sealed");
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_some(),
+                "the clean covering round resolves the seal — the writer admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "stale_seal_auto_resolved")
+        .collect();
+    assert_eq!(recorded.len(), 1, "one attributed automatic resolution");
+    assert!(
+        recorded[0].detail.contains("h2")
+            && recorded[0].detail.contains(&covering.id)
+            && recorded[0].detail.contains("lane's authority"),
+        "the record names head, covering round, and authority: {}",
+        recorded[0].detail
+    );
+
+    // A repeated admission under the same staleness re-resolves
+    // silently — the ledger does not append a duplicate event.
+    force_state(&store, &e1, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "stale_seal_auto_resolved")
+            .count(),
+        1,
+        "the resolution dedupes on (execution, judgment, covering round)"
+    );
+}
+
+/// #784: a manual `resume` issued ahead of the automatic resolution
+/// stays valid — it fires the authorized continuation early — and the
+/// scheduled intent then retires instead of double-resolving the pause.
+#[test]
+fn a_manual_resume_ahead_of_the_automatic_resolution_is_idempotent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar3");
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The operator's resume lands first: the automatic requeue is
+    // already authorized, so the Command is eligible.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ar3-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work_id.clone(),
+                    expected_work_version: 4,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 30,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+
+    // The scheduled intent observes the resolved pause and retires —
+    // it does not requeue a second time.
+    fire_due_recovery(&store, NOW + 40);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the retired intent does not re-fire the resolved pause"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().all(|i| {
+            !(i.execution_id.as_ref() == Some(&e1)
+                && i.kind == "requeue"
+                && i.state == RecoveryIntentState::Pending)
+        }),
+        "no requeue intent stays pending past the manual resolution: {intents:?}"
+    );
+}
+
+/// #784: undispositioned occurrences on the moved head's covering round
+/// are a real judgment pause, never an automatic resolution — the
+/// writer gate keeps the operator hold.
+#[test]
+fn undispositioned_findings_on_the_moved_head_keep_the_operator_hold() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar4");
+    // A complete round seals on h2 with occurrences and no judgment —
+    // the level-triggered findings gate may already have parked the
+    // Execution; force the queued mint to exercise the writer gate.
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    force_state(&store, &e1, ExecutionState::Queued);
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unjudged occurrences on the current target keep the human hold"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sealed target")),
+        "the stale-seal pause reason is recorded: {:?}",
+        e.pause_reason
+    );
+
+    // The scheduled requeue intent holds on the operator prerequisite —
+    // firing changes nothing.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold never resolves automatically"
+    );
+}
 
 /// A 40-hex commit object spelling — the adopt binding pins exact
 /// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
@@ -4355,14 +4663,14 @@ fn a_terminal_update_records_the_release_it_performs() {
     );
 }
 
-/// #593: a decide path that also pushes `Effect::ReleaseSlot` records the
-/// release exactly once — the release bound to the terminal
-/// `UpdateExecution` and the pushed effect must never mint two records
-/// for the one release the commit performed.
+/// #593/#324: a settle path that also pushes `Effect::ReleaseSlot`
+/// records the release exactly once — the release bound to the
+/// non-holding `UpdateExecution` and the pushed effect must never mint
+/// two records for the one release the commit performed.
 #[test]
 fn a_decide_emitted_release_is_not_double_recorded() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) =
+    let (_work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
     store
         .transact(|tx| {
@@ -4370,35 +4678,46 @@ fn a_decide_emitted_release_is_not_double_recorded() {
             Ok(())
         })
         .unwrap();
-    // Carry the held row into `paused` — the #593 shape — so the cancel
-    // has a real release to perform alongside its pushed ReleaseSlot.
-    force_state(&store, &e1, ExecutionState::Paused);
+    // Carry the held row into `stopping` — a holding state, so the row
+    // stays — and give the settle its recorded writer; the
+    // `ProcessState::Exited` fact then drives `settle_after_writer_gone`,
+    // which emits `UpdateExecution` plus the pushed `ReleaseSlot` in the
+    // same commit.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
-
-    accepted(
-        &handle_command(
-            &store,
-            &config(),
-            &req(
-                "dr2",
-                CommandBody::Cancel {
-                    work_id,
-                    expected_work_version: 1,
-                    execution_id: None,
-                },
-            ),
-            NOW,
-        )
-        .unwrap(),
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-dr1"),
+        }],
     );
 
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-dr1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
     assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
     let releases = release_records(&store, &e1);
     assert_eq!(
         releases.len(),
         1,
-        "the transition emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
+        "the settle emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
     );
 }
 
@@ -4416,7 +4735,9 @@ fn a_release_before_a_terminal_update_is_recorded_once() {
             Ok(())
         })
         .unwrap();
-    force_state(&store, &e1, ExecutionState::Paused);
+    // `stopping` is the holding state that carries the row into the
+    // commit — `paused`/`queued` can never hold under #324's rule.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
 
     let mut e = read_execution(&store, &e1);
@@ -4482,6 +4803,361 @@ fn a_release_that_frees_nothing_mints_no_record() {
         }],
     );
     assert!(release_records(&store, &phantom).is_empty());
+}
+
+/// #324: the accounting rule is one predicate — `paused` and `queued`
+/// provably hold nothing, so a transition into either frees a retained
+/// row in the same commit, exactly as a terminal transition does. The
+/// writer-serving states retain it: `stopping` and `uncertain` hold
+/// until writer-stop or fencing proof settles the record.
+#[test]
+fn a_transition_into_a_nonholding_state_releases_the_held_row() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nh1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // The terminal-blocked states retain: a status label never
+    // releases — only writer proof does.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(held(&store), 1, "stopping retains the slot");
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "uncertain retains the slot");
+
+    // `paused` provably holds none — the bound release frees the row
+    // the same commit the transition lands, no ReleaseSlot effect
+    // required.
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+
+    // `queued` provably holds none the same way: a retained row on a
+    // queued record — the leak shape a skipped release used to leave —
+    // frees on the next transition into a non-holding state.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    assert_eq!(held(&store), 1);
+    force_state(&store, &e1, ExecutionState::Queued);
+    assert_eq!(held(&store), 0, "entering queued freed the row");
+}
+
+/// #324 review: the claim side binds the same way — an update landing an
+/// Execution in a holding state with no held row claims a free one in
+/// the same commit, so a `queued`/`paused` record suppressed or
+/// discharged into `waiting` physically holds the slot the accounting
+/// rule counts it under. A holder never takes a second row, and a
+/// saturated pool claims nothing — the transition still commits. Each
+/// bound claim is a *logged* claim: `event_log` holds an
+/// `Effect::ClaimSlot` record per row actually taken, so the audit log
+/// cannot diverge from the live table.
+#[test]
+fn a_transition_into_a_holding_state_claims_a_free_row() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_w1, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc1"), NOW).unwrap());
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc2"), NOW).unwrap());
+    let (_w3, e3) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc3"), NOW).unwrap());
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // `waiting` holds one slot: a never-admitted `queued` record parked
+    // on the settle lane claims a free row, and the row is released and
+    // re-claimed across the `waiting → paused → waiting` span. Each
+    // actual claim leaves its own `claim_slot` record — never a phantom
+    // record for a no-op transition.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    assert_eq!(claim_records(&store, &e1).len(), 1, "the claim is logged");
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+    assert_eq!(
+        claim_records(&store, &e1).len(),
+        2,
+        "each actual claim is logged once"
+    );
+
+    // A holder never takes a second row across holding-state moves —
+    // and never mints a claim record for the no-op.
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "still exactly one row");
+    assert_eq!(claim_records(&store, &e1).len(), 2, "no phantom record");
+
+    // A saturated pool claims nothing: the suppression/discharge
+    // transition is correctness-mandatory and still commits — `used`
+    // already reads the limit there, and no claim record is minted.
+    force_state(&store, &e2, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2);
+    assert_eq!(claim_records(&store, &e2).len(), 1);
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2, "a full pool commits without a row");
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "a saturated pool mints no record"
+    );
+
+    // The unbacked hold is surfaced, never silent: the capacity view
+    // names the rowless `waiting` resident — the mirror image of
+    // `leaks` — while every row-backed resident stays off the list.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
+}
+
+/// #324 review: the bound claim honors the same saturation rule
+/// admission enforces — a pool at or over the configured limit claims
+/// nothing, even while a free row sits below the bound. After a shrink
+/// leaves a held row past the bound, that overhang still counts toward
+/// `used`: a transition into a holding state must not push `used`
+/// further above the limit — the resident lands `unbacked` and the
+/// transition still commits.
+#[test]
+fn a_shrink_overhang_blocks_the_bound_claim_below_the_bound() {
+    let root = std::env::temp_dir().join(format!("workloop-shrink-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (e2, e3);
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (_w1, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov1"), NOW).unwrap(),
+        );
+        let (_w2, e2_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov2"), NOW).unwrap(),
+        );
+        let (_w3, e3_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov3"), NOW).unwrap(),
+        );
+        e2 = e2_;
+        e3 = e3_;
+        force_state(&store, &e1, ExecutionState::Waiting);
+        force_state(&store, &e2, ExecutionState::Waiting);
+        // e1 drains slot 0 — the freed low row is what used to invite a
+        // claim the overhang should have refused.
+        force_state(&store, &e1, ExecutionState::Paused);
+        assert_eq!(
+            store.transact(|tx| tx.slot_holders()).unwrap().len(),
+            1,
+            "e2 holds slot 1 alone"
+        );
+    }
+    // Reopening with a smaller capacity keeps e2's held row past the
+    // bound: `used` already reads the limit before anything new lands.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_limit()).unwrap(), 1);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the over-limit pool claims nothing — used must not grow past the bound"
+    );
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "no claim record is minted"
+    );
+
+    // The rowless hold is named, not silent — the same surface a
+    // saturated pool uses.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(
+        view.unbacked,
+        vec![e3.clone()],
+        "the overhang hold is named"
+    );
+
+    // When the overhang drains, the resident re-claims on its next
+    // holding-state update.
+    force_state(&store, &e2, ExecutionState::Paused);
+    force_state(&store, &e3, ExecutionState::Uncertain);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "e3 claims once a row below the bound is actually free"
+    );
+    assert_eq!(claim_records(&store, &e3).len(), 1);
+}
+
+/// #324: a terminal-blocked record whose writer is unproven keeps its
+/// slot and the capacity surface reports the hold as
+/// retained-pending-proof, naming the missing proof — the status label
+/// alone never releases, and the hold never reads as a leak while the
+/// writer question is open. Once the writer-stop proof lands the
+/// settle frees the row.
+#[test]
+fn an_unproven_terminal_blocked_record_is_retained_and_surfaced() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("up1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A stop is in flight with no recorded writer proof yet — the
+    // `stopping` label alone releases nothing.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the unproven writer keeps the slot"
+    );
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert!(view.leaks.is_empty(), "an open writer question is no leak");
+    match &view.holders[0].hold {
+        SlotHold::RetainedPendingProof { missing_proof } => assert!(
+            missing_proof.contains("stop or fencing proof"),
+            "the surface names the missing proof: {missing_proof}"
+        ),
+        other => panic!("expected retained_pending_proof, got {other:?}"),
+    }
+
+    // The writer-stop proof lands: the settle emits the terminal
+    // transition and the held row frees.
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-up1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-up1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #324: a provisioned-but-never-started admission releases its
+/// reservation — the refused-before-spawn record leaves `ready` for
+/// `paused` and the held row frees, because no writer can ever appear
+/// for it.
+#[test]
+fn a_never_started_admission_releases_its_reservation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ns1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-ns1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-ns1".into()),
+                reason: "worker rejected the launch".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the never-started record released the slot it can never serve"
+    );
+}
+
+/// #324: held slots with no live holder are first-class on the
+/// capacity surface — a row held by a record that provably holds none
+/// (a `queued` Execution can never hold), or one naming no Execution
+/// record at all, reports as a leak.
+#[test]
+fn a_held_slot_with_no_live_holder_is_reported_as_a_leak() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("lk1"), NOW).unwrap());
+    // The never-admitted record is still `queued`: a raw claim writes
+    // the retained-row leak shape directly.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    // And a row whose holder has no Execution record at all.
+    let ghost = ExecutionId("e-ghost".into());
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: ghost.clone(),
+            })
+        })
+        .unwrap();
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.used, 2);
+    assert_eq!(
+        view.leaks,
+        vec![e1.clone(), ghost.clone()],
+        "both holds report as leaks: {view:?}"
+    );
+    for holder in &view.holders {
+        assert!(
+            matches!(holder.hold, SlotHold::Leak { .. }),
+            "{holder:?} classifies as a leak"
+        );
+    }
 }
 
 /// #593: when the conflict-repair requeue admits cleanly, the released
@@ -11378,7 +12054,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -11443,7 +12119,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11495,7 +12171,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11588,7 +12264,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -11686,7 +12362,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -11795,7 +12471,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -11855,7 +12531,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 33, "the upgrade lands on the current format");
+    assert_eq!(version, 35, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -11937,7 +12613,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -12317,6 +12993,291 @@ fn claimed_source_issue_rejects_the_overlap() {
         )
         .unwrap(),
     );
+}
+
+/// Regression (#326): an `issue_claims` row is a re-checkable marker,
+/// never a permanent veto — a row whose owner holds no non-terminal
+/// Execution is the residue a lost release write left behind: the
+/// gate releases it in-transaction and never trusts it to refuse.
+#[test]
+fn a_stale_claim_is_released_not_trusted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-stale-owner", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    // The stale shape: the Execution is terminal but the claim row
+    // its settle path should have released still names it — the
+    // residue a crash between those writes leaves behind.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(owner.clone()),
+        "the residue row still names the dead owner"
+    );
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-fresh", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&second);
+    assert_ne!(new_owner, owner);
+    // The gate released the residue and re-claimed under the live
+    // Work — the row now names the new owner, not the dead one.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(new_owner)
+    );
+}
+
+/// Regression (#326): a live claim still excludes — and the refusal
+/// names the holder's current Execution state, so a triage-parked
+/// claimant is told apart from live contention.
+#[test]
+fn a_live_refusal_names_the_holders_execution_state() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-holder", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    let (_, holder_exec) = accepted_with_execution(&first);
+    // Parked the way triage leaves a Work — non-terminal, so its
+    // marker stays live.
+    force_state(&store, &holder_exec, ExecutionState::Paused);
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-parked-overlap", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&second), RejectionCode::Ineligible);
+    match &second {
+        CommandDecision::Rejected { evidence, .. } => assert!(
+            evidence.iter().any(|e| e.contains("(execution paused)")),
+            "the refusal must name the holder's live state: {evidence:?}"
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): a claim-conflict refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the marker freed is decided fresh,
+/// not replayed as a stale rejection.
+#[test]
+fn a_claim_refusal_is_rechecked_never_replayed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck-owner", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &actor(),
+                "k-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a claim-conflict refusal must never persist for replay"
+    );
+    // The marker frees the way residue does: the owner's Execution
+    // went terminal and the release write never reached the row.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    // The identical resubmission is re-decided — admitted, the stale
+    // residue released in-transaction, never replayed as refused.
+    let retried = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&retried);
+    assert_ne!(new_owner, owner);
+}
+
+/// Regression (#326): a grouped submission resolves every member's
+/// marker — one live claim refuses the whole group and the refusal
+/// names each claimed member with its holder; a group whose claimed
+/// members are all stale residue is admitted.
+#[test]
+fn a_grouped_submit_names_every_live_claim() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (owner_a, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-a", vec![source(41)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let (owner_b, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-b", vec![source(42)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group", vec![source(41), source(42), source(43)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    match &refused {
+        CommandDecision::Rejected { evidence, .. } => {
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-41") && e.contains(&owner_a.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-42") && e.contains(&owner_b.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): the grouped gate re-checks each member's marker
+/// the same way — a group whose only claimed member is stale residue
+/// is admitted and the residue released.
+#[test]
+fn a_group_with_only_stale_claims_is_admitted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (_, owner_exec) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-stale", vec![source(51)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    let group = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group-fresh", vec![source(51), source(52)]),
+        NOW,
+    )
+    .unwrap();
+    accepted(&group);
+}
+
+/// Regression (#326): retry re-checks the Work's claim rows too — a
+/// failed Execution whose release write never reached its claim row
+/// leaves residue that must be released in-transaction, never wedged
+/// on by the successor's `InsertIssueClaims`.
+#[test]
+fn retry_rechecks_and_releases_stale_self_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-retry-claim", vec![source(61)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    // The stale shape: E1's claim release never reached the row —
+    // `issue_key` is the primary key, so an un-released residue would
+    // wedge the successor's re-claim on a constraint.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id.clone()),
+        "the residue row still names this Work"
+    );
+    let d = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &req(
+            "k-retry",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    // The residue was released and re-claimed under the same Work —
+    // the row is still held, by the still-live owner.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id)
+    );
+    assert_ne!(e2, e1);
 }
 
 /// Regression (upgrade): claims and immutable membership rows
@@ -16152,12 +17113,188 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33, "the upgrade lands on the current format");
+        assert_eq!(version, 35, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
+}
+
+/// #326 upgrade path: a live-marker conflict `ineligible` refusal
+/// persisted before `CommandDecision::Rejected.transient` existed is
+/// a parked exclusion marker — it would replay verbatim forever even
+/// after the claim or binding released. The v34 upgrade deletes that
+/// ledger row (linked candidates repair to `capacity_deferred`) so
+/// the same replay identity re-decides fresh, while a fact-based
+/// `ineligible` keeps its durable record.
+#[test]
+fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
+    let root = temp_root("cutover-v34-parked");
+    let db = root.join("store.db");
+    let request = submit("k-parked");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // The row exactly as pre-change code persisted it: a rejected
+        // `ineligible` decision with no `transient` member and the
+        // claim-conflict evidence string, keyed to this request's
+        // replay identity so a resubmission would replay it.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                request.origin.0,
+                "human",
+                "op",
+                request.idempotency_key,
+                payload_digest(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                canonical_payload(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                "cmd-parked",
+                "{\"status\":\"rejected\",\"command_id\":\"cmd-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_owner\",\"current_version\":null,\"evidence\":[\"issue i_7 already claimed by w_owner\"],\"committed_at\":4}",
+                4,
+            ],
+        )
+        .unwrap();
+        // The same pre-change persistence shape for an adopt's live
+        // change-binding conflict — a parked marker that must release
+        // alongside the claim-conflict row.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-adopt-parked', 'd', X'00', 'cmd-adopt-parked', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-adopt-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_bound\",\"current_version\":null,\"evidence\":[\"change request cr_9 already bound to w_bound\"],\"committed_at\":5}', 5)",
+            [],
+        )
+        .unwrap();
+        // A fact-based `ineligible` refusal is durable by contract and
+        // must survive the cleanup.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-fact', 'd', X'00', 'cmd-fact', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-fact\",\"reason\":\"ineligible\",\"current_work_id\":\"w_x\",\"current_version\":null,\"evidence\":[\"retry requires a confirmed failed Execution\"],\"committed_at\":6}', 6)",
+            [],
+        )
+        .unwrap();
+        // A run row and the two link-bearing candidate statuses
+        // pointing at the parked decision.
+        conn.execute_batch(
+            "INSERT INTO intake_runs (run_id, trigger, selector_id, \
+             selector_version, policy_revision, state, request_payload, \
+             request_digest, owner_pid, owner_started_at, owner_nonce, \
+             created_unix_seconds, recorded_seq) \
+             VALUES ('r-parked', 'manual', 'sel', 1, 0, 'interrupted', X'00', 'd', \
+             1, 't', 'n', 0, 0); \
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) VALUES \
+             ('r-parked', 0, 'pk-1', 'proposal/sel:pk-1', X'00', 'd', \
+             'rejected', 'ineligible', 'cmd-parked', NULL, 4, 0), \
+             ('r-parked', 1, 'pk-2', 'proposal/sel:pk-2', X'00', 'd', \
+             'replayed', 'ineligible', 'cmd-parked', NULL, 4, 0); \
+             PRAGMA user_version=33;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 35, "the upgrade lands on the current format");
+        let parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "the parked claim-conflict refusal is released");
+        let adopt_parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-adopt-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            adopt_parked, 0,
+            "the parked binding-conflict refusal is released"
+        );
+        let fact: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-fact'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 1, "a fact-based ineligible keeps its durable record");
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, command_id, work_id, committed_seq \
+                 FROM intake_candidates ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap();
+        let mut repaired = 0;
+        for row in rows {
+            let (status, command_id, work_id, committed_seq) = row.unwrap();
+            assert_eq!(status, "capacity_deferred");
+            assert!(
+                command_id.is_none() && work_id.is_none() && committed_seq.is_none(),
+                "a released decision's candidate carries no decision links"
+            );
+            repaired += 1;
+        }
+        assert_eq!(repaired, 2);
+    }
+    // The same replay identity re-decides fresh — the parked refusal
+    // is gone — and the new decision replays durably from now on.
+    let decision = handle_command(&store, &config(), &request, NOW).unwrap();
+    accepted(&decision);
+    let replayed = handle_command(&store, &config(), &request, NOW).unwrap();
+    match (&decision, &replayed) {
+        (
+            CommandDecision::Accepted {
+                command_id: first, ..
+            },
+            CommandDecision::Accepted {
+                command_id: second, ..
+            },
+        ) => assert_eq!(
+            first, second,
+            "the fresh decision replays under the same key"
+        ),
+        _ => panic!("expected accepted decisions, got {decision:?} then {replayed:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #577: a produce that settles `invalid:nothing_produced` can never

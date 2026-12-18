@@ -389,6 +389,10 @@ fn an_unparseable_selector_section_is_refused_at_the_propose_boundary() {
     }
 }
 
+/// A claim-conflict refusal is transient (#326): nothing was recorded
+/// under the proposal's replay key, so the item is `deferred` — not
+/// `rejected` — and carries no command id `command-result` could never
+/// resolve. Later proposals still admit.
 #[test]
 fn a_rejected_proposal_does_not_abort_the_batch() {
     let root = root("propose-partial");
@@ -426,11 +430,28 @@ fn a_rejected_proposal_does_not_abort_the_batch() {
         &["propose", "--snapshot", &snapshot.to_string_lossy()],
     );
     let proposals = result["result"]["proposals"].as_array().unwrap();
-    // One item's rejection is data; later proposals are still admitted.
+    // One item's refusal is data; later proposals are still admitted.
     assert_eq!(proposals.len(), 2, "{result}");
-    assert_eq!(proposals[0]["status"], "rejected");
+    assert_eq!(proposals[0]["status"], "deferred");
     assert_eq!(proposals[0]["reason_code"], "ineligible");
+    assert!(
+        proposals[0].get("command_id").is_none(),
+        "an unpersisted refusal names no command: {proposals:?}"
+    );
     assert_eq!(proposals[1]["status"], "accepted");
+    // The replay key resolves to nothing — no decision was saved.
+    let replay_key = proposals[0]["replay_key"].as_str().unwrap();
+    let lookup = run_at(
+        &root,
+        &[
+            "command-result",
+            "--origin",
+            "selector",
+            "--replay-key",
+            replay_key,
+        ],
+    );
+    assert!(lookup["result"].is_null(), "{lookup}");
     let list = run_at(&root, &["work-list"]);
     assert_eq!(list["result"]["items"].as_array().unwrap().len(), 2);
 }

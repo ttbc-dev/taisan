@@ -271,6 +271,24 @@ the remote `nothing_produced`, matching the local
 leaving any other bytes is real work the per-artifact verdicts
 judge.
 
+The custody screen is the one refusal inside managed custody (#780):
+before the managed commit is written it checks the staged diff for
+credential-shaped literals — a private-key block, a token-shaped
+assignment, the sentinels the screen itself mints — and refuses the
+commit when any fire. The Worker then reports `status: failed` with
+`reason.code: commit_screen_refused` and an optional `reason.refusal`
+member carrying bounded evidence: the closed pattern-class labels,
+the flagged `file:line` coordinates, and the marked sentinel shape
+the literals rename to — never the matched bytes. The refusal leaves
+the branch unmoved, so the produce reads `nothing_produced` and the
+verdict is orchestrator-retryable rather than terminal: the
+empty-produce requeue re-drives the producing role under the ordinary
+admission seam, and the retried request carries the bounded evidence
+as a marked `commit-screen-refusal:` `constraints` entry ([v0.3
+contract](v0.3.md) §4, §6.2). A `commit_screen_refused` under any
+other status is a malformed report, and any other `failed` reason
+keeps the terminal `worker_report_failure` settle.
+
 ### Ownership
 
 | Step | Producer | Consumer | Durable record |
