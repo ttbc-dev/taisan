@@ -3123,14 +3123,34 @@ fn update_execution(
             current_state: current,
         });
     }
-    // A terminal Execution holds no capacity slot: the release is bound to
-    // the durable terminal transition itself, not to whether the deciding
-    // path remembered to push `Effect::ReleaseSlot` — a path that skipped it
-    // (or a `paused`/`queued` Execution still holding a retained row) would
-    // otherwise leak the slot forever (#593). The release is a logged one:
-    // `release_slot` records it on `event_log` when a held row is freed.
-    if e.state.is_terminal() {
+    // A non-holding state carries no capacity slot: the release is bound
+    // to the durable transition itself, not to whether the deciding path
+    // remembered to push `Effect::ReleaseSlot` — a path that skipped it
+    // (or a `paused`/`queued` Execution still holding a retained row)
+    // would otherwise leak the slot forever. #593 bound the release to
+    // terminal transitions; #324 generalizes the same rule to every
+    // non-holding state — `paused` and `queued` provably hold none
+    // (`ExecutionState::holds_capacity` is the one accounting rule), so
+    // a transition into either frees a retained row the same commit.
+    // The release is a logged one: `release_slot` records it on
+    // `event_log` when a held row is freed.
+    //
+    // The claim side binds the same way (#324 review): a holding-state
+    // resident with no row — a `queued`/`paused` Execution suppressed or
+    // discharged into `waiting` — claims a free row in the transition's
+    // own commit, so the accounting rule's "waiting holds one slot" is a
+    // ledger fact and not only a release boundary. A pool at or over the
+    // configured limit claims nothing — the held count, not just a free
+    // row below the bound, decides; shrink overhang leaves `used` at or
+    // over the limit and the transition is correctness-mandatory and
+    // cannot be refused — the resident lands `unbacked` and re-claims on
+    // a later update or competes at re-admission.
+    // The claim is logged the same way: `claim_free_slot` records it on
+    // `event_log` when a row is taken.
+    if !e.state.holds_capacity() {
         release_slot(tx, &e.id)?;
+    } else {
+        claim_free_slot(tx, &e.id)?;
     }
     Ok(())
 }
@@ -3153,6 +3173,48 @@ fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreErro
             params![
                 "effect",
                 json(&Effect::ReleaseSlot {
+                    execution_id: execution_id.clone(),
+                })?,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Claim a free capacity-slot row for `execution_id` when it holds none
+/// — the conditional mirror of [`release_slot`], bound to the same
+/// durable transition (#324 review). A `waiting` resident's `waiting →
+/// queued` requeue releases and re-claims at admission; a resident that
+/// never passed admission would otherwise sit in a holding state the
+/// accounting rule counts without the row to back it. A holder keeps
+/// its single row (the `NOT EXISTS` guard — `Effect::ClaimSlot` stays
+/// the explicit, error-on-full claim), and a pool at or over the
+/// configured limit claims nothing: saturation is the held-count rule
+/// admission enforces (`slot_holders().len() >= slot_limit()`), so a
+/// free row below the bound does not alone authorize a claim — after a
+/// shrink leaves rows held past the bound, a free low row would
+/// otherwise push `used` above the limit the configuration sets.
+/// The claim is a logged one — an `Effect::ClaimSlot` record lands on
+/// `event_log` exactly when a row is taken, so the audit log never
+/// diverges from the live table (the log records the mutation, not the
+/// attempt, same as the release side).
+fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreError> {
+    let n = tx.exec(
+        "UPDATE capacity_slots SET execution_id=?1 \
+         WHERE slot_id = (SELECT slot_id FROM capacity_slots \
+                          WHERE execution_id IS NULL AND slot_id < ?2 \
+                          LIMIT 1) \
+         AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1) \
+         AND (SELECT COUNT(*) FROM capacity_slots \
+              WHERE execution_id IS NOT NULL) < ?2",
+        params![execution_id.0, i64::from(tx.slot_limit()?)],
+    )?;
+    if n > 0 {
+        tx.exec(
+            "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
+            params![
+                "effect",
+                json(&Effect::ClaimSlot {
                     execution_id: execution_id.clone(),
                 })?,
             ],
@@ -3519,9 +3581,13 @@ impl ReadView for Tx<'_> {
     }
 
     fn slot_holders(&self) -> Result<Vec<(ExecutionId, EventSequence)>, StoreError> {
+        // LEFT JOIN: a held row whose `execution_id` names no Execution
+        // is the unaccountable-leak shape (#324) — it physically blocks
+        // claims, so the holder set must surface it (with `since` -1)
+        // rather than the inner join silently hiding it.
         self.query_all(
-            "SELECT s.execution_id, e.enqueued_seq FROM capacity_slots s \
-             JOIN executions e ON e.id = s.execution_id \
+            "SELECT s.execution_id, COALESCE(e.enqueued_seq, -1) FROM capacity_slots s \
+             LEFT JOIN executions e ON e.id = s.execution_id \
              WHERE s.execution_id IS NOT NULL",
             [],
             |row| Ok((ExecutionId(row.get::<_, String>(0)?), row.get::<_, i64>(1)?)),

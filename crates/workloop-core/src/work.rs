@@ -5081,8 +5081,9 @@ pub fn admit_queued_role(
             })?;
         }
     }
-    // A paused/resumed Execution also retains its capacity slot; only a
-    // fresh admission must find a free one.
+    // A `waiting` Execution re-admitting under this seam (a Review or
+    // InvariantCheck mint) already holds its slot; anything else is a
+    // fresh admission and must find a free one.
     let holds_slot = tx
         .slot_holders()?
         .iter()
@@ -5092,6 +5093,34 @@ pub fn admit_queued_role(
             execution_id: execution_id.clone(),
             reason: "capacity_exhausted".into(),
             diagnostic: "no free capacity slot".into(),
+        })?;
+        return Ok(None);
+    }
+
+    // The bound endpoint's single execution slot is the one per-pool cap
+    // (remote-executor.md §2.3) — probed here, inside the same
+    // transaction that decides the global claim, so both caps read one
+    // ledger snapshot (#324). A busy endpoint defers this Execution
+    // while it is still `queued`: it claims no global slot, so a
+    // saturated endpoint stalls only its own pool's work. The probe
+    // excludes the request id this mint would write — the id is unique
+    // per attempt, so nothing bound can ever name it, and a never-yet
+    // minted request can never fence itself.
+    let binding = placement.binding_for(&role);
+    if let Some(endpoint) = &binding.endpoint
+        && crate::capacity::remote_slot_busy(
+            tx,
+            &endpoint.endpoint_id,
+            &format!("{}:inv:{}", execution.id.0, execution.invocations_used),
+        )
+    {
+        tx.apply(&Effect::RecordDeferral {
+            execution_id: execution_id.clone(),
+            reason: "remote_slot_busy".into(),
+            diagnostic: format!(
+                "endpoint {} execution slot occupied by a possibly-live writer",
+                endpoint.endpoint_id
+            ),
         })?;
         return Ok(None);
     }
@@ -5147,7 +5176,7 @@ pub fn admit_queued_role(
         // schema version/config digest the decision resolved under —
         // records with the request and is immutable. A configuration
         // reload binds only requests admitted after it.
-        placement: Some(placement.binding_for(&role)),
+        placement: Some(binding),
         resume_note,
     };
     let mut next = execution.clone();
@@ -5172,6 +5201,16 @@ pub fn admit_queued_role(
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
         next.resume_note = None;
     }
+    // The claim lands before the state transition: `UpdateExecution`'s
+    // bound claim would otherwise see no held row and take a second one
+    // — the bound arm only fills a genuinely unheld holding-state
+    // resident, so the explicit claim must already stand when it runs
+    // (#324 review).
+    if !holds_slot {
+        tx.apply(&Effect::ClaimSlot {
+            execution_id: execution_id.clone(),
+        })?;
+    }
     tx.apply(&Effect::UpdateExecution {
         execution: next.clone(),
         expected_state: execution.state.clone(),
@@ -5193,11 +5232,6 @@ pub fn admit_queued_role(
         usage.fix_invocations_used += 1;
     }
     tx.apply(&Effect::UpdateWorkUsage { usage })?;
-    if !holds_slot {
-        tx.apply(&Effect::ClaimSlot {
-            execution_id: execution_id.clone(),
-        })?;
-    }
     for res in resources {
         // Resources this Execution already holds stay held.
         if tx.reservation(&res.key())?.is_some() {

@@ -194,6 +194,18 @@ fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
         .collect()
 }
 
+/// The `claim_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution took a slot row.
+fn claim_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ClaimSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -4551,14 +4563,14 @@ fn a_terminal_update_records_the_release_it_performs() {
     );
 }
 
-/// #593: a decide path that also pushes `Effect::ReleaseSlot` records the
-/// release exactly once — the release bound to the terminal
-/// `UpdateExecution` and the pushed effect must never mint two records
-/// for the one release the commit performed.
+/// #593/#324: a settle path that also pushes `Effect::ReleaseSlot`
+/// records the release exactly once — the release bound to the
+/// non-holding `UpdateExecution` and the pushed effect must never mint
+/// two records for the one release the commit performed.
 #[test]
 fn a_decide_emitted_release_is_not_double_recorded() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) =
+    let (_work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
     store
         .transact(|tx| {
@@ -4566,35 +4578,46 @@ fn a_decide_emitted_release_is_not_double_recorded() {
             Ok(())
         })
         .unwrap();
-    // Carry the held row into `paused` — the #593 shape — so the cancel
-    // has a real release to perform alongside its pushed ReleaseSlot.
-    force_state(&store, &e1, ExecutionState::Paused);
+    // Carry the held row into `stopping` — a holding state, so the row
+    // stays — and give the settle its recorded writer; the
+    // `ProcessState::Exited` fact then drives `settle_after_writer_gone`,
+    // which emits `UpdateExecution` plus the pushed `ReleaseSlot` in the
+    // same commit.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
-
-    accepted(
-        &handle_command(
-            &store,
-            &config(),
-            &req(
-                "dr2",
-                CommandBody::Cancel {
-                    work_id,
-                    expected_work_version: 1,
-                    execution_id: None,
-                },
-            ),
-            NOW,
-        )
-        .unwrap(),
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-dr1"),
+        }],
     );
 
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-dr1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
     assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
     let releases = release_records(&store, &e1);
     assert_eq!(
         releases.len(),
         1,
-        "the transition emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
+        "the settle emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
     );
 }
 
@@ -4612,7 +4635,9 @@ fn a_release_before_a_terminal_update_is_recorded_once() {
             Ok(())
         })
         .unwrap();
-    force_state(&store, &e1, ExecutionState::Paused);
+    // `stopping` is the holding state that carries the row into the
+    // commit — `paused`/`queued` can never hold under #324's rule.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
 
     let mut e = read_execution(&store, &e1);
@@ -4678,6 +4703,361 @@ fn a_release_that_frees_nothing_mints_no_record() {
         }],
     );
     assert!(release_records(&store, &phantom).is_empty());
+}
+
+/// #324: the accounting rule is one predicate — `paused` and `queued`
+/// provably hold nothing, so a transition into either frees a retained
+/// row in the same commit, exactly as a terminal transition does. The
+/// writer-serving states retain it: `stopping` and `uncertain` hold
+/// until writer-stop or fencing proof settles the record.
+#[test]
+fn a_transition_into_a_nonholding_state_releases_the_held_row() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nh1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // The terminal-blocked states retain: a status label never
+    // releases — only writer proof does.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(held(&store), 1, "stopping retains the slot");
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "uncertain retains the slot");
+
+    // `paused` provably holds none — the bound release frees the row
+    // the same commit the transition lands, no ReleaseSlot effect
+    // required.
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+
+    // `queued` provably holds none the same way: a retained row on a
+    // queued record — the leak shape a skipped release used to leave —
+    // frees on the next transition into a non-holding state.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    assert_eq!(held(&store), 1);
+    force_state(&store, &e1, ExecutionState::Queued);
+    assert_eq!(held(&store), 0, "entering queued freed the row");
+}
+
+/// #324 review: the claim side binds the same way — an update landing an
+/// Execution in a holding state with no held row claims a free one in
+/// the same commit, so a `queued`/`paused` record suppressed or
+/// discharged into `waiting` physically holds the slot the accounting
+/// rule counts it under. A holder never takes a second row, and a
+/// saturated pool claims nothing — the transition still commits. Each
+/// bound claim is a *logged* claim: `event_log` holds an
+/// `Effect::ClaimSlot` record per row actually taken, so the audit log
+/// cannot diverge from the live table.
+#[test]
+fn a_transition_into_a_holding_state_claims_a_free_row() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_w1, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc1"), NOW).unwrap());
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc2"), NOW).unwrap());
+    let (_w3, e3) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc3"), NOW).unwrap());
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // `waiting` holds one slot: a never-admitted `queued` record parked
+    // on the settle lane claims a free row, and the row is released and
+    // re-claimed across the `waiting → paused → waiting` span. Each
+    // actual claim leaves its own `claim_slot` record — never a phantom
+    // record for a no-op transition.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    assert_eq!(claim_records(&store, &e1).len(), 1, "the claim is logged");
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+    assert_eq!(
+        claim_records(&store, &e1).len(),
+        2,
+        "each actual claim is logged once"
+    );
+
+    // A holder never takes a second row across holding-state moves —
+    // and never mints a claim record for the no-op.
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "still exactly one row");
+    assert_eq!(claim_records(&store, &e1).len(), 2, "no phantom record");
+
+    // A saturated pool claims nothing: the suppression/discharge
+    // transition is correctness-mandatory and still commits — `used`
+    // already reads the limit there, and no claim record is minted.
+    force_state(&store, &e2, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2);
+    assert_eq!(claim_records(&store, &e2).len(), 1);
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2, "a full pool commits without a row");
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "a saturated pool mints no record"
+    );
+
+    // The unbacked hold is surfaced, never silent: the capacity view
+    // names the rowless `waiting` resident — the mirror image of
+    // `leaks` — while every row-backed resident stays off the list.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
+}
+
+/// #324 review: the bound claim honors the same saturation rule
+/// admission enforces — a pool at or over the configured limit claims
+/// nothing, even while a free row sits below the bound. After a shrink
+/// leaves a held row past the bound, that overhang still counts toward
+/// `used`: a transition into a holding state must not push `used`
+/// further above the limit — the resident lands `unbacked` and the
+/// transition still commits.
+#[test]
+fn a_shrink_overhang_blocks_the_bound_claim_below_the_bound() {
+    let root = std::env::temp_dir().join(format!("workloop-shrink-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (e2, e3);
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (_w1, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov1"), NOW).unwrap(),
+        );
+        let (_w2, e2_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov2"), NOW).unwrap(),
+        );
+        let (_w3, e3_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov3"), NOW).unwrap(),
+        );
+        e2 = e2_;
+        e3 = e3_;
+        force_state(&store, &e1, ExecutionState::Waiting);
+        force_state(&store, &e2, ExecutionState::Waiting);
+        // e1 drains slot 0 — the freed low row is what used to invite a
+        // claim the overhang should have refused.
+        force_state(&store, &e1, ExecutionState::Paused);
+        assert_eq!(
+            store.transact(|tx| tx.slot_holders()).unwrap().len(),
+            1,
+            "e2 holds slot 1 alone"
+        );
+    }
+    // Reopening with a smaller capacity keeps e2's held row past the
+    // bound: `used` already reads the limit before anything new lands.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_limit()).unwrap(), 1);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the over-limit pool claims nothing — used must not grow past the bound"
+    );
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "no claim record is minted"
+    );
+
+    // The rowless hold is named, not silent — the same surface a
+    // saturated pool uses.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(
+        view.unbacked,
+        vec![e3.clone()],
+        "the overhang hold is named"
+    );
+
+    // When the overhang drains, the resident re-claims on its next
+    // holding-state update.
+    force_state(&store, &e2, ExecutionState::Paused);
+    force_state(&store, &e3, ExecutionState::Uncertain);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "e3 claims once a row below the bound is actually free"
+    );
+    assert_eq!(claim_records(&store, &e3).len(), 1);
+}
+
+/// #324: a terminal-blocked record whose writer is unproven keeps its
+/// slot and the capacity surface reports the hold as
+/// retained-pending-proof, naming the missing proof — the status label
+/// alone never releases, and the hold never reads as a leak while the
+/// writer question is open. Once the writer-stop proof lands the
+/// settle frees the row.
+#[test]
+fn an_unproven_terminal_blocked_record_is_retained_and_surfaced() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("up1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A stop is in flight with no recorded writer proof yet — the
+    // `stopping` label alone releases nothing.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the unproven writer keeps the slot"
+    );
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert!(view.leaks.is_empty(), "an open writer question is no leak");
+    match &view.holders[0].hold {
+        SlotHold::RetainedPendingProof { missing_proof } => assert!(
+            missing_proof.contains("stop or fencing proof"),
+            "the surface names the missing proof: {missing_proof}"
+        ),
+        other => panic!("expected retained_pending_proof, got {other:?}"),
+    }
+
+    // The writer-stop proof lands: the settle emits the terminal
+    // transition and the held row frees.
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-up1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-up1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #324: a provisioned-but-never-started admission releases its
+/// reservation — the refused-before-spawn record leaves `ready` for
+/// `paused` and the held row frees, because no writer can ever appear
+/// for it.
+#[test]
+fn a_never_started_admission_releases_its_reservation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ns1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-ns1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-ns1".into()),
+                reason: "worker rejected the launch".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the never-started record released the slot it can never serve"
+    );
+}
+
+/// #324: held slots with no live holder are first-class on the
+/// capacity surface — a row held by a record that provably holds none
+/// (a `queued` Execution can never hold), or one naming no Execution
+/// record at all, reports as a leak.
+#[test]
+fn a_held_slot_with_no_live_holder_is_reported_as_a_leak() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("lk1"), NOW).unwrap());
+    // The never-admitted record is still `queued`: a raw claim writes
+    // the retained-row leak shape directly.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    // And a row whose holder has no Execution record at all.
+    let ghost = ExecutionId("e-ghost".into());
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: ghost.clone(),
+            })
+        })
+        .unwrap();
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.used, 2);
+    assert_eq!(
+        view.leaks,
+        vec![e1.clone(), ghost.clone()],
+        "both holds report as leaks: {view:?}"
+    );
+    for holder in &view.holders {
+        assert!(
+            matches!(holder.hold, SlotHold::Leak { .. }),
+            "{holder:?} classifies as a leak"
+        );
+    }
 }
 
 /// #593: when the conflict-repair requeue admits cleanly, the released

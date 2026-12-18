@@ -165,144 +165,36 @@ impl std::fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
-/// What the durable start record proves about the remote writer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WriterState {
-    /// No `start` operation was ever recorded — the binding was
-    /// committed but dispatch never completed a start (a crash between
-    /// bind and start). Dispatch owns the next step.
-    BoundOnly,
-    /// A `prepared` receipt exists but no `start` was recorded —
-    /// the crash window between prepare and start; dispatch owns it.
-    PreparedNotStarted,
-    /// A `start` command is recorded but unreceipted: it may have
-    /// spawned before its answer was lost — a possibly-live writer.
-    UnreceiptedStart,
-    /// The start answer is recorded `unknown`: the endpoint's own
-    /// record could not prove the outcome — a possibly-live writer.
-    UnknownStart,
-    /// A `refused:conflicting_replay` start answer — the endpoint's
-    /// replay fence: the two ledgers disagree about a recorded
-    /// operation identity and nothing proceeds under disagreement.
-    /// The writer question is unanswerable while the records
-    /// disagree — a possibly-live writer.
-    LedgerConflict,
-    /// A `started` receipt is recorded: the writer is live until a
-    /// bound proof says otherwise.
-    Live,
-    /// `known_not_started` or a typed `refused`: durable proof no
-    /// process exists for this start identity.
-    NeverStarted { reason: String },
-    /// A `stopped` receipt whose proof binds `bound_incarnation_id`:
-    /// the writer is proven gone — the reservation may release.
-    Terminal,
-}
-
-/// Whether the state admits a possibly-live writer — the cases that
-/// keep the reservation and the fencing rules alive.
-pub(crate) fn possibly_live(state: &WriterState) -> bool {
-    matches!(
-        state,
-        WriterState::UnreceiptedStart
-            | WriterState::UnknownStart
-            | WriterState::LedgerConflict
-            | WriterState::Live
-    )
-}
+/// The durable-read writer classification and the endpoint-slot probe
+/// live in `workloop_core::capacity` (#324): the one recorded-state
+/// reading both capacity ledgers share. The admission transaction
+/// probes the endpoint pool against the same snapshot as the global
+/// claim; this module's reconcile verdicts classify by the same
+/// predicates.
+pub(crate) use workloop_core::capacity::{
+    WriterState, find_receipt, possibly_live, proof_binds, receipt_proves_never_started,
+    receipt_reason, refusal_proves_never_started, start_verdict_proves_never_started,
+    terminal_receipt, transient_admission_refusal, writer_state,
+};
 
 /// Whether the bound endpoint's single execution slot may still be
-/// occupied — the coordinator-side capacity admission `docs/
-/// remote-executor.md` §2.3 assigns to every start mint. A peer bound
-/// request whose recorded ops still admit a possibly-live writer, or
-/// a live verification run bound to the same endpoint in a
-/// slot-holding phase, occupies it. The check is conservative over
-/// recorded state on purpose: deferring a start costs a pass, while
-/// racing the slot spends the one start record a request admits
-/// (`executor_operations` uniqueness) on a busy answer the reconcile
-/// pass must then re-drive.
-/// `excluding` names the caller's own request or verification id so a
-/// drive checking mid-lifecycle never fences itself.
+/// occupied — the store-scoped convenience wrapper around
+/// `workloop_core::capacity::remote_slot_busy`, which the admission
+/// transaction runs over its own `ReadView` (#324). `excluding` names
+/// the caller's own request or verification id so a drive checking
+/// mid-lifecycle never fences itself.
 pub(crate) fn remote_slot_busy(
     store: &impl Store,
     endpoint_id: &str,
     excluding: &str,
 ) -> Result<bool, StoreError> {
-    // The endpoint-scoped read is one query, not a per-binding
-    // transaction: a missing or unmappable placement comes back as a
-    // same-endpoint candidate so the probe fails closed rather than
-    // admit a start over a writer it cannot attribute.
-    let bindings = store.transact(|tx| tx.executor_bindings_for_endpoint(endpoint_id))?;
-    // A settled cursor means the durable record proves the binding
-    // can never hold a live writer — an adopted bound terminal proof,
-    // a sealed never-started verdict, or a dead bound incarnation —
-    // so its operation bodies (the big rows, ~380 KB each) are not
-    // read at all (#733, #756).
-    let request_ids: Vec<String> = bindings
-        .iter()
-        .map(|b| b.request_id.clone())
-        .filter(|id| id != excluding)
-        .filter(|id| {
-            !store
-                .transact(|tx| tx.executor_reconcile(id))
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.settled)
-        })
-        .collect();
-    let mut ops_by_request: std::collections::BTreeMap<String, Vec<ExecutorOperation>> =
-        std::collections::BTreeMap::new();
-    if !request_ids.is_empty() {
-        for op in store.transact(|tx| tx.executor_operations_for_requests(&request_ids))? {
-            ops_by_request
-                .entry(op.request_id.clone())
-                .or_default()
-                .push(op);
-        }
-    }
-    for binding in &bindings {
-        if binding.request_id == excluding {
-            continue;
-        }
-        let ops = ops_by_request
-            .get(&binding.request_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let fields = binding.fields().map_err(|e| StoreError::Internal {
-            detail: format!(
-                "executor binding for {} does not parse: {e}",
-                binding.request_id
-            ),
-        })?;
-        if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return Ok(true);
-        }
-    }
-    for run in store.transact(|tx| tx.live_verification_runs())? {
-        if run.verification_id == excluding || run.endpoint_id != endpoint_id {
-            continue;
-        }
-        if crate::remote_verify::run_holds_execution_slot(&run) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether one peer binding's recorded operations hold the endpoint's
-/// single execution slot — the probe's reading of the same durable
-/// start record `writer_state` interprets for the owning request's
-/// dispatch. The probe is simply `possibly_live` (#756): a stored
-/// `refused:limit_exceeded` start receipt leaves the start unanswered
-/// for its owner — the pending dispatch replays the command — and for
-/// a peer it cannot prove the spawn question either, because builds
-/// predating unanswer-before-resend replayed such receipts without
-/// stripping them: a resend that spawned and lost its `started`
-/// answer leaves the stale refusal masking a live writer. Until a
-/// fresh sealed verdict replaces it — the dispatch resend under the
-/// bound incarnation, or the reconcile resend under a dead one — the
-/// row holds the slot.
-fn slot_holds_writer(ops: &[ExecutorOperation], bound_incarnation_id: &str) -> bool {
-    possibly_live(&writer_state(ops, bound_incarnation_id))
+    store.transact(|tx| {
+        Ok(workloop_core::capacity::remote_slot_busy(
+            tx,
+            endpoint_id,
+            excluding,
+        ))
+    })
 }
 
 /// What one reconcile pass did for each bound request.
@@ -662,64 +554,6 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     }
 }
 
-/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
-/// backpressure (docs/remote-executor.md §2.3), never the operation's
-/// verdict: neither ledger stores it — the endpoint leaves the
-/// operation unanswered too — so the next replay re-runs admission
-/// under the same start identity instead of replaying a busy answer
-/// the request could never outlive (`executor_one_start` admits
-/// exactly one start record per request).
-pub(crate) fn transient_admission_refusal(
-    kind: OperationKind,
-    receipt: &ExecutorReceiptV1,
-) -> bool {
-    kind == OperationKind::Start
-        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
-}
-
-/// The `refused` reasons that prove the start never ran — under any
-/// incarnation. `incarnation_mismatch` answers only after the process
-/// record and the past-`prepared` states have had their say; the
-/// `bound_request` refusals (`input_invalid`, `capability_missing`,
-/// `configuration_mismatch`) reject the command's identity or inputs
-/// before any spawn path, so identical bytes could never have passed
-/// admission. Every other refusal stays unproven: durable stop intent
-/// and the prepared-set identity check both answer
-/// `request_identity_mismatch` *before* the process record is
-/// consulted, `process_identity_unavailable` and `unavailable`
-/// decline to answer the spawn question at all, and an unrecognized
-/// reason fails closed as unproven rather than settling a possibly
-/// live writer (#756 review).
-fn refusal_proves_never_started(reason: &str) -> bool {
-    matches!(
-        reason,
-        "incarnation_mismatch" | "input_invalid" | "capability_missing" | "configuration_mismatch"
-    )
-}
-
-/// Whether one `start` receipt is durable proof the writer never ran:
-/// `known_not_started`, or `refused` naming one of the definitive
-/// reasons [`refusal_proves_never_started`] admits. `conflicting_replay`
-/// is deliberately absent — it is ledger disagreement with its own
-/// fence class, never a never-started proof.
-fn receipt_proves_never_started(receipt: &ExecutorReceiptV1) -> bool {
-    let status = receipt.result.get("status").and_then(|s| s.as_str());
-    let reason = receipt.result.get("reason").and_then(|r| r.as_str());
-    status == Some("known_not_started")
-        || (status == Some("refused") && reason.is_some_and(refusal_proves_never_started))
-}
-
-/// Whether the recorded `start` carries a sealed never-started
-/// verdict — the same test [`receipt_proves_never_started`] applies
-/// to the stored receipt. The pending-request dispatch consumes the
-/// request on it: the binding pins the request to an incarnation the
-/// endpoint no longer serves, and the recorded-start gate can never
-/// dispatch it again (#756).
-pub(crate) fn start_verdict_proves_never_started(ops: &[ExecutorOperation]) -> bool {
-    find_receipt(ops, OperationKind::Start).is_some_and(|r| receipt_proves_never_started(&r))
-}
-
 pub(crate) fn attach_receipt<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     store: &S,
     command: &ExecutorCommandV1,
@@ -786,104 +620,6 @@ pub(crate) fn mint_command(
         payload,
     )
     .map_err(|e| ExecError::Fault(format!("{kind:?} command cannot seal: {e}")))
-}
-
-pub(crate) fn find_receipt(
-    ops: &[ExecutorOperation],
-    kind: OperationKind,
-) -> Option<ExecutorReceiptV1> {
-    ops.iter()
-        .filter(|o| o.operation_kind == kind)
-        .filter_map(|o| o.receipt_body.as_ref())
-        .filter_map(|body| ExecutorReceiptV1::parse(body).ok())
-        .next_back()
-}
-
-/// The recorded start outcome — the single `start` slot's verdict plus
-/// the terminal override a bound-incarnation stop proof carries.
-pub(crate) fn writer_state(ops: &[ExecutorOperation], bound_incarnation_id: &str) -> WriterState {
-    if terminal_receipt(ops, bound_incarnation_id).is_some() {
-        return WriterState::Terminal;
-    }
-    let Some(start) = ops
-        .iter()
-        .find(|o| o.operation_kind == OperationKind::Start)
-    else {
-        return if find_receipt(ops, OperationKind::Prepare).is_some() {
-            WriterState::PreparedNotStarted
-        } else {
-            WriterState::BoundOnly
-        };
-    };
-    let Some(body) = &start.receipt_body else {
-        return WriterState::UnreceiptedStart;
-    };
-    let Ok(receipt) = ExecutorReceiptV1::parse(body) else {
-        return WriterState::UnknownStart;
-    };
-    // A stored `refused:limit_exceeded` start answer is a busy status,
-    // never the operation's verdict — rows sealed before the transient
-    // rule can hold one. The start stands unanswered: the pending
-    // dispatch replays the command and re-runs admission.
-    if transient_admission_refusal(start.operation_kind, &receipt) {
-        return WriterState::UnreceiptedStart;
-    }
-    match receipt.result.get("status").and_then(|s| s.as_str()) {
-        Some("started") => WriterState::Live,
-        Some("known_not_started") => WriterState::NeverStarted {
-            reason: receipt_reason(Some(&receipt)),
-        },
-        Some("refused") => {
-            let reason = receipt_reason(Some(&receipt));
-            // `conflicting_replay` is the endpoint's replay fence —
-            // ledger disagreement, never a never-started proof: the
-            // writer question is unanswerable while the records
-            // disagree, so the binding stays possibly-live and holds
-            // its endpoint slot until the conflict fence lands (#756
-            // review). The definitive refusals prove the start never
-            // ran; every other — `request_identity_mismatch` above
-            // all — is ambiguous under *any* incarnation and reads
-            // possibly-live the same way.
-            if reason == "conflicting_replay" {
-                WriterState::LedgerConflict
-            } else if refusal_proves_never_started(&reason) {
-                WriterState::NeverStarted { reason }
-            } else {
-                WriterState::UnknownStart
-            }
-        }
-        _ => WriterState::UnknownStart,
-    }
-}
-
-/// The recorded `stopped` receipt whose proof names the bound
-/// incarnation — the only release the reservation admits.
-pub(crate) fn terminal_receipt(
-    ops: &[ExecutorOperation],
-    bound_incarnation_id: &str,
-) -> Option<ExecutorReceiptV1> {
-    ops.iter()
-        .filter(|o| {
-            matches!(
-                o.operation_kind,
-                OperationKind::Observe | OperationKind::RequestStop
-            )
-        })
-        .filter_map(|o| o.receipt_body.as_ref())
-        .filter_map(|body| ExecutorReceiptV1::parse(body).ok())
-        .find(|receipt| {
-            receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                && proof_binds(receipt, bound_incarnation_id)
-        })
-}
-
-pub(crate) fn proof_binds(receipt: &ExecutorReceiptV1, bound_incarnation_id: &str) -> bool {
-    receipt
-        .result
-        .get("proof")
-        .and_then(|p| p.get("incarnation_id"))
-        .and_then(|i| i.as_str())
-        == Some(bound_incarnation_id)
 }
 
 fn wants_stop(state: &ExecutionState, desired: &Option<DesiredAction>) -> bool {
@@ -1908,13 +1644,6 @@ pub(crate) fn remote_identity(fields: &ExecutorBindingFields) -> String {
         "remote:{}:{}",
         fields.bound_incarnation_id, fields.request_id
     )
-}
-
-pub(crate) fn receipt_reason(receipt: Option<&ExecutorReceiptV1>) -> String {
-    receipt
-        .and_then(|r| r.result.get("reason").and_then(|x| x.as_str()))
-        .unwrap_or("unknown")
-        .to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
