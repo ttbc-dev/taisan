@@ -4393,9 +4393,17 @@ fn api_reason(error: &ApiError) -> &str {
 /// drops the cause (#794). The text is bounded at construction with
 /// the same normalization the ingest boundary applies: the fact the
 /// adapter deduplicates against the stored row must carry the bytes
-/// the store retains, or a steady failure mints a row per pass.
+/// the store retains, or a steady failure mints a row per pass. The
+/// detail is bounded before formatting so a maximally hostile capture
+/// costs one bounded allocation, not a full copy of the transport
+/// output — flattening is one-to-one on characters and the bound
+/// keeps only leading characters, so the produced bytes are identical
+/// to bounding the whole rendered string once.
 fn unavailable_reason(label: &str, error: &ApiError) -> String {
-    bound_reason_text(&format!("{label}: {}", api_reason(error)))
+    bound_reason_text(&format!(
+        "{label}: {}",
+        bound_reason_text(api_reason(error))
+    ))
 }
 
 /// The Work (and its latest Execution) a change request belongs to in

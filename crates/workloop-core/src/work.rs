@@ -5879,16 +5879,17 @@ pub fn handle_observation(
         });
     }
     // Host-reported free text is untrusted input: mergeability verdict
-    // paths/reasons and completeness reasons reach durable records and
-    // the worker prompt, so the fact is normalized at the ingest
-    // boundary — covering every producer, not only adapters that bound
-    // their own construction.
+    // paths/reasons, completeness reasons, and host action result
+    // reasons reach durable records and the worker prompt, so the fact
+    // is normalized at the ingest boundary — covering every producer,
+    // not only adapters that bound their own construction.
     let normalized;
     let obs = if matches!(
         obs.fact,
         ObservationFact::Mergeability { .. }
             | ObservationFact::Review { .. }
             | ObservationFact::HostRead { .. }
+            | ObservationFact::HostActionResult { .. }
     ) {
         let mut fact_obs = obs.clone();
         normalize_observation_fact(&mut fact_obs.fact);
@@ -7020,6 +7021,16 @@ fn normalize_observation_fact(fact: &mut ObservationFact) {
             {
                 *reason = bound_reason_text(reason);
             }
+        }
+        ObservationFact::HostActionResult {
+            status:
+                HostActionStatus::Failed { reason }
+                | HostActionStatus::Unsupported { reason }
+                | HostActionStatus::Unknown { reason }
+                | HostActionStatus::Retired { reason },
+            ..
+        } => {
+            *reason = bound_reason_text(reason);
         }
         _ => {}
     }

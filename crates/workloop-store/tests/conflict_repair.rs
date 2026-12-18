@@ -20,7 +20,8 @@ use workloop_core::mergeability::{
     MAX_CONFLICT_PATHS, MAX_MERGEABILITY_REASON_CHARS, MergeabilityState, plan_conflict,
 };
 use workloop_core::observation::{
-    Completeness, DeliveryId, DeliveryScope, Observation, ObservationFact, ReadSubject,
+    Completeness, DeliveryId, DeliveryScope, HostActionStatus, Observation, ObservationFact,
+    ReadSubject,
 };
 use workloop_core::projection;
 use workloop_core::store::{Effect, Store};
@@ -1150,6 +1151,90 @@ fn a_stored_review_or_host_read_reason_is_bounded_at_the_ingest_boundary() {
         assert!(
             reason.starts_with("read failed: "),
             "the bounded reason keeps the endpoint label: {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stored_host_action_result_reason_is_bounded_at_the_ingest_boundary() {
+    // HostActionResult status reasons are the same untrusted class:
+    // the adapter feeds raw ApiError transport detail into Failed/
+    // Unknown reasons (up to the 64 MiB capture, control characters
+    // included), so the ingest boundary — not the producer — must be
+    // the choke point for every producer (#795 shadow verdict).
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "action-result-sink-bound");
+    let hostile = format!(
+        "write failed: {}\nforged-line",
+        "r".repeat(MAX_MERGEABILITY_REASON_CHARS * 2)
+    );
+    for (index, status) in [
+        HostActionStatus::Failed {
+            reason: hostile.clone(),
+        },
+        HostActionStatus::Unknown {
+            reason: hostile.clone(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: Some(DeliveryId {
+                    scope: DeliveryScope::Local,
+                    source: "conflict-test".into(),
+                    event_id: format!("action-result-{index}"),
+                }),
+                subject_work_id: Some(work_id.clone()),
+                subject_execution_id: None,
+                fact: ObservationFact::HostActionResult {
+                    action_id: format!("act-{index}"),
+                    authenticated_actor: None,
+                    status,
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW + 1,
+        )
+        .unwrap();
+    }
+
+    let stored = store
+        .transact(|tx| tx.observations_for_work(&work_id))
+        .unwrap();
+    let reasons: Vec<String> = stored
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::HostActionResult {
+                status: HostActionStatus::Failed { reason } | HostActionStatus::Unknown { reason },
+                ..
+            } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons.len(),
+        2,
+        "one Failed and one Unknown reason recorded: {stored:?}"
+    );
+    for reason in &reasons {
+        assert!(
+            reason.chars().count() <= MAX_MERGEABILITY_REASON_CHARS,
+            "the stored reason is truncated at the ingest boundary: {} chars",
+            reason.chars().count()
+        );
+        assert!(
+            !reason.chars().any(|c| c.is_control()),
+            "the stored reason carries no control characters: {reason:?}"
+        );
+        assert!(
+            reason.starts_with("write failed: "),
+            "the bounded reason keeps the failure label: {reason:?}"
         );
     }
 }
