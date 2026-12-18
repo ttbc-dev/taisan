@@ -1022,8 +1022,8 @@ impl SqliteStore {
                             && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
-            } else {
-                // A v28–v35 file lacks only v35's pin-release table and
+            } else if version < 35 {
+                // A v28–v34 file lacks v35's pin-release table and
                 // v36's decision log — v29 adds the observation-read
                 // indexes, v30–v32 add columns, v33 reshapes
                 // `change_bindings`, and v34 is a row-level cleanup —
@@ -1040,6 +1040,14 @@ impl SqliteStore {
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
                     })
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v35 file lacks only v36's decision log — every
+                // earlier addition, including v35's pin-release table,
+                // must already be present.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V36_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
