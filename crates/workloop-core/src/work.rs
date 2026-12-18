@@ -14088,6 +14088,129 @@ fn fire_requeue_intent(
         })?;
         return Ok(FireOutcome::Retired);
     }
+    // #787: a `review_findings` pause armed `AutomaticRequeue` on the
+    // premise that recorded decisions cover the sealed round — the
+    // level-triggered premise is re-evaluated at fire time because
+    // same-head growth can seal a new round while the intent waits.
+    // Newly marked occurrences still earn machine decisions here; an
+    // occurrence left undecided reverts the hold to the operator gate
+    // instead of requeueing a default-role writer past it, and a moved
+    // or still-partial covering owes a `Review` mint, never a writer.
+    let pause_reason = execution.pause_reason.clone().unwrap_or_default();
+    let auto_review_hold = !pause_reason.is_empty()
+        && execution
+            .repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::AutomaticRequeue))
+        && tx.recovery_decisions(&intent.work_id)?.iter().any(|d| {
+            d.execution_id.as_ref() == Some(&execution.id)
+                && d.classification == "review_findings"
+                && d.detail == pause_reason
+        });
+    if auto_review_hold {
+        let covering = match current_target(tx, &intent.work_id)? {
+            Some(t) => latest_round_for_target(tx, &intent.work_id, &t)?,
+            None => None,
+        };
+        match covering {
+            Some(round)
+                if round.completeness == "complete"
+                    && tx.judgment_for_round(&round.id)?.is_none() =>
+            {
+                let occurrences = tx.occurrences(&round.id)?;
+                let mut decided: BTreeSet<String> = tx
+                    .finding_decisions(&round.id)?
+                    .iter()
+                    .map(|d| d.occurrence_id.clone())
+                    .collect();
+                for o in &occurrences {
+                    if o.disposition == Some(FindingDecidability::Finding)
+                        && decided.insert(o.id.clone())
+                    {
+                        let seq = tx.alloc_seq()?;
+                        let id = tx.alloc_id("fd")?;
+                        tx.apply(&Effect::InsertFindingDecision {
+                            decision: FindingDecisionRecord {
+                                id,
+                                round_id: round.id.clone(),
+                                occurrence_id: o.id.clone(),
+                                choice: FindingChoice::Fix,
+                                actor_id: AUTO_DISPOSITION_ACTOR.into(),
+                                rationale: Some(
+                                    "producer marked the finding decidable; the lane \
+                                     recorded the fix disposition on its authority"
+                                        .into(),
+                                ),
+                                seq,
+                            },
+                        })?;
+                    }
+                }
+                if !occurrences.iter().all(|o| decided.contains(&o.id)) {
+                    let mut next = execution.clone();
+                    next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+                    next.pause_reason = Some("review findings require human disposition".into());
+                    tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: ExecutionState::Paused,
+                    })?;
+                    let usage = tx
+                        .work_usage(&intent.work_id)?
+                        .unwrap_or_else(|| WorkUsage::new(&intent.work_id));
+                    let seq = tx.alloc_seq()?;
+                    tx.apply(&Effect::InsertRecoveryDecision {
+                        decision: RecoveryDecision {
+                            id: new_id("rd"),
+                            work_id: intent.work_id.clone(),
+                            execution_id: Some(execution.id.clone()),
+                            classification: "review_findings".into(),
+                            signature: None,
+                            prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                            detail: "a newer sealed round's occurrences outlived the \
+                                     recorded coverage; the hold reverts to the \
+                                     operator gate"
+                                .into(),
+                            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                            seq,
+                        },
+                    })?;
+                    consume_intent(tx, &intent.intent_id)?;
+                    return Ok(FireOutcome::Consumed {
+                        requeued: false,
+                        failed_terminal: false,
+                    });
+                }
+                // Fully covered: fall through — `paused_requeue_effects`
+                // materializes the judgment and wires the Fix role.
+            }
+            Some(round) if round.completeness == "complete" => {
+                // A judgment already binds the current round — proceed.
+                let _ = round;
+            }
+            _ => {
+                // No complete round on the current target: a moved head
+                // or a still-partial cover owes a fresh sealed round —
+                // the requeue admits `Review`, never a writer.
+                let mut requeue_execution = execution.clone();
+                requeue_execution.next_role = Some(InvocationRole::Review);
+                let (effects, _seq, _version) = paused_requeue_effects(
+                    tx,
+                    &work,
+                    &requeue_execution,
+                    execution.resume_note.as_deref(),
+                    now,
+                )?;
+                consume_intent(tx, &intent.intent_id)?;
+                for effect in &effects {
+                    tx.apply(effect)?;
+                }
+                return Ok(FireOutcome::Consumed {
+                    requeued: true,
+                    failed_terminal: false,
+                });
+            }
+        }
+    }
     let (effects, _seq, _version) =
         paused_requeue_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?;
     consume_intent(tx, &intent.intent_id)?;

@@ -19711,3 +19711,102 @@ fn the_gate_never_re_appends_a_recorded_auto_decision() {
         "gate re-entry never re-appends a recorded decision"
     );
 }
+
+/// Same-head growth while the auto-dispositioned pause waits for its
+/// requeue intent: a new complete round with an undispositioned
+/// occurrence seals before the intent fires. Firing must re-evaluate
+/// the CURRENT round's coverage — reverting the hold to the operator
+/// gate — never requeueing a default-role writer past the human gate.
+#[test]
+fn same_head_growth_during_the_pause_reverts_the_requeue_to_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // Growth: a second complete round seals on the same head carrying
+    // an occurrence the producer did not mark decidable.
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the new round's undispositioned occurrence keeps the Execution held"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the hold reverts to the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "no judgment materializes for an uncovered round"
+    );
+}
+
+/// The same growth with a fully marked set still resolves
+/// mechanically: the new round's marked occurrences earn machine
+/// decisions at seal time and the fired intent materializes the
+/// judgment and wires the Fix continuation.
+#[test]
+fn fully_decidable_same_head_growth_still_auto_dispositions_on_fire() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg2"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let round_id = latest_round_id(&store, &work_id);
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the fired requeue materializes the covering judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+}
