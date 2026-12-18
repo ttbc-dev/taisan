@@ -345,20 +345,17 @@ impl ExecutorService {
                                 detail: "stored receipt body does not decode".into(),
                             }
                         })?;
-                        // A stored `limit_exceeded` start answer is a
-                        // busy status, not the operation's verdict —
-                        // re-run admission rather than replay it
-                        // forever (fresh records store no receipt for
-                        // it at all; this arm covers records written
-                        // before that rule).
+                        // A stored `limit_exceeded` start answer scoped
+                        // to the execution-slot bound is a busy status,
+                        // not the operation's verdict — re-run
+                        // admission rather than replay it forever
+                        // (fresh records store no receipt for it at
+                        // all; this arm covers records written before
+                        // that rule). Any other scope is a durable
+                        // verdict and replays verbatim.
                         let transient = command.operation_kind == OperationKind::Start
                             && ExecutorReceiptV1::parse(&bytes)
-                                .map(|r| {
-                                    r.result.get("status").and_then(|s| s.as_str())
-                                        == Some("refused")
-                                        && r.result.get("reason").and_then(|s| s.as_str())
-                                            == Some("limit_exceeded")
-                                })
+                                .map(|r| start_result_is_slot_saturation(&r.result))
                                 .unwrap_or(false);
                         if !transient {
                             return Ok(bytes);
@@ -409,16 +406,18 @@ impl ExecutorService {
         command: &ExecutorCommandV1,
         result: serde_json::Value,
     ) -> Result<Vec<u8>, EnvelopeError> {
-        // A `start` refused `limit_exceeded` is the exception to
-        // receipt storage: the slot's busy answer is transient
-        // backpressure, not the operation's verdict — the command
-        // stays recorded but unanswered so a replay re-runs admission
-        // (a `prepared` record proves the effect never ran) instead of
-        // replaying a busy answer the request could never outlive.
-        // The returned receipt still carries the answer to the caller.
+        // A `start` refused `limit_exceeded` on the execution-slot
+        // bound is the exception to receipt storage: the slot's busy
+        // answer is transient backpressure, not the operation's
+        // verdict — the command stays recorded but unanswered so a
+        // replay re-runs admission (a `prepared` record proves the
+        // effect never ran) instead of replaying a busy answer the
+        // request could never outlive. A `limit_exceeded` naming any
+        // other bound is a durable verdict and stores like every other
+        // answer (contract §4). The returned receipt still carries the
+        // answer to the caller.
         let transient = command.operation_kind == OperationKind::Start
-            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
-            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
+            && start_result_is_slot_saturation(&result);
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
@@ -2312,4 +2311,20 @@ fn command_identity(command: &ExecutorCommandV1) -> workloop_core::executor::Exe
         invocation_id: command.invocation_id.clone(),
         request_digest: command.request_digest.clone(),
     }
+}
+
+/// Whether a start-leg `refused`/`limit_exceeded` result is the
+/// execution-slot bound's transient busy answer (#696): the answer
+/// names `limit_scope: "execution_slots"`, or carries no scope member
+/// — the shape a pre-#696 endpoint minted, when slot saturation was
+/// the only start-leg `limit_exceeded`. Any other scope is a
+/// different bound's durable verdict (contract §4): the op ledger
+/// stores it and the replay fence returns it verbatim.
+fn start_result_is_slot_saturation(result: &serde_json::Value) -> bool {
+    result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+        && result
+            .get("limit_scope")
+            .map(|v| v.as_str() == Some("execution_slots"))
+            .unwrap_or(true)
 }

@@ -54,12 +54,13 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use workloop_core::domain::{VerificationOutcome, VerificationResult};
 use workloop_core::executor::{
-    CollectionEntry, ExecutorBindingFields, ExecutorChunkV1, ExecutorHelloReplyV1, ExecutorLimits,
-    ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_COMMAND_BYTES,
-    MAX_VERIFY_ATTEMPTS, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind, TransferItemV1,
-    VerificationRunRecord, VerifyBounds, VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1,
-    collection_digest, executor_canonical_json, input_transfer_id, item_content_digest,
-    launch_config_digest, request_collection_id, verify_command_set_digest,
+    CollectionEntry, ExecutorBindingFields, ExecutorChunkV1, ExecutorCommandV1,
+    ExecutorHelloReplyV1, ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository,
+    MAX_COMMAND_BYTES, MAX_VERIFY_ATTEMPTS, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES,
+    OperationKind, TransferItemV1, VerificationRunRecord, VerifyBounds, VerifyResultV1,
+    VerifyTaskEnvironment, VerifyTaskV1, collection_digest, executor_canonical_json,
+    input_transfer_id, item_content_digest, launch_config_digest, request_collection_id,
+    verify_command_set_digest,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError};
@@ -370,6 +371,16 @@ struct RunDetail {
     /// predicate reads both shapes.
     #[serde(default)]
     refused_before_remote_start: bool,
+    /// The canonical command bytes of the start attempt still
+    /// awaiting its answer — sealed at mint, resent verbatim every
+    /// pass while pending so the endpoint replays admission on the
+    /// one recorded operation id (`unreceipted_op`'s rule: a fresh
+    /// ordinal would supersede the pending attempt and commit a new
+    /// unanswered op record on the endpoint's ledger each pass,
+    /// #696 review). `None` is a record minted before the field —
+    /// one bounded fresh-ordinal resend, then the body seals.
+    #[serde(default)]
+    pending_start_command_body: Option<String>,
 }
 
 impl RunDetail {
@@ -1429,8 +1440,9 @@ pub fn record_deferral(
 /// Persist the mint ordinal for one operation kind before the command
 /// it numbers is sent — the run row's copy of persist-before-send. A
 /// transport fault leaves no answer: the run stays in its phase and
-/// the next pass mints the following ordinal, whose fresh operation
-/// id the endpoint answers fresh — never a conflicting replay.
+/// the next pass replays the recorded command — the start leg's
+/// verbatim bytes, or the following ordinal's fresh operation id for
+/// the other kinds — never a conflicting replay.
 #[allow(clippy::too_many_arguments)]
 fn mint_and_issue(
     store: &impl Store,
@@ -1447,6 +1459,15 @@ fn mint_and_issue(
         .or_insert(0);
     let command = mint_command(fields, kind, ordinal as usize, payload)
         .map_err(|e| HandoffError::Transport(format!("{e:?}")))?;
+    if kind == OperationKind::Start
+        && let Ok(bytes) = command.to_canonical_bytes()
+    {
+        // The pending attempt seals its canonical bytes before the
+        // send — a lost answer replays the same operation id rather
+        // than superseding it with a fresh ordinal that orphans the
+        // recorded op on the endpoint's ledger.
+        detail.pending_start_command_body = String::from_utf8(bytes).ok();
+    }
     *detail
         .op_counts
         .entry(kind.as_str().to_string())
@@ -1786,77 +1807,98 @@ fn drive_run(
                 }
             }
             "prepared" => {
-                // The endpoint's bounded execution slots may still
-                // hold other live requests — capacity admission is
-                // coordinator-side (docs/remote-executor.md §2.3), so
-                // possibly-live peers at the bound's limit defer this
-                // start to a later pass rather than spending a durable
-                // refused receipt on it. The bound is the run's
-                // mint-time seal, not the drive's live descriptor: a
-                // config reload never rebinds an in-flight run's
-                // admission (#670's rule, #696). A run that already
-                // spent a start op must not defer — its endpoint
-                // record may sit `live_unknown`, which peers already
-                // count as a held slot, so gating the resend would
-                // wait on itself forever; the fresh-ordinal start is
-                // a second start ID for the same Invocation the
-                // endpoint answers with the recorded start state, and
-                // that wire verdict is the only thing that resolves
-                // the record (the worker dispatch path bypasses the
-                // probe on a recorded start for the same reason, #756).
-                let start_spent = detail
-                    .op_counts
-                    .get(OperationKind::Start.as_str())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0;
-                if !start_spent
-                    && crate::remote_reconcile::remote_slot_busy(
-                        store,
-                        &run.endpoint_id,
-                        &run.verification_id,
-                        detail.sealed_max_concurrent_invocations(),
-                    )?
-                {
-                    // The wait is typed knowledge, not a silent pass:
-                    // a `slot_busy` deferred marker records why the
-                    // live run is not advancing — transient
-                    // backpressure the lane classifier keeps pending,
-                    // superseded by real evidence the pass the slot
-                    // frees.
-                    return record_deferral(
-                        store,
-                        subject,
-                        &spec.verification_argv,
-                        &produced,
-                        recorded,
-                        "slot_busy",
-                        "the endpoint's execution slots are held by \
-                         possibly-live peer bindings or verification runs",
+                // A start attempt whose answer is still outstanding
+                // resends byte-for-byte — the pending attempt is
+                // replayed verbatim before any fresh mint
+                // (`unreceipted_op`'s rule): the endpoint's replay
+                // fence re-runs admission on the one recorded
+                // operation id, while a fresh ordinal would commit a
+                // new unanswered op record on its ledger every pass
+                // the slot stays saturated (#696 review).
+                let pending = detail
+                    .pending_start_command_body
+                    .as_deref()
+                    .and_then(|b| ExecutorCommandV1::parse(b.as_bytes()).ok());
+                let receipt = if let Some(command) = pending {
+                    match transport.issue_recorded(&command) {
+                        Ok(receipt) => receipt,
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    // The endpoint's bounded execution slots may still
+                    // hold other live requests — capacity admission is
+                    // coordinator-side (docs/remote-executor.md §2.3),
+                    // so possibly-live peers at the bound's limit
+                    // defer this start to a later pass rather than
+                    // spending a durable refused receipt on it. The
+                    // bound is the run's mint-time seal, not the
+                    // drive's live descriptor: a config reload never
+                    // rebinds an in-flight run's admission (#670's
+                    // rule, #696). A run that already spent a start op
+                    // must not defer — its endpoint record may sit
+                    // `live_unknown`, which peers already count as a
+                    // held slot, so gating the resend would wait on
+                    // itself forever; the resend is the only thing
+                    // that resolves the record (the worker dispatch
+                    // path bypasses the probe on a recorded start for
+                    // the same reason, #756). A pre-field record
+                    // carries no verbatim body — this mint seals one.
+                    let start_spent = detail
+                        .op_counts
+                        .get(OperationKind::Start.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+                    if !start_spent
+                        && crate::remote_reconcile::remote_slot_busy(
+                            store,
+                            &run.endpoint_id,
+                            &run.verification_id,
+                            detail.sealed_max_concurrent_invocations(),
+                        )?
+                    {
+                        // The wait is typed knowledge, not a silent
+                        // pass: a `slot_busy` deferred marker records
+                        // why the live run is not advancing —
+                        // transient backpressure the lane classifier
+                        // keeps pending, superseded by real evidence
+                        // the pass the slot frees.
+                        return record_deferral(
+                            store,
+                            subject,
+                            &spec.verification_argv,
+                            &produced,
+                            recorded,
+                            "slot_busy",
+                            "the endpoint's execution slots are held by \
+                             possibly-live peer bindings or verification runs",
+                        );
+                    }
+                    let mut payload = deadline_payload(&fields, now_unix_seconds);
+                    payload["prepared_id"] = json!(
+                        detail
+                            .prepared_id
+                            .clone()
+                            .unwrap_or_else(|| format!("prep-{}", &run.request_digest[..16]))
                     );
-                }
-                let mut payload = deadline_payload(&fields, now_unix_seconds);
-                payload["prepared_id"] = json!(
-                    detail
-                        .prepared_id
-                        .clone()
-                        .unwrap_or_else(|| format!("prep-{}", &run.request_digest[..16]))
-                );
-                payload["launch_config_digest"] = json!(run.launch_config_digest);
-                let Some(receipt) = mint_and_issue(
-                    store,
-                    run,
-                    &mut detail,
-                    transport,
-                    &fields,
-                    OperationKind::Start,
-                    payload,
-                )?
-                else {
-                    return Ok(());
+                    payload["launch_config_digest"] = json!(run.launch_config_digest);
+                    let Some(receipt) = mint_and_issue(
+                        store,
+                        run,
+                        &mut detail,
+                        transport,
+                        &fields,
+                        OperationKind::Start,
+                        payload,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    receipt
                 };
                 match receipt_status(&receipt).as_str() {
                     "started" => {
+                        detail.pending_start_command_body = None;
                         run.phase = "started".into();
                         persist_run(store, run, &detail)?;
                     }
@@ -1869,14 +1911,14 @@ fn drive_run(
                     // ordinal only records that a start was spent, so
                     // no `refused`-then-`started` pair is ever
                     // recorded for one request identity). The record
-                    // stays `prepared` and the next pass re-mints the
-                    // start under a fresh ordinal once the occupier
-                    // completes — the deadline bounds the wait, and
-                    // spending a bounded `refused` attempt on a busy
-                    // slot would burn the retry bound on a condition
-                    // the run can simply wait out. A refusal carrying
-                    // another `limit_scope` is a different bound's
-                    // verdict and stays terminal.
+                    // stays `prepared` and the next pass resends the
+                    // sealed start bytes verbatim — the deadline
+                    // bounds the wait, and spending a bounded
+                    // `refused` attempt on a busy slot would burn the
+                    // retry bound on a condition the run can simply
+                    // wait out. A refusal carrying another
+                    // `limit_scope` is a different bound's verdict
+                    // and stays terminal.
                     "refused" if crate::remote_reconcile::receipt_is_slot_saturation(&receipt) => {
                         return Ok(());
                     }

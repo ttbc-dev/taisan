@@ -1642,6 +1642,51 @@ fn ensure_started_replays_an_unreceipted_start() {
     assert_eq!(transport.sent.len(), 1);
 }
 
+/// A stored `refused`/`limit_exceeded` start answer naming a bound
+/// other than `execution_slots` is the operation's durable verdict —
+/// contract §4 scopes the transient busy answer to the execution-slot
+/// bound alone: `ensure_started` replays the sealed receipt verbatim
+/// instead of stripping it and re-running admission over the wire
+/// (#696 review). The outcome stays `Unknown` — an ambiguous refusal
+/// cannot prove the writer never ran.
+#[test]
+fn ensure_started_replays_a_foreign_scope_refusal_verbatim() {
+    let store = rig("ensure-foreign-scope");
+    let seeded = seed(&store, "ensure-foreign-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(
+        &store,
+        &seeded,
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        transport.sent.is_empty(),
+        "the sealed durable verdict replays verbatim — nothing resends: {:?}",
+        transport.sent
+    );
+    assert!(
+        matches!(outcome, StartOutcome::Unknown { .. }),
+        "an ambiguous refusal stays possibly-live, never a settled refusal: {outcome:?}"
+    );
+    assert!(
+        ops(&store, &seeded.request_id)
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .is_some_and(|o| o.receipt_body.is_some()),
+        "the durable verdict is never stripped"
+    );
+}
+
 /// A start under a foreign incarnation is refused before any send —
 /// the reconcile pass owns the fencing decision.
 #[test]

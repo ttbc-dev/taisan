@@ -578,11 +578,11 @@ pub fn ensure_started(
         },
         "refused" => {
             let reason = receipt_reason(receipt.as_ref());
-            // A `limit_exceeded` answer is the slot's transient
-            // backpressure — the start question stays open, so the
-            // outcome reads as unproven, never a durable refusal.
-            // `conflicting_replay` and the ambiguous refusals read
-            // the same way: none can prove the start never ran
+            // A slot-scoped `limit_exceeded` answer is the slot's
+            // transient backpressure — the start question stays open,
+            // so the outcome reads as unproven, never a durable
+            // refusal. `conflicting_replay` and the ambiguous refusals
+            // read the same way: none can prove the start never ran
             // (`writer_state` classifies them possibly-live too), so
             // reporting them `Refused` would let a caller close the
             // writer question on a masked spawn (#756 review).
@@ -628,11 +628,13 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
                 op.request_id, op.operation_id
             ))
         })?;
-        // A recorded `limit_exceeded` start answer is resendable —
-        // it was never the operation's verdict, only a busy status
-        // (pre-upgrade rows can hold one): replaying the command
-        // re-runs the endpoint's admission rather than settling on a
-        // refusal the request could never outlive.
+        // A recorded `limit_exceeded` start answer scoped to the
+        // execution slots is resendable — it was never the operation's
+        // verdict, only a busy status (pre-upgrade rows can hold one):
+        // replaying the command re-runs the endpoint's admission
+        // rather than settling on a refusal the request could never
+        // outlive. A foreign-scope refusal is a durable verdict and
+        // replays verbatim above.
         if !transient_admission_refusal(op.operation_kind, &receipt) {
             return Ok(Answer::Receipt(Box::new(receipt)));
         }
@@ -668,20 +670,20 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
     }
 }
 
-/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
-/// backpressure (docs/remote-executor.md §2.3), never the operation's
-/// verdict: neither ledger stores it — the endpoint leaves the
-/// operation unanswered too — so the next replay re-runs admission
-/// under the same start identity instead of replaying a busy answer
-/// the request could never outlive (`executor_one_start` admits
-/// exactly one start record per request).
+/// A `start` answer `refused`/`limit_exceeded` scoped to the
+/// execution-slot bound is the slot's transient backpressure
+/// (docs/remote-executor.md §2.3), never the operation's verdict:
+/// neither ledger stores it — the endpoint leaves the operation
+/// unanswered too — so the next replay re-runs admission under the
+/// same start identity instead of replaying a busy answer the request
+/// could never outlive (`executor_one_start` admits exactly one start
+/// record per request). A `limit_exceeded` naming any other bound is
+/// a durable verdict — both ledgers store and replay it (contract §4).
 pub(crate) fn transient_admission_refusal(
     kind: OperationKind,
     receipt: &ExecutorReceiptV1,
 ) -> bool {
-    kind == OperationKind::Start
-        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+    kind == OperationKind::Start && receipt_is_slot_saturation(receipt)
 }
 
 /// The `refused` reasons that prove the start never ran — under any

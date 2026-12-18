@@ -945,6 +945,73 @@ fn a_worker_and_a_verify_run_share_the_slot_pool() {
     assert_eq!(port.spawn_calls(), 2);
 }
 
+/// A recorded start verdict `refused`/`limit_exceeded` naming a bound
+/// other than `execution_slots` is durable — contract §4 scopes the
+/// transient busy answer to the execution-slot bound alone: the
+/// replay fence returns the sealed receipt verbatim instead of
+/// re-running admission over it (#696 review).
+#[test]
+fn a_foreign_scope_refusal_replays_its_sealed_verdict() {
+    let fx = fixture("foreign-scope-verdict");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+
+    // The durable verdict a bound other than the execution slots
+    // seals on the recorded operation.
+    let verdict = ExecutorReceiptV1::new(
+        identity(&fx.service),
+        fx.service.incarnation().to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        }),
+    )
+    .expect("verdict");
+    let verdict_bytes = verdict.to_canonical_bytes().expect("verdict bytes");
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &workloop_executor::state::OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                receipt_body_b64: Some(workloop_executor::auth::base64_nopad_encode(
+                    &verdict_bytes,
+                )),
+                receipt_digest: Some(verdict.receipt_digest.clone()),
+            },
+        )
+        .expect("seed the recorded verdict");
+
+    // The identical command replays the sealed verdict byte-for-byte —
+    // admission never re-runs over a durable refusal and no spawn is
+    // spent.
+    let bytes = issue_raw(&fx.service, &command).expect("receipt");
+    assert_eq!(
+        bytes, verdict_bytes,
+        "a foreign-scope refusal is the operation's verdict — replayed verbatim"
+    );
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
 /// Concurrent arrivals cannot exceed the configured bound (#696):
 /// admission (occupancy scan plus the `live_unknown` commit) is
 /// serialized on the service lock, so racing starts admit at most

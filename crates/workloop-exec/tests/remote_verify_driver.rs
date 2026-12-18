@@ -1235,11 +1235,14 @@ fn settled_requirements_are_never_re_driven() {
 
 // ---------------------------------------------------------------------
 // INV-003 — a transport fault mid-drive leaves the run resumable:
-// the next pass mints a fresh operation id, never a conflicting replay.
+// the start leg resends the pending attempt's recorded bytes verbatim
+// (a fresh ordinal would orphan the recorded op on the endpoint's
+// ledger — `unreceipted_op`'s rule, #696 review); the other kinds
+// mint a fresh operation id, never a conflicting replay.
 // ---------------------------------------------------------------------
 
 #[test]
-fn a_faulted_send_resumes_under_a_fresh_operation_id() {
+fn a_faulted_start_resends_the_pending_attempt_verbatim() {
     let argv_set = vec![vec!["make".to_string(), "check".to_string()]];
     let fixture = fixture("replay", argv_set.clone(), vec![]);
     let aid = &fixture.handoff.artifact_id;
@@ -1251,8 +1254,9 @@ fn a_faulted_send_resumes_under_a_fresh_operation_id() {
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "prepared");
 
-    // Pass 2: the same run resumes — the start re-mints under a fresh
-    // operation id, then the drive completes.
+    // Pass 2: the same run resumes — the pending start resends its
+    // recorded bytes verbatim under the same operation id, then the
+    // drive completes.
     let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
     factory.feed(vec![
         started(),
@@ -1272,14 +1276,15 @@ fn a_faulted_send_resumes_under_a_fresh_operation_id() {
     assert_eq!(
         starts.len(),
         2,
-        "the faulted start never reached the wire's answer"
+        "the faulted start's resend reaches the wire"
     );
     assert_eq!(starts[0].operation_id, format!("{verification_id}:start:1"));
-    assert_eq!(starts[1].operation_id, format!("{verification_id}:start:2"));
     assert_eq!(
-        starts[0].request_digest, starts[1].request_digest,
-        "the request content is byte-identical across the re-minted op id"
+        starts[1].operation_id, starts[0].operation_id,
+        "the pending attempt replays verbatim — the endpoint's replay \
+         fence re-runs admission on the one recorded op"
     );
+    assert_eq!(starts[0].command_digest, starts[1].command_digest);
     assert!(matches!(
         result_for(&fixture, "verification_argv[0]").unwrap().result,
         VerificationOutcome::Pass
@@ -3124,6 +3129,85 @@ fn a_resumed_run_probes_under_its_sealed_bound() {
         !result.environment_digest.contains("deferred"),
         "no deferral marker was recorded: {result:?}"
     );
+}
+
+/// A pending start attempt resends byte-for-byte — the same operation
+/// id and command digest every pass — so the endpoint replays
+/// admission on the one recorded operation instead of accumulating an
+/// unanswered op record per saturated pass (`unreceipted_op`'s
+/// verbatim-replay rule, #696 review).
+#[test]
+fn a_pending_start_replays_verbatim() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pending-start-replay", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // First pass: prepare lands, the start meets slot saturation —
+    // the run stays `prepared` with one start op spent and its
+    // canonical bytes sealed on the run row.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["op_counts"]["start"], json!(1));
+    assert!(
+        detail["pending_start_command_body"].is_string(),
+        "the pending start's verbatim bytes seal on the run row: {detail}"
+    );
+
+    // Two more saturated passes: every start the wire sees is the
+    // identical command — one operation id, one command digest — and
+    // no fresh ordinal mints.
+    for _ in 0..2 {
+        factory.feed(vec![refused_slot_saturation()]);
+        drive_at(&fixture, &remote, NOW);
+    }
+    let sent = factory.sent();
+    let starts: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Start)
+        .collect();
+    assert_eq!(
+        starts.len(),
+        3,
+        "one minted start plus two verbatim resends"
+    );
+    for resend in &starts[1..] {
+        assert_eq!(resend.operation_id, starts[0].operation_id);
+        assert_eq!(resend.command_digest, starts[0].command_digest);
+    }
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["op_counts"]["start"],
+        json!(1),
+        "no fresh ordinal mints while the attempt is pending: {detail}"
+    );
+
+    // The pass the slot frees, the same verbatim command admits.
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "the replayed start admits once the slot frees: {run:?}"
+    );
+    let sent = factory.sent();
+    let starts: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Start)
+        .collect();
+    assert_eq!(starts.len(), 4, "the freeing pass resends, never mints");
+    assert_eq!(starts[3].operation_id, starts[0].operation_id);
 }
 
 /// #738 (review): the staging bound is the leg spend itself — an
