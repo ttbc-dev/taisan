@@ -1119,18 +1119,20 @@ fn discussion_and_ready_links_attribute_their_change_to_the_work() {
 
 #[test]
 fn refresh_defers_remaining_sources_at_the_deadline() {
-    let (store, mut gh, w1, _) = two_changes();
+    let (store, mut gh, w1, w2) = two_changes();
     gh.set_head("cr-1", "sha-moved");
     // Deadline already reached: the source is reported, never read.
     let report = gh
         .refresh_sources(&store, &config(), &mut || NOW, Some(NOW), None)
         .unwrap();
     assert_eq!(report.ingested, 0);
+    // Deferred entries name the same per-(Work, change) pairs the
+    // production adapter reports.
     assert_eq!(
         report.deferred,
         vec![
-            "cr-1".to_string(),
-            "cr-2".to_string(),
+            format!("{}:{}", w1.0, change_ref("cr-1")),
+            format!("{}:{}", w2.0, change_ref("cr-2")),
             "merge-check:cr-1".to_string(),
             "merge-check:cr-2".to_string()
         ]
@@ -1314,4 +1316,62 @@ fn a_closed_bound_change_records_the_close_once() {
         .unwrap();
     assert_eq!(again.ingested, 0);
     assert_eq!(closed(&store), 1);
+}
+
+/// #329 review: the fixture's refresh worklist mirrors the production
+/// adapter's per-(Work, change) granularity — every member Work bound
+/// to the change with an active Execution gets its own head poll, its
+/// own `ChangeHead` observation, and its own `chg:` service cursor,
+/// not just the first serviceable member.
+#[test]
+fn a_shared_change_is_serviced_for_every_bound_member() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w1, e1) = submit(&store, "k-m1");
+    let (w2, e2) = submit(&store, "k-m2");
+    admit(&store, &e1);
+    admit(&store, &e2);
+    queue_open_change(&store, &w1);
+    let mut gh = FixtureGithub::new();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    // w2's only link to cr-1 is a pending intent carrying the change —
+    // attribution does not require an applied effect.
+    queue_intent(
+        &store,
+        &w2,
+        HostAction::PostComment {
+            change: change_ref("cr-1"),
+            expected_head: rev("head-0"),
+            marker: "m".into(),
+            body: "note".into(),
+        },
+    );
+
+    gh.set_head("cr-1", "head-moved");
+    let report = gh
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.ingested, 2,
+        "each bound member owes the change its own head poll"
+    );
+    assert_eq!(
+        change_head_observations(&store, &w1).last().unwrap(),
+        "head-moved"
+    );
+    assert_eq!(
+        change_head_observations(&store, &w2).last().unwrap(),
+        "head-moved",
+        "the second bound member records the same head under its own Work"
+    );
+    // Each member's service stamps the `chg:` cursor on its own usage
+    // row — the per-Work position the next pass's ordering reads.
+    let cursor = format!("chg:{}", change_ref("cr-1"));
+    for w in [&w1, &w2] {
+        let stamped = store
+            .transact(|tx| tx.work_usage(w))
+            .unwrap()
+            .and_then(|usage| usage.refresh_position(&cursor));
+        assert!(stamped.is_some(), "{} carries the service stamp", w.0);
+    }
 }

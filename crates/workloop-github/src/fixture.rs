@@ -2404,11 +2404,29 @@ impl FixtureGithub {
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts. `members` keeps every Work
-        // bound to the change: the production adapter's change-keyed
-        // worklist (#744) services all of them with one remote read,
-        // so the fixture records the same per-member evidence.
+        // bound to the change: the production adapter's per-(Work,
+        // change) worklist services every member, so the fixture
+        // records the same per-member evidence (#329 review).
         let mut owners: BTreeMap<String, (WorkId, ChangeRequestRef)> = BTreeMap::new();
         let mut members: BTreeMap<String, Vec<WorkId>> = BTreeMap::new();
+        // An adoption binding is the coordinator-authorized
+        // attribution: it exists before any intent or observation
+        // does — the same first source the production adapter's
+        // `attributed_change_pairs` reads (#382).
+        for work in store.transact(|tx| tx.works())? {
+            if let Some(binding) = &work.change_binding
+                && scope.is_none_or(|scoped| scoped == &work.id)
+            {
+                let key = binding.change.change_request.as_str().to_string();
+                owners
+                    .entry(key.clone())
+                    .or_insert((work.id.clone(), binding.change.clone()));
+                let bound = members.entry(key).or_default();
+                if !bound.contains(&work.id) {
+                    bound.push(work.id.clone());
+                }
+            }
+        }
         for intent in store.transact(|tx| tx.action_intents())? {
             if let Some(work_id) = scope
                 && intent.work_id != *work_id
@@ -2468,19 +2486,19 @@ impl FixtureGithub {
             let Some((_, change)) = owners.get(change_id) else {
                 continue;
             };
-            // The same eligibility the production adapter applies:
-            // the fixture services a change under the first bound
-            // Work that belongs to this installation and still has an
-            // active Execution — at the fixture's change-keyed
-            // granularity one serviceable member makes the change
-            // serviceable. A change with no serviceable member never
-            // enters the worklist, so a window crossing over only
-            // unserviceable candidates stamps no cut and names no
-            // deferred remainder (#329 review).
+            // The same per-(Work, change) service the production
+            // adapter builds: every member Work that belongs to this
+            // installation and still has an active Execution owes the
+            // change its own head poll — its own `ChangeHead` /
+            // `ChangeClosed` observation under its own Execution and
+            // its own refresh-service cursor on its own usage row
+            // (#329 review). A change with no serviceable member
+            // never enters the worklist, so a window crossing over
+            // only unserviceable candidates stamps no cut and names
+            // no deferred remainder.
             if change.repository != config.host.repository {
                 continue;
             }
-            let mut subject = None;
             for member in members
                 .get(change_id)
                 .expect("every owned change carries its member list")
@@ -2493,24 +2511,20 @@ impl FixtureGithub {
                 )? {
                     continue;
                 }
-                if let Some(execution) = store.transact(|tx| tx.active_execution(member))? {
-                    subject = Some((member.clone(), execution.id));
-                    break;
-                }
+                let Some(execution) = store.transact(|tx| tx.active_execution(member))? else {
+                    continue;
+                };
+                let cursor_key = refresh_change_key(change);
+                let position = refresh_service_position(store, member, &cursor_key)?;
+                candidates.push(RefreshCandidate {
+                    position,
+                    deferred_key: format!("{}:{change}", member.0),
+                    cursor_key,
+                    work_id: member.clone(),
+                    execution_id: execution.id,
+                    item: RefreshItem::Change(change.clone()),
+                });
             }
-            let Some((work_id, execution_id)) = subject else {
-                continue;
-            };
-            let cursor_key = refresh_change_key(change);
-            let position = refresh_service_position(store, &work_id, &cursor_key)?;
-            candidates.push(RefreshCandidate {
-                position,
-                deferred_key: change_id.clone(),
-                cursor_key,
-                work_id,
-                execution_id,
-                item: RefreshItem::Change(change.clone()),
-            });
         }
         candidates.sort_by_key(|candidate| candidate.position);
         for candidate in candidates {
@@ -4227,8 +4241,8 @@ pub(crate) fn latest_recorded_merge_check(
 /// least-recently-serviced position it sorts by plus the keys the
 /// report and the durable cursor use (#329 review). The production
 /// adapter builds one entry per eligible `(Work, item)` pair; the
-/// fixture builds one per declared source and one per owned remote
-/// change under its first serviceable member.
+/// fixture builds one per declared source and one per bound remote
+/// change under every serviceable member — the same granularity.
 pub(crate) struct RefreshCandidate {
     /// The `(observed, serviced_seq)` position — `(i64::MIN, 0)` while
     /// the candidate has never been serviced, so it leads the

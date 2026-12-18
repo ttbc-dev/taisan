@@ -1633,8 +1633,11 @@ fn the_fixture_still_cuts_on_a_serviceable_change_past_the_window() {
         .unwrap();
     assert!(report.deadline_cut, "{report:?}");
     assert!(
-        report.deferred.iter().any(|d| d == "cr-fixture-cut"),
-        "the unserviced change is named in the remainder: {:?}",
+        report
+            .deferred
+            .iter()
+            .any(|d| d == &format!("{}:{change}", work.0)),
+        "the unserviced (Work, change) pair is named in the remainder: {:?}",
         report.deferred
     );
 }
@@ -1757,8 +1760,8 @@ fn the_fixture_refresh_remainder_resumes_under_the_next_window() {
         .expect("a refresh candidate deferred: {first:?}");
     let (work, change) = pairs
         .iter()
-        .find(|(_, c)| c.change_request.as_str() == deferred_head.as_str())
-        .expect("the deferred entry names a change");
+        .find(|(w, _)| deferred_head.starts_with(&format!("{}:", w.0)))
+        .expect("the deferred entry names a work's pair");
     assert_eq!(
         head_facts(&store, work, change),
         0,

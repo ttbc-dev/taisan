@@ -1374,3 +1374,89 @@ fn a_corrupt_resume_checkpoint_falls_back_to_a_full_pass() {
     assert!(oversized.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #329 review: the resume checkpoint bounds the *dispositioned*
+/// prefix only — it never skips unfinished work. A `reclaiming` row
+/// before the checkpoint (a delete that failed last pass) is retried
+/// on the very next pass — the contract's idempotent-retry rule — and
+/// a `present` body that became eligible after the checkpoint was
+/// written is walked in position instead of waiting for the tail to
+/// drain. The already-held prefix stays skipped.
+#[test]
+fn a_resume_checkpoint_still_retries_reclaiming_rows_and_newly_eligible_bodies() {
+    let dir = root("resume-unfinished");
+    let store = SqliteStore::in_memory(1).unwrap();
+    // `flaky` can never delete (its parent is a regular file), `held`
+    // is oversized under the byte bound, `tail` is plain reclaimable.
+    // `late` sorts before `tail` but only becomes eligible after
+    // pass 1's checkpoint write — new work, not a serviced prefix row.
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, "block").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "flaky".into(),
+            category: "cas".into(),
+            path: blocker.join("flaky.blob").to_string_lossy().into_owned(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 400,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let late = register(&store, &dir, "late", NOW - 200, Some(NOW + 1), false, 8);
+    let tail = register(&store, &dir, "tail", NOW - 100, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+
+    // Pass 1: the window covers the failed delete and the oversized
+    // hold, then closes before `tail` — the checkpoint lands at tail.
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls <= 2 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "held" && h.reason == "exceeds_max_bytes"),
+        "{:?}",
+        report.held
+    );
+    assert_eq!(store.body_state("flaky").unwrap().unwrap().0, "reclaiming");
+    assert!(late.exists());
+
+    // Pass 2 — inside the interval on the open gate — resumes at the
+    // checkpoint but still walks the unfinished marked set first and
+    // the body that became eligible after the write.
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        again.failed.iter().any(|h| h.body_id == "flaky"),
+        "the reclaiming row is retried immediately, not after the tail: {:?}",
+        again.failed
+    );
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "held"),
+        "the dispositioned held prefix stays skipped: {:?}",
+        again.held
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"late"),
+        "a body that became eligible after the checkpoint is new work: {reclaimed:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!late.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

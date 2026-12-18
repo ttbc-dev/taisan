@@ -104,17 +104,22 @@ struct Candidate {
     bytes: u64,
     state: String,
     registered: i64,
+    eligible_after: Option<i64>,
 }
 
 /// The durable position a bound-stopped pass resumes from (#329): the
 /// walk key of the first candidate the pass left unserviced. A pure
 /// ordering key — a body that left the candidate set before the next
-/// pass never blocks the resume.
+/// pass never blocks the resume. `written_unix_seconds` records the
+/// writing pass's clock: it tells a pre-checkpoint `present` row that
+/// was already eligible then (dispositioned by that pass) from one
+/// that became eligible after (new work the filter must not skip).
 #[derive(Debug, Serialize, serde::Deserialize)]
 struct SweepResume {
     state: String,
     registered: i64,
     body_id: String,
+    written_unix_seconds: i64,
 }
 
 /// The candidate walk's ordering: `reclaiming` rows first (resumed
@@ -1089,7 +1094,7 @@ impl SqliteStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT body_id, path, bytes, delete_failures, \
-                         registered_unix_seconds \
+                         registered_unix_seconds, eligible_after_unix_seconds \
                          FROM body_catalog WHERE state=?1 AND \
                          ((?1 = 'reclaiming') OR \
                           (pinned=0 AND eligible_after_unix_seconds IS NOT NULL \
@@ -1097,15 +1102,22 @@ impl SqliteStore {
                          ORDER BY registered_unix_seconds, body_id",
                     )
                     .map_err(map_err)?;
-                let rows: Vec<(String, String, i64, i64, i64)> = stmt
+                let rows: Vec<(String, String, i64, i64, i64, Option<i64>)> = stmt
                     .query_map(params![state, now_unix_seconds], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
                     })
                     .map_err(map_err)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(map_err)?;
                 drop(stmt);
-                for (body_id, path, bytes, failures, registered) in rows {
+                for (body_id, path, bytes, failures, registered, eligible_after) in rows {
                     if failures >= params.delete_error_limit as i64 {
                         continue; // reported once via the erroring list
                     }
@@ -1115,6 +1127,7 @@ impl SqliteStore {
                         bytes: bytes.max(0) as u64,
                         state: state.to_string(),
                         registered,
+                        eligible_after,
                     });
                 }
             }
@@ -1152,10 +1165,22 @@ impl SqliteStore {
         // this pass walks the unserviced remainder, not the prefix a
         // previous pass already dispositioned — the rotation the other
         // bounded passes carry, so a persistent held prefix cannot
-        // consume every pass's window while the tail starves.
+        // consume every pass's window while the tail starves. Two
+        // kinds of pre-checkpoint candidates are never skipped (#329
+        // review): a `reclaiming` row is the unfinished marked set the
+        // contract retries on the next pass (a skipped retry would
+        // also stall `delete_error_limit` escalation), and a `present`
+        // row that became eligible after the checkpoint was written is
+        // work no pass has examined — only a row that was already
+        // eligible at the write was dispositioned by that pass.
         if let Some(resume_at) = &resume_at {
             let resume_key = walk_key(&resume_at.state, resume_at.registered, &resume_at.body_id);
-            candidates.retain(|c| walk_key(&c.state, c.registered, &c.body_id) >= resume_key);
+            candidates.retain(|c| {
+                c.state == "reclaiming"
+                    || walk_key(&c.state, c.registered, &c.body_id) >= resume_key
+                    || c.eligible_after
+                        .is_some_and(|e| e > resume_at.written_unix_seconds)
+            });
         }
 
         if let Some(last) = last_sweep_at
@@ -1389,12 +1414,21 @@ impl SqliteStore {
         // sees only `present` candidates, so a stopped tail of
         // `reclaiming` rows would otherwise stamp as if finished. The
         // stopped pass also persists its resume checkpoint — the walk
-        // key of the first unserviced candidate — so the next pass
-        // continues there instead of re-walking the serviced prefix;
-        // a completed pass clears it before stamping.
+        // key of the first unserviced `present` candidate — so the
+        // next pass continues there instead of re-walking the serviced
+        // prefix; a completed pass clears it before stamping. The
+        // checkpoint only ever bounds the `present` class: a stop
+        // inside the `reclaiming` block means no `present` row was
+        // examined, so the resume position is the head of the
+        // `present` remainder — and `reclaiming` rows are the
+        // unfinished marked set every pass walks first regardless.
         if bound_stopped {
-            if let Some(first_unserviced) = stop_index.and_then(|i| candidates.get(i)) {
-                self.write_sweep_resume(first_unserviced)?;
+            let first_unserviced = stop_index
+                .and_then(|i| candidates.get(i..))
+                .and_then(|tail| tail.iter().find(|c| c.state == "present"));
+            match first_unserviced {
+                Some(candidate) => self.write_sweep_resume(candidate, now_unix_seconds)?,
+                None => self.clear_sweep_resume()?,
             }
         } else {
             self.clear_sweep_resume()?;
@@ -1406,15 +1440,23 @@ impl SqliteStore {
     }
 
     /// Persist the position a bound-stopped pass resumes from — the
-    /// first candidate it never reached. Written under the same
+    /// first candidate it never reached — plus this pass's clock: the
+    /// written time is what lets the next pass tell a pre-checkpoint
+    /// `present` row it already dispositioned (eligible at the write)
+    /// from one that became eligible after. Written under the same
     /// immediate-transaction discipline as the cadence stamp; a crash
     /// before the write leaves the previous checkpoint or none, and
     /// either resumable state re-scans rather than skipping work.
-    fn write_sweep_resume(&self, first_unserviced: &Candidate) -> Result<(), StoreError> {
+    fn write_sweep_resume(
+        &self,
+        first_unserviced: &Candidate,
+        now_unix_seconds: i64,
+    ) -> Result<(), StoreError> {
         let value = serde_json::to_string(&SweepResume {
             state: first_unserviced.state.clone(),
             registered: first_unserviced.registered,
             body_id: first_unserviced.body_id.clone(),
+            written_unix_seconds: now_unix_seconds,
         })
         .map_err(|e| StoreError::Internal {
             detail: format!("retention resume checkpoint encode: {e}"),
