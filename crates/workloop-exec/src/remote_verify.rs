@@ -377,9 +377,10 @@ impl RunDetail {
     }
 }
 
-/// Whether the run's endpoint request record may still hold the
-/// endpoint's single execution slot — the coordinator-side admission
-/// probe `remote_slot_busy` runs before any start mint. `started` and
+/// Whether the run's endpoint request record may still hold one of
+/// the endpoint's bounded execution slots — the coordinator-side
+/// admission probe `remote_slot_busy` runs before any start mint.
+/// `started` and
 /// `stopping` map to a live record until a stop receipt bound to the
 /// run's incarnation proves the writer gone — the collect/record tail
 /// past that proof holds no slot. A `prepared` run that already spent
@@ -1766,15 +1767,17 @@ fn drive_run(
                 }
             }
             "prepared" => {
-                // The endpoint's single execution slot may still hold
-                // another live request — capacity admission is
-                // coordinator-side (docs/remote-executor.md §2.3), so a
-                // possibly-live peer defers this start to a later pass
-                // rather than spending a durable refused receipt on it.
+                // The endpoint's bounded execution slots may still
+                // hold other live requests — capacity admission is
+                // coordinator-side (docs/remote-executor.md §2.3), so
+                // possibly-live peers at the bound's limit defer this
+                // start to a later pass rather than spending a durable
+                // refused receipt on it.
                 if crate::remote_reconcile::remote_slot_busy(
                     store,
                     &run.endpoint_id,
                     &run.verification_id,
+                    remote.endpoint.max_concurrent_invocations,
                 )? {
                     // The wait is typed knowledge, not a silent pass:
                     // a `slot_busy` deferred marker records why the
@@ -1789,8 +1792,8 @@ fn drive_run(
                         &produced,
                         recorded,
                         "slot_busy",
-                        "the endpoint's single execution slot is held by a \
-                         possibly-live peer binding or verification run",
+                        "the endpoint's execution slots are held by \
+                         possibly-live peer bindings or verification runs",
                     );
                 }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
@@ -1819,8 +1822,8 @@ fn drive_run(
                         persist_run(store, run, &detail)?;
                     }
                     // A start-leg `limit_exceeded` is the endpoint's
-                    // single execution slot holding another live
-                    // request — transient backpressure, never a
+                    // execution slots holding other live requests —
+                    // transient backpressure, never a
                     // durable verdict: neither ledger seals it (the
                     // endpoint keeps the operation unanswered and its
                     // request `prepared`; the run detail's minted
@@ -1832,8 +1835,10 @@ fn drive_run(
                     // completes — the deadline bounds the wait, and
                     // spending a bounded `refused` attempt on a busy
                     // slot would burn the retry bound on a condition
-                    // the run can simply wait out.
-                    "refused" if receipt_reason(Some(&receipt)) == "limit_exceeded" => {
+                    // the run can simply wait out. A refusal carrying
+                    // another `limit_scope` is a different bound's
+                    // verdict and stays terminal.
+                    "refused" if crate::remote_reconcile::receipt_is_slot_saturation(&receipt) => {
                         return Ok(());
                     }
                     "known_not_started" | "refused" => {

@@ -561,6 +561,14 @@ pub struct PlacementEndpointSection {
     /// values refuse the section.
     #[serde(default)]
     pub limits: PlacementEndpointLimitsSection,
+    /// The execution-slot bound this endpoint admits at once (#696,
+    /// contract §4): how many Invocations — Worker and `verify-task/1`
+    /// share the one pool — may run concurrently. Absent means 1, the
+    /// historical single-slot semantics; a present 0 refuses the
+    /// section in `placement_endpoint` — a bound that admits no
+    /// Invocation can never be honored.
+    #[serde(default)]
+    pub max_concurrent_invocations: Option<u32>,
 }
 
 /// The `limits` sub-table inside [`PlacementEndpointSection`]: every
@@ -1554,6 +1562,21 @@ impl Installation {
                 )?,
             }
         };
+        // The execution-slot bound this endpoint admits (#696): the
+        // same present-but-zero refusal the `limits` fields follow —
+        // a bound that admits no Invocation can never be honored, and
+        // an absent member binds the documented single-slot default.
+        let max_concurrent_invocations = match section.max_concurrent_invocations {
+            Some(0) => {
+                return Err(
+                    "installation placement.endpoint.max_concurrent_invocations: \
+                     0 is not a usable bound"
+                        .into(),
+                );
+            }
+            Some(v) => v,
+            None => 1,
+        };
         Ok(BoundEndpoint {
             installation_id,
             endpoint_id,
@@ -1565,6 +1588,7 @@ impl Installation {
             coordinator_credential_ref: section.coordinator_credential_ref.clone(),
             allowed_protocols,
             limits,
+            max_concurrent_invocations,
         })
     }
 

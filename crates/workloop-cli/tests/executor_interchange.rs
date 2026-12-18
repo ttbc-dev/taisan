@@ -367,6 +367,7 @@ impl Endpoint {
             max_clock_offset_ms: 0,
             max_one_way_delay_ms: 0,
             max_state_bytes: 256 * 1024 * 1024,
+            max_concurrent_invocations: 1,
             verification: self.verification.clone(),
             worker_model_api_hosts: self.worker_model_api_hosts.clone(),
         }
@@ -394,6 +395,7 @@ impl Endpoint {
             coordinator_credential_ref: format!("file:{}", self.coordinator_cred.display()),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
             limits: limits(),
+            max_concurrent_invocations: 1,
         }
     }
 
@@ -521,6 +523,7 @@ fn endpoint_full(
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        max_concurrent_invocations: 1,
         verification: verification.clone(),
         worker_model_api_hosts: Vec::new(),
     };

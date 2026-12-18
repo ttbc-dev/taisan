@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorChunkV1, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_VERIFY_ATTEMPTS,
-    OperationKind, TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord,
-    VerifyCommandEvidence, VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1,
-    collection_digest, input_transfer_id, item_content_digest, output_transfer_id,
-    request_collection_id, verify_argv_digest, verify_command_set_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1,
+    ExecutorTransferV1, HandoffRepository, MAX_VERIFY_ATTEMPTS, OperationKind, TransferItemV1,
+    VERIFY_RESULT_V1_FORMAT, VerificationRunRecord, VerifyCommandEvidence, VerifyEnvironmentReport,
+    VerifyResultV1, VerifyTaskV1, collection_digest, input_transfer_id, item_content_digest,
+    output_transfer_id, request_collection_id, verify_argv_digest, verify_command_set_digest,
     verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::identity::*;
@@ -381,6 +381,7 @@ fn bound_endpoint(endpoint_id: &str) -> BoundEndpoint {
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
         limits: limits(),
+        max_concurrent_invocations: 1,
     }
 }
 
@@ -411,6 +412,120 @@ fn drive_with_endpoint(
         scratch_root: fixture.root.join("io"),
         profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
     }
+}
+
+/// The same drive on an endpoint whose sealed
+/// `max_concurrent_invocations` bound is `limit` — the descriptor the
+/// slot probe counts holders against (#696).
+fn drive_with_bounded_endpoint(
+    fixture: &Fixture,
+    driver: Arc<ProtocolDriver>,
+    endpoint_id: &str,
+    limit: u32,
+) -> RemoteVerifyDrive {
+    let mut remote = drive_with_endpoint(fixture, driver, endpoint_id);
+    remote.endpoint.max_concurrent_invocations = limit;
+    remote
+}
+
+/// A possibly-live peer on `endpoint_id`: an executor binding whose
+/// recorded start was answered `started` under its bound incarnation —
+/// the durable shape the slot probe counts one holder for (#696). The
+/// holder keeps its own request row plus a `Done` Invocation so no
+/// dispatch pass ever re-drives it.
+fn seed_slot_holder(fixture: &Fixture, endpoint_id: &str, request_id: &str, incarnation: &str) {
+    let fields = ExecutorBindingFields {
+        installation_id: "install-a".into(),
+        endpoint_id: endpoint_id.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: incarnation.into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: request_id.to_string(),
+        invocation_id: format!("inv-{request_id}"),
+        request_digest: "f".repeat(64),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: limits(),
+    };
+    let start = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: fields.installation_id.clone(),
+            endpoint_id: fields.endpoint_id.clone(),
+            endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+            bound_incarnation_id: fields.bound_incarnation_id.clone(),
+            request_id: fields.request_id.clone(),
+            invocation_id: fields.invocation_id.clone(),
+            request_digest: fields.request_digest.clone(),
+        },
+        format!("{request_id}:start:1"),
+        OperationKind::Start,
+        json!({}),
+    )
+    .unwrap();
+    let receipt = ExecutorReceiptV1::new(
+        ExecutorIdentity {
+            installation_id: start.installation_id.clone(),
+            endpoint_id: start.endpoint_id.clone(),
+            endpoint_identity_digest: start.endpoint_identity_digest.clone(),
+            bound_incarnation_id: start.bound_incarnation_id.clone(),
+            request_id: start.request_id.clone(),
+            invocation_id: start.invocation_id.clone(),
+            request_digest: start.request_digest.clone(),
+        },
+        incarnation,
+        start.operation_id.clone(),
+        start.operation_kind,
+        start.payload_digest.clone(),
+        start.command_digest.clone(),
+        json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }),
+    )
+    .unwrap();
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.to_string(),
+                    work_id: fixture.handoff.work_id.clone(),
+                    execution_id: fixture.handoff.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(format!("inv-{request_id}")),
+                    request_id: request_id.to_string(),
+                    execution_id: fixture.handoff.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: request_id.to_string(),
+                operation_id: start.operation_id.clone(),
+                receipt_body: receipt.to_canonical_bytes().unwrap(),
+            })
+        })
+        .unwrap();
 }
 
 fn recorded(fixture: &Fixture) -> HashMap<String, VerificationResult> {
@@ -2831,6 +2946,75 @@ fn a_prepared_run_past_the_staging_bound_still_waits_on_the_slot() {
     );
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+/// Bounded concurrent invocations (#696): the slot probe the drive
+/// runs before minting a start counts possibly-live holders against
+/// the bound endpoint's sealed `max_concurrent_invocations` — one
+/// possibly-live worker peer holding one of two slots leaves the run's
+/// own slot free, and the drive completes instead of recording a
+/// `slot_busy` deferral.
+#[test]
+fn a_verify_run_shares_the_bounded_slot_with_a_worker_peer() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("shared-slot", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // One possibly-live worker peer already holds a slot on the same
+    // endpoint under the bound incarnation.
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with_bounded_endpoint(&fixture, driver, EXECUTOR, 2);
+
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "one free slot under the bound admits the run's start: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+    assert!(
+        !result.environment_digest.contains("deferred"),
+        "no deferral marker was recorded: {result:?}"
+    );
+}
+
+/// The same probe still parks the run once every slot the bound
+/// admits is held: two possibly-live worker peers saturate a
+/// `max_concurrent_invocations = 2` endpoint, and the run keeps its
+/// recoverable `slot_busy` wait under the verify deadline (#696).
+#[test]
+fn a_saturated_bounded_endpoint_parks_the_verify_run() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("sat-slot", argv_set.clone(), vec![]);
+    for holder in ["held-a", "held-b"] {
+        seed_slot_holder(&fixture, EXECUTOR, holder, INCARNATION);
+    }
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with_bounded_endpoint(&fixture, driver, EXECUTOR, 2);
+
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "prepared",
+        "the saturated endpoint parks the run at the start mint: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").expect("a marker row");
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "the wait records the slot_busy deferral marker: {result:?}"
+    );
 }
 
 /// #738 (review): the staging bound is the leg spend itself — an

@@ -102,7 +102,8 @@ struct LaunchGate {
 }
 
 /// The executor service: one configured endpoint identity, one
-/// incarnation, one execution slot, a durable receipt store.
+/// incarnation, a bounded set of execution slots, a durable receipt
+/// store.
 pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
@@ -115,8 +116,8 @@ pub struct ExecutorService {
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
     incarnation: String,
-    /// Serializes durable-state access — the single execution slot is
-    /// a fact about this lock, not about the session count.
+    /// Serializes durable-state access — the bounded execution slots
+    /// are a fact about this lock, not about the session count.
     lock: Mutex<()>,
 }
 
@@ -1536,28 +1537,40 @@ impl ExecutorService {
                 "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
-        // One execution slot: another live Invocation refuses a start.
-        // The check fails closed — an enumeration error (one corrupt
-        // binding record aborts the scan) cannot skip the guard and
-        // admit a second live Invocation.
+        // Bounded execution slots (#696): a start admitted while
+        // `max_concurrent_invocations` other request records already
+        // hold a live state refuses. The check fails closed — an
+        // enumeration error (one corrupt binding record aborts the
+        // scan) cannot skip the guard and admit one Invocation too
+        // many. Occupancy counts `started` and `live_unknown` (the
+        // durable start intent — a spawn may already exist) across
+        // every incarnation: a dead incarnation's live record still
+        // holds its slot.
         // `limit_exceeded` is transient backpressure, not a terminal
         // answer: the staged credential stays (the record remains
         // `prepared`, so its retention bound is unchanged) and the
         // busy answer is never sealed as the operation's receipt — a
-        // replay re-runs this admission instead.
+        // replay re-runs this admission instead. `limit_scope`
+        // distinguishes slot saturation from any other
+        // `limit_exceeded` refusal the vocabulary carries.
         match self.state.requests() {
-            Ok(requests)
-                if requests
+            Ok(requests) => {
+                let occupied = requests
                     .iter()
-                    .any(|r| r.request_id != record.request_id && r.is_live()) =>
-            {
-                return json!({
-                    "status": "refused",
-                    "reason": "limit_exceeded",
-                    "diagnostic": "the endpoint's single execution slot is occupied",
-                });
+                    .filter(|r| r.request_id != record.request_id && r.is_live())
+                    .count() as u64;
+                if occupied >= u64::from(self.config.max_concurrent_invocations) {
+                    return json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": "execution_slots",
+                        "diagnostic": format!(
+                            "the endpoint's execution slots are occupied ({} of {})",
+                            occupied, self.config.max_concurrent_invocations
+                        ),
+                    });
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 release_staged(&record);
                 return json!({

@@ -3721,10 +3721,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         };
 
         // Capacity admission stays coordinator-side
-        // (`docs/remote-executor.md` §2.3): the endpoint's single
-        // execution slot is held while another request bound to the
-        // same endpoint still admits a live writer, or a remote
-        // verification run on it is mid-flight. Deferring costs one
+        // (`docs/remote-executor.md` §2.3): the endpoint's bounded
+        // execution slots are held while other requests bound to the
+        // same endpoint still admit live writers, or remote
+        // verification runs on it are mid-flight — up to the bound
+        // `max_concurrent_invocations` the placement sealed (#696).
+        // Deferring costs one
         // pass — the request simply stays `ready` — while racing the
         // start would spend the one start record a request admits
         // (`executor_operations` uniqueness) on a busy answer the
@@ -3743,6 +3745,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 store,
                 &_endpoint.endpoint_id,
                 &request.request_id,
+                _endpoint.max_concurrent_invocations,
             )?
         {
             // The stall must be explicable on the capacity surface:
@@ -3754,8 +3757,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     execution_id: request.execution_id.clone(),
                     reason: "remote_slot_busy".into(),
                     diagnostic: format!(
-                        "endpoint {} execution slot held by a possibly-live \
-                         binding or verification run",
+                        "endpoint {} execution slots held by possibly-live \
+                         bindings or verification runs",
                         _endpoint.endpoint_id
                     ),
                 })

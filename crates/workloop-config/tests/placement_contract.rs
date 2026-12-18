@@ -468,3 +468,80 @@ fn a_legacy_bound_endpoint_without_limits_deserializes_with_defaults() {
     let endpoint: BoundEndpoint = serde_json::from_value(record).expect("legacy record parses");
     assert_eq!(endpoint.limits, ExecutorLimits::default());
 }
+
+// ---------------------------------------------------------------------
+// `placement.endpoint.max_concurrent_invocations` — the bounded
+// execution slots one endpoint admits (#696)
+// ---------------------------------------------------------------------
+
+/// An endpoint without the member binds the documented single-slot
+/// default — the pre-#696 semantics an existing configuration already
+/// ran under.
+#[test]
+fn an_absent_concurrency_bound_binds_the_single_slot_default() {
+    let inst = remote_review_installation(endpoint_json());
+    let policy = inst.executor_placement().unwrap();
+    let endpoint = policy
+        .binding_for(&InvocationRole::Review)
+        .endpoint
+        .expect("remote endpoint");
+    assert_eq!(endpoint.max_concurrent_invocations, 1);
+}
+
+/// A configured bound seals into the durable binding — the probe
+/// reads it from the caller's sealed descriptor, never live config.
+#[test]
+fn a_configured_concurrency_bound_seals_into_the_binding() {
+    let mut endpoint = endpoint_json();
+    endpoint["max_concurrent_invocations"] = serde_json::json!(3);
+    let inst = remote_review_installation(endpoint);
+    let policy = inst.executor_placement().unwrap();
+    assert_eq!(
+        policy
+            .binding_for(&InvocationRole::Review)
+            .endpoint
+            .expect("remote endpoint")
+            .max_concurrent_invocations,
+        3
+    );
+}
+
+/// A zero bound could never be honored — it refuses at the boundary
+/// with the member named, the same shape the `limits` fields follow.
+#[test]
+fn a_zero_concurrency_bound_refuses_named() {
+    let mut endpoint = endpoint_json();
+    endpoint["max_concurrent_invocations"] = serde_json::json!(0);
+    let inst = remote_review_installation(endpoint);
+    let err = inst.executor_placement().unwrap_err();
+    assert!(
+        err.contains("max_concurrent_invocations"),
+        "expected the member named in: {err}"
+    );
+}
+
+/// A durable `BoundEndpoint` recorded before the member existed
+/// deserializes with the single-slot bound those requests already
+/// ran under — retained bindings stay valid across the schema change.
+#[test]
+fn a_legacy_bound_endpoint_without_the_concurrency_bound_deserializes() {
+    let record = serde_json::json!({
+        "installation_id": "inst-1",
+        "endpoint_id": "edge-1",
+        "kind": "ssh",
+        "host": "edge-1.internal",
+        "port": 2222,
+        "expected_identity_digest": "ab".repeat(32),
+        "endpoint_credential_ref": "env:TAISAN_ENDPOINT_KEY",
+        "coordinator_credential_ref": "env:TAISAN_COORDINATOR_KEY",
+        "allowed_protocols": ["taisan.executor/1"],
+        "limits": {
+            "max_input_bytes": 1024,
+            "max_output_bytes": 2048,
+            "max_item_count": 8,
+            "operation_timeout_ms": 60000
+        }
+    });
+    let endpoint: BoundEndpoint = serde_json::from_value(record).expect("legacy record parses");
+    assert_eq!(endpoint.max_concurrent_invocations, 1);
+}

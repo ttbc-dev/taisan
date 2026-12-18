@@ -210,22 +210,27 @@ pub(crate) fn possibly_live(state: &WriterState) -> bool {
     )
 }
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether the bound endpoint's execution slots may all still be
 /// occupied — the coordinator-side capacity admission `docs/
 /// remote-executor.md` §2.3 assigns to every start mint. A peer bound
 /// request whose recorded ops still admit a possibly-live writer, or
 /// a live verification run bound to the same endpoint in a
-/// slot-holding phase, occupies it. The check is conservative over
-/// recorded state on purpose: deferring a start costs a pass, while
-/// racing the slot spends the one start record a request admits
-/// (`executor_operations` uniqueness) on a busy answer the reconcile
-/// pass must then re-drive.
+/// slot-holding phase, each occupies one slot; the endpoint is busy
+/// once `limit` or more holders are counted (#696). `limit` is the
+/// caller's bound `max_concurrent_invocations` — the same
+/// sealed-descriptor source `ExecutorLimits` resolve under.
+/// The check is conservative over recorded state on purpose:
+/// deferring a start costs a pass, while racing the slot spends the
+/// one start record a request admits (`executor_operations`
+/// uniqueness) on a busy answer the reconcile pass must then
+/// re-drive.
 /// `excluding` names the caller's own request or verification id so a
 /// drive checking mid-lifecycle never fences itself.
 pub(crate) fn remote_slot_busy(
     store: &impl Store,
     endpoint_id: &str,
     excluding: &str,
+    limit: u32,
 ) -> Result<bool, StoreError> {
     // The endpoint-scoped read is one query, not a per-binding
     // transaction: a missing or unmappable placement comes back as a
@@ -259,6 +264,7 @@ pub(crate) fn remote_slot_busy(
                 .push(op);
         }
     }
+    let mut occupied = 0u64;
     for binding in &bindings {
         if binding.request_id == excluding {
             continue;
@@ -274,7 +280,7 @@ pub(crate) fn remote_slot_busy(
             ),
         })?;
         if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return Ok(true);
+            occupied += 1;
         }
     }
     for run in store.transact(|tx| tx.live_verification_runs())? {
@@ -282,14 +288,14 @@ pub(crate) fn remote_slot_busy(
             continue;
         }
         if crate::remote_verify::run_holds_execution_slot(&run) {
-            return Ok(true);
+            occupied += 1;
         }
     }
-    Ok(false)
+    Ok(occupied >= u64::from(limit))
 }
 
-/// Whether one peer binding's recorded operations hold the endpoint's
-/// single execution slot — the probe's reading of the same durable
+/// Whether one peer binding's recorded operations hold one of the
+/// endpoint's execution slots — the probe's reading of the same durable
 /// start record `writer_state` interprets for the owning request's
 /// dispatch. The probe is simply `possibly_live` (#756): a stored
 /// `refused:limit_exceeded` start receipt leaves the start unanswered
@@ -1915,6 +1921,23 @@ pub(crate) fn receipt_reason(receipt: Option<&ExecutorReceiptV1>) -> String {
         .and_then(|r| r.result.get("reason").and_then(|x| x.as_str()))
         .unwrap_or("unknown")
         .to_string()
+}
+
+/// Whether a `refused` start-leg receipt is the endpoint's
+/// execution-slot saturation answer (#696) — transient backpressure
+/// the dispatch and verify paths wait out, never a terminal verdict.
+/// The endpoint marks the answer `limit_scope: "execution_slots"`;
+/// an absent member reads as the pre-#696 single-slot refusal, the
+/// only `limit_exceeded` a start could produce then, while a foreign
+/// scope names a different bound and stays terminal.
+pub(crate) fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && receipt_reason(Some(receipt)) == "limit_exceeded"
+        && receipt
+            .result
+            .get("limit_scope")
+            .map(|v| v.as_str() == Some("execution_slots"))
+            .unwrap_or(true)
 }
 
 #[allow(clippy::too_many_arguments)]

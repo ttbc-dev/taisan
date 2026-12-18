@@ -118,6 +118,7 @@ fn endpoint_config(dir: &Path) -> EndpointConfig {
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        max_concurrent_invocations: 1,
         verification: None,
         worker_model_api_hosts: Vec::new(),
     }
@@ -724,8 +725,8 @@ fn a_corrupt_binding_record_fails_the_slot_check_closed() {
     fx.port.push_plan(SpawnPlan::Resident);
 
     // One unreadable binding record aborts the slot-check scan; the
-    // start must refuse rather than let a second Invocation slip the
-    // single execution slot.
+    // start must refuse rather than let a second Invocation slip past
+    // the execution-slot bound.
     let corrupt = fx.state.request_path("corrupt-request");
     std::fs::create_dir_all(&corrupt).expect("corrupt dir");
     std::fs::write(corrupt.join("binding.json"), b"{ not json").expect("corrupt");
@@ -744,6 +745,416 @@ fn a_corrupt_binding_record_fails_the_slot_check_closed() {
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "unavailable");
     assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+// ---------------------------------------------------------------------
+// Bounded concurrent invocations (#696)
+// ---------------------------------------------------------------------
+
+/// A fixture endpoint admitting `limit` concurrent live request
+/// records — Worker and `verify-task/1` share the one slot pool.
+fn slotted_fixture(name: &str, limit: u32) -> Fixture {
+    let dir = test_dir(name);
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = limit;
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
+
+/// A second request's identity over one session — the request and
+/// Invocation ids plus the digest of its own request body.
+fn peer_identity(
+    service: &ExecutorService,
+    request_id: &str,
+    invocation_id: &str,
+    body_seed: &[u8],
+) -> ExecutorIdentity {
+    ExecutorIdentity {
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: sha256_hex("taisan.test.request", body_seed),
+        ..identity(service)
+    }
+}
+
+fn prepare_peer(
+    service: &ExecutorService,
+    identity: &ExecutorIdentity,
+    op: &str,
+    deadline: i64,
+) -> ExecutorReceiptV1 {
+    let command = ExecutorCommandV1::new(
+        identity.clone(),
+        op,
+        OperationKind::Prepare,
+        prepare_payload(&launch_config(deadline)),
+    )
+    .expect("command");
+    issue_command(service, &command).expect("prepare receipt")
+}
+
+fn start_peer(
+    service: &ExecutorService,
+    identity: &ExecutorIdentity,
+    body_seed: &[u8],
+    op: &str,
+    deadline: i64,
+) -> ExecutorReceiptV1 {
+    let command = ExecutorCommandV1::new(
+        identity.clone(),
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", body_seed)[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    issue_command(service, &command).expect("start receipt")
+}
+
+/// With `max_concurrent_invocations = 2` two requests hold live
+/// records at once — each under its own request directory — while a
+/// third start meets the saturated bound with the slot-scoped
+/// `limit_exceeded` answer (#696).
+#[test]
+fn two_invocations_share_the_endpoint_under_a_configured_limit() {
+    let fx = slotted_fixture("two-slots", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let receipt = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the second slot admits the peer: {}",
+        receipt.result
+    );
+    assert_eq!(fx.port.spawn_calls(), 2);
+    // Each live record keeps its own workspace and out directories.
+    let request_dirs: Vec<PathBuf> = ["e-7:inv:2", "e-9:inv:9"]
+        .iter()
+        .map(|r| fx.state.request_path(r))
+        .collect();
+    assert!(request_dirs[0] != request_dirs[1]);
+
+    // The third contender meets the saturated bound — slot-scoped,
+    // distinguishable from any other `limit_exceeded`.
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let receipt = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(
+        receipt.result["limit_scope"], "execution_slots",
+        "slot saturation is distinguishable from other limit_exceeded refusals"
+    );
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// The slot pool is shared across task kinds (#696): under the bound
+/// a Worker request and a `verify-task/1` run hold live records at
+/// once — a third request of either kind meets the saturated bound.
+#[test]
+fn a_worker_and_a_verify_run_share_the_slot_pool() {
+    let dir = test_dir("worker-verify-pool");
+    write_credentials(&dir);
+    let mut config = verify_endpoint_config(&dir);
+    config.max_concurrent_invocations = 2;
+    let (service, port, _state) = verify_fixture(&dir, config);
+    let deadline = now_seconds() + 3600;
+
+    // A Worker request takes one slot.
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // A verify task takes the other.
+    let (produced, bundle) = source_bundle(&dir, "verify-source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["cargo".to_string(), "test".to_string()]],
+        vec![],
+    );
+    let verify_config = verify_launch_config(deadline);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-verify-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &verify_config),
+    )
+    .expect("verify prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    let prepared_id = receipt.result["prepared_id"].clone();
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-verify-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&verify_config),
+        }),
+    )
+    .expect("verify start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the verify run shares the bounded pool: {}",
+        receipt.result
+    );
+    assert_eq!(port.spawn_calls(), 2);
+
+    // A third start of either kind meets the saturated bound.
+    let peer = peer_identity(&service, "e-9:inv:9", "inv-42", b"peer-three");
+    let receipt = prepare_peer(&service, &peer, "op-prepare-3", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service, &peer, b"peer-three", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(port.spawn_calls(), 2);
+}
+
+/// Concurrent arrivals cannot exceed the configured bound (#696):
+/// admission (occupancy scan plus the `live_unknown` commit) is
+/// serialized on the service lock, so racing starts admit at most
+/// the configured slots.
+#[test]
+fn concurrent_starts_cannot_exceed_the_configured_limit() {
+    let fx = slotted_fixture("racing-starts", 2);
+    let deadline = now_seconds() + 3600;
+    let service = Arc::new(fx.service);
+
+    let identities: Vec<ExecutorIdentity> = (0..3)
+        .map(|i| {
+            let seed = format!("race-{i}").into_bytes();
+            let identity = peer_identity(
+                &service,
+                &format!("e-{i}:inv:{i}"),
+                &format!("inv-race-{i}"),
+                &seed,
+            );
+            let receipt = prepare_peer(&service, &identity, &format!("op-prepare-{i}"), deadline);
+            assert_eq!(receipt.result["status"], "prepared");
+            identity
+        })
+        .collect();
+    // Every start races on a Resident plan — the scripted port never
+    // runs out of plans mid-race.
+    fx.port.push_plan(SpawnPlan::Resident);
+    fx.port.push_plan(SpawnPlan::Resident);
+    fx.port.push_plan(SpawnPlan::Resident);
+
+    let mut outcomes = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (i, identity) in identities.iter().enumerate() {
+            let service = Arc::clone(&service);
+            let seed = format!("race-{i}").into_bytes();
+            let op = format!("op-start-{i}");
+            handles.push(scope.spawn(move || start_peer(&service, identity, &seed, &op, deadline)));
+        }
+        for handle in handles {
+            outcomes.push(handle.join().expect("start thread"));
+        }
+    });
+
+    let started = outcomes
+        .iter()
+        .filter(|r| r.result["status"] == "started")
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|r| r.result["status"] == "refused" && r.result["reason"] == "limit_exceeded")
+        .count();
+    assert_eq!(started, 2, "exactly the bound admits: {outcomes:?}");
+    assert_eq!(refused, 1, "the loser meets slot saturation: {outcomes:?}");
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// An unproven launch outcome (`live_unknown` — the durable start
+/// intent whose spawn answer was never proven) still occupies its
+/// slot under the bound (#696): occupancy counts durable state, not
+/// answered receipts.
+#[test]
+fn an_unproven_start_holds_its_slot_under_the_bound() {
+    let fx = slotted_fixture("unproven-slot", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Unknown {
+        reason: "spawn outcome lost".into(),
+    });
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "live_unknown",
+        "the durable start intent stands unproven"
+    );
+
+    // The unproven record counts: one slot is gone, one remains.
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// A restart changes the incarnation, never the occupancy (#696): a
+/// record bound to the previous boot that still reads live counts
+/// against the new incarnation's slots — the same fail-closed
+/// reading the coordinator's probe holds.
+#[test]
+fn a_restart_counts_the_prior_incarnations_live_record() {
+    let dir = test_dir("restart-occupancy");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = 2;
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let deadline = now_seconds() + 3600;
+
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let first_incarnation = service.incarnation().to_string();
+    drop(service);
+
+    // The new incarnation inherits the live record: one slot stays
+    // taken, the other still admits — the bound degrades, never
+    // silently opens.
+    let service2 =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service reboots");
+    assert_ne!(
+        service2.incarnation(),
+        first_incarnation,
+        "a fresh boot mints a new incarnation"
+    );
+    let peer1 = peer_identity(&service2, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&service2, &peer1, "op-prepare-2", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service2, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the free slot still admits: {}",
+        receipt.result
+    );
+    let peer2 = peer_identity(&service2, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&service2, &peer2, "op-prepare-3", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service2, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(port.spawn_calls(), 2);
+}
+
+/// A proven stop frees exactly the holder's own slot under the bound
+/// (#696): with two live records one `request_stop` admits a fresh
+/// start while the other slot stays held.
+#[test]
+fn a_proven_stop_frees_one_slot_under_the_bound() {
+    let fx = slotted_fixture("stop-frees-one", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // The stop proof on the first request frees exactly one slot.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the freed slot admits the queued start: {}",
+        receipt.result
+    );
+    // And the bound still holds: a fourth contender is refused while
+    // both slots are live again.
+    let peer3 = peer_identity(&fx.service, "e-11:inv:11", "inv-44", b"peer-three");
+    let _ = prepare_peer(&fx.service, &peer3, "op-prepare-4", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer3, b"peer-three", "op-start-4", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 3);
+}
+
+/// The configured bound refuses zero at load (#696): a bound that
+/// admits no Invocation can never be honored — it fails closed in
+/// configuration, not at the first refused start.
+#[test]
+fn a_zero_concurrency_bound_refuses_at_load() {
+    let dir = test_dir("zero-bound");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = 0;
+    let err = config.validate().expect_err("zero bound refuses");
+    assert!(
+        err.to_string().contains("max_concurrent_invocations"),
+        "the refusal names the member: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -2872,7 +3283,7 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
 
     // The first Invocation exits; observe proves the stop. The proof
     // must advance the durable record — a stale `started` state would
-    // pin the single execution slot until collect/ack.
+    // pin its execution slot until collect/ack.
     fx.port.exit_all(0);
     let receipt =
         issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");

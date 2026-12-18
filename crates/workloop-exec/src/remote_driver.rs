@@ -990,13 +990,13 @@ impl RemoteDispatch for ProtocolDriver {
             .unwrap_or("unknown");
         match status {
             "started" => {}
-            "refused" if receipt_reason(Some(&receipt)) == "limit_exceeded" => {
+            "refused" if crate::remote_reconcile::receipt_is_slot_saturation(&receipt) => {
                 // Capacity admission's transient backpressure
                 // (docs/remote-executor.md §2.3): the answer was never
                 // sealed on the operation — neither side stores a
                 // `limit_exceeded` start receipt — so the request
                 // defers and the next pass replays this same recorded
-                // start identity once the slot frees. A durable
+                // start identity once a slot frees. A durable
                 // refusal would be terminal here: `executor_operations`
                 // admits exactly one start record per request.
                 return Err(RemoteDispatchError::Busy {
