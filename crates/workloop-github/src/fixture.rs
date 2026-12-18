@@ -2450,6 +2450,18 @@ impl FixtureGithub {
                 }
             }
         }
+        // A Work with no nonterminal Execution is terminal for the
+        // read queue: the head poll below owes reads to live Works
+        // only, and the merge services order live-bound candidates
+        // first — the same scope the production adapter applies
+        // (#794).
+        let live: BTreeSet<WorkId> = store.transact(|tx| {
+            Ok(tx
+                .nonterminal_executions()?
+                .into_iter()
+                .map(|execution| execution.work_id)
+                .collect())
+        })?;
         // A Work whose change head was already observed is managed even
         // if its opening intent has aged out of the retained outbox:
         // record the pair so merge detection and sibling re-checks still
@@ -2466,7 +2478,21 @@ impl FixtureGithub {
             }
         }
         for (change_id, head) in &self.changes {
-            let Some((work_id, change)) = owners.get(change_id) else {
+            let Some((_, change)) = owners.get(change_id) else {
+                continue;
+            };
+            // A change whose bound Works are all terminal is never a
+            // head-poll subject: it holds no queue position and no
+            // deferred slot, exactly like the production adapter's
+            // active-execution scope. The merge services below still
+            // see it — a terminal Work's open change can still merge —
+            // deprioritized below every live-bound candidate (#794).
+            let Some(work_id) = members
+                .get(change_id)
+                .expect("every owned change carries its member list")
+                .iter()
+                .find(|member| live.contains(*member))
+            else {
                 continue;
             };
             if let Some(d) = deadline {
@@ -2593,7 +2619,28 @@ impl FixtureGithub {
                 merged: self.merged_changes.contains(change_id.as_str()),
             });
         }
+        // The same ordering the production adapter applies: each
+        // liveness class is ordered least-recently-serviced and the
+        // two classes are interleaved, live leading — neither class
+        // can starve the other past the per-pass bound (#794).
         merge_services.sort_by_key(|service| service.key);
+        let (live_services, dead_services): (Vec<MergeService>, Vec<MergeService>) = merge_services
+            .into_iter()
+            .partition(|service| service.members.iter().any(|member| live.contains(member)));
+        let mut live_iter = live_services.into_iter();
+        let mut dead_iter = dead_services.into_iter();
+        let mut merge_services: Vec<MergeService> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    merge_services.push(live);
+                    merge_services.push(dead);
+                }
+                (Some(live), None) => merge_services.push(live),
+                (None, Some(dead)) => merge_services.push(dead),
+                (None, None) => break,
+            }
+        }
         let mut detections = 0usize;
         for MergeService {
             change,

@@ -2687,11 +2687,12 @@ fn check_report_violated_ids(
 
 /// The `Inconclusive` item ids one check Invocation's judgment still
 /// carries (#772): the accepted report's enumerable
-/// `inconclusive_ids` plus the bound assessment's `Inconclusive`
-/// verdict items. A mixed `Negative` + `Inconclusive` judgment keeps
-/// the report's `negative` class, so a discharge that empties the
-/// violated set must consult the items — never the classification
-/// alone — before it releases the publish.
+/// `inconclusive_ids` — which also enumerates refs-empty `violates`
+/// claims adjudicated unproven (#793) — plus the bound assessment's
+/// `Inconclusive` verdict items. A mixed `Negative` + `Inconclusive`
+/// judgment keeps the report's `negative` class, so a discharge that
+/// empties the violated set must consult the items — never the
+/// classification alone — before it releases the publish.
 fn check_inconclusive_ids(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -2773,10 +2774,20 @@ fn standing_violations(
             CheckSubject::PendingProduced | CheckSubject::CurrentHead
         )
     {
-        standing
-            .entry(produced)
-            .or_default()
-            .extend(check_report_violated_ids(tx, &execution.id, check)?);
+        // Only a substantiated claim stands: a `violates` claim citing
+        // no `refs` adjudicates inconclusive (#793) — it enumerates
+        // under both id sets on the fact, so the standing set is the
+        // claims minus the unproven side, never an overrideable or
+        // fix-binding violation.
+        let inconclusive: BTreeSet<String> =
+            check_inconclusive_ids(tx, &work.id, &execution.id, check)?
+                .into_iter()
+                .collect();
+        standing.entry(produced).or_default().extend(
+            check_report_violated_ids(tx, &execution.id, check)?
+                .into_iter()
+                .filter(|id| !inconclusive.contains(id)),
+        );
     }
     // Machine-derived negatives stand the same way the lane's next
     // settle pass would pause on them: the live mechanical resolution
@@ -6021,14 +6032,21 @@ pub fn handle_observation(
             Ok(IngestReceipt::Recorded)
         });
     }
-    // A host-reported mergeability verdict is untrusted input: its path
-    // list and reason text reach durable records and the worker prompt,
-    // so the fact is normalized at the ingest boundary — covering every
-    // producer, not only adapters that bound their own construction.
+    // Host-reported free text is untrusted input: mergeability verdict
+    // paths/reasons, completeness reasons, and host action result
+    // reasons reach durable records and the worker prompt, so the fact
+    // is normalized at the ingest boundary — covering every producer,
+    // not only adapters that bound their own construction.
     let normalized;
-    let obs = if matches!(obs.fact, ObservationFact::Mergeability { .. }) {
+    let obs = if matches!(
+        obs.fact,
+        ObservationFact::Mergeability { .. }
+            | ObservationFact::Review { .. }
+            | ObservationFact::HostRead { .. }
+            | ObservationFact::HostActionResult { .. }
+    ) {
         let mut fact_obs = obs.clone();
-        normalize_mergeability_fact(&mut fact_obs.fact);
+        normalize_observation_fact(&mut fact_obs.fact);
         normalized = fact_obs;
         &normalized
     } else {
@@ -7133,20 +7151,42 @@ fn escalate_conflict(
     Ok(())
 }
 
-/// Bound a mergeability fact's host-controlled free text at the ingest
-/// boundary: the stored row, the repair request payload, and the worker
-/// prompt all read only the bounded form.
-fn normalize_mergeability_fact(fact: &mut ObservationFact) {
-    if let ObservationFact::Mergeability {
-        conflicting_paths,
-        reason,
-        ..
-    } = fact
-    {
-        *conflicting_paths = bound_conflict_paths(conflicting_paths);
-        if let Some(reason) = reason {
+/// Bound a fact's host-controlled free text at the ingest boundary:
+/// the stored row, the repair request payload, and the worker prompt
+/// all read only the bounded form. A completeness reason is the same
+/// class of text — the transport detail an `unavailable` read carries
+/// is host-supplied up to the capture bound, never trusted verbatim.
+fn normalize_observation_fact(fact: &mut ObservationFact) {
+    match fact {
+        ObservationFact::Mergeability {
+            conflicting_paths,
+            reason,
+            ..
+        } => {
+            *conflicting_paths = bound_conflict_paths(conflicting_paths);
+            if let Some(reason) = reason {
+                *reason = bound_reason_text(reason);
+            }
+        }
+        ObservationFact::Review { completeness, .. }
+        | ObservationFact::HostRead { completeness, .. } => {
+            if let Completeness::Partial { reason } | Completeness::Unavailable { reason } =
+                completeness
+            {
+                *reason = bound_reason_text(reason);
+            }
+        }
+        ObservationFact::HostActionResult {
+            status:
+                HostActionStatus::Failed { reason }
+                | HostActionStatus::Unsupported { reason }
+                | HostActionStatus::Unknown { reason }
+                | HostActionStatus::Retired { reason },
+            ..
+        } => {
             *reason = bound_reason_text(reason);
         }
+        _ => {}
     }
 }
 
@@ -10232,31 +10272,58 @@ fn invariant_lane_gate(
                         // produced revision (#772). An unenumerable
                         // violation (a report predating item-level
                         // records) is fail-closed: it stays a pause.
+                        // A `violates` claim citing no `refs` is
+                        // adjudicated inconclusive at collection
+                        // (#793): `inconclusive_ids` carries it, so the
+                        // substantiated set is what the claims minus
+                        // the unproven side leaves.
                         {
                             let produced = check_bound_produced(tx, check)?;
                             let violated = check_report_violated_ids(tx, &execution.id, check)?;
+                            let inconclusive =
+                                check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
+                            let inconclusive_set: BTreeSet<&str> =
+                                inconclusive.iter().map(String::as_str).collect();
+                            let violated_set: BTreeSet<&str> =
+                                violated.iter().map(String::as_str).collect();
+                            let substantiated: Vec<String> = violated
+                                .iter()
+                                .filter(|id| !inconclusive_set.contains(id.as_str()))
+                                .cloned()
+                                .collect();
                             let discharged = match &produced {
                                 Some(p) => invariant_overrides_for(tx, work, p)?,
                                 None => BTreeSet::new(),
                             };
-                            let uncovered: Vec<String> = violated
+                            let uncovered: Vec<String> = substantiated
                                 .iter()
                                 .filter(|id| !discharged.contains(*id))
                                 .cloned()
                                 .collect();
                             if !violated.is_empty() && uncovered.is_empty() {
-                                // Every violated item is discharged —
-                                // but a sibling `Inconclusive` claim on
-                                // the same bound assessment is settled
+                                // Every substantiated violated item is
+                                // discharged — or there is none. What
+                                // remains inconclusive splits two ways
+                                // (#772 vs #793): an honest
+                                // `inconclusive` member is settled
                                 // "could not prove" evidence on this
-                                // revision (#772): the lane settles the
+                                // revision — the lane settles the
                                 // `invariant_unproven` terminal a
                                 // completed-unproven report takes
                                 // rather than publishing a revision the
-                                // set never proved.
-                                let inconclusive =
-                                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
-                                if !inconclusive.is_empty() {
+                                // set never proved. A `violates` claim
+                                // citing no `refs` is unfalsifiable
+                                // (#793): it re-drives the bounded
+                                // recheck like any unsettled judgment,
+                                // and bound exhaustion names the
+                                // assessment disposition, never
+                                // `invariant_violation`.
+                                let unproven_members: Vec<String> = inconclusive
+                                    .iter()
+                                    .filter(|id| !violated_set.contains(id.as_str()))
+                                    .cloned()
+                                    .collect();
+                                if !unproven_members.is_empty() {
                                     if evidence_pending {
                                         return Ok(false);
                                     }
@@ -10266,14 +10333,33 @@ fn invariant_lane_gate(
                                         "invariant_unproven",
                                         &format!(
                                             "invariant check completed but unproven on the pending revision; inconclusive items: {}",
-                                            inconclusive.join(", ")
+                                            unproven_members.join(", ")
                                         ),
                                     )?;
                                     return Ok(false);
                                 }
+                                if !inconclusive.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    return recheck_invariant_lane(
+                                        tx,
+                                        config,
+                                        work,
+                                        execution,
+                                        producing,
+                                        trailing,
+                                        "invariant_assessment_incomplete",
+                                        &format!(
+                                            "invariant check report classified negative without evidence refs; unsubstantiated items: {}",
+                                            inconclusive.join(", ")
+                                        ),
+                                        now_unix_seconds,
+                                    );
+                                }
                                 return Ok(true);
                             }
-                            let detail = if uncovered.len() < violated.len() {
+                            let detail = if uncovered.len() < substantiated.len() {
                                 format!(
                                     "invariant check report classified negative — \
                                      still violated: {}",
@@ -10390,7 +10476,12 @@ fn invariant_lane_gate(
         )?;
         return Ok(false);
     }
-    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?;
+    // A discharged assessment still owing judgment is the same
+    // incomplete shape (#793): the refs-empty claim an `Inconclusive`
+    // item binds back to a `violates` claim is unsettled evidence —
+    // the recheck owns it, never the satisfied gate's `waiting` park.
+    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?
+        || assessment_unsubstantiated_claims(tx, work, bound_to)?;
     if checked && !unjudged && !incomplete && !hold {
         if !v2 {
             // A v1 dispatch keeps its legacy semantics: `Done`+exit0
@@ -11941,40 +12032,106 @@ fn assessment_unproven_items(
         return Ok(None);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
+    // A `violates` claim citing no `refs` binds `Inconclusive` at
+    // collection (#793) — unfalsifiable, never settled "could not
+    // prove" evidence: the bound report's `violated_ids` marks those
+    // claims, and only an `Inconclusive` item no `violates` claim
+    // carries is the sibling unproven verdict (#772). What they leave
+    // standing re-drives the lane under
+    // `assessment_unsubstantiated_claims`.
+    let claims: BTreeSet<&str> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::WorkerReport {
+                invocation_id,
+                violated_ids,
+                ..
+            } if bound_to == Some(invocation_id) => Some(violated_ids.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     Ok(
-        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).and_then(|fact| {
-            match fact {
-                ObservationFact::Assessment {
-                    complete, items, ..
-                } => {
-                    let judged = *complete
-                        || (items
-                            .iter()
-                            .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
-                            && items
-                                .iter()
-                                .filter(|i| {
-                                    i.verdict == crate::observation::AssessmentVerdict::Negative
-                                })
-                                .all(|i| discharged.contains(&i.id)));
-                    if !judged {
-                        return None;
-                    }
-                    let unproven: Vec<String> = items
+        lane_assessment(&observations, &target, bound_to).and_then(|fact| match fact {
+            ObservationFact::Assessment {
+                complete, items, ..
+            } => {
+                let judged = *complete
+                    || (items
                         .iter()
-                        .filter(|i| {
-                            i.verdict == crate::observation::AssessmentVerdict::Inconclusive
-                        })
-                        .map(|i| i.id.clone())
-                        .collect();
-                    if unproven.is_empty() {
-                        None
-                    } else {
-                        Some(unproven)
-                    }
+                        .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                        && items
+                            .iter()
+                            .filter(|i| {
+                                i.verdict == crate::observation::AssessmentVerdict::Negative
+                            })
+                            .all(|i| discharged.contains(&i.id)));
+                if !judged {
+                    return None;
                 }
-                _ => None,
+                let unproven: Vec<String> = items
+                    .iter()
+                    .filter(|i| {
+                        i.verdict == crate::observation::AssessmentVerdict::Inconclusive
+                            && !claims.contains(i.id.as_str())
+                    })
+                    .map(|i| i.id.clone())
+                    .collect();
+                if unproven.is_empty() {
+                    None
+                } else {
+                    Some(unproven)
+                }
             }
+            _ => None,
+        }),
+    )
+}
+
+/// Evidence the lane's newest bound assessment still owes a judgment
+/// (#793): every `Negative` item it carries is discharged under a
+/// recorded override for the produced revision, yet an `Inconclusive`
+/// item remains that the bound report claimed `violates` — a
+/// refs-empty claim bound inconclusive at collection. That claim is
+/// unfalsifiable: it can never count satisfied under a discharge, and
+/// it can never settle as "could not prove" — the lane owes the bound
+/// revision a recheck under the `invariant_assessment_incomplete`
+/// shape, the same disposition an all-unsubstantiated report takes.
+fn assessment_unsubstantiated_claims(
+    tx: &dyn ReadView,
+    work: &Work,
+    bound_to: Option<&InvocationId>,
+) -> Result<bool, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(false);
+    };
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
+    let claims: BTreeSet<&str> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::WorkerReport {
+                invocation_id,
+                violated_ids,
+                ..
+            } if bound_to == Some(invocation_id) => Some(violated_ids.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Ok(
+        lane_assessment(&observations, &target, bound_to).is_some_and(|fact| match fact {
+            ObservationFact::Assessment { items, .. } => {
+                !items.iter().any(|i| {
+                    i.verdict == crate::observation::AssessmentVerdict::Negative
+                        && !discharged.contains(&i.id)
+                }) && items.iter().any(|i| {
+                    i.verdict == crate::observation::AssessmentVerdict::Inconclusive
+                        && claims.contains(i.id.as_str())
+                })
+            }
+            _ => false,
         }),
     )
 }
