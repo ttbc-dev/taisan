@@ -2146,8 +2146,10 @@ pub struct ReportFinding {
     /// The producer's own decidability claim (#787): `finding` marks the
     /// member producer-confirmed actionable, `inconclusive` reserves it
     /// for human judgment. Absent is a non-claim — the closed enum
-    /// refuses any other spelling at member parse.
-    #[serde(default)]
+    /// refuses any other spelling at member parse. The member is omitted
+    /// on serialization so `member_claim_digest` keeps pre-#787 digests
+    /// for members that carry no claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
@@ -3788,6 +3790,36 @@ mod tests {
             .disposition,
             None,
             "absent is a non-claim, not a refusal"
+        );
+    }
+
+    /// #787: an absent disposition must not serialize back as
+    /// `"disposition":null` — `member_claim_digest` hashes the
+    /// serialized member, so emitting the member would change the
+    /// recorded identity of every finding sealed before the field
+    /// existed.
+    #[test]
+    fn finding_member_absent_disposition_keeps_its_digest() {
+        let member = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&member).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("disposition"),
+            "absent disposition must omit the member, got {value}"
+        );
+        let marked = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+            "disposition": "finding",
+        }))
+        .unwrap();
+        assert_ne!(
+            member_claim_digest(&member),
+            member_claim_digest(&marked),
+            "a marked member must digest differently than an unmarked one"
         );
     }
 }
