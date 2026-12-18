@@ -2552,6 +2552,106 @@ fn judge_accepts_the_observed_head() {
     );
 }
 
+/// #770: the judgment surface carries cross-round convergence context —
+/// a second `judge-findings` on a Work with two sealed rounds answers
+/// with the round's ordinal, per-round finding counts, recurring vs new
+/// finding keys, and the review/fix budgets, and `work-detail` presents
+/// the same context for the round being judged.
+#[test]
+fn a_second_judgment_surfaces_convergence_context() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cx1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["a", "b"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "cx2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    // The fix moved the head; the second review cycle sealed a round
+    // on it carrying one recurring key and one new one.
+    seed_head(&store, &work_id, "h2", NOW + 10);
+    seal_review(&store, &work_id, "h2", &["b", "c"]);
+    // The loop consumed two review rounds and one fix invocation.
+    let mut execution = read_execution(&store, &e1);
+    execution.review_rounds_used = 2;
+    let from = execution.state.clone();
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution,
+            expected_state: from,
+        }],
+    );
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&work_id));
+    usage.fix_invocations_used = 1;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+
+    let version = store
+        .transact(|tx| Ok(tx.work(&work_id)?.unwrap().version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &judge_request(&store, "cx3", &work_id, version, "h2", FindingChoice::Fix),
+        NOW + 10,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::JudgmentRecorded {
+                round_id,
+                convergence,
+            },
+        ..
+    } = &d
+    else {
+        panic!("expected judgment_recorded effect, got {d:?}")
+    };
+    let round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("round recorded");
+    assert_eq!(*round_id, round.id, "the effect names the judged round");
+    assert_eq!(convergence.round_ordinal, 2);
+    assert_eq!(convergence.sealed_rounds, 2);
+    assert_eq!(convergence.findings_per_round, vec![2, 2]);
+    assert_eq!(convergence.cumulative_findings, 4);
+    assert_eq!(convergence.recurring_finding_keys, vec!["b".to_string()]);
+    assert_eq!(convergence.new_finding_keys, vec!["c".to_string()]);
+    assert_eq!(convergence.review_rounds_used, Some(2));
+    assert_eq!(convergence.max_review_rounds, Some(5));
+    assert_eq!(convergence.fix_invocations_used, 1);
+    assert_eq!(convergence.max_fix_invocations, 3);
+    assert_eq!(
+        convergence.heads_reviewed,
+        vec![rev("h1"), rev("h2")],
+        "every head the rounds covered, first-seal order"
+    );
+
+    // The judgment surface — `work-detail`, where the operator reads
+    // the findings before answering — carries the same context.
+    let detail = store
+        .transact(|tx| workloop_core::projection::work_detail(tx, &work_id, NOW + 10))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value, .. } = detail else {
+        panic!("work-detail must find the work: {detail:?}")
+    };
+    let surface = value
+        .review_convergence
+        .as_ref()
+        .expect("the judgment surface carries convergence context");
+    assert_eq!(surface, convergence.as_ref());
+}
+
 #[test]
 fn release_rejects_head_changed_after_judgment() {
     let store = SqliteStore::in_memory(1).unwrap();

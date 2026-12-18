@@ -580,12 +580,49 @@ fn as_refs(args: &[String]) -> Vec<&str> {
 
 /// The status/diagnostic surface of an envelope: what both paths must
 /// agree on. Volatile identities (command id, timestamps, config
-/// paths) are intentionally excluded — the per-row root directory is
-/// normalized so path-valued fields (e.g. `init`'s `result.path`)
-/// compare equal across the two independently rooted installations —
-/// but the addressed scope (`work_id`), the diagnostic message, and
-/// the query/mutation `result` are part of the surface: two paths
-/// that query different scopes must not compare equal.
+/// paths, minted round ids) are intentionally excluded — the per-row
+/// root directory is normalized so path-valued fields (e.g. `init`'s
+/// `result.path`) compare equal across the two independently rooted
+/// installations, and `round-<uuid>` ids (each store mints its own at
+/// seal time, and the judgment effect names the round it binds) are
+/// masked — but the addressed scope (`work_id`), the diagnostic
+/// message, and the query/mutation `result` are part of the surface:
+/// two paths that query different scopes must not compare equal.
+fn mask_round_ids(s: &str) -> String {
+    const UUID_LEN: usize = 36;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("round-") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "round-".len()..];
+        let is_uuid = after
+            .get(..UUID_LEN)
+            .is_some_and(|head| head.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+        if is_uuid {
+            out.push_str("<ROUND>");
+            rest = &after[UUID_LEN..];
+        } else {
+            out.push_str("round-");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The fixed-width UUID probe must be boundary-safe: `round-` followed
+/// by multi-byte text whose byte 36 lands inside a character has no
+/// char boundary there, and the occurrence is not a UUID anyway — it
+/// passes through unmasked instead of panicking.
+#[test]
+fn mask_round_ids_passes_multi_byte_round_prefixes_through() {
+    // 10 three-byte chars + 5 ASCII bytes place byte 36 inside `明`.
+    let unmasked = "result: round-日本語でラウンドを説abcde明 end";
+    assert_eq!(mask_round_ids(unmasked), unmasked);
+    let masked = mask_round_ids("round-3f8a9c2e-1b4d-4e5f-9a6b-7c8d9e0f1a2b and round-ß tail");
+    assert_eq!(masked, "<ROUND> and round-ß tail");
+}
+
 fn status_surface(
     root: &Path,
     output: &Output,
@@ -593,7 +630,8 @@ fn status_surface(
     let code = output.status.code().unwrap_or(-1);
     let env = envelope(output);
     let root_str = root.display().to_string();
-    let normalize = |v: &serde_json::Value| v.to_string().replace(&root_str, "<ROOT>");
+    let normalize =
+        |v: &serde_json::Value| mask_round_ids(&v.to_string().replace(&root_str, "<ROOT>"));
     (
         code,
         env["schema_version"].as_str().unwrap_or("").to_string(),

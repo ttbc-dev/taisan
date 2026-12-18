@@ -469,12 +469,14 @@ $ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T10
         "invocation_ids": [],
         "outcome": null,
         "ownership": "confirmed",
+        "requests": [],
         "state": "queued"
       }
     ],
     "findings": [],
     "judged": [],
     "outcome": null,
+    "review_convergence": null,
     "version": 1,
     "work_id": "w-1"
   },

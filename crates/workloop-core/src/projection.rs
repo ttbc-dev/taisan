@@ -167,6 +167,13 @@ pub struct WorkDetailView {
     pub findings: Vec<FindingView>,
     /// The sealed round id those findings belong to.
     pub current_round_id: Option<String>,
+    /// Cross-round convergence context for the judgment surface (#770):
+    /// where the displayed sealed round sits in the Work's review/fix
+    /// loop — round ordinal vs the bound, per-round and cumulative
+    /// finding counts, recurring vs new finding keys, fix-account
+    /// usage, and heads covered so far. `None` when the Work has no
+    /// sealed round on the current target.
+    pub review_convergence: Option<ReviewConvergence>,
     /// Judgments already recorded on the latest round's occurrence ids.
     pub judged: Vec<String>,
     pub outcome: Option<Outcome>,
@@ -863,6 +870,7 @@ pub fn work_detail(
     let mut findings = Vec::new();
     let mut judged = Vec::new();
     let mut current_round_id = None;
+    let mut review_convergence = None;
     let mut sources = vec![store_source()];
     let current_round = match &target {
         Some(t) => crate::work::latest_round_for_target(tx, work_id, t)?,
@@ -870,6 +878,7 @@ pub fn work_detail(
     };
     if let Some(round) = current_round {
         current_round_id = Some(round.id.clone());
+        review_convergence = Some(crate::work::review_convergence(tx, &work, &round)?);
         for o in tx.occurrences(&round.id)? {
             findings.push(FindingView {
                 occurrence_id: o.id,
@@ -931,6 +940,7 @@ pub fn work_detail(
             current_change,
             findings,
             current_round_id,
+            review_convergence,
             judged,
             outcome,
             attention,

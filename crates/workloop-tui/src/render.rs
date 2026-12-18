@@ -130,6 +130,28 @@ pub fn detail_frame(detail: &WorkDetailView) -> String {
             None => out.push_str(&format!("  finding {}: {}\n", i + 1, f.source_key)),
         }
     }
+    // The convergence line is the judgment's loop context (#770):
+    // where this round sits against the review bound, what repeated
+    // vs what is new, and how much of the fix account is spent.
+    if let Some(c) = &detail.review_convergence {
+        let rounds_used = match (c.review_rounds_used, c.max_review_rounds) {
+            (Some(u), Some(m)) => format!("{u}/{m}"),
+            _ => "?".into(),
+        };
+        out.push_str(&format!(
+            "  review round {}/{} sealed (rounds used {}) — findings {:?} cumulative {}, new {} recurring {} — fixes {}/{} — heads {}\n",
+            c.round_ordinal,
+            c.sealed_rounds,
+            rounds_used,
+            c.findings_per_round,
+            c.cumulative_findings,
+            c.new_finding_keys.len(),
+            c.recurring_finding_keys.len(),
+            c.fix_invocations_used,
+            c.max_fix_invocations,
+            c.heads_reviewed.len(),
+        ));
+    }
     for j in &detail.judged {
         out.push_str(&format!("  judged {j}\n"));
     }
