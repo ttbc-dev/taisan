@@ -229,10 +229,22 @@ pub fn release_proposal_pin(
                 recorded_seq: tx.alloc_seq()?,
                 recorded_unix_seconds: now_unix_seconds,
             };
+            // Re-checked inside the write transaction: a Retry that
+            // committed a new Execution between the pre-check above
+            // and this transaction's begin is visible here, so the
+            // race lands the same typed refusal rather than unpinning
+            // a Work that is live again.
+            if let Some(work_id) = &release.released_work_id {
+                if tx.active_execution(work_id)?.is_some() {
+                    return Ok(Err(PinReleaseError::WorkLive {
+                        work_id: work_id.clone(),
+                    }));
+                }
+            }
             tx.apply(&Effect::ReleaseProposalPin {
                 release: release.clone(),
             })?;
-            Ok(release)
+            Ok(Ok(release))
         })
         .map_err(|e| match e {
             // The apply-time guard re-derives the family's live pin:
@@ -244,7 +256,7 @@ pub fn release_proposal_pin(
                 }
             }
             e => PinReleaseError::Store(e),
-        })?;
+        })??;
     let next_replay_key = released_replay_key(&release.base_key, release.generation);
     Ok(PinRelease {
         record: release,

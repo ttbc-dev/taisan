@@ -6930,29 +6930,69 @@ impl TxView for Tx<'_> {
                 // The released pin must be a saved decision of this
                 // identity: releasing a key the ledger never pinned
                 // mints nothing.
-                let pinned: bool = self
-                    .tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM commands \
-                         WHERE command_id=?1 AND origin=?2 AND actor_kind=?3 \
-                           AND actor_id=?4 AND idempotency_key=?5)",
-                        params![
-                            release.released_command_id.0,
-                            release.origin.0,
-                            actor_kind,
-                            release.actor.external_id,
-                            release.released_key
-                        ],
-                        |r| r.get(0),
-                    )
-                    .map_err(map_err)?;
-                if !pinned {
+                let pinned: Option<CommandDecision> = self.query_opt(
+                    "SELECT decision FROM commands \
+                     WHERE command_id=?1 AND origin=?2 AND actor_kind=?3 \
+                       AND actor_id=?4 AND idempotency_key=?5",
+                    params![
+                        release.released_command_id.0,
+                        release.origin.0,
+                        actor_kind,
+                        release.actor.external_id,
+                        release.released_key
+                    ],
+                    |row| de_row(&row.get::<_, String>(0)?),
+                )?;
+                let Some(decision) = pinned else {
                     return Err(StoreError::ConstraintConflict {
                         detail: format!(
                             "pin release {} names no saved decision under its replay key",
                             release.release_id
                         ),
                     });
+                };
+                // The row must faithfully name the Work the pinned
+                // decision minted — an accepted decision's `work_id`,
+                // none for a rejection. An immutable release row that
+                // misattributes the release to an unrelated Work
+                // corrupts the ledger the operator audits.
+                let minted_work = match &decision {
+                    CommandDecision::Accepted { work_id, .. } => work_id.clone(),
+                    CommandDecision::Rejected { .. } => None,
+                };
+                if minted_work != release.released_work_id {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "pin release {} misattributes the pinned decision's work",
+                            release.release_id
+                        ),
+                    });
+                }
+                // An accepted pin releases only a settled Work, checked
+                // inside the applying transaction: a concurrent Retry
+                // that revived the Work before this transaction began
+                // is visible here and conflicts — the release never
+                // unpins live work.
+                if let Some(work_id) = &release.released_work_id {
+                    let live: bool = self
+                        .tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM executions \
+                             WHERE work_id=?1 \
+                               AND state NOT IN ('succeeded','failed','cancelled'))",
+                            params![work_id.0],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_err)?;
+                    if live {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "pin release {} unpins a work that still holds a \
+                                 nonterminal execution",
+                                release.release_id
+                            ),
+                        });
+                    }
                 }
                 self.exec(
                     "INSERT INTO intake_pin_releases \

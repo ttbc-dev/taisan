@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
+use workloop_core::observation::Outcome;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_store::sqlite::SqliteStore;
@@ -144,6 +145,38 @@ fn apply_release(store: &SqliteStore, release: IntakePinRelease) -> Result<(), S
     })
 }
 
+/// A submitted Work holds a queued Execution; a release only lands
+/// once the pinned Work is settled, so the tests force every
+/// Execution terminal the way the supervisor's own transitions would.
+fn settle_work(store: &SqliteStore, work_id: &WorkId) {
+    let executions = store
+        .transact_deferred(|tx| tx.executions_for_work(work_id))
+        .unwrap();
+    for e in executions {
+        if e.state.is_terminal() {
+            continue;
+        }
+        let mut done = e.clone();
+        done.state = ExecutionState::Succeeded;
+        done.terminal_code = Some("setup".into());
+        done.outcome = Some(Outcome {
+            state: ExecutionState::Succeeded,
+            code: Some("setup".into()),
+            detail: None,
+            evidence_refs: vec![],
+            recorded_seq: 0,
+        });
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::UpdateExecution {
+                    execution: done.clone(),
+                    expected_state: e.state.clone(),
+                })
+            })
+            .unwrap();
+    }
+}
+
 // --- replay-key derivation ------------------------------------------------
 
 #[test]
@@ -175,6 +208,7 @@ fn releases_sequence_by_generation() {
     let store = SqliteStore::in_memory(2).unwrap();
     let base = "proposal/ref-selector:prop-seq";
     let (command_id, work_id, _) = submit(&store, base);
+    settle_work(&store, &work_id);
     apply_release(
         &store,
         release_record(base, base, 1, command_id.clone(), Some(work_id.clone())),
@@ -185,6 +219,7 @@ fn releases_sequence_by_generation() {
     // decision there, so one is submitted under that key first.
     let r1 = format!("{base}#r1");
     let (command2, work2, _) = submit(&store, &r1);
+    settle_work(&store, &work2);
     apply_release(&store, release_record(base, &r1, 2, command2, Some(work2))).unwrap();
 
     let rows = store
@@ -243,6 +278,7 @@ fn a_release_must_name_the_family_live_pin() {
 
     // The real release lands, and a stale re-play of it conflicts —
     // the family moved on.
+    settle_work(&store, &work_id);
     apply_release(
         &store,
         release_record(base, base, 1, command_id.clone(), Some(work_id)),
@@ -256,10 +292,76 @@ fn a_release_must_name_the_family_live_pin() {
 }
 
 #[test]
+fn a_release_must_carry_the_pinned_decisions_work() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let base = "proposal/ref-selector:prop-minted";
+    let (command_id, work_id, _) = submit(&store, base);
+    let (_, other_work, _) = submit(&store, "proposal/ref-selector:prop-unrelated");
+    settle_work(&store, &work_id);
+    settle_work(&store, &other_work);
+
+    // A release naming a different Work misattributes the pin: the
+    // row would claim the unrelated Work was what the release freed.
+    let foreign = release_record(base, base, 1, command_id.clone(), Some(other_work));
+    assert!(matches!(
+        apply_release(&store, foreign),
+        Err(StoreError::ConstraintConflict { .. })
+    ));
+
+    // Dropping the minted Work misattributes it just the same — an
+    // accepted decision's `work_id` is the truth the row must carry.
+    let workless = release_record(base, base, 1, command_id.clone(), None);
+    assert!(matches!(
+        apply_release(&store, workless),
+        Err(StoreError::ConstraintConflict { .. })
+    ));
+
+    apply_release(
+        &store,
+        release_record(base, base, 1, command_id, Some(work_id)),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_release_refuses_a_work_still_live_at_apply() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let base = "proposal/ref-selector:prop-still-live";
+    let (command_id, work_id, _) = submit(&store, base);
+
+    // The queued Execution the submit minted is nonterminal: the
+    // apply-time check refuses the release inside the transaction
+    // the row would land in — a caller-side check read earlier can
+    // never be raced past it.
+    assert!(matches!(
+        apply_release(
+            &store,
+            release_record(base, base, 1, command_id.clone(), Some(work_id.clone()),),
+        ),
+        Err(StoreError::ConstraintConflict { .. })
+    ));
+    assert!(
+        store
+            .transact_deferred(|tx| tx.pin_releases(&origin(), &actor(), base))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Settled, the same release lands.
+    settle_work(&store, &work_id);
+    apply_release(
+        &store,
+        release_record(base, base, 1, command_id, Some(work_id)),
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_released_pin_still_replays_verbatim() {
     let store = SqliteStore::in_memory(2).unwrap();
     let base = "proposal/ref-selector:prop-verbatim";
     let (command_id, work_id, _) = submit(&store, base);
+    settle_work(&store, &work_id);
     apply_release(
         &store,
         release_record(base, base, 1, command_id.clone(), Some(work_id.clone())),
@@ -377,6 +479,7 @@ fn v34_store_upgrades_additively() {
             .unwrap()
             .is_empty()
     );
+    settle_work(&store, &work_id);
     apply_release(
         &store,
         release_record(base, base, 1, command_id, Some(work_id)),
