@@ -52,7 +52,7 @@ use workloop_core::identity::{
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
-    MergeabilityState, bound_conflict_paths,
+    MergeabilityState, bound_conflict_paths, bound_reason_text,
 };
 use workloop_core::observation::{
     BranchState, CapabilityEntry, CapabilityState, CheckConclusion, Completeness, DeliveryId,
@@ -4372,9 +4372,12 @@ fn api_reason(error: &ApiError) -> &str {
 /// The recorded `unavailable` reason: the endpoint label plus the
 /// failure the transport actually reported — a read deadline, a
 /// refused status, or a transport loss — never a bare label that
-/// drops the cause (#794).
+/// drops the cause (#794). The text is bounded at construction with
+/// the same normalization the ingest boundary applies: the fact the
+/// adapter deduplicates against the stored row must carry the bytes
+/// the store retains, or a steady failure mints a row per pass.
 fn unavailable_reason(label: &str, error: &ApiError) -> String {
-    format!("{label}: {}", api_reason(error))
+    bound_reason_text(&format!("{label}: {}", api_reason(error)))
 }
 
 /// The Work (and its latest Execution) a change request belongs to in

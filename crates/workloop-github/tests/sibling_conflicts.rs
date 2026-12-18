@@ -17,7 +17,7 @@ use workloop_core::identity::{
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
-    MergeabilityState,
+    MAX_MERGEABILITY_REASON_CHARS, MergeabilityState,
 };
 use workloop_core::observation::{
     Completeness, DeliveryId, DeliveryScope, HostActionStatus, NormalizedEffectFact, Observation,
@@ -2376,6 +2376,74 @@ fn an_unavailable_review_records_the_typed_transport_error() {
         reasons_after.len(),
         1,
         "a steady failure mode records one unavailable fact, not one per pass: {reasons_after:?}"
+    );
+}
+
+/// An over-bound or control-char transport failure still deduplicates:
+/// the fact the adapter compares against the stored row carries the
+/// same bounded bytes the store retains, so a steady failure records
+/// one unavailable fact — never one per refresh pass (#795 shadow
+/// verdict: ingest-only bounding broke raw-vs-stored dedupe).
+#[test]
+fn an_over_bound_unavailable_reason_still_deduplicates() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let work = submit(&store, &config, "unavail-dedup");
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "work/unavail-dedup", "work-head");
+    api.seed_branch(&repo(), "main", "main-base");
+    let pull = api
+        .open_pull(&repo(), "work/unavail-dedup", "main", "unavail-dedup", "")
+        .unwrap();
+    let change = change(&pull.id);
+    record_change(&store, &work, &change);
+    ingest_head(&store, &config, &work, &change, "work-head");
+    let hostile = format!("lost after {}\nspoofed-line", "r".repeat(4096));
+    api.lose_response_with("reviews", &hostile);
+
+    let mut adapter = GitHubAdapter::new(api);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    adapter.client_mut().lose_response_with("reviews", &hostile);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+
+    let reasons: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::Review {
+                        completeness: Completeness::Unavailable { reason },
+                        ..
+                    } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        reasons.len(),
+        1,
+        "a steady over-bound failure still records one unavailable fact, not one per pass: {reasons:?}"
+    );
+    assert!(
+        reasons[0].chars().count() <= MAX_MERGEABILITY_REASON_CHARS,
+        "the recorded reason is bounded: {} chars",
+        reasons[0].chars().count()
+    );
+    assert!(
+        !reasons[0].chars().any(|c| c.is_control()),
+        "the recorded reason carries no control characters: {:?}",
+        reasons[0]
+    );
+    assert!(
+        reasons[0].starts_with("reviews read failed: "),
+        "the bounded reason keeps the endpoint label: {:?}",
+        reasons[0]
     );
 }
 
