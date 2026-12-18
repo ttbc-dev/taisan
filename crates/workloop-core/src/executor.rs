@@ -1166,6 +1166,35 @@ pub fn verify_receipt(
     }
 }
 
+/// The `limit_scope` member value a `refused`/`limit_exceeded` start
+/// answer carries when it names the endpoint's bounded execution-slot
+/// pool (#696, contract §4) — the only scope that is transient
+/// backpressure rather than a durable verdict.
+pub const EXECUTION_SLOTS_LIMIT_SCOPE: &str = "execution_slots";
+
+/// The one classification every ledger shares for a start-leg
+/// `refused`/`limit_exceeded` result: `limit_scope` naming
+/// [`EXECUTION_SLOTS_LIMIT_SCOPE`], or the member absent — the shape a
+/// pre-#696 endpoint minted, when slot saturation was the only
+/// start-leg `limit_exceeded` — is the transient busy answer; any
+/// other scope is a different bound's durable verdict (contract §4).
+/// Endpoint storage/replay, coordinator classification, and the
+/// durable store's supersede/clear gates all delegate here so the
+/// rule cannot drift between layers.
+pub fn result_is_slot_saturation(result: &serde_json::Value) -> bool {
+    result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+        && result
+            .get("limit_scope")
+            .map(|v| v.as_str() == Some(EXECUTION_SLOTS_LIMIT_SCOPE))
+            .unwrap_or(true)
+}
+
+/// [`result_is_slot_saturation`] over a receipt's result.
+pub fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    result_is_slot_saturation(&receipt.result)
+}
+
 // ---------------------------------------------------------------------
 // Remote handoff manifest — `taisan.remote.handoff/1` (contract §6,
 // docs/handoff-manifest-custody.md)
@@ -3265,6 +3294,57 @@ mod tests {
                 "{kind:?} accepted a malformed identity_digest"
             );
         }
+    }
+
+    // -- slot-saturation classification (contract §4) -----------------
+
+    #[test]
+    fn slot_saturation_scopes_the_transient_busy_answer() {
+        let command = command();
+        for (result, expected) in [
+            // The pre-#696 shape — no `limit_scope` member — is the
+            // legacy transient busy answer.
+            (
+                serde_json::json!({"status": "refused", "reason": "limit_exceeded"}),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "execution_slots",
+                }),
+                true,
+            ),
+            // Any other bound's `limit_exceeded` is a durable verdict.
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "verify_task_bytes",
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({"status": "refused", "reason": "capability_missing"}),
+                false,
+            ),
+            (serde_json::json!({"status": "started"}), false),
+        ] {
+            assert_eq!(
+                result_is_slot_saturation(&result),
+                expected,
+                "{result} misclassified"
+            );
+            let receipt = receipt_for(&command, result.clone());
+            assert_eq!(receipt_is_slot_saturation(&receipt), expected);
+        }
+        // A non-string `limit_scope` is not the resendable bound.
+        assert!(!result_is_slot_saturation(&serde_json::json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": 7
+        })));
     }
 
     // -- handshake --------------------------------------------------

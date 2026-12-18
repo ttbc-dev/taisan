@@ -1303,11 +1303,17 @@ fn reconcile_one_inner(
                             report,
                         );
                     }
-                    // A transient busy answer — unreachable under a
-                    // dead incarnation, which never runs admission —
-                    // is never a verdict: the row stays unanswered for
-                    // the next pass's resend.
-                    (Some("refused"), Some("limit_exceeded")) => {
+                    // A slot-scoped transient busy answer —
+                    // unreachable under a dead incarnation, which
+                    // never runs admission — is never a verdict: the
+                    // row stays unanswered for the next pass's
+                    // resend. A `limit_exceeded` naming any other
+                    // bound is a durable verdict that cannot prove
+                    // the start never ran — it fences with every
+                    // other ambiguous refusal below (contract §4).
+                    (Some("refused"), Some("limit_exceeded"))
+                        if receipt_is_slot_saturation(&receipt) =>
+                    {
                         report.awaiting_dispatch.push(request_id.clone());
                         return reset_cursor(store, &request_id, &prior);
                     }
@@ -1928,18 +1934,13 @@ pub(crate) fn receipt_reason(receipt: Option<&ExecutorReceiptV1>) -> String {
 /// Whether a `refused` start-leg receipt is the endpoint's
 /// execution-slot saturation answer (#696) — transient backpressure
 /// the dispatch and verify paths wait out, never a terminal verdict.
-/// The endpoint marks the answer `limit_scope: "execution_slots"`;
-/// an absent member reads as the pre-#696 single-slot refusal, the
-/// only `limit_exceeded` a start could produce then, while a foreign
-/// scope names a different bound and stays terminal.
+/// The classification lives in `workloop_core::executor` so every
+/// ledger layer applies the identical rule: `limit_scope` naming
+/// `execution_slots`, or the absent member a pre-#696 endpoint
+/// minted, is transient; a foreign scope names a different bound and
+/// stays terminal.
 pub(crate) fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
-    receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt_reason(Some(receipt)) == "limit_exceeded"
-        && receipt
-            .result
-            .get("limit_scope")
-            .map(|v| v.as_str() == Some("execution_slots"))
-            .unwrap_or(true)
+    workloop_core::executor::receipt_is_slot_saturation(receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
