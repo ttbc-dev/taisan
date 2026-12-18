@@ -16736,6 +16736,7 @@ fn a_marker_bound_fail_binds_no_negative_item() {
 const IC_ONE_VIOLATION: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"conforms"}]"#;
 const IC_TWO_VIOLATIONS: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-2","digest":"cd34"}]}]"#;
 const IC_VIOLATION_AND_INCONCLUSIVE: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#;
+const IC_VIOLATION_AND_UNSUBSTANTIATED: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates"}]"#;
 
 /// The `success` report carrying `items` — member verification makes
 /// a `violates` member the confirmed `negative` class (#660).
@@ -17739,6 +17740,154 @@ fn an_override_with_a_sibling_inconclusive_settles_the_bound_head_unproven() {
         e.terminal_code.as_deref(),
         Some("invariant_unproven"),
         "{e:?}"
+    );
+}
+
+/// A refs-empty `violates` claim left standing after its substantiated
+/// sibling is discharged is still an unfalsifiable, unsettled judgment
+/// (#793 review): it can never settle the `invariant_unproven`
+/// terminal a genuine `inconclusive` member earns — the lane owes the
+/// pending revision the same bounded recheck an all-unsubstantiated
+/// report takes.
+#[test]
+fn a_discharged_violation_with_an_unsubstantiated_claim_redrives_the_pending_revision() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig(
+        "ic-override-noref",
+        IC_VIOLATION_AND_UNSUBSTANTIATED,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo", "tests-pass"]);
+    assert_eq!(
+        inconclusive_ids.as_slice(),
+        ["tests-pass"],
+        "the refs-empty claim adjudicates inconclusive"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-noref-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unsubstantiated claim re-drives the lane: {e:?}"
+    );
+    assert!(
+        e.terminal_code.is_none(),
+        "an unfalsifiable claim never settles a terminal: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// The same discharge on the bound head: the remaining refs-empty
+/// claim is unsettled evidence — the lane re-drives the bounded
+/// recheck instead of settling `invariant_unproven` on a claim that
+/// was never judged, or parking `waiting` between the incomplete and
+/// satisfied shapes (#793 review).
+#[test]
+fn a_discharged_violation_with_an_unsubstantiated_claim_redrives_the_bound_head() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig(
+        "ic-override-noref-head",
+        IC_VIOLATION_AND_UNSUBSTANTIATED,
+        true,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-noref-head-answer",
+        Some("no-todo".into()),
+        Some("accepted on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state != ExecutionState::Waiting {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unsubstantiated claim re-drives the lane: {e:?}"
+    );
+    assert!(
+        e.terminal_code.is_none(),
+        "an unfalsifiable claim never settles a terminal: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
     );
 }
 

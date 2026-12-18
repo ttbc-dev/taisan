@@ -10303,7 +10303,12 @@ fn invariant_lane_gate(
         )?;
         return Ok(false);
     }
-    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?;
+    // A discharged assessment still owing judgment is the same
+    // incomplete shape (#793): the refs-empty claim an `Inconclusive`
+    // item binds back to a `violates` claim is unsettled evidence —
+    // the recheck owns it, never the satisfied gate's `waiting` park.
+    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?
+        || assessment_unsubstantiated_claims(tx, work, bound_to)?;
     if checked && !unjudged && !incomplete && !hold {
         if !v2 {
             // A v1 dispatch keeps its legacy semantics: `Done`+exit0
@@ -11854,40 +11859,106 @@ fn assessment_unproven_items(
         return Ok(None);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
+    // A `violates` claim citing no `refs` binds `Inconclusive` at
+    // collection (#793) — unfalsifiable, never settled "could not
+    // prove" evidence: the bound report's `violated_ids` marks those
+    // claims, and only an `Inconclusive` item no `violates` claim
+    // carries is the sibling unproven verdict (#772). What they leave
+    // standing re-drives the lane under
+    // `assessment_unsubstantiated_claims`.
+    let claims: BTreeSet<&str> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::WorkerReport {
+                invocation_id,
+                violated_ids,
+                ..
+            } if bound_to == Some(invocation_id) => Some(violated_ids.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     Ok(
-        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).and_then(|fact| {
-            match fact {
-                ObservationFact::Assessment {
-                    complete, items, ..
-                } => {
-                    let judged = *complete
-                        || (items
-                            .iter()
-                            .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
-                            && items
-                                .iter()
-                                .filter(|i| {
-                                    i.verdict == crate::observation::AssessmentVerdict::Negative
-                                })
-                                .all(|i| discharged.contains(&i.id)));
-                    if !judged {
-                        return None;
-                    }
-                    let unproven: Vec<String> = items
+        lane_assessment(&observations, &target, bound_to).and_then(|fact| match fact {
+            ObservationFact::Assessment {
+                complete, items, ..
+            } => {
+                let judged = *complete
+                    || (items
                         .iter()
-                        .filter(|i| {
-                            i.verdict == crate::observation::AssessmentVerdict::Inconclusive
-                        })
-                        .map(|i| i.id.clone())
-                        .collect();
-                    if unproven.is_empty() {
-                        None
-                    } else {
-                        Some(unproven)
-                    }
+                        .any(|i| i.verdict == crate::observation::AssessmentVerdict::Negative)
+                        && items
+                            .iter()
+                            .filter(|i| {
+                                i.verdict == crate::observation::AssessmentVerdict::Negative
+                            })
+                            .all(|i| discharged.contains(&i.id)));
+                if !judged {
+                    return None;
                 }
-                _ => None,
+                let unproven: Vec<String> = items
+                    .iter()
+                    .filter(|i| {
+                        i.verdict == crate::observation::AssessmentVerdict::Inconclusive
+                            && !claims.contains(i.id.as_str())
+                    })
+                    .map(|i| i.id.clone())
+                    .collect();
+                if unproven.is_empty() {
+                    None
+                } else {
+                    Some(unproven)
+                }
             }
+            _ => None,
+        }),
+    )
+}
+
+/// Evidence the lane's newest bound assessment still owes a judgment
+/// (#793): every `Negative` item it carries is discharged under a
+/// recorded override for the produced revision, yet an `Inconclusive`
+/// item remains that the bound report claimed `violates` — a
+/// refs-empty claim bound inconclusive at collection. That claim is
+/// unfalsifiable: it can never count satisfied under a discharge, and
+/// it can never settle as "could not prove" — the lane owes the bound
+/// revision a recheck under the `invariant_assessment_incomplete`
+/// shape, the same disposition an all-unsubstantiated report takes.
+fn assessment_unsubstantiated_claims(
+    tx: &dyn ReadView,
+    work: &Work,
+    bound_to: Option<&InvocationId>,
+) -> Result<bool, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(false);
+    };
+    let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
+    let claims: BTreeSet<&str> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::WorkerReport {
+                invocation_id,
+                violated_ids,
+                ..
+            } if bound_to == Some(invocation_id) => Some(violated_ids.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Ok(
+        lane_assessment(&observations, &target, bound_to).is_some_and(|fact| match fact {
+            ObservationFact::Assessment { items, .. } => {
+                !items.iter().any(|i| {
+                    i.verdict == crate::observation::AssessmentVerdict::Negative
+                        && !discharged.contains(&i.id)
+                }) && items.iter().any(|i| {
+                    i.verdict == crate::observation::AssessmentVerdict::Inconclusive
+                        && claims.contains(i.id.as_str())
+                })
+            }
+            _ => false,
         }),
     )
 }
