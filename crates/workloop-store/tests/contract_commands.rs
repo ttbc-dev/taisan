@@ -19810,3 +19810,50 @@ fn fully_decidable_same_head_growth_still_auto_dispositions_on_fire() {
     assert_eq!(judgment.actor_id, "auto-disposition");
     assert_eq!(judgment.decisions.len(), 2);
 }
+
+/// A clean (empty) replacement round sealed during the pause carries
+/// no decision material: firing must not requeue a default-role writer
+/// — the continuation admits `Review`, which the covering-round
+/// suppression parks on the settle lane.
+#[test]
+fn an_empty_replacement_round_requeues_for_review_not_a_writer() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg3"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // A re-review on the same head seals a clean empty round.
+    seal_review_marked(&store, &work_id, "h1", &[]);
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "a clean pass owes the settle pass — never a default writer mint"
+    );
+
+    store
+        .transact(|tx| {
+            // Admission suppresses the re-review against the covering
+            // round and parks the Execution on the settle lane.
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+}
