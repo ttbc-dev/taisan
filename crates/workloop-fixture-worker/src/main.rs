@@ -316,7 +316,7 @@ fn git_commit_produced(ws: &Path, remote: bool) {
     // its committed bytes and a staged deletion or a stale overwrite
     // never reaches the commit. An untracked leftover (file or
     // symlink; a directory is user content) is swept outright.
-    // Remote custody keeps the slot for the force-add gate below.
+    // Remote custody keeps the slot for the strip gate below.
     if !remote {
         let tracked = Command::new("git")
             .arg("-C")
@@ -348,27 +348,37 @@ fn git_commit_produced(ws: &Path, remote: bool) {
         eprintln!("git add -A failed");
         std::process::exit(1);
     }
-    // Under remote custody the produced commit must carry the declared
-    // manifest — `add -A` honors `.gitignore`, and a managed repository
-    // that ignores `artifact.json` would otherwise produce a commit the
-    // handoff's descriptor can never resolve. The slot is staged by
-    // force under the same regular-file gate the descriptor
-    // declaration applies, so commit and descriptor cover the same
-    // bytes; anything else (a symlink, a directory, an absent slot) is
-    // left to the plain sweep. `.gitignore` decides repository
-    // content, never evidence. The gate is remote-only: locally the
-    // manifest is written after the commit on purpose, and a leftover
-    // `artifact.json` from an earlier run must not be captured into a
-    // later produced revision.
-    let manifest_regular = remote
-        && std::fs::symlink_metadata(ws.join("artifact.json"))
-            .map(|m| m.is_file() && !m.file_type().is_symlink())
-            .unwrap_or(false);
-    // A failed force-add does not abort the commit: the missing
-    // manifest resolves `Missing` under the declared descriptor — a
-    // loud verdict, not a silent no-op.
-    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
-        eprintln!("git add of the manifest slot failed — produced state may be incomplete");
+    // Under remote custody the produced commit never carries the
+    // manifest slot: the bound manifest rides the collection channel
+    // (`out/artifact.json`), so a staged slot that is untracked at
+    // HEAD — the fixture's own manifest write or a runtime leftover —
+    // or manifest-shaped — predecessor debris or the re-staged bytes
+    // of a `git rm` — is dropped from the index. A slot tracked at
+    // HEAD whose produced content is anything else is repository
+    // content and stays; the `Unfulfillable` collision verdict
+    // applies unchanged. `.gitignore` decides repository content,
+    // never evidence — a staged slot is dropped either way.
+    if remote {
+        let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
+        let slot_at_head = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["cat-file", "-e", "HEAD:artifact.json"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if slot_staged
+            && (!slot_at_head || manifest_shaped(&ws.join("artifact.json")))
+            && !run(&[
+                "rm",
+                "-qf",
+                "--cached",
+                "--ignore-unmatch",
+                "--",
+                "artifact.json",
+            ])
+        {
+            eprintln!("git rm of the manifest slot failed — produced state may carry it");
+        }
     }
     if !run(&[
         "-c",
@@ -461,15 +471,24 @@ fn run_request(args: &Args, ws: &Path) {
         )
         .expect("write produced.txt");
     }
-    // Under remote custody the bound manifest is declared output — it
-    // must land inside the produced commit, so it is written before
-    // the commit sweeps the tree, and the produced commit is always
-    // made: the endpoint's `worker_argv` carries no `--git-commit`
-    // flag, the custody contract itself requires it. Locally the
-    // ordering is unchanged: the manifest lands after the commit so a
-    // `git add -A` can never capture it into the produced revision.
+    // Under remote custody the bound manifest is declared output —
+    // the produced head is measured after the sweep commit, so it is
+    // written before the commit sweeps (and strips) the tree, and the
+    // produced commit is always made: the endpoint's `worker_argv`
+    // carries no `--git-commit` flag, the custody contract itself
+    // requires it. Locally the ordering is unchanged: the manifest
+    // lands after the commit so a `git add -A` can never capture it
+    // into the produced revision. The write honors the same gate the
+    // reference shim applies: a slot the repository already tracks as
+    // anything but manifest-shaped debris is repository content and
+    // is never rewritten — overwriting it would only let the strip
+    // gate stage a `D` of tracked content; the preserved file keeps
+    // the `Unfulfillable` collision verdict.
     if remote && behavior == "clean-exit" && !read_only {
-        write_artifact(&ws.join(&args.file), &bound_manifest(&request));
+        let slot = ws.join(&args.file);
+        if !tracked_non_manifest(ws, &args.file, &slot) {
+            write_artifact(&slot, &bound_manifest(&request));
+        }
     }
     if (args.git_commit || remote) && !read_only {
         git_commit_produced(ws, remote);
@@ -626,11 +645,80 @@ fn run_request(args: &Args, ws: &Path) {
 /// marks every Worker it launches with `TAISAN_REMOTE_INVOCATION=1`,
 /// and the local supervisor marks every contained launch the same
 /// way; only then does the custody contract apply — declared outputs
-/// live in the produced commit and `out/handoff.json` names it
+/// live in the produced commit, the reserved manifest slot rides
+/// `out/artifact.json`, and `out/handoff.json` names it
 /// (`docs/handoff-manifest-custody.md`). An uncontained local launch
 /// never sees the marker.
 fn remote_invocation() -> bool {
     std::env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
+}
+
+/// Whether the path holds a manifest-shaped body — the bounded probe
+/// the reference shim's debris check performs: a regular file under
+/// the probe bound whose `format_version` names
+/// `taisan.worker.artifact/1`. The bound applies to the read itself —
+/// a workspace file is never buffered past it.
+fn manifest_shaped(path: &Path) -> bool {
+    let regular = std::fs::symlink_metadata(path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !regular {
+        return false;
+    }
+    let Ok(bytes) = read_bounded(path, 8192) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("taisan.worker.artifact/1")
+}
+
+/// Whether the workspace repository tracks `name` as repository
+/// content the manifest write must not touch — the reference shim's
+/// `artifact_json_tracked && !tracked_manifest_debris` gate. A
+/// tracked slot whose bytes are not manifest-shaped is preserved for
+/// the `Unfulfillable` collision verdict; tracked manifest debris is
+/// superseded shim evidence the write replaces, and an untracked
+/// path always takes the write.
+fn tracked_non_manifest(ws: &Path, name: &str, path: &Path) -> bool {
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(ws)
+        .args(["ls-files", "--error-unmatch", "--", name])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    tracked && !manifest_shaped(path)
+}
+
+/// Read `path` only when it fits `cap` bytes — the reference shim's
+/// `read_bounded`: a worker-writable file is never buffered past the
+/// probe bound.
+fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.len() > cap {
+        return Err(format!("{} exceeds {cap} bytes", path.display()));
+    }
+    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Replace `path` without ever following a link — the reference
+/// shim's `write_no_follow`: unlink whatever sits there, then create
+/// exclusively — a symlink (or any entry) planted between the two
+/// calls fails the exclusive create instead of redirecting the write
+/// outside `out/`.
+fn write_no_follow(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(body))
 }
 
 /// The `taisan.worker.artifact/1` manifest bound to this exact
@@ -647,8 +735,10 @@ fn bound_manifest(request: &serde_json::Value) -> String {
 
 /// `out/handoff.json`: the `taisan.remote.handoff/1` manifest the
 /// endpoint's collection requires for a producing role — the produced
-/// commit plus the descriptor set the produced tree carries. Built
-/// from the request bytes and the observed HEAD alone.
+/// commit plus the descriptor set the collection carries. The
+/// declared `artifact.json` slot rides the channel itself as
+/// `out/artifact.json` — the produced commit never carries it (#788).
+/// Built from the request bytes and the observed HEAD alone.
 fn write_remote_handoff(request: &serde_json::Value, out_dir: &Path, ws: &Path) {
     let Some(produced) = git_rev_parse(ws, "HEAD") else {
         eprintln!("handoff.json: no produced HEAD — manifest unwritten");
@@ -661,11 +751,20 @@ fn write_remote_handoff(request: &serde_json::Value, out_dir: &Path, ws: &Path) 
         .unwrap_or(false);
     if regular {
         match std::fs::read(&manifest_path) {
-            Ok(bytes) => artifacts.push(serde_json::json!({
-                "path": "artifact.json",
-                "bytes": bytes.len(),
-                "claimed_sha256": workloop_core::domain::sha256_hex("artifact-v1", &bytes),
-            })),
+            Ok(bytes) => {
+                artifacts.push(serde_json::json!({
+                    "path": "artifact.json",
+                    "bytes": bytes.len(),
+                    "claimed_sha256": workloop_core::domain::sha256_hex("artifact-v1", &bytes),
+                }));
+                // The descriptor bytes travel as their own whitelisted
+                // out member; the workspace file stays uncommitted
+                // evidence. A planted symlink at the out path is
+                // replaced, never followed.
+                if let Err(e) = write_no_follow(&out_dir.join("artifact.json"), &bytes) {
+                    eprintln!("artifact.json out member: {e}");
+                }
+            }
             Err(e) => eprintln!("handoff.json: artifact.json unreadable: {e}"),
         }
     }
@@ -843,5 +942,97 @@ fn libc_setsid() {
             fn setsid() -> i32;
         }
         setsid();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-fixture-worker-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The manifest-shape probe never buffers a workspace file past
+    /// the bound: an oversized slot is refused by size before any
+    /// read, and even manifest-shaped bytes too large to be a
+    /// manifest are not probed.
+    #[test]
+    fn manifest_shaped_refuses_an_oversized_slot_without_reading_past_the_bound() {
+        let dir = temp_dir("manifest-oversize");
+        let path = dir.join("artifact.json");
+        let oversized = format!(
+            "{{\"format_version\":\"taisan.worker.artifact/1\",\"pad\":\"{}\"}}",
+            "x".repeat(16384)
+        );
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(read_bounded(&path, 8192).is_err());
+        assert!(!manifest_shaped(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A planted symlink at the out-member path is replaced, never
+    /// followed: the write lands as a regular file and the symlink's
+    /// target outside `out/` is untouched.
+    #[test]
+    fn write_no_follow_replaces_a_symlink_without_touching_its_target() {
+        let dir = temp_dir("write-no-follow");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        let member = dir.join("out").join("artifact.json");
+        std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &member).unwrap();
+
+        write_no_follow(&member, b"member-bytes").unwrap();
+
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        let meta = std::fs::symlink_metadata(&member).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&member).unwrap(), b"member-bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The remote manifest write never rewrites a tracked slot that
+    /// holds repository content — the reference shim's
+    /// `artifact_json_tracked && !tracked_manifest_debris` gate:
+    /// tracked manifest-shaped debris is superseded, any other
+    /// tracked bytes are untouchable, and an untracked path always
+    /// takes the write.
+    #[test]
+    fn tracked_non_manifest_gates_the_remote_manifest_write() {
+        let dir = temp_dir("tracked-slot");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        let slot = dir.join("artifact.json");
+
+        // An untracked slot always takes the write.
+        std::fs::write(&slot, b"{\"real\":true}").unwrap();
+        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
+
+        // Tracked repository content is refused.
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "track slot"]);
+        assert!(tracked_non_manifest(&dir, "artifact.json", &slot));
+
+        // Tracked manifest-shaped debris is superseded — writable.
+        std::fs::write(&slot, b"{\"format_version\":\"taisan.worker.artifact/1\"}").unwrap();
+        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
