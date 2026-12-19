@@ -274,7 +274,11 @@ past the run's expected head is the remote `nothing_produced`,
 matching the local `produced == branch_start` verdict on an empty
 run; the legacy manifest-only delta — a commit-carried bound
 manifest add or supersede and nothing else — classifies the same
-way for collections produced under the old contract.
+way for collections produced under the old contract, and the
+sweep's own slot-drop does too: a produced delta of nothing but
+the deletion of a tracked manifest-shaped slot removes superseded
+shim evidence, never runtime work. A deletion of tracked
+non-manifest content stays real work.
 
 The custody screen is the one refusal inside managed custody (#780):
 before the managed commit is written it checks the staged diff for

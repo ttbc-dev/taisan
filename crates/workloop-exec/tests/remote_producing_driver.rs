@@ -1271,7 +1271,6 @@ fn done_writer_with_handoff(
 /// InvariantCheck request's `source.bundle` carries as the
 /// `predecessor`/`artifact` head.
 fn predecessor_produced(rig: &Rig, artifact_id: &str, request_id: &str) -> String {
-    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
     // A real remote predecessor's produced commit carries its bound
     // manifest as tracked content — the shape the successor's
     // checkout actually receives, foreign to every later invocation.
@@ -1286,7 +1285,14 @@ fn predecessor_produced(rig: &Rig, artifact_id: &str, request_id: &str) -> Strin
         "claimed_checks": [],
     })
     .to_string();
-    std::fs::write(rig.source.join("artifact.json"), manifest).unwrap();
+    predecessor_produced_with_slot(rig, artifact_id, manifest.as_bytes())
+}
+
+/// The same predecessor whose `artifact.json` slot holds `slot`
+/// bytes instead of a manifest — repository content, not evidence.
+fn predecessor_produced_with_slot(rig: &Rig, artifact_id: &str, slot: &[u8]) -> String {
+    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
+    std::fs::write(rig.source.join("artifact.json"), slot).unwrap();
     git(&rig.source, &["add", "."]);
     git(&rig.source, &["commit", "-qm", "predecessor produced"]);
     let produced = git(&rig.source, &["rev-parse", "HEAD"]);
@@ -1369,8 +1375,17 @@ fn seed_remote_coding(rig: &Rig, tag: &str) -> Seeded {
 /// the artifact store) + a pending remote-bound Fix request repairing
 /// a merge conflict against that produced head.
 fn seed_remote_fix(rig: &Rig, tag: &str) -> (Seeded, String) {
+    seed_remote_fix_with_slot(rig, tag, None)
+}
+
+/// The same remote Fix seed whose predecessor's `artifact.json` slot
+/// carries `slot` bytes — tracked repository content, not a manifest.
+fn seed_remote_fix_with_slot(rig: &Rig, tag: &str, slot: Option<&[u8]>) -> (Seeded, String) {
     let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
-    let produced = predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id);
+    let produced = match slot {
+        Some(bytes) => predecessor_produced_with_slot(rig, "inv-prev/artifact.json", bytes),
+        None => predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id),
+    };
     done_writer_with_handoff(
         &rig.store,
         &work_id,
@@ -2142,6 +2157,243 @@ fn a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced() {
         Some(ExecutorCollectionState::Invalid)
     );
     assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// A remote Fix on a legacy chain whose produced sweep dropped the
+/// predecessor's tracked manifest — the produced delta is only
+/// `D artifact.json` — is the same mechanical no-op the manifest
+/// add/supersede records: `nothing_produced`, never a `Present`
+/// promotion for a run that produced no runtime work. The bound
+/// manifest rides the `artifact` member; the deleted base blob is
+/// manifest-shaped, so the drop is the sweep's supersede, not a
+/// worker change (#788).
+#[test]
+fn a_remote_fix_producing_only_the_slot_drop_is_nothing_produced() {
+    let rig = rig("fix-slot-drop-only");
+    let (seeded, predecessor) = seed_remote_fix(&rig, "remote-fix-slot-drop");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The endpoint produced only the sweep's slot-drop against the
+    // predecessor's tracked manifest-shaped slot.
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fd1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("artifact.json", &manifest, "out/artifact.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["diff", "--name-status", &predecessor, &product.produced]
+        ),
+        "D\tartifact.json",
+        "the produced delta is only the sweep's mechanical slot-drop"
+    );
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// The same slot-drop no-op under a collection produced without the
+/// `artifact` member — the pre-#788 shape — classifies identically:
+/// a deleted manifest-shaped base blob is the sweep's supersede with
+/// or without the channel member.
+#[test]
+fn a_remote_fix_producing_only_the_slot_drop_without_the_member_is_nothing_produced() {
+    let rig = rig("fix-slot-drop-no-member");
+    let (seeded, _predecessor) = seed_remote_fix(&rig, "remote-fix-slot-drop-nomem");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fn1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// The slot-drop tolerance binds the *shape* of the deleted base
+/// blob: a tracked `artifact.json` holding repository content — not
+/// a manifest — makes its deletion real work, so the delta falls
+/// through to the per-artifact verdicts and the bound manifest the
+/// member carries resolves `Present`.
+#[test]
+fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
+    let rig = rig("fix-drop-content-slot");
+    let (seeded, predecessor) = seed_remote_fix_with_slot(
+        &rig,
+        "remote-fix-drop-content",
+        Some(b"tracked repository content, not a manifest\n"),
+    );
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit deletes the tracked non-manifest slot —
+    // the sweep drops the staged manifest-shaped write over real
+    // content — while the bound manifest rides the member.
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fc1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["diff", "--name-status", &predecessor, &product.produced]
+        ),
+        "D\tartifact.json",
+        "the produced delta is the deletion of tracked content"
+    );
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        None,
+        "a deleted non-manifest slot is real work, never nothing_produced"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", &manifest),
+        }],
+        "the member-carried bound manifest resolves Present"
+    );
 }
 
 /// The manifest-only classification requires the produced blob to be

@@ -328,15 +328,21 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
 /// Bound — a runtime-modified slot the shim refused, or a shim write
 /// that failed — is real work: the delta falls through to the
 /// per-artifact `Unfulfillable`/`Missing` verdicts, the same
-/// tracked-collision rule the local path applies. A delete or
-/// typechange of the slot, and any other path, is real work. A diff
-/// or blob that cannot be read proves nothing — the run is not a
-/// no-op. `member_present` narrows the manifest-only tolerance to the
-/// legacy shape: when the collection already carries the `artifact`
-/// member, a produced delta of nothing but the bound manifest is the
-/// custody violation the per-artifact check refuses `Unfulfillable`,
-/// not a no-op — a produced manifest is never committed again (#788).
-/// An empty delta is a no-op either way.
+/// tracked-collision rule the local path applies. A delete of the
+/// slot is real work only when the branch-start slot held repository
+/// content: a manifest-shaped base blob (Bound or Foreign) makes the
+/// `D` line the produced sweep's mechanical drop of superseded shim
+/// evidence, never runtime work — so a no-op Fix on a legacy chain
+/// whose only delta is that drop classifies the same as the
+/// add/supersede case, member or not. A typechange of the slot, and
+/// any other path, is real work. A diff or blob that cannot be read
+/// proves nothing — the run is not a no-op. `member_present` narrows
+/// the manifest-only tolerance to the legacy shape: when the
+/// collection already carries the `artifact` member, a produced delta
+/// of nothing but the bound manifest is the custody violation the
+/// per-artifact check refuses `Unfulfillable`, not a no-op — a
+/// produced manifest is never committed again (#788). An empty delta
+/// is a no-op either way.
 fn produced_is_manifest_only_delta(
     repo: &Path,
     invocation: &workloop_core::domain::Invocation,
@@ -360,8 +366,28 @@ fn produced_is_manifest_only_delta(
     if manifest_slot_only.peek().is_none() {
         return true;
     }
-    if !manifest_slot_only.all(|line| line == "A\tartifact.json" || line == "M\tartifact.json") {
-        return false;
+    let mut saw_add_or_supersede = false;
+    for line in manifest_slot_only {
+        match line {
+            "A\tartifact.json" | "M\tartifact.json" => saw_add_or_supersede = true,
+            "D\tartifact.json" => {
+                let mechanical_drop = matches!(
+                    blob_at(repo, branch_start, "artifact.json"),
+                    Ok(Some(base_blob)) if matches!(
+                        crate::supervisor::manifest_binding(&base_blob, invocation),
+                        crate::supervisor::ManifestBinding::Bound
+                            | crate::supervisor::ManifestBinding::Foreign
+                    )
+                );
+                if !mechanical_drop {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if !saw_add_or_supersede {
+        return true;
     }
     match blob_at(repo, produced, "artifact.json") {
         Ok(Some(blob)) => {
