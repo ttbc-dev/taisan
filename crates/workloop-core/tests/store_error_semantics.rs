@@ -397,6 +397,13 @@ impl TxView for FailingTx<'_> {
     ) -> Result<(), StoreError> {
         Err(self.fail.clone())
     }
+    fn write_source_refresh_services(
+        &mut self,
+        _work_id: &WorkId,
+        _services: &[SourceRefreshService],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
     fn alloc_id(&mut self, prefix: &str) -> Result<String, StoreError> {
         Ok(format!("{prefix}-1"))
     }

@@ -1,6 +1,6 @@
--- workloop v36 store: current-state tables enforcing structural
+-- workloop v37 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 36` marks the format; a stamped older file with
+-- `PRAGMA user_version = 37` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -70,7 +70,10 @@
 -- docs/intake-identity-storage.md); v36 adds the finding_decisions
 -- append-only per-occurrence decision log review-finding
 -- auto-disposition records on, and finding_occurrences.disposition —
--- the producer's recorded decidability claim (#787).
+-- the producer's recorded decidability claim (#787); v37 adds
+-- work_usage.source_refresh_services, the bounded per-source service
+-- cursor the source-refresh queue's least-recently-serviced ordering
+-- reads (#809).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -154,7 +157,11 @@ CREATE TABLE IF NOT EXISTS work_usage (
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
     last_progress_basis TEXT,
-    merge_check_services TEXT
+    merge_check_services TEXT,
+    -- Bounded per-source "last serviced" records ordering the
+    -- source-refresh queue least-recently-serviced (#809) — the same
+    -- shape merge_check_services gives the merge-detection queues.
+    source_refresh_services TEXT
 );
 
 CREATE TABLE IF NOT EXISTS executions (

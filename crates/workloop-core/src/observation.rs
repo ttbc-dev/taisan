@@ -331,6 +331,19 @@ pub enum ObservationFact {
         change: ChangeRequestRef,
         head: CommitRevision,
     },
+    /// A source-refresh read slot ran for the declared source — the
+    /// "last serviced" signal the pass's source queue orders by, so a
+    /// source deferred by the pass deadline is reached on a later
+    /// pass instead of the same leading set re-reading every pass
+    /// (#809). A consumed slot stamps the record even when the read
+    /// lands unchanged or unavailable — cases that append no `Issue`
+    /// fact — so a stable source cannot pin the queue's head. The
+    /// fact is a delivery envelope for the service record, not
+    /// history: ingest overwrites the source's durable cursor on the
+    /// Work's usage row and never appends an observation row. It is
+    /// evidence of the service itself, never of source content: it
+    /// does not drive the source gate.
+    SourceRefresh { issue: IssueRef },
     /// The host's mergeability verdict for one exact `(head, base)`
     /// pair. A `Conflicting` verdict carries the paths the host could
     /// report; a verdict the host could not establish is `Unknown` with
@@ -448,6 +461,7 @@ impl ObservationFact {
             Self::ChangeMerged { .. } => "change_merged",
             Self::ChangeClosed { .. } => "change_closed",
             Self::MergeCheck { .. } => "merge_check",
+            Self::SourceRefresh { .. } => "source_refresh",
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
             Self::Review { .. } => "review",

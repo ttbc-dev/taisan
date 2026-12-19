@@ -2367,6 +2367,30 @@ impl FixtureGithub {
                     body: read.body.clone(),
                 });
             }
+            // The consumed slot stamps the source's durable service
+            // cursor — including a deduped or unavailable read, which
+            // appends no `Issue` fact — so the deferred tail rotates
+            // least-recently-serviced instead of the same leading set
+            // winning every pass (#809). The fact is a service
+            // envelope only: ingest stamps the cursor and appends no
+            // observation row.
+            self.emit(
+                store,
+                config,
+                Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    // The service record is a position, not history —
+                    // it carries no execution subject, same as the
+                    // `MergeCheck` envelope.
+                    subject_execution_id: None,
+                    fact: ObservationFact::SourceRefresh {
+                        issue: source.issue.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+                now,
+            )?;
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                 // The read itself still happened: the recorded gate
@@ -4020,7 +4044,14 @@ impl FixtureGithub {
 
 /// The spec-declared issue sources of in-scope Works that still have an
 /// active Execution — the exact set phase 1 owes an authoritative read,
-/// paired with the Execution the read's Observation binds to.
+/// paired with the Execution the read's Observation binds to. The
+/// queue is ordered least-recently-serviced by each source's durable
+/// `source_refresh_services` cursor — `(observed, serviced_seq)` — the
+/// same `(time, seq)` key the merge-check queues apply (#809): a pass
+/// that runs out of its deadline window defers the tail, and a fixed
+/// `works()` order would starve the same trailing sources every pass.
+/// A source never serviced sorts first; equal keys keep declaration
+/// order.
 pub(crate) fn declared_sources(
     store: &impl Store,
     scope: Option<&WorkId>,
@@ -4039,11 +4070,25 @@ pub(crate) fn declared_sources(
             let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
                 continue;
             };
+            let usage = tx.work_usage(&work.id)?;
             for source in &spec.payload.sources {
-                out.push((work.id.clone(), execution.id.clone(), source.clone()));
+                let position = usage
+                    .as_ref()
+                    .and_then(|u| u.source_refresh_position(&source.issue))
+                    .unwrap_or((i64::MIN, 0));
+                out.push((
+                    position,
+                    work.id.clone(),
+                    execution.id.clone(),
+                    source.clone(),
+                ));
             }
         }
-        Ok(out)
+        out.sort_by_key(|(position, ..)| *position);
+        Ok(out
+            .into_iter()
+            .map(|(_, work_id, execution_id, source)| (work_id, execution_id, source))
+            .collect())
     })
 }
 
