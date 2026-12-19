@@ -1551,6 +1551,16 @@ pub trait TxView: ReadView {
         work_id: &WorkId,
         services: &[MergeCheckService],
     ) -> Result<(), StoreError>;
+    /// Overwrites only the source-refresh service cursors on the
+    /// Work's usage row — an in-place position update, deliberately
+    /// not an audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per source per pass (#809).
+    fn write_source_refresh_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
     /// [`Self::write_merge_check_services`]: one bounded cell per

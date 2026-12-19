@@ -595,6 +595,15 @@ pub struct WorkUsage {
     /// entry simply sorts least-recently-serviced.
     #[serde(default)]
     pub merge_check_services: Vec<MergeCheckService>,
+    /// The "last serviced" record for each declared issue source on
+    /// the Work — one entry per source, updated in place on every
+    /// consumed read slot including a deduped or unavailable read. The
+    /// source-refresh pass orders its queue by it; the bounded-cursor
+    /// rationale is the same as `merge_check_services` (#809). Empty
+    /// on rows written before the record existed — a source with no
+    /// entry simply sorts least-recently-serviced.
+    #[serde(default)]
+    pub source_refresh_services: Vec<SourceRefreshService>,
 }
 
 /// The durable "last serviced" record for one change on a Work: when
@@ -611,6 +620,25 @@ pub struct MergeCheckService {
     /// failed or reported an unusable revision. A serviced pair always
     /// binds a truthful head.
     pub head: CommitRevision,
+    /// Wall clock of the servicing pass — the coarse half of the
+    /// least-recently-serviced key.
+    pub observed_unix_seconds: i64,
+    /// The sequence position the service consumed — the fine half of
+    /// the key, so services inside one second still order instead of
+    /// freezing on a constant leading set.
+    pub serviced_seq: EventSequence,
+}
+
+/// The durable "last serviced" record for one declared issue source on
+/// a Work: when the source-refresh pass last consumed a read slot for
+/// it and the sequence position the service consumed. Unlike the
+/// `Issue` observation — which a deduped read never appends — the
+/// service stamps on every consumed slot, so a stable source cannot
+/// hold the head of the queue and starve the deferred tail (#809).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRefreshService {
+    /// The declared source the service covered.
+    pub issue: IssueRef,
     /// Wall clock of the servicing pass — the coarse half of the
     /// least-recently-serviced key.
     pub observed_unix_seconds: i64,
@@ -659,6 +687,41 @@ impl WorkUsage {
         }
     }
 
+    /// The source's least-recently-serviced key
+    /// `(observed, serviced_seq)`, or `None` when the source has never
+    /// been serviced. `None` sorts before every recorded service.
+    pub fn source_refresh_position(&self, issue: &IssueRef) -> Option<(i64, EventSequence)> {
+        self.source_refresh_services
+            .iter()
+            .find(|s| s.issue == *issue)
+            .map(|s| (s.observed_unix_seconds, s.serviced_seq))
+    }
+
+    /// Record one source-refresh service for the source, replacing any
+    /// earlier record — the record is a position, not history.
+    pub fn record_source_refresh_service(
+        &mut self,
+        issue: &IssueRef,
+        observed_unix_seconds: i64,
+        serviced_seq: EventSequence,
+    ) {
+        match self
+            .source_refresh_services
+            .iter_mut()
+            .find(|s| s.issue == *issue)
+        {
+            Some(service) => {
+                service.observed_unix_seconds = observed_unix_seconds;
+                service.serviced_seq = serviced_seq;
+            }
+            None => self.source_refresh_services.push(SourceRefreshService {
+                issue: issue.clone(),
+                observed_unix_seconds,
+                serviced_seq,
+            }),
+        }
+    }
+
     pub fn new(work_id: &WorkId) -> Self {
         Self {
             work_id: work_id.clone(),
@@ -673,6 +736,7 @@ impl WorkUsage {
             last_progress_basis: None,
             human_wait_seconds_total: 0,
             merge_check_services: Vec::new(),
+            source_refresh_services: Vec::new(),
         }
     }
 }

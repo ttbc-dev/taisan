@@ -1808,6 +1808,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     body: remote.body.clone(),
                 });
             }
+            // The consumed slot stamps the source's durable service
+            // cursor — including a deduped or unavailable read, which
+            // appends no `Issue` fact — so the deferred tail rotates
+            // least-recently-serviced instead of the same leading set
+            // winning every pass (#809). The fact is a service
+            // envelope only: ingest stamps the cursor and appends no
+            // observation row.
+            self.ingest(
+                store,
+                config,
+                Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    // The service record is a position, not history —
+                    // it carries no execution subject, same as the
+                    // `MergeCheck` envelope.
+                    subject_execution_id: None,
+                    fact: ObservationFact::SourceRefresh {
+                        issue: source.issue.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+                now,
+            )?;
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                 // The read itself still happened: the recorded gate

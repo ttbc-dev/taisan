@@ -1005,8 +1005,9 @@ fn source_reads_are_scoped_and_deadline_bounded() {
     assert_eq!(late.ingested, 0);
     assert_eq!(
         late.deferred,
-        vec![issue(9).to_string(), issue(10).to_string()],
-        "both unread sources wait for the next pass, in order"
+        vec![issue(10).to_string(), issue(9).to_string()],
+        "both sources wait for the next pass in service order: the \
+         never-serviced source leads the one the scoped pass just read (#809)"
     );
 }
 

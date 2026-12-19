@@ -6032,6 +6032,32 @@ pub fn handle_observation(
             Ok(IngestReceipt::Recorded)
         });
     }
+    // The source-refresh service record is the same kind of position:
+    // each consumed read slot overwrites the source's durable
+    // least-recently-serviced key on the Work's usage row so the
+    // pass's source queue rotates its deferred tail (#809). A deduped
+    // or unavailable read appends no `Issue` fact, so this envelope
+    // carries the service — appending it as an observation would grow
+    // the log per source per pass, and writing it as an Effect would
+    // mint an event_log row per source per pass.
+    if let ObservationFact::SourceRefresh { issue } = &obs.fact {
+        let Some(work_id) = &obs.subject_work_id else {
+            return Ok(IngestReceipt::Rejected(
+                "source-refresh service record carries no work subject".into(),
+            ));
+        };
+        return store.transact(|tx| {
+            if let Some(mut usage) = tx.work_usage(work_id)? {
+                usage.record_source_refresh_service(
+                    issue,
+                    obs.observed_unix_seconds,
+                    tx.next_counter("source-refresh")?,
+                );
+                tx.write_source_refresh_services(work_id, &usage.source_refresh_services)?;
+            }
+            Ok(IngestReceipt::Recorded)
+        });
+    }
     // Host-reported free text is untrusted input: mergeability verdict
     // paths/reasons, completeness reasons, and host action result
     // reasons reach durable records and the worker prompt, so the fact
