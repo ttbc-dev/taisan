@@ -403,8 +403,38 @@ pub(crate) fn arm_review_tx(
         .map(|t| t.min(now_unix_seconds))
         .unwrap_or(now_unix_seconds);
     let claim_work = resolve_change_work(tx, &req.change)?;
-    let claim_seen_at = tx
-        .observations_for_change(&req.change)?
+    let observations = tx.observations_for_change(&req.change)?;
+    // A merge is irreversible: once the newest lifecycle evidence is
+    // the recorded merge the lane is dead, and the arm's own head
+    // claim is dead-lane data like every other producer's (#330) —
+    // minting it would stamp a head read newer than the merge and
+    // defeat `change_terminal`'s retirement of this pending event. A
+    // close is the same dead lane: the delivery stamp is receiver
+    // time, so a routed head event on a closed lane always ties or
+    // outranks the recorded close. A reopen revives through a fresh
+    // live-head read (the host reports the reopened pull Open), never
+    // through this claim.
+    let mut live: Option<(i64, usize)> = None;
+    let mut terminal: Option<(i64, usize)> = None;
+    for (index, o) in observations.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. } if c == &req.change => {
+                live = live.max(Some((o.observed_unix_seconds, index)));
+            }
+            ObservationFact::ChangeMerged { change: c, .. }
+            | ObservationFact::ChangeClosed { change: c }
+                if c == &req.change =>
+            {
+                terminal = terminal.max(Some((o.observed_unix_seconds, index)));
+            }
+            _ => {}
+        }
+    }
+    // The same (stamp, index) latest-wins rule `change_terminal`
+    // applies — a tied terminal record seen after a head read is
+    // terminal.
+    let dead_lane = terminal.is_some_and(|t| live.is_none_or(|l| l < t));
+    let claim_seen_at = observations
         .iter()
         .filter(|o| {
             matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
@@ -415,7 +445,7 @@ pub(crate) fn arm_review_tx(
         })
         .map(|o| o.observed_unix_seconds)
         .max();
-    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
+    if !dead_lane && !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
         tx.apply(&Effect::InsertObservation {
             observation: Observation {
                 // No delivery linkage: replay dedup already runs at
@@ -969,6 +999,20 @@ fn gate(
         _ => arm.event_head.clone(),
     });
 
+    // Terminal-subject retirement (AC3, #330): the newest lifecycle
+    // evidence for this change is a merge or a host-reported close —
+    // the pending external event retires instead of arming, binding,
+    // or dispatching against a dead subject. A close-then-reopen
+    // sequence leaves a newer live-head read, so the obligation
+    // reopens through the coverage scan's fresh arm; this is a skip,
+    // not a drop — merged/closed subjects are normal endings, not
+    // attention-worthy anomalies.
+    if change_terminal(tx, &arm.change)? {
+        return Ok(Eval::Skipped {
+            reason: "change_terminal".into(),
+        });
+    }
+
     // Decision-time coverage re-check (#626): the record-time dedup in
     // `arm_review_tx` sees only what existed when the event landed.
     // Coverage that lands while the arm holds open — a sibling
@@ -1110,6 +1154,33 @@ fn gate(
 
     // The D3 dispatch vehicle.
     dispatch(tx, config, &work, &execution, arm, now_unix_seconds)
+}
+
+/// Whether the newest lifecycle evidence for one change names a
+/// terminal subject (AC3, #330): a `ChangeMerged` or `ChangeClosed`
+/// recorded after the latest `ChangeHead` read. Ordered by
+/// `(observed_unix_seconds, index)` across every observation on the
+/// change — the same latest-wins rule `change_currently_closed`
+/// uses, scoped per-change because arm evidence can attach to any
+/// Work.
+fn change_terminal(tx: &mut dyn TxView, change: &ChangeRequestRef) -> Result<bool, StoreError> {
+    let mut live: Option<(i64, usize)> = None;
+    let mut terminal: Option<(i64, usize)> = None;
+    for (index, o) in tx.observations_for_change(change)?.iter().enumerate() {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, .. } if c == change => {
+                live = live.max(Some((o.observed_unix_seconds, index)));
+            }
+            ObservationFact::ChangeMerged { change: c, .. }
+            | ObservationFact::ChangeClosed { change: c }
+                if c == change =>
+            {
+                terminal = terminal.max(Some((o.observed_unix_seconds, index)));
+            }
+            _ => {}
+        }
+    }
+    Ok(terminal.is_some_and(|t| live.is_none_or(|live| live < t)))
 }
 
 enum Liveness {

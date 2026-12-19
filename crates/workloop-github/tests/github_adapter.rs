@@ -781,6 +781,9 @@ fn webhook_facts_follow_the_live_re_adoption_binding() {
     let (dead, dead_eid) = adopt(&store, "k-adopt-old", 'a');
     finish_execution(&store, &dead_eid);
     let (live, _live_eid) = adopt(&store, "k-adopt-new", 'c');
+    // The adopted lane's pull exists on the host — the dead-lane
+    // gate reads it open.
+    adapter.client_mut().seed_pull(&repo(), "cr-1", &hex40('c'));
 
     let receipt = adapter
         .deliver_webhook(
@@ -974,6 +977,188 @@ fn check_and_review_facts_carry_the_examined_head_and_inherit_nothing() {
         "the prior head's conclusion stays in evidence"
     );
     assert_eq!(current_head(&store, &work_id), Some(rev("head-2")));
+}
+
+/// Round-5 finding: a merged pull is dead history — the refresh mints
+/// no head read for it. A head fact stamped post-merge would rank
+/// newer than the recorded merge and defeat the arm's
+/// terminal-subject retirement (`change_terminal`).
+#[test]
+fn a_merged_pulls_refresh_mints_no_live_head_read() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "merged-poll");
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 10)
+        .unwrap();
+    let baseline = observations(&store, &work_id).len();
+
+    // The remote merges, then the dead lane's head branch still moves
+    // (a post-merge push). The next poll must mint no live evidence.
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "post-merge-head");
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 20)
+        .unwrap();
+
+    let obs = observations(&store, &work_id);
+    assert_eq!(
+        obs.len(),
+        baseline,
+        "a merged pull's refresh mints no facts: {obs:?}"
+    );
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "post-merge-head"
+        )),
+        "no live head read for a dead lane"
+    );
+}
+
+/// The symmetric delivery path: the fresh pull read that follows a
+/// webhook keeps minting the current head for an open or
+/// closed-unmerged lane (the reopen path) but never for a merged one.
+#[test]
+fn a_delivery_post_read_mints_no_head_for_a_merged_pull() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "merged-wh");
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "post-merge-head");
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "delivery-post-merge".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::Check {
+                    change: change.clone(),
+                    head: rev("post-merge-head"),
+                    check_id: "ci".into(),
+                    producer: publisher(),
+                    conclusion: CheckConclusion::Success,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert_eq!(receipt, IngestReceipt::Recorded);
+    assert!(
+        !observations(&store, &work_id).iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "post-merge-head"
+        )),
+        "the delivery's fresh read mints no head for a merged pull"
+    );
+}
+
+/// Round-6 finding: the delivery's own `ChangeHead` fact is dead-lane
+/// data for a merged pull — stamped at the event's emitted time it
+/// can outrank the recorded merge and defeat `change_terminal`. The
+/// delivery is refused, never recorded as live evidence.
+#[test]
+fn a_change_head_delivery_for_a_merged_pull_is_refused() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "merged-ev");
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "head-delivery-post-merge".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change.clone(),
+                    head: rev("post-merge-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert!(
+        matches!(receipt, IngestReceipt::Rejected(_)),
+        "the delivered head is refused for a merged pull: {receipt:?}"
+    );
+    assert!(
+        !observations(&store, &work_id).iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "post-merge-head"
+        )),
+        "no live head evidence for a merged lane"
+    );
+}
+
+/// Round-6 finding: a closed-unmerged pull is dead history too — the
+/// fresh read behind a delivery mints no live head for it, only the
+/// close re-assertion the poll path records (#578), which keeps the
+/// terminal record newest for `change_terminal`.
+#[test]
+fn a_delivery_post_read_records_the_close_for_a_closed_pull() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "closed-wh");
+    adapter
+        .client_mut()
+        .set_pull_closed(&repo(), change.change_request.as_str());
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "post-close-head");
+
+    let receipt = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "delivery-post-close".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change.clone(),
+                    head: rev("post-close-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert_eq!(receipt, IngestReceipt::Recorded);
+    let obs = observations(&store, &work_id);
+    assert!(
+        obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeClosed { change: c } if *c == change
+        )),
+        "the delivery's read re-asserts the close: {obs:?}"
+    );
+    // The fresh read mints no head read at all — the only recorded
+    // `post-close-head` fact is the delivery's own, stamped at its
+    // emitted time, never a `now`-stamped fresh read.
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.delivery,
+            Some(d) if d.event_id.contains("delivery-post-close")
+                && d.event_id.starts_with("read:")
+        )),
+        "no fresh head read minted for a closed lane: {obs:?}"
+    );
 }
 
 #[test]
@@ -3906,4 +4091,159 @@ fn a_held_outbox_intent_leaves_a_durable_hold_record() {
         .unwrap();
     assert_eq!(second.since_seq, first.since_seq);
     assert!(second.last_seen_seq > first.last_seen_seq);
+}
+
+/// Round-6 finding: at-least-once dedup outranks the dead-lane gate —
+/// a redelivery of a `ChangeHead` webhook recorded before the merge
+/// answers `Duplicate`, never `Rejected`: the recorded row is the
+/// replay's proof. A first-time head delivery post-merge stays
+/// refused dead-lane.
+#[test]
+fn a_prerecorded_head_delivery_deduplicates_after_the_merge() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (_work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "dedup-mrg");
+    let delivery = WebhookDelivery {
+        event_id: "head-delivery-pre-merge".into(),
+        emitted_at: NOW,
+        fact: WebhookFact::ChangeHead {
+            change: change.clone(),
+            head: rev("pre-merge-head"),
+        },
+    };
+    assert_eq!(
+        adapter
+            .deliver_webhook(&store, &config, &delivery, NOW)
+            .unwrap(),
+        IngestReceipt::Recorded
+    );
+
+    adapter
+        .client_mut()
+        .set_pull_merged(&repo(), change.change_request.as_str());
+
+    // The identical redelivery deduplicates — the merge must not
+    // turn a replay of recorded evidence into a rejection.
+    let receipt = adapter
+        .deliver_webhook(&store, &config, &delivery, NOW + 10)
+        .unwrap();
+    assert_eq!(
+        receipt,
+        IngestReceipt::Duplicate,
+        "a replay of the recorded delivery deduplicates"
+    );
+
+    // A first-time head delivery stays refused dead-lane.
+    let fresh = adapter
+        .deliver_webhook(
+            &store,
+            &config,
+            &WebhookDelivery {
+                event_id: "fresh-head-post-merge".into(),
+                emitted_at: NOW + 10,
+                fact: WebhookFact::ChangeHead {
+                    change: change.clone(),
+                    head: rev("post-merge-head"),
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+    assert!(
+        matches!(fresh, IngestReceipt::Rejected(_)),
+        "a first-time post-merge head stays refused: {fresh:?}"
+    );
+}
+
+/// Round-9 finding: the dead-lane gate fails closed — a transient
+/// pull read error aborts the delivery instead of swallowing the
+/// read and ingesting a head it cannot prove live. Nothing is
+/// recorded, so the retried delivery can prove the lane then.
+#[test]
+fn a_failed_pull_read_refuses_the_delivery_instead_of_failing_open() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (_work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "rd-fail");
+    adapter.client_mut().lose_response("read_pull");
+
+    let delivery = WebhookDelivery {
+        event_id: "head-during-outage".into(),
+        emitted_at: NOW,
+        fact: WebhookFact::ChangeHead {
+            change: change.clone(),
+            head: rev("outage-head"),
+        },
+    };
+    assert!(
+        adapter
+            .deliver_webhook(&store, &config, &delivery, NOW)
+            .is_err(),
+        "a read failure surfaces as an error, never a silent ingest"
+    );
+    let recorded = store
+        .transact(|tx| {
+            tx.observation_for_delivery(&DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: change.repository.host.clone(),
+                },
+                source: "github.webhook".into(),
+                event_id: delivery.event_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        recorded.is_none(),
+        "the delivery recorded nothing: {recorded:?}"
+    );
+
+    // Once the host answers again, the same delivery records
+    // normally — the error path minted no durable refusal.
+    let receipt = adapter
+        .deliver_webhook(&store, &config, &delivery, NOW + 10)
+        .unwrap();
+    assert!(
+        matches!(receipt, IngestReceipt::Recorded),
+        "the retry ingests: {receipt:?}"
+    );
+
+    // A definite refusal (pull not found) aborts the same way —
+    // the gate fails closed on every read_pull error class, not
+    // just transient loss. The adopted lane binds `change()` (cr-1)
+    // but the host never carried that pull — read_pull refuses.
+    let (_adopted, _adopted_eid) = adopt(&store, "k-adopt-nopull", 'a');
+    let refused = WebhookDelivery {
+        event_id: "head-while-refused".into(),
+        emitted_at: NOW + 20,
+        fact: WebhookFact::ChangeHead {
+            change: ChangeRequestRef {
+                repository: repo(),
+                change_request: ChangeRequestId::trusted("cr-1"),
+                display_number: Some(1),
+            },
+            head: rev("refused-head"),
+        },
+    };
+    assert!(
+        adapter
+            .deliver_webhook(&store, &config, &refused, NOW + 20)
+            .is_err(),
+        "a refused pull read aborts too — never a silent ingest"
+    );
+    let recorded = store
+        .transact(|tx| {
+            tx.observation_for_delivery(&DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: repo().host.clone(),
+                },
+                source: "github.webhook".into(),
+                event_id: refused.event_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        recorded.is_none(),
+        "the refused delivery recorded nothing: {recorded:?}"
+    );
 }
