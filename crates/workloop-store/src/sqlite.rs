@@ -10,7 +10,7 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `35` is the current format
+//! `PRAGMA user_version` is the format gate: `36` is the current format
 //! (see `FORMAT_VERSION`). A file stamped `1` through `35`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
@@ -133,8 +133,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// superseded by the family's next effective key
 /// `base_key#r<generation>` while its saved decision stays durable
 /// and replays verbatim.
+/// `36` adds `finding_decisions`, the append-only per-occurrence
+/// decision log review-finding auto-disposition records on (#787),
+/// and `finding_occurrences.disposition`, the producer's recorded
+/// decidability claim.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 35;
+pub(crate) const FORMAT_VERSION: i64 = 36;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -158,6 +162,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "executor_collections",
     "executor_operations",
     "executor_reconcile",
+    "finding_decisions",
     "finding_occurrences",
     "host_action_intents",
     "id_counters",
@@ -318,6 +323,11 @@ const V34_ADDED_TABLES: &[&str] = &[];
 /// The table the v34 → v35 migration adds (the operator pin release
 /// record, #789). Installed by the same `SCHEMA` batch on upgrade.
 const V35_ADDED_TABLES: &[&str] = &["intake_pin_releases"];
+/// The table the v35 → v36 migration adds (the append-only
+/// per-occurrence decision log, #787). Installed by the same `SCHEMA`
+/// batch on upgrade; `finding_occurrences.disposition` is a guarded
+/// ALTER.
+const V36_ADDED_TABLES: &[&str] = &["finding_decisions"];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -612,10 +622,12 @@ impl SqliteStore {
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
             // and v23 each add a column, not a table), and a
-            // v26–v33 file only v35's pin-release table (v27 and
-            // v28 reshape tables in place, v29 adds indexes,
-            // v30–v32 add columns, v33 reshapes a table in place,
-            // and v34 is a row-level cleanup — no table changes). A
+            // v26–v33 file only v35's pin-release and v36's
+            // decision-log tables (v27 and v28 reshape tables in
+            // place, v29 adds indexes, v30–v32 add columns, v33
+            // reshapes a table in place, and v34 is a row-level
+            // cleanup — no table changes), and a v34–v35 file only
+            // v36's decision log. A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -648,6 +660,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -673,6 +686,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -697,6 +711,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -720,6 +735,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -742,6 +758,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -763,6 +780,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -783,6 +801,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -807,6 +826,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -831,6 +851,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -853,6 +874,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -872,6 +894,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -892,6 +915,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -908,6 +932,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -923,6 +948,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -937,6 +963,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -949,6 +976,7 @@ impl SqliteStore {
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
@@ -969,6 +997,7 @@ impl SqliteStore {
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
@@ -990,13 +1019,15 @@ impl SqliteStore {
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
-            } else {
-                // A v28–v34 file lacks only v35's pin-release table —
-                // v29 adds the observation-read indexes, v30–v32 add
-                // columns, v33 reshapes `change_bindings`, and v34 is
-                // a row-level cleanup — no new table.
+            } else if version < 35 {
+                // A v28–v34 file lacks v35's pin-release table and
+                // v36's decision log — v29 adds the observation-read
+                // indexes, v30–v32 add columns, v33 reshapes
+                // `change_bindings`, and v34 is a row-level cleanup —
+                // no new table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -1007,7 +1038,16 @@ impl SqliteStore {
                             && !V33_ADDED_TABLES.contains(t)
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
                     })
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v35 file lacks only v36's decision log — every
+                // earlier addition, including v35's pin-release table,
+                // must already be present.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V36_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1028,7 +1068,8 @@ impl SqliteStore {
             // artifact_handoffs.verification_placement,
             // works.change_binding, works.provenance,
             // executions.resume_note, invocation_requests.resume_note,
-            // work_usage.last_dispatch_unix_seconds, and the
+            // work_usage.last_dispatch_unix_seconds,
+            // finding_occurrences.disposition, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1225,6 +1266,21 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_occurrence_summary {
                 tx.execute_batch("ALTER TABLE finding_occurrences ADD COLUMN summary TEXT")
+                    .map_err(internal)?;
+            }
+            // v36: the producer decidability claim the auto-disposition
+            // gate reads (#787) — absent on occurrences sealed before
+            // the claim existed.
+            let has_occurrence_disposition: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('finding_occurrences') \
+                     WHERE name='disposition')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_occurrence_disposition {
+                tx.execute_batch("ALTER TABLE finding_occurrences ADD COLUMN disposition TEXT")
                     .map_err(internal)?;
             }
             let has_merge_check_services: bool = tx
@@ -4509,7 +4565,7 @@ impl ReadView for Tx<'_> {
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
         self.query_all(
             "SELECT id, round_id, source_key, content_digest, severity, \
-             position, thread_id, summary FROM finding_occurrences \
+             position, thread_id, summary, disposition FROM finding_occurrences \
              WHERE round_id=?1 ORDER BY id",
             params![round_id],
             |row| {
@@ -4522,6 +4578,27 @@ impl ReadView for Tx<'_> {
                     position: row.get(5)?,
                     thread_id: row.get(6)?,
                     summary: row.get(7)?,
+                    disposition: opt_untag(row.get::<_, Option<String>>(8)?)?,
+                })
+            },
+        )
+    }
+
+    fn finding_decisions(&self, round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError> {
+        self.query_all(
+            "SELECT id, round_id, occurrence_id, choice, actor_id, \
+             rationale, seq FROM finding_decisions \
+             WHERE round_id=?1 ORDER BY seq, id",
+            params![round_id],
+            |row| {
+                Ok(FindingDecisionRecord {
+                    id: row.get(0)?,
+                    round_id: row.get(1)?,
+                    occurrence_id: row.get(2)?,
+                    choice: untag(&row.get::<_, String>(3)?)?,
+                    actor_id: row.get(4)?,
+                    rationale: row.get(5)?,
+                    seq: row.get(6)?,
                 })
             },
         )
@@ -6280,7 +6357,8 @@ impl TxView for Tx<'_> {
                     self.exec(
                         "INSERT INTO finding_occurrences (id, round_id, \
                          source_key, content_digest, severity, position, \
-                         thread_id, summary) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                         thread_id, summary, disposition) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                         params![
                             o.id,
                             o.round_id,
@@ -6290,9 +6368,26 @@ impl TxView for Tx<'_> {
                             o.position,
                             o.thread_id,
                             o.summary,
+                            o.disposition.map(|d| tag(&d)),
                         ],
                     )?;
                 }
+            }
+            Effect::InsertFindingDecision { decision } => {
+                self.exec(
+                    "INSERT INTO finding_decisions (id, round_id, \
+                     occurrence_id, choice, actor_id, rationale, seq) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        decision.id,
+                        decision.round_id,
+                        decision.occurrence_id,
+                        tag(&decision.choice),
+                        decision.actor_id,
+                        decision.rationale,
+                        decision.seq,
+                    ],
+                )?;
             }
             Effect::InsertRoundJudgment { judgment } => {
                 self.exec(

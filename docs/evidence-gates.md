@@ -157,6 +157,7 @@ struct FindingOccurrence {
     severity: ReportedSeverity,
     position: Option<DiffPosition>,
     thread: Option<HostThreadRef>,
+    disposition: Option<FindingDecidability>, // #787: `finding` auto-disposables vs human gate
 }
 struct Judgment {
     id: JudgmentId,
@@ -188,9 +189,11 @@ A complete snapshot means the requested immutable report or all required source 
 
 `Fix`/`Wait` remain unresolved. An operator's explicit Dismiss/Accept judgment requires current exact coverage and retained rationale; neither means the code was fixed or a host thread resolved. Review on runs bounded fix/re-review for actionable findings and routes remaining unresolved findings to Attention. It does not automatically accept findings when budget expires or silently invent permission for higher-risk operations. Human disposition authority and CLI representation follow the configured operator identity from the [installation configuration](installation-config.md) and the [execution loop](execution-loop.md); arbitrary reviewer text cannot grant it.
 
+One bounded delegation exists (#787): an occurrence whose sealed `disposition` claim is producer-confirmed `finding` earns a machine-recorded `Fix` decision — stamped with a distinct machine actor — at the pause gate, and a round whose occurrences all carry that mark proceeds to the repair gate without a human judgment Command. The machine never records Dismiss/Accept/Wait; an unmarked or `inconclusive` occurrence keeps the human gate for the undecidable subset, and an operator re-decision appends to the same history and supersedes the machine row. Auto-dispositions draw on the same bounded fix account and repair prerequisites as operator ones — they spend, never extend.
+
 ### Same-head growth and exact-set guards
 
-Queries return WorkVersion, specification/invariant/policy identity, current round ID, exact diff target, complete-set digest and source availability. Judgment acceptance, release, next-stage dispatch and dependent effect authorization each recheck these against saved current state in one transaction. Decision keys must equal the current snapshot occurrence set exactly: no missing, duplicate, unknown or extra ID. Complete-empty reviews can receive an internal empty assessment without forcing a meaningless empty human judgment Command.
+Queries return WorkVersion, specification/invariant/policy identity, current round ID, exact diff target, complete-set digest and source availability. Judgment acceptance, release, next-stage dispatch and dependent effect authorization each recheck these against saved current state in one transaction. Decision keys must equal the current snapshot occurrence set exactly: no missing, duplicate, unknown or extra ID — where occurrences carrying a recorded machine `Fix` decision (#787) count as already covered, so the submitted keys union the recorded ones must equal the set exactly. Complete-empty reviews can receive an internal empty assessment without forcing a meaningless empty human judgment Command.
 
 Only material gate changes advance this generation: exact target/specification/policy changes, requested source snapshot/availability changes, named required check attempt/conclusion changes, or required evidence-body validity changes. Identical polls, duplicate events and unrelated unsolicited bot observations do not invalidate an assessment.
 

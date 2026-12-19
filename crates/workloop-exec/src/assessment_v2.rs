@@ -958,6 +958,7 @@ fn review_occurrences(members: &[serde_json::Value]) -> Vec<OccurrenceInput> {
             position: member.position,
             thread_id: member.thread_id,
             summary: Some(member.summary),
+            disposition: member.disposition,
         });
     }
     occurrences

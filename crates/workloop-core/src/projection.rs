@@ -167,7 +167,9 @@ pub struct WorkDetailView {
     pub findings: Vec<FindingView>,
     /// The sealed round id those findings belong to.
     pub current_round_id: Option<String>,
-    /// Judgments already recorded on the latest round's occurrence ids.
+    /// Judgments already recorded on the latest round's occurrence ids,
+    /// each entry `occurrence_id:choice@actor` — the actor names who
+    /// recorded that occurrence's effective decision (#787).
     pub judged: Vec<String>,
     pub outcome: Option<Outcome>,
     pub attention: Vec<AttentionView>,
@@ -878,8 +880,22 @@ pub fn work_detail(
             });
         }
         if let Some(j) = tx.judgment_for_round(&round.id)? {
+            // #787: the append-only decision log names who recorded each
+            // occurrence's effective decision — the machine actor for an
+            // auto-disposition, the submitting operator otherwise. A
+            // judgment predating the log attributes to its own actor.
+            let recorded = tx.finding_decisions(&round.id)?;
+            let mut decider: std::collections::BTreeMap<&str, &str> =
+                std::collections::BTreeMap::new();
+            for d in &recorded {
+                decider.insert(d.occurrence_id.as_str(), d.actor_id.as_str());
+            }
             for d in &j.decisions {
-                judged.push(format!("{}:{:?}", d.occurrence_id, d.choice));
+                let actor = decider
+                    .get(d.occurrence_id.as_str())
+                    .copied()
+                    .unwrap_or(j.actor_id.as_str());
+                judged.push(format!("{}:{:?}@{}", d.occurrence_id, d.choice, actor));
             }
         }
         sources.push(SourceStatus {

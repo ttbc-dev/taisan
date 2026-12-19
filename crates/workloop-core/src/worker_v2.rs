@@ -2143,6 +2143,14 @@ pub struct ReportFinding {
     pub position: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// The producer's own decidability claim (#787): `finding` marks the
+    /// member producer-confirmed actionable, `inconclusive` reserves it
+    /// for human judgment. Absent is a non-claim — the closed enum
+    /// refuses any other spelling at member parse. The member is omitted
+    /// on serialization so `member_claim_digest` keeps pre-#787 digests
+    /// for members that carry no claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
 impl ReportFinding {
@@ -3732,5 +3740,86 @@ mod tests {
         assert!(entry.starts_with(REFUSAL_CONSTRAINT_PREFIX));
         assert!(entry.contains("no sentinel rename applies"), "{entry}");
         assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+    }
+
+    /// #787: `disposition` is a closed enum — only `finding` /
+    /// `inconclusive` parse; any other spelling, case, or a
+    /// non-string value makes the member malformed evidence (the
+    /// round then seals `partial`, never `complete`). An absent claim
+    /// is a non-claim, not a refusal.
+    #[test]
+    fn finding_member_disposition_is_closed() {
+        let member = |disposition: serde_json::Value| {
+            serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+                "disposition": disposition,
+            })
+        };
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("finding")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Finding)
+        );
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("inconclusive")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Inconclusive)
+        );
+        for bad in [
+            serde_json::json!("bogus"),
+            serde_json::json!("Finding"),
+            serde_json::json!("fix"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["finding"]),
+        ] {
+            assert!(
+                ReportFinding::parse_member(&member(bad.clone())).is_err(),
+                "out-of-vocabulary disposition {bad} must fail member parse"
+            );
+        }
+        assert_eq!(
+            ReportFinding::parse_member(&serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+            }))
+            .unwrap()
+            .disposition,
+            None,
+            "absent is a non-claim, not a refusal"
+        );
+    }
+
+    /// #787: an absent disposition must not serialize back as
+    /// `"disposition":null` — `member_claim_digest` hashes the
+    /// serialized member, so emitting the member would change the
+    /// recorded identity of every finding sealed before the field
+    /// existed.
+    #[test]
+    fn finding_member_absent_disposition_keeps_its_digest() {
+        let member = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&member).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("disposition"),
+            "absent disposition must omit the member, got {value}"
+        );
+        let marked = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+            "disposition": "finding",
+        }))
+        .unwrap();
+        assert_ne!(
+            member_claim_digest(&member),
+            member_claim_digest(&marked),
+            "a marked member must digest differently than an unmarked one"
+        );
     }
 }

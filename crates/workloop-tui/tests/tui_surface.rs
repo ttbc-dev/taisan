@@ -264,6 +264,7 @@ fn seal_review(
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 })
                 .collect(),
         },

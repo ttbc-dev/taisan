@@ -235,6 +235,7 @@ fn populate(db: &Path) {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         },
         Effect::InsertRoundJudgment {

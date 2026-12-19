@@ -1,6 +1,6 @@
--- workloop v35 store: current-state tables enforcing structural
+-- workloop v36 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 35` marks the format; a stamped older file with
+-- `PRAGMA user_version = 36` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -67,7 +67,10 @@
 -- the ledger rows delete and their linked intake candidates repair to
 -- `capacity_deferred` (#326); v35 adds the intake_pin_releases
 -- append-only operator pin-release record (#789,
--- docs/intake-identity-storage.md).
+-- docs/intake-identity-storage.md); v36 adds the finding_decisions
+-- append-only per-occurrence decision log review-finding
+-- auto-disposition records on, and finding_occurrences.disposition —
+-- the producer's recorded decidability claim (#787).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -375,7 +378,10 @@ CREATE TABLE IF NOT EXISTS finding_occurrences (
     severity TEXT,
     position TEXT,
     thread_id TEXT,
-    summary TEXT
+    summary TEXT,
+    -- The producer's recorded decidability claim (#787):
+    -- 'finding'|'inconclusive', or NULL for sources that never mark one.
+    disposition TEXT
 );
 
 -- One immutable exact-set judgment per sealed round.
@@ -386,6 +392,21 @@ CREATE TABLE IF NOT EXISTS round_judgments (
     set_digest TEXT NOT NULL,
     decisions TEXT NOT NULL,
     actor_id TEXT NOT NULL,
+    seq INTEGER NOT NULL
+);
+
+-- Append-only per-occurrence decision records for a sealed round
+-- (#787): the lane's machine-disposition of a producer-decidable
+-- occurrence and every decision a `judge-findings` submission records.
+-- A re-decision appends a newer row — the latest row per occurrence
+-- resolves the effective disposition.
+CREATE TABLE IF NOT EXISTS finding_decisions (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES review_rounds(id),
+    occurrence_id TEXT NOT NULL REFERENCES finding_occurrences(id),
+    choice TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    rationale TEXT,
     seq INTEGER NOT NULL
 );
 

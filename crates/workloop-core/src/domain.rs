@@ -1931,6 +1931,18 @@ pub struct ReviewRound {
     pub seq: EventSequence,
 }
 
+/// The review producer's own decidability claim on one finding (#787):
+/// `finding` asserts the producer confirmed it actionable — the lane may
+/// disposition it mechanically; `inconclusive` reserves it for human
+/// judgment. An absent claim is neither: an unmarked occurrence always
+/// keeps the human gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDecidability {
+    Finding,
+    Inconclusive,
+}
+
 /// One finding inside a sealed round. `id` is the install-scoped stable
 /// occurrence id; `source_key` is the source-supplied key. Identity is
 /// never text similarity.
@@ -1946,6 +1958,11 @@ pub struct FindingOccurrence {
     /// The human-readable finding text from the sealed claim.
     #[serde(default)]
     pub summary: Option<String>,
+    /// The producer's recorded decidability claim (#787). Absent on
+    /// occurrences sealed before the claim existed and on sources that
+    /// never carry it — both reserve the occurrence for the human gate.
+    #[serde(default)]
+    pub disposition: Option<FindingDecidability>,
 }
 
 /// An immutable, exact-set judgment over one sealed round.
@@ -1955,8 +1972,32 @@ pub struct RoundJudgment {
     pub work_id: WorkId,
     pub round_id: String,
     pub set_digest: String,
+    /// The resolved decision set — the union of every recorded decision
+    /// at judgment time, machine- and human-recorded alike.
     pub decisions: Vec<crate::command::FindingDecision>,
+    /// Who recorded the judgment: an operator id for a `judge-findings`
+    /// submission, or the machine actor for a judgment the lane recorded
+    /// itself when producer-decidable occurrences covered the set.
     pub actor_id: String,
+    pub seq: EventSequence,
+}
+
+/// One appended disposition record for one occurrence of one sealed
+/// round (#787). Append-only: a re-decision adds a newer row and never
+/// rewrites the old one — the per-occurrence decision log
+/// `docs/evidence/u5.5-review-rounds-and-repair-decisions.md`'s
+/// `FindingDecision` specifies. `actor_id`
+/// attributes the decision: the machine actor for a producer-decidable
+/// auto-disposition, the submitting operator for a `judge-findings`
+/// record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FindingDecisionRecord {
+    pub id: String,
+    pub round_id: String,
+    pub occurrence_id: String,
+    pub choice: crate::command::FindingChoice,
+    pub actor_id: String,
+    pub rationale: Option<String>,
     pub seq: EventSequence,
 }
 

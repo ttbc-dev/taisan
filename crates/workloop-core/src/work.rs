@@ -3306,6 +3306,83 @@ fn judgment_demands_fix(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, Sto
         .is_some_and(|j| j.decisions.iter().any(|d| d.choice == FindingChoice::Fix)))
 }
 
+/// Materialize the exact-set judgment the recorded `finding_decisions`
+/// already satisfy (#787). The log's per-occurrence coverage — every
+/// occurrence of the CURRENT target's latest complete sealed round
+/// decided, latest row winning — resolves to one immutable judgment
+/// inside the transaction that consumes it: the pause's requeue, an
+/// operator `resume`, or a `release_judgment`. It is never written at
+/// pause time so the operator's override window stays open until the
+/// lane commits; a moved target or a stale round never materializes a
+/// judgment the operator no longer faces.
+fn record_judgment_if_covered(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+) -> Result<Option<RoundJudgment>, StoreError> {
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(None);
+    };
+    let Some(round) = latest_round_for_target(tx, work_id, &target)? else {
+        return Ok(None);
+    };
+    if round.completeness != "complete" || tx.judgment_for_round(&round.id)?.is_some() {
+        return Ok(None);
+    }
+    let occurrences = tx.occurrences(&round.id)?;
+    if occurrences.is_empty() {
+        return Ok(None);
+    }
+    let recorded = tx.finding_decisions(&round.id)?;
+    // Latest row per occurrence wins — the append-only log's re-decision
+    // rule the review model specifies.
+    let mut resolved: BTreeMap<&str, &FindingDecisionRecord> = BTreeMap::new();
+    for d in &recorded {
+        resolved.insert(d.occurrence_id.as_str(), d);
+    }
+    if !occurrences
+        .iter()
+        .all(|o| resolved.contains_key(o.id.as_str()))
+    {
+        return Ok(None);
+    }
+    let seq = tx.alloc_seq()?;
+    let judgment = RoundJudgment {
+        id: tx.alloc_id("jdg")?,
+        work_id: work_id.clone(),
+        round_id: round.id.clone(),
+        set_digest: round.set_digest.clone(),
+        decisions: occurrences
+            .iter()
+            .map(|o| {
+                let d = resolved[o.id.as_str()];
+                crate::command::FindingDecision {
+                    occurrence_id: o.id.clone(),
+                    choice: d.choice.clone(),
+                    rationale: d.rationale.clone(),
+                }
+            })
+            .collect(),
+        // Attribution: a set the lane recorded alone names the machine
+        // actor; any operator row names the latest decider.
+        actor_id: if recorded
+            .iter()
+            .all(|d| d.actor_id == AUTO_DISPOSITION_ACTOR)
+        {
+            AUTO_DISPOSITION_ACTOR.into()
+        } else {
+            recorded
+                .last()
+                .map(|d| d.actor_id.clone())
+                .unwrap_or_default()
+        },
+        seq,
+    };
+    tx.apply(&Effect::InsertRoundJudgment {
+        judgment: judgment.clone(),
+    })?;
+    Ok(Some(judgment))
+}
+
 /// Requeue a `paused` Execution back through the queue while retaining
 /// its reservations and charging the pause as human-decision waiting.
 /// Shared by `resume` and recovery-intent firing so an automatic requeue
@@ -3331,6 +3408,11 @@ fn paused_requeue_effects(
     // request; the non-Command callers pass the recorded note back so
     // a pending one is never silently dropped.
     next.resume_note = note.map(str::to_string);
+    // #787: recorded finding decisions that cover the current round
+    // resolve to their judgment here, inside the consuming transaction —
+    // an auto-disposed pause materializes its exact set the moment its
+    // requeue or resume commits it.
+    record_judgment_if_covered(tx, &work.id)?;
     // A `fix` disposition on the current round's judgment wires the
     // bounded fix account — the same continuation `release_judgment`
     // records — so a bare `resume` cannot starve it back into an
@@ -4317,9 +4399,27 @@ fn decide_judge(
             return Ok((d, vec![]));
         }
     };
-    // Exact-set coverage: the decision set must equal the sealed
-    // occurrence id set — omissions and unknown occurrences cannot
-    // quietly pass.
+    // One immutable judgment per round (#787): a materialized judgment —
+    // operator- or machine-resolved alike — closes the round. A later
+    // submission is a typed refusal, never a UNIQUE-constraint error.
+    if tx.judgment_for_round(&round.id)?.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![format!("round {} already carries a judgment", round.id)],
+            ),
+            vec![],
+        ));
+    }
+    // Exact-set coverage: the union of this submission and the round's
+    // recorded `finding_decisions` must equal the sealed occurrence id
+    // set — omissions and unknown occurrences cannot quietly pass
+    // (#787: producer-decidable occurrences already carry a recorded
+    // machine decision; the submission decides the rest and may
+    // override a recorded row by naming its occurrence again).
+    let recorded = tx.finding_decisions(&round.id)?;
     let occurrence_ids: BTreeSet<&str> = occurrences.iter().map(|o| o.id.as_str()).collect();
     let mut decided: BTreeSet<&str> = BTreeSet::new();
     for d in decisions {
@@ -4362,7 +4462,12 @@ fn decide_judge(
             ));
         }
     }
-    let missing: Vec<&str> = occurrence_ids.difference(&decided).copied().collect();
+    let recorded_ids: BTreeSet<&str> = recorded.iter().map(|d| d.occurrence_id.as_str()).collect();
+    let missing: Vec<&str> = occurrence_ids
+        .difference(&decided)
+        .filter(|id| !recorded_ids.contains(*id))
+        .copied()
+        .collect();
     if !missing.is_empty() {
         return Ok((
             rejected_now(
@@ -4388,34 +4493,68 @@ fn decide_judge(
             vec![],
         ));
     }
+    // The judgment resolves the full occurrence set: the submission
+    // decides what it names (overriding a recorded row for the same
+    // occurrence), the recorded log's latest row decides the rest.
+    let mut resolved: BTreeMap<&str, crate::command::FindingDecision> = BTreeMap::new();
+    for d in &recorded {
+        resolved.insert(
+            d.occurrence_id.as_str(),
+            crate::command::FindingDecision {
+                occurrence_id: d.occurrence_id.clone(),
+                choice: d.choice.clone(),
+                rationale: d.rationale.clone(),
+            },
+        );
+    }
+    for d in decisions {
+        resolved.insert(d.occurrence_id.as_str(), d.clone());
+    }
     let seq = tx.alloc_seq()?;
     let judgment = RoundJudgment {
         id: tx.alloc_id("jdg")?,
         work_id: work_id.clone(),
         round_id: round.id.clone(),
         set_digest: round.set_digest.clone(),
-        decisions: decisions.to_vec(),
+        decisions: occurrences
+            .iter()
+            .map(|o| resolved[o.id.as_str()].clone())
+            .collect(),
         actor_id: req.actor.external_id.clone(),
         seq,
     };
     let mut next_work = work.clone();
     next_work.version += 1;
+    let next_version = next_work.version;
     let command_id = CommandId(tx.alloc_id("cmd")?);
+    let mut effects = vec![Effect::UpdateWork {
+        work: next_work,
+        expected: work.version,
+    }];
+    for d in decisions {
+        let decision_seq = tx.alloc_seq()?;
+        effects.push(Effect::InsertFindingDecision {
+            decision: FindingDecisionRecord {
+                id: tx.alloc_id("fd")?,
+                round_id: round.id.clone(),
+                occurrence_id: d.occurrence_id.clone(),
+                choice: d.choice.clone(),
+                actor_id: req.actor.external_id.clone(),
+                rationale: d.rationale.clone(),
+                seq: decision_seq,
+            },
+        });
+    }
+    effects.push(Effect::InsertRoundJudgment { judgment });
     Ok((
         CommandDecision::Accepted {
             command_id,
             work_id: Some(work_id.clone()),
-            work_version: Some(next_work.version),
+            work_version: Some(next_version),
             effect: CommandEffect::StateChanged,
             committed_at: seq,
         },
-        vec![
-            Effect::UpdateWork {
-                work: next_work,
-                expected: work.version,
-            },
-            Effect::InsertRoundJudgment { judgment },
-        ],
+        effects,
     ))
 }
 
@@ -4500,6 +4639,10 @@ fn decide_release_judgment(
             return Ok((d, vec![]));
         }
     };
+    // #787: recorded decisions covering the current round resolve to
+    // their judgment in this release transaction — an auto-disposed
+    // pause releases on the judgment its records already satisfy.
+    record_judgment_if_covered(tx, work_id)?;
     let Some(judgment) = tx.judgment_for_round(&round.id)? else {
         return Ok((
             rejected_now(
@@ -7783,6 +7926,7 @@ fn seal_round(
             position: o.position.clone(),
             thread_id: o.thread_id.clone(),
             summary: o.summary.clone(),
+            disposition: o.disposition,
         })
         .collect();
     tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
@@ -11992,6 +12136,11 @@ fn assessment_unsubstantiated_claims(
     )
 }
 
+/// The durable actor id stamped on every machine-recorded finding
+/// decision and on a judgment the lane materializes from machine
+/// records alone (#787) — distinct from any operator's external id.
+const AUTO_DISPOSITION_ACTOR: &str = "auto-disposition";
+
 /// The human-judgment gate is level-triggered: a sealed complete
 /// round on the current target whose occurrences carry no recorded
 /// judgment pauses the Execution for human disposition. Findings
@@ -12013,14 +12162,66 @@ fn pause_for_undispositioned_findings(
         && !tx.occurrences(&round.id)?.is_empty()
         && tx.judgment_for_round(&round.id)?.is_none()
     {
-        pause_for_repair(
-            tx,
-            execution,
-            "review_findings",
-            "review findings require human disposition",
-            vec![RepairPrerequisite::OperatorDecision],
-            now_unix_seconds,
-        )?;
+        // #787: a producer-decidable occurrence — the report member's
+        // `disposition: "finding"` claim — is dispositioned on the
+        // lane's authority: one append-only `finding_decisions` row
+        // per still-undecided marked occurrence, recorded inside this
+        // transaction and never re-appended on gate re-entry. An
+        // unmarked or `inconclusive` occurrence records nothing and
+        // keeps the operator gate below.
+        let occurrences = tx.occurrences(&round.id)?;
+        let mut decided: BTreeSet<String> = tx
+            .finding_decisions(&round.id)?
+            .iter()
+            .map(|d| d.occurrence_id.clone())
+            .collect();
+        for o in &occurrences {
+            if o.disposition == Some(FindingDecidability::Finding) && decided.insert(o.id.clone()) {
+                let seq = tx.alloc_seq()?;
+                let id = tx.alloc_id("fd")?;
+                tx.apply(&Effect::InsertFindingDecision {
+                    decision: FindingDecisionRecord {
+                        id,
+                        round_id: round.id.clone(),
+                        occurrence_id: o.id.clone(),
+                        choice: FindingChoice::Fix,
+                        actor_id: AUTO_DISPOSITION_ACTOR.into(),
+                        rationale: Some(
+                            "producer marked the finding decidable; the lane recorded the fix \
+                             disposition on its authority"
+                                .into(),
+                        ),
+                        seq,
+                    },
+                })?;
+            }
+        }
+        // Full recorded coverage resolves mechanically: the pause
+        // carries `AutomaticRequeue` and its due intent fires with no
+        // operator command, materializing the exact-set judgment in
+        // the consuming transaction — the window where a `judge`
+        // submission can still merge or override the recorded rows.
+        // Any occurrence left undecided keeps the human gate.
+        if occurrences.iter().all(|o| decided.contains(&o.id)) {
+            pause_for_repair(
+                tx,
+                execution,
+                "review_findings",
+                "review findings auto-dispositioned: every occurrence carries the producer's \
+                 decidability mark; the fix continuation proceeds on the lane's authority",
+                vec![RepairPrerequisite::AutomaticRequeue],
+                now_unix_seconds,
+            )?;
+        } else {
+            pause_for_repair(
+                tx,
+                execution,
+                "review_findings",
+                "review findings require human disposition",
+                vec![RepairPrerequisite::OperatorDecision],
+                now_unix_seconds,
+            )?;
+        }
         // Every writer is already resolved (the check at the top of
         // this pass), so the recorded pause settles immediately — the
         // same writer-stop proof the invariant lane gates apply.
@@ -13886,6 +14087,154 @@ fn fire_requeue_intent(
             },
         })?;
         return Ok(FireOutcome::Retired);
+    }
+    // #787: a `review_findings` pause armed `AutomaticRequeue` on the
+    // premise that recorded decisions cover the sealed round — the
+    // level-triggered premise is re-evaluated at fire time because
+    // same-head growth can seal a new round while the intent waits.
+    // Newly marked occurrences still earn machine decisions here; an
+    // occurrence left undecided reverts the hold to the operator gate
+    // instead of requeueing a default-role writer past it, and a moved
+    // or still-partial covering owes a `Review` mint, never a writer.
+    let pause_reason = execution.pause_reason.clone().unwrap_or_default();
+    let auto_review_hold = !pause_reason.is_empty()
+        && execution
+            .repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::AutomaticRequeue))
+        && tx.recovery_decisions(&intent.work_id)?.iter().any(|d| {
+            d.execution_id.as_ref() == Some(&execution.id)
+                && d.classification == "review_findings"
+                && d.detail == pause_reason
+        });
+    if auto_review_hold {
+        let covering = match current_target(tx, &intent.work_id)? {
+            Some(t) => latest_round_for_target(tx, &intent.work_id, &t)?,
+            None => None,
+        };
+        // The re-check resolves to one of three continuations: the
+        // recorded set still covers the round (or a judgment already
+        // binds it) — fire; occurrences remain undecided — the human
+        // gate re-owns the hold; nothing decisionable stands — no
+        // complete round, or a clean empty one — the lane owes a
+        // covering/settle pass (`Review`), never a writer mint.
+        enum FirePremise {
+            Resolved,
+            Undecided,
+            Uncovered,
+        }
+        let premise = match &covering {
+            Some(round) if round.completeness == "complete" => {
+                if tx.judgment_for_round(&round.id)?.is_some() {
+                    FirePremise::Resolved
+                } else {
+                    let occurrences = tx.occurrences(&round.id)?;
+                    if occurrences.is_empty() {
+                        // A clean pass carries no decision material —
+                        // vacuous coverage is not a covered fix set.
+                        FirePremise::Uncovered
+                    } else {
+                        let mut decided: BTreeSet<String> = tx
+                            .finding_decisions(&round.id)?
+                            .iter()
+                            .map(|d| d.occurrence_id.clone())
+                            .collect();
+                        for o in &occurrences {
+                            if o.disposition == Some(FindingDecidability::Finding)
+                                && decided.insert(o.id.clone())
+                            {
+                                let seq = tx.alloc_seq()?;
+                                let id = tx.alloc_id("fd")?;
+                                tx.apply(&Effect::InsertFindingDecision {
+                                    decision: FindingDecisionRecord {
+                                        id,
+                                        round_id: round.id.clone(),
+                                        occurrence_id: o.id.clone(),
+                                        choice: FindingChoice::Fix,
+                                        actor_id: AUTO_DISPOSITION_ACTOR.into(),
+                                        rationale: Some(
+                                            "producer marked the finding decidable; the lane \
+                                             recorded the fix disposition on its authority"
+                                                .into(),
+                                        ),
+                                        seq,
+                                    },
+                                })?;
+                            }
+                        }
+                        if occurrences.iter().all(|o| decided.contains(&o.id)) {
+                            FirePremise::Resolved
+                        } else {
+                            FirePremise::Undecided
+                        }
+                    }
+                }
+            }
+            _ => FirePremise::Uncovered,
+        };
+        match premise {
+            FirePremise::Resolved => {
+                // Fall through — `paused_requeue_effects` materializes
+                // the covering judgment and wires the Fix role, or the
+                // recorded judgment already carries it.
+            }
+            FirePremise::Undecided => {
+                let mut next = execution.clone();
+                next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+                next.pause_reason = Some("review findings require human disposition".into());
+                tx.apply(&Effect::UpdateExecution {
+                    execution: next,
+                    expected_state: ExecutionState::Paused,
+                })?;
+                let usage = tx
+                    .work_usage(&intent.work_id)?
+                    .unwrap_or_else(|| WorkUsage::new(&intent.work_id));
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: new_id("rd"),
+                        work_id: intent.work_id.clone(),
+                        execution_id: Some(execution.id.clone()),
+                        classification: "review_findings".into(),
+                        signature: None,
+                        prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                        detail: "a newer sealed round's occurrences outlived the \
+                                 recorded coverage; the hold reverts to the \
+                                 operator gate"
+                            .into(),
+                        usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                        seq,
+                    },
+                })?;
+                consume_intent(tx, &intent.intent_id)?;
+                return Ok(FireOutcome::Consumed {
+                    requeued: false,
+                    failed_terminal: false,
+                });
+            }
+            FirePremise::Uncovered => {
+                // A moved head, a still-partial cover, or a clean empty
+                // round owes a covering/settle pass — the requeue
+                // admits `Review`, never a writer.
+                let mut requeue_execution = execution.clone();
+                requeue_execution.next_role = Some(InvocationRole::Review);
+                let (effects, _seq, _version) = paused_requeue_effects(
+                    tx,
+                    &work,
+                    &requeue_execution,
+                    execution.resume_note.as_deref(),
+                    now,
+                )?;
+                consume_intent(tx, &intent.intent_id)?;
+                for effect in &effects {
+                    tx.apply(effect)?;
+                }
+                return Ok(FireOutcome::Consumed {
+                    requeued: true,
+                    failed_terminal: false,
+                });
+            }
+        }
     }
     let (effects, _seq, _version) =
         paused_requeue_effects(tx, &work, execution, execution.resume_note.as_deref(), now)?;

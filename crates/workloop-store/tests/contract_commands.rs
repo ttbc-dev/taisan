@@ -353,6 +353,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -3696,6 +3697,7 @@ fn all_dismiss_judgment_still_mints_when_the_judged_round_is_incomplete() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3776,6 +3778,7 @@ fn all_dismiss_judgment_still_admits_a_retry_successors_owed_produce() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3956,6 +3959,7 @@ fn seal_review_for_target(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -11954,7 +11958,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12019,7 +12023,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12071,7 +12075,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12164,7 +12168,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12262,7 +12266,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12371,7 +12375,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12431,7 +12435,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 35, "the upgrade lands on the current format");
+    assert_eq!(version, 36, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -12513,7 +12517,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -14011,6 +14015,7 @@ fn seal_review_digested(store: &SqliteStore, work_id: &WorkId, head: &str, sourc
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -17013,7 +17018,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -17119,7 +17124,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35, "the upgrade lands on the current format");
+        assert_eq!(version, 36, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -19095,4 +19100,760 @@ fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
         .expect("work exists");
     assert_eq!(work.policy.max_fix_invocations, bound + 1);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+// ---------- #787: producer-decidable finding auto-disposition ----------
+
+/// Seal a complete round whose occurrences carry the producer's
+/// decidability claim — `Some(FindingDecidability::Finding)` marks the
+/// occurrence producer-confirmed actionable; `None` and `Inconclusive`
+/// keep it for human judgment.
+fn seal_review_marked(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    head: &str,
+    occurrences: &[(&str, Option<FindingDecidability>)],
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target(head),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: occurrences
+                    .iter()
+                    .map(|(key, disposition)| OccurrenceInput {
+                        source_key: key.to_string(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                        disposition: *disposition,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn latest_round_id(store: &SqliteStore, work_id: &WorkId) -> String {
+    store
+        .transact(|tx| Ok(tx.latest_round(work_id)?.expect("round sealed").id))
+        .unwrap()
+}
+
+fn round_decisions(store: &SqliteStore, round_id: &str) -> Vec<FindingDecisionRecord> {
+    store.transact(|tx| tx.finding_decisions(round_id)).unwrap()
+}
+
+/// The sealed occurrence carries the producer's decidability claim
+/// verbatim — never invented for an unmarked member, never stripped
+/// from a marked one.
+#[test]
+fn sealed_occurrence_carries_the_producer_disposition() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Inconclusive)),
+            ("f3", None),
+        ],
+    );
+    let claims = store
+        .transact(|tx| {
+            let round = tx.latest_round(&work_id)?.expect("round sealed");
+            Ok(tx
+                .occurrences(&round.id)?
+                .into_iter()
+                .map(|o| (o.source_key, o.disposition))
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        claims,
+        vec![
+            ("f1".to_string(), Some(FindingDecidability::Finding)),
+            ("f2".to_string(), Some(FindingDecidability::Inconclusive)),
+            ("f3".to_string(), None),
+        ]
+    );
+}
+
+/// A fully producer-decidable round needs no operator command: the
+/// gate records one machine disposition per marked occurrence, the
+/// pause carries `AutomaticRequeue`, the due intent fires on its own,
+/// the materialized judgment routes `next_role = Fix`, and the fix
+/// mints through the ordinary admission.
+#[test]
+fn all_actionable_findings_auto_disposition_into_a_fix_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("aa1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a fully decidable round is not a human hold"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix && d.actor_id == "auto-disposition"),
+        "every marked occurrence gets one machine-recorded fix: {records:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "the judgment materializes in the consuming transaction, not at pause time"
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the consuming requeue materializes the judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix)
+    );
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_some(),
+                "the requeued execution admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+}
+
+/// Strict fallback: an `inconclusive` mark and an absent claim alike
+/// keep the OperatorDecision human gate and record no machine
+/// disposition — the scheduled requeue intent can never fire past the
+/// explicit hold.
+#[test]
+fn undecidable_findings_keep_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ud1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Inconclusive)),
+            ("f2", None),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id).is_empty(),
+        "undecidable occurrences record no machine decision"
+    );
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold survives the automatic pass"
+    );
+}
+
+/// The recorded machine dispositions satisfy their share of the exact
+/// set: a submission covering only the undecidable occurrences
+/// completes the judgment, and every recorded row — machine and
+/// operator — lands on the append-only log.
+#[test]
+fn mixed_auto_and_human_decisions_complete_the_judgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("mx1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "a mixed round still owes the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 1, "only the marked occurrence auto-decides");
+    assert_eq!(records[0].actor_id, "auto-disposition");
+
+    let marked_id = records[0].occurrence_id.clone();
+    // The submission names only the undecidable occurrence — the
+    // recorded machine row covers the rest of the exact set.
+    let undecidable: Vec<FindingDecision> = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .filter(|o| o.id != marked_id)
+                .map(|o| FindingDecision {
+                    occurrence_id: o.id,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not a defect".into()),
+                })
+                .collect())
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "mx2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: undecidable,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the merged submission materializes the judgment");
+    let by_occurrence: std::collections::BTreeMap<String, FindingChoice> = judgment
+        .decisions
+        .iter()
+        .map(|d| (d.occurrence_id.clone(), d.choice.clone()))
+        .collect();
+    assert_eq!(by_occurrence.len(), 2);
+    assert_eq!(by_occurrence[&marked_id], FindingChoice::Fix);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .any(|d| d.choice == FindingChoice::Dismiss)
+    );
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2, "one machine row + one operator row");
+    assert_eq!(records[1].actor_id, "op");
+    let _ = e;
+}
+
+/// Naming a machine-decided occurrence in the submission re-decides
+/// it: the operator's row appends and the merged judgment binds the
+/// operator's choice — an override, never a rewrite.
+#[test]
+fn a_submission_overrides_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ov1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let marked_id = round_decisions(&store, &round_id)[0].occurrence_id.clone();
+    let undecidable_id = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .find(|o| o.id != marked_id)
+                .expect("the unmarked occurrence")
+                .id)
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ov2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: vec![
+                        FindingDecision {
+                            occurrence_id: marked_id.clone(),
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                        FindingDecision {
+                            occurrence_id: undecidable_id,
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                    ],
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the overriding submission materializes the judgment");
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Dismiss),
+        "the override flips the machine fix to the operator's dismiss: {:?}",
+        judgment.decisions
+    );
+    let records = round_decisions(&store, &round_id);
+    let marked_rows: Vec<_> = records
+        .iter()
+        .filter(|d| d.occurrence_id == marked_id)
+        .collect();
+    assert_eq!(
+        marked_rows.len(),
+        2,
+        "the machine row stays; the operator row appends"
+    );
+    assert_eq!(marked_rows[0].actor_id, "auto-disposition");
+    assert_eq!(marked_rows[1].actor_id, "op");
+}
+
+/// A materialized judgment closes the round: a second `judge-findings`
+/// is a typed ineligible refusal, never a store constraint error.
+#[test]
+fn a_judged_round_refuses_rejudgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rj1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rj2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &judge_request(&store, "rj3", &work_id, 3, "h1", FindingChoice::Dismiss),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+}
+
+/// The machine disposition attributes itself: the recorded rows, the
+/// materialized judgment, and the work-detail surface all name the
+/// `auto-disposition` actor — never an operator's id.
+#[test]
+fn auto_dispositions_record_a_machine_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("am1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id)
+            .iter()
+            .all(|d| d.actor_id == "auto-disposition")
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .expect("judgment materialized")
+            .actor_id,
+        "auto-disposition"
+    );
+    let judged = store
+        .transact(|tx| {
+            let workloop_core::projection::QueryResult::Found { value, .. } =
+                workloop_core::projection::work_detail(tx, &work_id, NOW)?
+            else {
+                panic!("work must exist");
+            };
+            Ok(value.judged)
+        })
+        .unwrap();
+    assert_eq!(judged.len(), 1);
+    assert!(
+        judged[0].ends_with("@auto-disposition"),
+        "work-detail marks the machine decider: {judged:?}"
+    );
+}
+
+/// The auto pause consumes the same guards a human judgment's release
+/// does: an exhausted equivalent-failure account suppresses the
+/// automatic requeue — the intent stays pending and the Execution
+/// keeps its operator-facing hold.
+#[test]
+fn auto_disposition_respects_the_equivalent_failure_suppression() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ag1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.equivalent_failure_streak = work.policy.equivalent_failure_limit;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    fire_due_recovery(&store, NOW + 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a spent failure budget suppresses the automatic requeue"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "a suppressed requeue never materializes the judgment"
+    );
+}
+
+/// The fix bound binds the auto path the same as a released human
+/// judgment: a spent `max_fix_invocations` account stops at
+/// `fix_budget_exhausted`, not at a mint.
+#[test]
+fn auto_disposition_respects_the_fix_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the due intent requeued the pause"
+    );
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.fix_invocations_used = work.policy.max_fix_invocations;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    store
+        .transact(|tx| {
+            workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?;
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required"),
+        "the spent fix account holds for an operator: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::Fix),
+        "no fix mints past the spent account"
+    );
+}
+
+/// Gate re-entry before the judgment materializes re-appends nothing:
+/// the recorded set is durable and the pause re-derives from it.
+#[test]
+fn the_gate_never_re_appends_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("id1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    let round_id = latest_round_id(&store, &work_id);
+    assert_eq!(round_decisions(&store, &round_id).len(), 1);
+
+    // Re-assess before the requeue fires: the gate re-derives the same
+    // hold from the durable records instead of appending a second row.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW + 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(
+        round_decisions(&store, &round_id).len(),
+        1,
+        "gate re-entry never re-appends a recorded decision"
+    );
+}
+
+/// Same-head growth while the auto-dispositioned pause waits for its
+/// requeue intent: a new complete round with an undispositioned
+/// occurrence seals before the intent fires. Firing must re-evaluate
+/// the CURRENT round's coverage — reverting the hold to the operator
+/// gate — never requeueing a default-role writer past the human gate.
+#[test]
+fn same_head_growth_during_the_pause_reverts_the_requeue_to_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // Growth: a second complete round seals on the same head carrying
+    // an occurrence the producer did not mark decidable.
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the new round's undispositioned occurrence keeps the Execution held"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the hold reverts to the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "no judgment materializes for an uncovered round"
+    );
+}
+
+/// The same growth with a fully marked set still resolves
+/// mechanically: the new round's marked occurrences earn machine
+/// decisions at seal time and the fired intent materializes the
+/// judgment and wires the Fix continuation.
+#[test]
+fn fully_decidable_same_head_growth_still_auto_dispositions_on_fire() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg2"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let round_id = latest_round_id(&store, &work_id);
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the fired requeue materializes the covering judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+}
+
+/// A clean (empty) replacement round sealed during the pause carries
+/// no decision material: firing must not requeue a default-role writer
+/// — the continuation admits `Review`, which the covering-round
+/// suppression parks on the settle lane.
+#[test]
+fn an_empty_replacement_round_requeues_for_review_not_a_writer() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg3"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // A re-review on the same head seals a clean empty round.
+    seal_review_marked(&store, &work_id, "h1", &[]);
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "a clean pass owes the settle pass — never a default writer mint"
+    );
+
+    store
+        .transact(|tx| {
+            // Admission suppresses the re-review against the covering
+            // round and parks the Execution on the settle lane.
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
 }

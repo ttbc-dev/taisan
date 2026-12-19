@@ -202,6 +202,8 @@ Store format v34 (#326) changes no schema — it releases parked live-marker con
 
 Store format v35 (#789) adds one table, `intake_pin_releases`, and its family index, and no column changes: the append-only operator pin-release record described above. Opening a v1–v34 store installs it inside the same idempotent upgrade transaction and stamps `user_version = 35`; existing Works, commands, claims, specs, and evidence are not read, rewritten, or re-keyed — a release only ever *advances which key a new submission uses*, and the pinned decision rows stay durable and replay verbatim.
 
+Store format v36 (#787) adds one table, `finding_decisions` — the append-only per-occurrence disposition log that attributes each recorded decision to the machine actor or the submitting operator — and one nullable column, `finding_occurrences.disposition`, carrying the review producer's recorded decidability claim (`finding`/`inconclusive`; absent means unmarked). Opening a v1–v35 store installs both inside the same idempotent upgrade transaction and stamps `user_version = 36`; occurrences sealed before the upgrade read back with no claim and keep the human judgment gate exactly as before.
+
 Retention treats intake rows like the commands ledger: they are replay-critical identity and recovery evidence, never body-catalog entries, and no cleanup path deletes them. `request_payload` and candidate `payload` follow the same rule — they are retained because recovery and audit need them; if a future retention limit cannot preserve that, the tradeoff surfaces to the owner rather than silently deleting.
 
 ## Query results

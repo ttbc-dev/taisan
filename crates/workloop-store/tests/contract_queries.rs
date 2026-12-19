@@ -236,6 +236,7 @@ fn seal_review(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -361,6 +362,7 @@ fn delayed_review_evidence_does_not_misrepresent_the_current_target() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             },
             observed_unix_seconds: NOW,

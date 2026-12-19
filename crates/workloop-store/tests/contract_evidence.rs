@@ -238,6 +238,7 @@ fn round(round_id: &str, work_id: &str, head: &str, occurrences: &[&str]) -> Eff
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             })
             .collect(),
     }
