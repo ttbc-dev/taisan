@@ -478,9 +478,17 @@ fn run_request(args: &Args, ws: &Path) {
     // carries no `--git-commit` flag, the custody contract itself
     // requires it. Locally the ordering is unchanged: the manifest
     // lands after the commit so a `git add -A` can never capture it
-    // into the produced revision.
+    // into the produced revision. The write honors the same gate the
+    // reference shim applies: a slot the repository already tracks as
+    // anything but manifest-shaped debris is repository content and
+    // is never rewritten — overwriting it would only let the strip
+    // gate stage a `D` of tracked content; the preserved file keeps
+    // the `Unfulfillable` collision verdict.
     if remote && behavior == "clean-exit" && !read_only {
-        write_artifact(&ws.join(&args.file), &bound_manifest(&request));
+        let slot = ws.join(&args.file);
+        if !tracked_non_manifest(ws, &args.file, &slot) {
+            write_artifact(&slot, &bound_manifest(&request));
+        }
     }
     if (args.git_commit || remote) && !read_only {
         git_commit_produced(ws, remote);
@@ -665,6 +673,23 @@ fn manifest_shaped(path: &Path) -> bool {
         .and_then(|v| v["format_version"].as_str().map(str::to_owned))
         .as_deref()
         == Some("taisan.worker.artifact/1")
+}
+
+/// Whether the workspace repository tracks `name` as repository
+/// content the manifest write must not touch — the reference shim's
+/// `artifact_json_tracked && !tracked_manifest_debris` gate. A
+/// tracked slot whose bytes are not manifest-shaped is preserved for
+/// the `Unfulfillable` collision verdict; tracked manifest debris is
+/// superseded shim evidence the write replaces, and an untracked
+/// path always takes the write.
+fn tracked_non_manifest(ws: &Path, name: &str, path: &Path) -> bool {
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(ws)
+        .args(["ls-files", "--error-unmatch", "--", name])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    tracked && !manifest_shaped(path)
 }
 
 /// Read `path` only when it fits `cap` bytes — the reference shim's
@@ -970,6 +995,44 @@ mod tests {
         let meta = std::fs::symlink_metadata(&member).unwrap();
         assert!(meta.is_file() && !meta.file_type().is_symlink());
         assert_eq!(std::fs::read(&member).unwrap(), b"member-bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The remote manifest write never rewrites a tracked slot that
+    /// holds repository content — the reference shim's
+    /// `artifact_json_tracked && !tracked_manifest_debris` gate:
+    /// tracked manifest-shaped debris is superseded, any other
+    /// tracked bytes are untouchable, and an untracked path always
+    /// takes the write.
+    #[test]
+    fn tracked_non_manifest_gates_the_remote_manifest_write() {
+        let dir = temp_dir("tracked-slot");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        let slot = dir.join("artifact.json");
+
+        // An untracked slot always takes the write.
+        std::fs::write(&slot, b"{\"real\":true}").unwrap();
+        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
+
+        // Tracked repository content is refused.
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "track slot"]);
+        assert!(tracked_non_manifest(&dir, "artifact.json", &slot));
+
+        // Tracked manifest-shaped debris is superseded — writable.
+        std::fs::write(&slot, b"{\"format_version\":\"taisan.worker.artifact/1\"}").unwrap();
+        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

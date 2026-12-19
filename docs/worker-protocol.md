@@ -269,7 +269,11 @@ whose bytes parse as `taisan.worker.artifact/1` as superseded shim
 evidence — the workspace write supersedes it and the produced sweep
 drops the slot from the index — while any other tracked bytes remain
 repository content it never rewrites (the local `Unfulfillable`
-collision applies unchanged). A produced commit that never moved
+collision applies unchanged). The coordinator holds the same line on
+the collection side: when the channel carries the member, a produced
+commit that still holds any entry at the slot — manifest-shaped or
+repository content, file or not — is refused `Unfulfillable`, so a
+produced entry can never be excused by the member's own bytes. A produced commit that never moved
 past the run's expected head is the remote `nothing_produced`,
 matching the local `produced == branch_start` verdict on an empty
 run; the legacy manifest-only delta — a commit-carried bound

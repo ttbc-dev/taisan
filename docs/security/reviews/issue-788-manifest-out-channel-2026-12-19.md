@@ -1,14 +1,15 @@
 # Per-change security review — issue #788 (remote manifest rides the collection channel)
 
 - **Reviewed head**: the `issue-788-agent` branch tip at review time —
-  `238336741ce77ae38e77ae14cf11edd84c801990` plus the slot-drop
-  classification fix this record's round-2 disposition describes; this
-  record file itself is the only content not covered by the pin.
+  `49163a97da52dad76499e1a0c91513a7c715a98a` plus the slot-collision,
+  fixture write-gate, and retention-doc fixes this record's round-3
+  dispositions describe; this record file itself is the only content
+  not covered by the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus two shadow-review rounds
-  (verdicts `b1683f4aa054`, `7765416865f6`) and an independent pi
-  manifest-conformance review — every finding's disposition is
-  recorded below.
+  `docs/security/audit-checklist.md`, plus three shadow-review rounds
+  (verdicts `b1683f4aa054`, `7765416865f6`, `e3674c34b354`) and an
+  independent pi manifest-conformance review — every finding's
+  disposition is recorded below.
 - **Scope**: `crates/taisan-worker-claude/src/main.rs`,
   `crates/workloop-fixture-worker/src/main.rs`,
   `crates/workloop-exec/src/{remote_collect,remote_custody,remote_driver}.rs`,
@@ -17,7 +18,8 @@
   `crates/taisan-worker-claude/tests/wire_contract.rs`,
   `crates/workloop-cli/tests/executor_interchange.rs`, and the
   normative text in `docs/executor-transport-contract.md`,
-  `docs/worker-protocol.md`, `docs/handoff-manifest-custody.md`.
+  `docs/worker-protocol.md`, `docs/handoff-manifest-custody.md`,
+  `docs/retention-policy.md`.
 - **Required tier**: `review-policy.md` "Review required" — the diff
   adds a new `out/` whitelist member (`artifact.json`), touches
   `runner.rs`, and edits normative contract text.
@@ -47,11 +49,13 @@
   never followed. These mirror the reference shim's primitives
   (`taisan-worker-claude/src/main.rs`).
 - **Custody violation detection is member-aware.** When the
-  collection carries the `artifact` member, a produced tree still
-  holding a manifest-shaped slot (Bound or Foreign) records
-  `Unfulfillable` instead of the `nothing_produced` the same delta
-  earned under the old contract (`remote_collect.rs`,
-  `produced_carries_manifest`).
+  collection carries the `artifact` member, a produced tree holding
+  any entry at the reserved slot records `Unfulfillable`: a
+  manifest-shaped blob (Bound or Foreign) is the custody violation,
+  and any other entry — opaque blob, symlink, or non-blob type — is
+  tracked repository content colliding with the slot. The member's
+  own bound bytes can never excuse a produced entry (`remote_collect.rs`,
+  `entry_type_at`).
 - **nothing_produced covers the sweep's own delta.** A produced
   delta of nothing but `D artifact.json` against a manifest-shaped
   branch-start blob (Bound or Foreign) is the sweep's mechanical
@@ -91,6 +95,25 @@
 - **Verdict `7765416865f6` — no `docs/security/reviews/` record for
   the mandatory-tier change**. **Resolved** — this file is the
   record.
+- **Verdict `e3674c34b354` — a produced slot entry that is not
+  manifest-shaped fell through to member evidence and could record
+  `Present`** (`remote_collect.rs`). **Resolved** — the member-aware
+  check now keys on entry presence (`entry_type_at`), refusing
+  `Unfulfillable` for opaque blobs, symlink blobs, and non-blob
+  entries alike; two driver tests pin the opaque-blob and
+  directory cases, in the commit carrying this record.
+- **Verdict `e3674c34b354` — the fixture worker overwrote a tracked
+  non-manifest slot under the remote marker, letting the strip gate
+  stage a `D` of repository content** (`workloop-fixture-worker`).
+  **Resolved** — the remote manifest write honors the reference
+  shim's `artifact_json_tracked && !tracked_manifest_debris` gate via
+  `tracked_non_manifest`; a unit test pins tracked-content refusal,
+  debris supersede, and the untracked path, in the commit carrying
+  this record.
+- **Verdict `e3674c34b354` — `docs/retention-policy.md` omitted
+  `artifact.json` from the remote out-directory unit**. **Resolved**
+  — the enumeration names both `handoff.json` and `artifact.json`, in
+  the commit carrying this record.
 
 ## Accepted residues
 

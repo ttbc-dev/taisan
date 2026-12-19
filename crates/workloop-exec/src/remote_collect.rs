@@ -291,6 +291,20 @@ fn canonical_manifest(
     }))
 }
 
+/// The git object type at `produced:path` — `None` when the commit
+/// carries no entry there. `blob_at` is the byte reader; the slot
+/// collision check needs the presence answer for the non-blob types
+/// (tree, gitlink) that can also occupy `artifact.json` — a tracked
+/// symlink is already a blob and lands in the same class. `ls-tree`
+/// keeps absence (an empty listing) distinct from a real git failure
+/// (a nonzero exit): the fault propagates, never reads as absence —
+/// the collision verdict may not fall back to member evidence on an
+/// uninspectable tree.
+fn entry_type_at(repo: &Path, produced: &str, path: &str) -> Result<Option<String>, CollectError> {
+    let listing = git(repo, &["ls-tree", produced, "--", path])?;
+    Ok(listing.split_whitespace().nth(1).map(str::to_owned))
+}
+
 /// The blob bytes one manifest path holds inside `produced` —
 /// `cat-file` on the exact commit, never a filesystem path. `None`
 /// when the commit has no such blob.
@@ -895,28 +909,29 @@ fn validate_produced(
                         Err(e) => return Err(ProducedRefusal::Fault(e)),
                     },
                 };
-                // When the channel carries the member, a produced tree
-                // still holding a manifest-shaped slot proves the
-                // producing worker violated the custody contract — a
-                // produced manifest is never committed again. An opaque
-                // blob at the path is repository content and does not
-                // decide the slot.
-                let produced_carries_manifest = from_member
-                    && match blob_at(&layout.repository, &produced, &descriptor.path) {
-                        Ok(Some(produced_blob)) => matches!(
-                            crate::supervisor::manifest_binding(&produced_blob, invocation),
-                            crate::supervisor::ManifestBinding::Bound
-                                | crate::supervisor::ManifestBinding::Foreign
-                        ),
-                        Ok(None) => false,
+                // When the channel carries the member, the produced tree
+                // must not hold the slot at all: a manifest-shaped blob
+                // is the custody violation — a produced manifest is never
+                // committed again — and any other entry, an opaque blob
+                // (a symlink's link-target bytes among them) or a
+                // non-blob type, is tracked repository content colliding
+                // with the reserved slot — the same structural
+                // `Unfulfillable` the local path reports for tracked
+                // non-bound bytes. The Worker is untrusted, so a produced
+                // entry can never be excused by the member's own bytes.
+                let produced_carries_slot = from_member
+                    && match entry_type_at(&layout.repository, &produced, &descriptor.path) {
+                        Ok(entry) => entry.is_some(),
                         Err(e) => return Err(ProducedRefusal::Fault(e)),
                     };
-                if produced_carries_manifest {
+                if produced_carries_slot {
                     ArtifactFact::Unfulfillable {
                         reason: format!(
-                            "produced {} still carries a manifest-shaped slot \
-                             alongside the out-channel member — a produced \
-                             manifest is never committed",
+                            "produced {} still carries the reserved manifest \
+                             slot alongside the out-channel member — a produced \
+                             manifest is never committed, and tracked slot \
+                             content can never be this invocation's bound \
+                             manifest",
                             required.path
                         ),
                     }

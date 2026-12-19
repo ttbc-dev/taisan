@@ -2562,6 +2562,208 @@ fn a_produced_tree_carrying_a_manifest_alongside_the_member_is_unfulfillable() {
     );
 }
 
+/// When the collection carries the `artifact` member, a produced tree
+/// holding an opaque blob at the reserved slot is tracked repository
+/// content colliding with the declared slot — the same structural
+/// `Unfulfillable` the local path reports. The member's bound manifest
+/// cannot excuse it: the Worker is untrusted, so a produced slot entry
+/// must never fall through to member evidence as `Present`.
+#[test]
+fn a_produced_tree_carrying_an_opaque_slot_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-plus-opaque-slot");
+    let seeded = seed_remote_coding(&rig, "remote-member-plus-opaque");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit carries opaque bytes at the slot — real
+    // repository content — while the handoff descriptor and the
+    // collected member bind this invocation's manifest.
+    let opaque = b"{\"repo\":\"real content\"}";
+    let product =
+        endpoint_produce_commit_carried(&rig, "os1", &wire, &[("artifact.json", opaque)], &[]);
+    let manifest = bound_manifest(&wire);
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: product.produced.clone(),
+        artifacts: vec![HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: manifest.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &manifest),
+        }],
+    };
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                (
+                    "handoff.json",
+                    &serde_json::to_vec(&handoff).unwrap(),
+                    "out/handoff.json",
+                ),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "a commit-carried opaque slot beside the member is Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// A non-blob entry at the reserved slot — here a directory — is the
+/// same collision: `blob_at` cannot see it, so the custody check must
+/// key on the entry's presence, not on blob shape. A tracked symlink
+/// is already a blob and lands in the opaque class above.
+#[test]
+fn a_produced_tree_carrying_a_slot_directory_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-plus-slot-dir");
+    let seeded = seed_remote_coding(&rig, "remote-member-plus-slotdir");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit carries a directory at the slot path —
+    // `artifact.json/inner.txt` materializes a tree entry — while the
+    // descriptor and member bind the manifest.
+    let product = endpoint_produce_commit_carried(
+        &rig,
+        "sd1",
+        &wire,
+        &[("artifact.json/inner.txt", b"nested\n")],
+        &[],
+    );
+    let manifest = bound_manifest(&wire);
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: product.produced.clone(),
+        artifacts: vec![HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: manifest.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &manifest),
+        }],
+    };
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                (
+                    "handoff.json",
+                    &serde_json::to_vec(&handoff).unwrap(),
+                    "out/handoff.json",
+                ),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "a commit-carried slot directory beside the member is Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
 /// The `nothing_produced` no-op tolerance is the legacy shape only:
 /// when the collection already carries the `artifact` member, a
 /// produced delta of nothing but the bound manifest is the custody
