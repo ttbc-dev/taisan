@@ -53,6 +53,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+/// The publish ref this installation mints for `work_id` — namespaced
+/// per store as `work/<install-id>/<work-id>` (#470).
+fn publish_ref(store: &SqliteStore, work_id: &WorkId) -> String {
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    format!("work/{install}/{}", work_id.0)
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -1040,7 +1047,7 @@ fn deferred_head_does_not_block_later_items() {
             body: CommandBody::ClaimResources {
                 resources: vec![WriteResource::Branch {
                     repository: repo(),
-                    branch: format!("work/{}", _w1.0),
+                    branch: publish_ref(&store, &_w1),
                 }],
                 ttl_seconds: 600,
             },
@@ -1080,7 +1087,7 @@ fn expired_external_claim_forfeits_exclusion() {
             body: CommandBody::ClaimResources {
                 resources: vec![WriteResource::Branch {
                     repository: repo(),
-                    branch: format!("work/{}", _w.0),
+                    branch: publish_ref(&store, &_w),
                 }],
                 ttl_seconds: 60,
             },

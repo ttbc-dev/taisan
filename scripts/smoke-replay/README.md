@@ -60,12 +60,14 @@ coordinator's `GhCliApi` adapter then invokes the real `gh` with it in
 the environment. It never lands in argv, the recording, or `out/`.
 
 Capture runs against a dedicated smoke repository whose seed content
-is publishable, and requires an explicit `--work-num` naming the
-`work/w-N` branch to create — there is no remote-ref auto-discovery
-and no decoy works. The branch must not already exist (an existing ref
-or a failed lookup is an explicit error), and a fresh coordinator must
-produce that same work id, so `--work-num 1` on a clean store is the
-normal case. The evidence stage asserts the change request bound, the
+is publishable, and requires an explicit `--work-num` naming the work
+id to create — the publish ref is the installation-namespaced
+`work/<install-id>/w-N` (#470), derived from the store's durable
+`store_id` after submit. There is no remote-ref auto-discovery and no
+decoy works. The derived branch must not already exist (an existing
+ref or a failed lookup is an explicit error), and a fresh coordinator
+must produce that same work id, so `--work-num 1` on a clean store is
+the normal case. The evidence stage asserts the change request bound, the
 produced head pushed, check-runs read, artifact evidence, and endpoint
 slot release; a refusal anywhere fails the capture instead of emitting
 an unusable recording.
@@ -104,9 +106,10 @@ local stand-in remote, `base_head=gitref:<bare>:refs/heads/<base>`
 ties `{base_head}` tokens to the seeded base ref the stand-in actually
 serves — so the fixture can never assert a captured base the replay
 did not stand up — and `work_branch`/`work_branch_url` literals
-bind `{work_branch}` tokens to the branch the fresh coordinator
-actually submits — which is why no decoy works are needed to replay a
-`work/w-N` recording under a different number. A `gitref:` bind
+bind `{work_branch}` tokens to the namespaced publish ref the fresh
+coordinator actually submits — which is why no decoy works are needed
+to replay a recording under a different work id or installation
+identity. A `gitref:` bind
 resolves lazily on first use and is cached for the rest of the run:
 the recorded contract is one push per bound ref, so a scenario that
 force-updates the work branch mid-run is outside what the replay can

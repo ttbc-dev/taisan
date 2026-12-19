@@ -5,7 +5,8 @@ use std::sync::Arc;
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
-use workloop_core::store::{Effect, Store};
+use workloop_core::observation::HostActionStatus;
+use workloop_core::store::{Effect, HostAction, HostActionIntent, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_core::worker_v2::*;
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
@@ -2179,9 +2180,10 @@ fn reservation_and_writer_gates_refuse_before_any_mutation() {
     let ws_res = WriteResource::Workspace {
         workspace_id: format!("ws-{}", w.0),
     };
+    let install = store.transact(|tx| tx.store_id()).unwrap();
     let br_res = WriteResource::Branch {
         repository: repo(),
-        branch: format!("work/{}", w.0),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
     };
     store
         .transact(|tx| {
@@ -2277,6 +2279,134 @@ fn reservation_and_writer_gates_refuse_before_any_mutation() {
         !ws_path(&root, &w).exists(),
         "no filesystem mutation happened"
     );
+}
+
+/// A pre-#470 in-flight Work keeps its publish on the recorded ref:
+/// the Execution holds the `work/<work-id>` branch reservation — the
+/// ref its recorded `push_ref` intent actually targets — and
+/// preparation must accept it, never demand the namespaced key the
+/// Work will not write (#470).
+#[test]
+fn preparation_honors_the_recorded_publish_ref_reservation() {
+    let root = tmp_root("recorded-ref");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-rec", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    // Prior history: the in-flight publish recorded its push before
+    // the namespace, and the Execution's claim covers the recorded
+    // `work/<work-id>` ref, not the namespaced derivation.
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    let namespaced = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
+    };
+    let recorded = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-legacy-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted("pub-agent"),
+                    },
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: CommitRevision::new(repo(), "produced-legacy").unwrap(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: recorded.key(),
+                    resource: recorded.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })
+        })
+        .unwrap();
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws_path(&root, &w));
+}
+
+/// The pre-namespace in-flight Execution that was admitted before
+/// its first publish is minted holds the legacy `work/<work-id>`
+/// reservation — the only recorded claim the Work has. With no
+/// `push_ref` intent recorded, the derivation keeps the held ref:
+/// preparation accepts the reservation the Execution actually holds
+/// rather than demanding the namespaced key it never reserved (#470).
+#[test]
+fn preparation_honors_the_held_publish_ref_reservation() {
+    let root = tmp_root("held-ref");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-held", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    // Prior history: the Execution was admitted before the namespace
+    // and before its first publish — its claim covers `work/<work-id>`,
+    // not the namespaced derivation, and no `push_ref` intent exists.
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    let namespaced = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
+    };
+    let held = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: held.key(),
+                    resource: held.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })
+        })
+        .unwrap();
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws_path(&root, &w));
 }
 
 #[test]

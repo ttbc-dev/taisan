@@ -2,7 +2,7 @@
 // recorded response is filtered to the field allowlist the real
 // adapter actually reads, the produced commit id becomes a
 // `{produced_head}` token the replay binds to the candidate's own
-// pushed ref, and the captured work/w-N head branch becomes
+// pushed ref, and the captured publish head branch becomes
 // `{work_branch}`/`{work_branch_url}` tokens the replay binds to the
 // work branch the current coordinator actually owns.
 package main
@@ -232,9 +232,56 @@ func classify(path, repo string) *class {
 	return nil
 }
 
+// publishRefShape reports whether head is a publish-ref shape the
+// coordinator mints — the namespaced `work/<install-id>/<work-id>`
+// (#470) or the legacy `work/<work-id>` recordings predate it. The
+// work-id component always carries the `w-` prefix, so a `work/*`
+// branch that is not a publish ref (a maintenance ref, another tool's
+// name) is not adopted as the run's own branch.
+func publishRefShape(head string) bool {
+	rest, ok := strings.CutPrefix(head, "work/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	switch len(parts) {
+	case 1:
+		return workIDShape(parts[0])
+	case 2:
+		return refComponent(parts[0]) && workIDShape(parts[1])
+	}
+	return false
+}
+
+// workIDShape reports whether s looks like a Work id — the `w-`
+// prefix every publish ref ends in.
+func workIDShape(s string) bool {
+	return strings.HasPrefix(s, "w-") && len(s) > len("w-")
+}
+
+// refComponent reports whether s is a nonempty path-safe ref
+// component — the install-id slot in a namespaced publish ref.
+func refComponent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // ownedBranch reads the head branch named by the pull-request create
 // request. The fixture rebinds that volatile name at replay time so a
-// fresh coordinator can run as its own work/w-N without decoy works.
+// fresh coordinator can run as its own publish ref without decoy
+// works. Only coordinator-minted publish-ref shapes are recognized —
+// a `work/*` head that is not a publish ref leaves the recording
+// without an owned branch and the fixture refuses.
 func ownedBranch(rec recording) string {
 	for _, e := range rec.Interactions {
 		path := strings.SplitN(e.Request.Target, "?", 2)[0]
@@ -244,7 +291,7 @@ func ownedBranch(rec recording) string {
 		var b struct {
 			Head string `json:"head"`
 		}
-		if json.Unmarshal(e.Request.Body, &b) == nil && strings.HasPrefix(b.Head, "work/w-") {
+		if json.Unmarshal(e.Request.Body, &b) == nil && publishRefShape(b.Head) {
 			return b.Head
 		}
 	}
@@ -253,11 +300,13 @@ func ownedBranch(rec recording) string {
 
 // ownedPulls collects the change-request identities this run owns:
 // the node_id and number of every pull its create response returned.
-// The smoke repository reuses `work/w-N` head branch names across
-// lanes, so a branch name alone does not prove ownership — a closed
-// PR from another run can carry the same ref. List responses are
-// trimmed to the identities this run actually created: the fixture
-// never publishes another lane's pull metadata.
+// The smoke repository reuses `work/*` head branch names across lanes
+// — legacy `work/w-N` names collide outright, and a namespaced ref
+// still proves nothing about which run created it — so a branch name
+// alone does not prove ownership: a closed PR from another run can
+// carry the same ref. List responses are trimmed to the identities
+// this run actually created: the fixture never publishes another
+// lane's pull metadata.
 func ownedPulls(rec recording) (nodes map[string]bool, numbers map[float64]bool) {
 	nodes, numbers = map[string]bool{}, map[float64]bool{}
 	for _, e := range rec.Interactions {
@@ -363,7 +412,7 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 			}
 			// `/pulls` list responses can carry other lanes'
 			// pulls — including closed ones on the same reused
-			// work/w-N head name; keep only what this run created.
+			// work/* head name; keep only what this run created.
 			// A create's single-object response is never an array.
 			if arr, ok := filtered.([]any); ok && class.name == "pulls" {
 				filtered = keepOwnedPulls(arr, nodes, numbers)

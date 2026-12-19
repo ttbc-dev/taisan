@@ -46,7 +46,7 @@ structural guarantee.
 
 1. **Record the run tag**: a unique `<run-tag>` (UTC timestamp + short
    random suffix) names this seed and appears in the title, the run's
-   evidence record, and — indirectly — the `work/<work_id>` branch.
+   evidence record, and — indirectly — the `work/<install-id>/<work_id>` branch.
 2. **Create the issue** in `shimpeiws/coding-worker-smoke` using the
    template above, with **no labels** (and none added later by the
    procedure). Record the issue number and its content revision/digest

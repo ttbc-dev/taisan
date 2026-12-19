@@ -52,6 +52,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+/// The publish ref this installation mints for `work_id` — namespaced
+/// per store as `work/<install-id>/<work-id>` (#470).
+fn publish_ref(store: &SqliteStore, work_id: &WorkId) -> String {
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    format!("work/{install}/{}", work_id.0)
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -257,7 +264,7 @@ fn seed_change(store: &SqliteStore, work_id: &WorkId, head: &str, observed_at: i
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::OpenChangeRequest {
-                        source_branch: format!("work/{}", work_id.0),
+                        source_branch: publish_ref(store, work_id),
                         target_branch: "main".into(),
                         title: "seed".into(),
                         body: String::new(),
@@ -286,7 +293,7 @@ fn seed_change(store: &SqliteStore, work_id: &WorkId, head: &str, observed_at: i
                         effects: vec![NormalizedEffectFact::ChangeOpened {
                             change: change(),
                             head: rev(head),
-                            source_branch: format!("work/{}", work_id.0),
+                            source_branch: publish_ref(store, work_id),
                             target_branch: "main".into(),
                         }],
                     },
@@ -918,7 +925,7 @@ fn earlier_external_claim_defers_queued_execution() {
     let claim = CommandBody::ClaimResources {
         resources: vec![WriteResource::Branch {
             repository: repo(),
-            branch: format!("work/{}", work_id.0),
+            branch: publish_ref(&store, &work_id),
         }],
         ttl_seconds: 300,
     };
@@ -1832,7 +1839,7 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -1982,7 +1989,7 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -2085,7 +2092,7 @@ fn cancel_retires_pending_host_intents() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", work_id.0),
+                        branch: publish_ref(&store, &work_id),
                         produced: rev("artifact-digest"),
                         expected_prior: None,
                     },
@@ -2159,7 +2166,7 @@ fn cancel_from_waiting_retires_pending_intents_at_the_decision() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -2225,7 +2232,7 @@ fn a_successor_execution_inherits_no_dead_intents() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -2779,7 +2786,7 @@ fn cancel_from_queued_leaves_foreign_claims_alone() {
         accepted_with_execution(&handle_command(&store, &config(), &submit("cr4"), NOW).unwrap());
     let work_branch = WriteResource::Branch {
         repository: repo(),
-        branch: format!("work/{}", work_id.0),
+        branch: publish_ref(&store, &work_id),
     };
     let mut claim = req(
         "cr5",
@@ -3458,7 +3465,7 @@ fn all_dismiss_judgment_release_settles_on_the_reviewed_head() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", work_id.0),
+                        branch: publish_ref(&store, &work_id),
                         produced: rev("h1"),
                         expected_prior: None,
                     },
@@ -3467,7 +3474,7 @@ fn all_dismiss_judgment_release_settles_on_the_reviewed_head() {
                     authenticated_actor: Some(publisher()),
                     effects: vec![NormalizedEffectFact::RefPublished {
                         repository: repo(),
-                        branch: format!("work/{}", work_id.0),
+                        branch: publish_ref(&store, &work_id),
                         produced: rev("h1"),
                         observed: rev("h1"),
                         relation: RefRelation::Equal,
@@ -3861,7 +3868,7 @@ fn settle_holds_when_the_published_head_moved_past_the_verified_target() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", w.0),
+                    branch: publish_ref(&store, &w),
                     produced: rev("h2"),
                     expected_prior: None,
                 },
@@ -3870,7 +3877,7 @@ fn settle_holds_when_the_published_head_moved_past_the_verified_target() {
                 authenticated_actor: Some(publisher()),
                 effects: vec![NormalizedEffectFact::RefPublished {
                     repository: repo(),
-                    branch: format!("work/{}", w.0),
+                    branch: publish_ref(&store, &w),
                     produced: rev("h2"),
                     observed: rev("h2"),
                     relation: RefRelation::Equal,
@@ -6002,7 +6009,7 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", work_id.0),
+                        branch: publish_ref(&store, &work_id),
                         produced: rev("produced-d04"),
                         expected_prior: None,
                     },
@@ -6189,7 +6196,7 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("produced-f00"),
                     expected_prior: None,
                 },
@@ -6306,7 +6313,7 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", work_id.0),
+                        branch: publish_ref(&store, &work_id),
                         produced: rev("produced-f0w"),
                         expected_prior: None,
                     },
@@ -6463,7 +6470,7 @@ fn cancel_during_repair_stop_keeps_unknown_reconcilable() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("produced-a1"),
                     expected_prior: None,
                 },
@@ -7796,7 +7803,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
         (
             format!("act-{key}-push"),
             HostAction::PushRef {
-                branch: format!("work/{}", w.0),
+                branch: publish_ref(store, w),
                 produced: rev("artifact-digest"),
                 expected_prior: None,
             },
@@ -7804,7 +7811,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
         (
             format!("act-{key}-open"),
             HostAction::OpenChangeRequest {
-                source_branch: format!("work/{}", w.0),
+                source_branch: publish_ref(store, w),
                 target_branch: "main".into(),
                 title: key.into(),
                 body: String::new(),
@@ -7842,7 +7849,7 @@ fn seed_publish_and_lane_evidence(store: &SqliteStore, w: &WorkId, eid: &Executi
             effects: vec![NormalizedEffectFact::ChangeOpened {
                 change: change(),
                 head: rev("sha-1"),
-                source_branch: format!("work/{}", w.0),
+                source_branch: publish_ref(store, w),
                 target_branch: "main".into(),
             }],
         },
@@ -9279,7 +9286,7 @@ fn sweep_defers_the_paused_runtime_failure_while_a_host_write_is_outstanding() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", work_id.0),
+                    branch: publish_ref(&store, &work_id),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -11538,7 +11545,7 @@ fn completion_requires_artifacts_publication_and_resolved_writers() {
                     (
                         "act-push",
                         HostAction::PushRef {
-                            branch: format!("work/{}", w.0),
+                            branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                             produced: rev("artifact-digest"),
                             expected_prior: None,
                         },
@@ -11547,7 +11554,7 @@ fn completion_requires_artifacts_publication_and_resolved_writers() {
                     (
                         "act-open",
                         HostAction::OpenChangeRequest {
-                            source_branch: format!("work/{}", w.0),
+                            source_branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                             target_branch: "main".into(),
                             title: "change".into(),
                             body: String::new(),
@@ -13369,7 +13376,7 @@ fn an_applied_push_receipt_records_the_next_stage_intent() {
         status: HostActionStatus::Applied,
         effects: vec![NormalizedEffectFact::RefPublished {
             repository: repo(),
-            branch: format!("work/{}", w.0),
+            branch: publish_ref(&store, &w),
             produced: rev("artifact-digest"),
             observed: rev("artifact-digest"),
             relation: RefRelation::Equal,
@@ -13429,7 +13436,7 @@ fn a_retired_open_intent_does_not_wedge_the_publish_lane() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::OpenChangeRequest {
-                        source_branch: format!("work/{}", w.0),
+                        source_branch: publish_ref(&store, &w),
                         target_branch: "main".into(),
                         title: "change".into(),
                         body: String::new(),
@@ -13502,7 +13509,7 @@ fn a_retired_open_intent_does_not_wedge_the_publish_lane() {
         status: HostActionStatus::Applied,
         effects: vec![NormalizedEffectFact::RefPublished {
             repository: repo(),
-            branch: format!("work/{}", w.0),
+            branch: publish_ref(&store, &w),
             produced: rev("artifact-digest"),
             observed: rev("artifact-digest"),
             relation: RefRelation::Equal,
@@ -13565,7 +13572,7 @@ fn a_retired_push_intent_does_not_wedge_the_publish_lane() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", w.0),
+                        branch: publish_ref(&store, &w),
                         produced: rev("artifact-digest"),
                         expected_prior: None,
                     },
@@ -13655,7 +13662,7 @@ fn the_write_gate_never_clobbers_a_settled_intent() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", w.0),
+                        branch: publish_ref(&store, &w),
                         produced: rev("artifact-digest"),
                         expected_prior: None,
                     },
@@ -14166,7 +14173,7 @@ fn a_fix_mint_on_an_unpublished_produced_head_binds_the_republish_intent() {
         .expect("the republish intent is bound at mint time");
     match &push.action {
         HostAction::PushRef { branch, .. } => {
-            assert_eq!(branch, &format!("work/{}", w.0));
+            assert_eq!(branch, &publish_ref(&store, &w));
         }
         _ => unreachable!(),
     }
@@ -14282,7 +14289,7 @@ fn fail_push_ref(
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", work_id.0),
+                        branch: format!("work/{}/{}", tx.store_id()?.as_str(), work_id.0),
                         produced: rev(produced),
                         expected_prior: None,
                     },
@@ -14591,7 +14598,7 @@ fn a_stale_head_verdict_reissues_past_a_charged_transport_account() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::PushRef {
-                        branch: format!("work/{}", w.0),
+                        branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                         produced: rev("p2"),
                         expected_prior: None,
                     },
@@ -14613,7 +14620,7 @@ fn a_stale_head_verdict_reissues_past_a_charged_transport_account() {
             subject_execution_id: Some(e1.clone()),
             fact: ObservationFact::BranchState {
                 repository: repo(),
-                branch: format!("work/{}", w.0),
+                branch: publish_ref(&store, &w),
                 state: BranchState::At {
                     revision: rev("head-fresh"),
                 },
@@ -14714,7 +14721,7 @@ fn the_republish_hold_holds_while_another_effect_is_outstanding() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::OpenChangeRequest {
-                        source_branch: format!("work/{}", w.0),
+                        source_branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                         target_branch: "main".into(),
                         title: "seed".into(),
                         body: String::new(),
@@ -14790,7 +14797,7 @@ fn the_republish_hold_parks_at_the_same_threshold_the_publish_lane_uses() {
                         role: ActorRole::Publication,
                         actor: publisher(),
                         action: HostAction::PushRef {
-                            branch: format!("work/{}", w.0),
+                            branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                             produced: rev("p2"),
                             expected_prior: None,
                         },
@@ -15198,7 +15205,7 @@ fn an_endpoint_spelled_intent_reads_back_canonical() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", w.0),
+                    branch: publish_ref(&store, &w),
                     produced: rev("head-1"),
                     expected_prior: None,
                 },
@@ -15378,7 +15385,7 @@ fn unverified_open_receipt_cannot_create_a_diff_target() {
                 effects: vec![NormalizedEffectFact::ChangeOpened {
                     change: change(),
                     head: rev("sha-fab"),
-                    source_branch: format!("work/{}", w.0),
+                    source_branch: publish_ref(&store, &w),
                     target_branch: "main".into(),
                 }],
             },
@@ -15400,7 +15407,7 @@ fn unverified_open_receipt_cannot_create_a_diff_target() {
                     role: ActorRole::Publication,
                     actor: publisher(),
                     action: HostAction::OpenChangeRequest {
-                        source_branch: format!("work/{}", w.0),
+                        source_branch: format!("work/{}/{}", tx.store_id()?.as_str(), w.0),
                         target_branch: "main".into(),
                         title: "seed".into(),
                         body: String::new(),
@@ -15430,7 +15437,7 @@ fn unverified_open_receipt_cannot_create_a_diff_target() {
                 effects: vec![NormalizedEffectFact::ChangeOpened {
                     change: change(),
                     head: rev("sha-fab2"),
-                    source_branch: format!("work/{}", w.0),
+                    source_branch: publish_ref(&store, &w),
                     target_branch: "main".into(),
                 }],
             },
@@ -15583,7 +15590,7 @@ fn an_applied_push_retry_advances_the_chain() {
         status: HostActionStatus::Applied,
         effects: vec![NormalizedEffectFact::RefPublished {
             repository: repo(),
-            branch: format!("work/{}", w.0),
+            branch: publish_ref(&store, &w),
             produced: rev("artifact-digest"),
             observed: rev("artifact-digest"),
             relation: RefRelation::Equal,
@@ -15649,7 +15656,7 @@ fn a_delayed_older_branch_read_never_degrades_the_reissue_guard() {
             },
         ],
     );
-    let branch = format!("work/{}", w.0);
+    let branch = publish_ref(&store, &w);
     let emit_at = |fact: ObservationFact, ts: i64| {
         workloop_core::work::handle_observation(
             &store,
@@ -16070,7 +16077,7 @@ fn a_stale_head_refusal_reissues_against_the_fresh_position() {
             },
         ],
     );
-    let branch = format!("work/{}", w.0);
+    let branch = publish_ref(&store, &w);
     let emit = |fact: ObservationFact| {
         workloop_core::work::handle_observation(
             &store,
@@ -16184,6 +16191,247 @@ fn a_stale_head_refusal_reissues_against_the_fresh_position() {
     );
 }
 
+/// Issue #470: publish refs are namespaced per installation —
+/// `work/<install-id>/w-N`. Two stores mint disjoint names on the same
+/// `w-N` ordinal, a second installation's lane proceeds while the
+/// first's namespaced branches exist on the remote, and a foreign head
+/// on the namespaced ref still takes the guarded `stale_head` refusal —
+/// never an overwrite.
+#[test]
+fn publish_refs_are_namespaced_per_installation() {
+    let drive_to_mint = |store: &SqliteStore,
+                         key: &str|
+     -> (WorkId, ExecutionId, HostActionIntent) {
+        let (w, e1) =
+            accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+        force_state(store, &e1, ExecutionState::Waiting);
+        let mut invocation = recorded_invocation(&e1, &format!("{key}-coding"));
+        invocation.state = InvocationState::Done;
+        invocation.required_artifacts = vec![RequiredArtifact {
+            kind: "artifact.json".into(),
+            path: "artifact.json".into(),
+            expected_digest: Some("artifact-digest".into()),
+        }];
+        apply_effects(
+            store,
+            &[
+                Effect::InsertInvocation {
+                    invocation: invocation.clone(),
+                },
+                Effect::InsertInvocation {
+                    invocation: recorded_check_invocation(&e1, &format!("{key}-check")),
+                },
+                Effect::InsertObservation {
+                    observation: check_exit_observation(&e1, &format!("{key}-check")),
+                },
+            ],
+        );
+        let emit = |fact: ObservationFact| {
+            workloop_core::work::handle_observation(
+                store,
+                &config(),
+                &Observation {
+                    delivery: None,
+                    subject_work_id: Some(w.clone()),
+                    subject_execution_id: Some(e1.clone()),
+                    fact,
+                    observed_unix_seconds: NOW,
+                },
+                NOW,
+            )
+            .unwrap();
+        };
+        emit(ObservationFact::CapabilityReport {
+            host: host(),
+            capabilities: vec![CapabilityEntry {
+                capability: HostCapability::PushRef,
+                support: CapabilityState::Supported,
+                authorization: CapabilityState::Authorized,
+            }],
+        });
+        emit(ObservationFact::Artifact {
+            invocation_id: invocation.id.clone(),
+            required_artifact: "artifact.json".into(),
+            state: ArtifactFact::Present {
+                digest: "artifact-digest".into(),
+            },
+        });
+        let push = store
+            .transact(|tx| {
+                Ok(tx
+                    .action_intents()?
+                    .into_iter()
+                    .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+                    .expect("the capability report unblocked the push mint"))
+            })
+            .unwrap();
+        (w, e1, push)
+    };
+
+    let store_a = SqliteStore::in_memory(1).unwrap();
+    let store_b = SqliteStore::in_memory(1).unwrap();
+    let (w_a, _e_a, push_a) = drive_to_mint(&store_a, "ns-a");
+    let (w_b, e_b, push_b) = drive_to_mint(&store_b, "ns-b");
+
+    let install_a = store_a.transact(|tx| tx.store_id()).unwrap();
+    let install_b = store_b.transact(|tx| tx.store_id()).unwrap();
+    assert_ne!(
+        install_a, install_b,
+        "independent installations hold distinct identities"
+    );
+    let branch_a = publish_ref(&store_a, &w_a);
+    let branch_b = publish_ref(&store_b, &w_b);
+    assert_ne!(
+        branch_a, branch_b,
+        "two installations mint disjoint names on the same w-N ordinal"
+    );
+    match (&push_a.action, &push_b.action) {
+        (
+            HostAction::PushRef {
+                branch: minted_a, ..
+            },
+            HostAction::PushRef {
+                branch: minted_b,
+                expected_prior,
+                ..
+            },
+        ) => {
+            assert_eq!(minted_a, &branch_a);
+            assert_eq!(minted_b, &branch_b);
+            assert!(
+                expected_prior.is_none(),
+                "a fresh namespaced ref expects absence at mint"
+            );
+        }
+        other => panic!("expected push intents: {other:?}"),
+    }
+
+    // Installation B's remote already carries A's namespaced lane: the
+    // observation never enters B's guard — B's push applies cleanly.
+    let emit_b = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store_b,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w_b.clone()),
+                subject_execution_id: Some(e_b.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    emit_b(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch_a.clone(),
+        state: BranchState::At {
+            revision: rev("head-a-lane"),
+        },
+    });
+    emit_b(ObservationFact::HostActionResult {
+        action_id: push_b.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Applied,
+        effects: vec![NormalizedEffectFact::RefPublished {
+            repository: repo(),
+            branch: branch_b.clone(),
+            produced: rev("artifact-digest"),
+            observed: rev("artifact-digest"),
+            relation: RefRelation::Equal,
+        }],
+    });
+    assert_eq!(
+        store_b
+            .transact(|tx| Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == push_b.action_id)
+                .map(|i| i.status)))
+            .unwrap(),
+        Some(HostActionStatus::Applied),
+        "a foreign installation's namespaced branch never defers this lane"
+    );
+
+    // A foreign head on THIS installation's namespaced ref — the
+    // namespaced equivalent of the pilot collision — refuses guarded,
+    // never overwriting what the lane did not observe.
+    let store_c = SqliteStore::in_memory(1).unwrap();
+    let (w_c, e_c, push_c) = drive_to_mint(&store_c, "ns-c");
+    let emit_c = |fact: ObservationFact| {
+        workloop_core::work::handle_observation(
+            &store_c,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w_c.clone()),
+                subject_execution_id: Some(e_c.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let branch_c = publish_ref(&store_c, &w_c);
+    emit_c(ObservationFact::BranchState {
+        repository: repo(),
+        branch: branch_c.clone(),
+        state: BranchState::At {
+            revision: rev("head-foreign"),
+        },
+    });
+    emit_c(ObservationFact::HostActionResult {
+        action_id: push_c.action_id.clone(),
+        authenticated_actor: Some(publisher()),
+        status: HostActionStatus::Failed {
+            reason: "stale_head".into(),
+        },
+        effects: vec![],
+    });
+    let intents = store_c.transact(|tx| tx.action_intents()).unwrap();
+    let first = intents
+        .iter()
+        .find(|i| i.action_id == push_c.action_id)
+        .unwrap();
+    assert!(
+        matches!(
+            first.status,
+            HostActionStatus::Failed { ref reason } if reason == "stale_head"
+        ),
+        "a pre-existing foreign head on the namespaced ref refuses: {:?}",
+        first.status
+    );
+    let reissued = intents
+        .iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }) && i.action_id != push_c.action_id)
+        .expect("the refusal re-issues against the recorded position");
+    match &reissued.action {
+        HostAction::PushRef {
+            branch,
+            expected_prior,
+            ..
+        } => {
+            assert_eq!(branch, &branch_c, "the re-issue stays namespaced");
+            assert_eq!(
+                expected_prior.as_ref().map(|p| p.object.as_str()),
+                Some("head-foreign"),
+                "the re-issue guards on the observed foreign head"
+            );
+        }
+        other => panic!("expected push intent: {other:?}"),
+    }
+    let usage = store_c
+        .transact(|tx| tx.work_usage(&w_c))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(&w_c));
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "a deterministic refusal never consumes the transport account"
+    );
+}
+
 /// The deleted-remote-head case (#455): the refusal's fresh read
 /// resolves to `Absent`, so the re-issued lease expects absence — never
 /// a stale `At` the remote no longer holds.
@@ -16214,7 +16462,7 @@ fn a_deleted_remote_head_re_mints_against_absent() {
             },
         ],
     );
-    let branch = format!("work/{}", w.0);
+    let branch = publish_ref(&store, &w);
     let emit = |fact: ObservationFact| {
         workloop_core::work::handle_observation(
             &store,
@@ -16464,7 +16712,7 @@ fn a_non_fast_forward_push_refusal_is_terminal() {
             },
         ],
     );
-    let branch = format!("work/{}", w.0);
+    let branch = publish_ref(&store, &w);
     let emit = |fact: ObservationFact| {
         workloop_core::work::handle_observation(
             &store,
@@ -16763,7 +17011,7 @@ fn a_terminal_open_refusal_resolved_off_the_waiting_lane_parks_on_resume() {
         status: HostActionStatus::Applied,
         effects: vec![NormalizedEffectFact::RefPublished {
             repository: repo(),
-            branch: format!("work/{}", w.0),
+            branch: publish_ref(&store, &w),
             produced: rev("artifact-digest"),
             observed: rev("artifact-digest"),
             relation: RefRelation::Equal,
@@ -16832,7 +17080,7 @@ fn a_smuggled_open_effect_in_a_push_receipt_creates_no_diff_target() {
                 role: ActorRole::Publication,
                 actor: publisher(),
                 action: HostAction::PushRef {
-                    branch: format!("work/{}", w.0),
+                    branch: publish_ref(&store, &w),
                     produced: rev("artifact-digest"),
                     expected_prior: None,
                 },
@@ -16860,7 +17108,7 @@ fn a_smuggled_open_effect_in_a_push_receipt_creates_no_diff_target() {
                 effects: vec![
                     NormalizedEffectFact::RefPublished {
                         repository: repo(),
-                        branch: format!("work/{}", w.0),
+                        branch: publish_ref(&store, &w),
                         produced: rev("artifact-digest"),
                         observed: rev("artifact-digest"),
                         relation: RefRelation::Equal,
@@ -16868,7 +17116,7 @@ fn a_smuggled_open_effect_in_a_push_receipt_creates_no_diff_target() {
                     NormalizedEffectFact::ChangeOpened {
                         change: change(),
                         head: rev("h-smuggled"),
-                        source_branch: format!("work/{}", w.0),
+                        source_branch: publish_ref(&store, &w),
                         target_branch: "main".into(),
                     },
                 ],
@@ -17540,7 +17788,7 @@ fn a_closed_bound_change_retires_the_open_stage() {
             effects: vec![NormalizedEffectFact::ChangeOpened {
                 change: fresh.clone(),
                 head: rev("sha-2"),
-                source_branch: format!("work/{}", w.0),
+                source_branch: publish_ref(&store, &w),
                 target_branch: "main".into(),
             }],
         },
@@ -17852,6 +18100,395 @@ fn a_degraded_baseline_attributes_nothing() {
     assert_eq!(
         split.degraded.as_deref(),
         Some("verification.base_unresolvable: ...")
+    );
+}
+
+/// The writer reservation names the ref the publish chain will
+/// actually mint — one derivation, never two. An in-flight Work whose
+/// newest recorded `push_ref` intent still targets the pre-#470
+/// `work/<work-id>` ref keeps its reservation on that recorded ref —
+/// an external claim there is detected and workspace preparation
+/// accepts the reservation the Execution actually holds — never on a
+/// namespaced name the Work will not write. A Work with no recorded
+/// push reserves the namespaced `work/<install-id>/<work-id>` (#470).
+#[test]
+fn the_writer_reservation_covers_the_minted_publish_ref() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (w_legacy, _e_legacy) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-legacy"), NOW).unwrap(),
+    );
+    let (w_fresh, _e_fresh) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-fresh"), NOW).unwrap(),
+    );
+
+    // Prior history: w_legacy's in-flight publish recorded its push
+    // before the namespace — the recorded ref wins over any later
+    // derivation so a republish lands where the Work already publishes.
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-legacy-push".into(),
+                work_id: w_legacy.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", w_legacy.0),
+                    produced: rev("produced-legacy"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Applied,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_legacy)),
+        format!("work/{}", w_legacy.0),
+        "the reservation covers the recorded publish ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_fresh)),
+        publish_ref(&store, &w_fresh),
+        "a Work without a recorded push reserves the namespaced ref"
+    );
+}
+
+/// A dead `push_ref` intent never pins the mint-next ref: the Work
+/// whose pre-#470 `work/<work-id>` push failed — or was retired with
+/// its Execution — re-derives the namespaced ref instead of
+/// re-issuing the burned ref on every republish. Dead history never
+/// masks a live intent either: with an older `applied` push still
+/// recorded, the newest live target keeps pinning (#470).
+#[test]
+fn a_dead_push_intent_never_pins_the_publish_ref() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let (w_failed, _e_failed) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-dead"), NOW).unwrap(),
+    );
+    let (w_retired, _e_retired) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-retired"), NOW).unwrap(),
+    );
+    let (w_live, _e_live) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-live"), NOW).unwrap(),
+    );
+
+    let push =
+        |work_id: &WorkId, seq: i64, status: HostActionStatus| Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: format!("act-push-{seq}"),
+                work_id: work_id.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", work_id.0),
+                    produced: rev("produced-x"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: seq,
+            },
+        };
+    apply_effects(
+        &store,
+        &[
+            push(
+                &w_failed,
+                1,
+                HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+            ),
+            push(
+                &w_retired,
+                2,
+                HostActionStatus::Retired {
+                    reason: "execution terminal".into(),
+                },
+            ),
+            push(&w_live, 3, HostActionStatus::Applied),
+            // A failed republish never masks the applied push that
+            // landed: the newest live intent still pins the ref.
+            push(
+                &w_live,
+                4,
+                HostActionStatus::Failed {
+                    reason: "stale_head".into(),
+                },
+            ),
+        ],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_failed)),
+        publish_ref(&store, &w_failed),
+        "a failed push's ref is burned — the mint moves to the namespaced ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_retired)),
+        publish_ref(&store, &w_retired),
+        "a retired push's ref is burned — the mint moves to the namespaced ref"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_live)),
+        format!("work/{}", w_live.0),
+        "the newest live intent still pins the ref it landed on"
+    );
+}
+
+/// Before any `push_ref` was ever recorded, the Execution's held
+/// branch reservation is the Work's recorded claim: a pre-namespace
+/// in-flight Execution keeps the legacy `work/<work-id>` ref it
+/// holds, so the workspace gate accepts the reservation actually
+/// held and the publish lands where the claim already covers (#470).
+/// Any recorded push history — even dead — disqualifies the hold: a
+/// reserved ref whose push already failed stays burned.
+#[test]
+fn a_held_reservation_pins_the_publish_ref_until_first_push() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let (w_held, e_held) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-held"), NOW).unwrap(),
+    );
+    let (w_burned, e_burned) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("res-burned"), NOW).unwrap(),
+    );
+
+    let hold = |work_id: &WorkId, execution_id: &ExecutionId| {
+        let resource = WriteResource::Branch {
+            repository: repo(),
+            branch: format!("work/{}", work_id.0),
+        };
+        Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: execution_id.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        }
+    };
+    apply_effects(
+        &store,
+        &[
+            hold(&w_held, &e_held),
+            hold(&w_burned, &e_burned),
+            // The reserved ref is burned once a push targeting it is
+            // recorded dead — the mint escapes to the namespaced ref
+            // rather than re-issuing the collision forever.
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-burned".into(),
+                    work_id: w_burned.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w_burned.0),
+                        produced: rev("produced-burned"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let resources = |work_id: &WorkId| -> Vec<WriteResource> {
+        store
+            .transact(|tx| {
+                let work = tx.work(work_id)?.expect("work exists");
+                workloop_core::work::work_resources(tx, &work)
+            })
+            .unwrap()
+    };
+    let branch_of = |resources: &[WriteResource]| -> String {
+        resources
+            .iter()
+            .find_map(|r| match r {
+                WriteResource::Branch { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .expect("a branch reservation exists")
+    };
+
+    assert_eq!(
+        branch_of(&resources(&w_held)),
+        format!("work/{}", w_held.0),
+        "the held reservation is the recorded claim — the mint keeps it"
+    );
+    assert_eq!(
+        branch_of(&resources(&w_burned)),
+        publish_ref(&store, &w_burned),
+        "dead push history disqualifies the held ref — the mint moves on"
+    );
+}
+
+/// The reservation follows the mint (#470): a pre-namespace in-flight
+/// Execution still holds the legacy `work/<work-id>` claim when a dead
+/// `push_ref` moves the mint to the namespaced ref — the transaction
+/// recording the republish intent retargets the claim, so the ref the
+/// publish actually writes is covered and the burned ref stops
+/// blocking claims.
+#[test]
+fn a_republish_retargets_the_held_reservation_to_the_minted_ref() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rt1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rt2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rt1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // Pre-namespace durable state: the Execution holds the legacy
+    // `work/<work-id>` claim and its only recorded push — minted before
+    // the namespace — is dead. The mint escapes to the namespaced ref
+    // while the claim still names the burned one.
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e1.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            },
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rt1-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p1"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the unpublished head");
+
+    let (intents, reservations) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?)))
+        .unwrap();
+    let push = intents
+        .iter()
+        .find(|i| {
+            matches!(&i.action, HostAction::PushRef { produced, .. } if produced.object == "p2")
+        })
+        .expect("the republish intent is recorded");
+    match &push.action {
+        HostAction::PushRef { branch, .. } => {
+            assert_eq!(branch, &publish_ref(&store, &w));
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        reservations.iter().all(|r| r.resource_key != legacy.key()),
+        "the burned claim is released, not retained: {reservations:?}"
+    );
+    let covering = reservations
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.resource,
+                WriteResource::Branch { repository, branch }
+                    if repository == &repo() && branch == &publish_ref(&store, &w)
+            )
+        })
+        .expect("the ref the publish writes is covered");
+    assert_eq!(
+        covering.holder,
+        ReservationHolder::Execution {
+            execution_id: e1.clone()
+        },
+        "the covering claim names the driving Execution"
     );
 }
 
