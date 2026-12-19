@@ -331,12 +331,18 @@ fn blob_at(repo: &Path, produced: &str, path: &str) -> Result<Option<Vec<u8>>, C
 /// tracked-collision rule the local path applies. A delete or
 /// typechange of the slot, and any other path, is real work. A diff
 /// or blob that cannot be read proves nothing — the run is not a
-/// no-op.
+/// no-op. `member_present` narrows the manifest-only tolerance to the
+/// legacy shape: when the collection already carries the `artifact`
+/// member, a produced delta of nothing but the bound manifest is the
+/// custody violation the per-artifact check refuses `Unfulfillable`,
+/// not a no-op — a produced manifest is never committed again (#788).
+/// An empty delta is a no-op either way.
 fn produced_is_manifest_only_delta(
     repo: &Path,
     invocation: &workloop_core::domain::Invocation,
     branch_start: &str,
     produced: &str,
+    member_present: bool,
 ) -> bool {
     let Ok(changed) = git(
         repo,
@@ -358,10 +364,13 @@ fn produced_is_manifest_only_delta(
         return false;
     }
     match blob_at(repo, produced, "artifact.json") {
-        Ok(Some(blob)) => matches!(
-            crate::supervisor::manifest_binding(&blob, invocation),
-            crate::supervisor::ManifestBinding::Bound
-        ),
+        Ok(Some(blob)) => {
+            !member_present
+                && matches!(
+                    crate::supervisor::manifest_binding(&blob, invocation),
+                    crate::supervisor::ManifestBinding::Bound
+                )
+        }
         _ => false,
     }
 }
@@ -820,7 +829,13 @@ fn validate_produced(
     // moved nothing the runtime made.
     let branch_start = crate::remote_prepare::expected_head(request);
     if !invocation.required_artifacts.is_empty()
-        && produced_is_manifest_only_delta(&layout.repository, invocation, &branch_start, &produced)
+        && produced_is_manifest_only_delta(
+            &layout.repository,
+            invocation,
+            &branch_start,
+            &produced,
+            artifact_raw.is_some(),
+        )
     {
         return Err(invalid("nothing_produced"));
     }

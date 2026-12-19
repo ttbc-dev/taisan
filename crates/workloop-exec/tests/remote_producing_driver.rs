@@ -2310,6 +2310,89 @@ fn a_produced_tree_carrying_a_manifest_alongside_the_member_is_unfulfillable() {
     );
 }
 
+/// The `nothing_produced` no-op tolerance is the legacy shape only:
+/// when the collection already carries the `artifact` member, a
+/// produced delta of nothing but the bound manifest is the custody
+/// violation itself — the slot records `Unfulfillable`, never the
+/// `nothing_produced` refusal a member-less collection keeps.
+#[test]
+fn a_manifest_only_delta_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-manifest-only");
+    let seeded = seed_remote_coding(&rig, "remote-member-manifest-only");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit's only delta is the bound manifest — the
+    // worker violated custody and did nothing else.
+    let manifest = bound_manifest(&wire);
+    let product =
+        endpoint_produce_commit_carried(&rig, "mo1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        None,
+        "a manifest-only delta beside the member is the violation, never nothing_produced"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "the slot records Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
 /// A collection produced by a pre-#788 worker — no `artifact` member
 /// and the manifest still carried in the produced commit — resolves
 /// the descriptor from the produced blob under the previous rules:

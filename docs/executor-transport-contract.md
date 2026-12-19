@@ -446,7 +446,8 @@ with the Worker claim and any request-pinned expected digest.
 The collection digest covers sorted entries with `item_id`, byte count,
 content digest, and source object identity. It uses the
 `taisan.executor.collection.v1\0` domain tag. It covers the report, log,
-`handoff.json`, object closure, and any supervisor-issued verification
+`handoff.json`, `checkpoint.json`, the `artifact.json` declared-evidence
+member, object closure, and any supervisor-issued verification
 evidence required by the request. It excludes transport frame boundaries and
 temporary staging paths.
 

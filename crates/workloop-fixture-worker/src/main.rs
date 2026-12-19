@@ -648,7 +648,8 @@ fn remote_invocation() -> bool {
 /// Whether the path holds a manifest-shaped body — the bounded probe
 /// the reference shim's debris check performs: a regular file under
 /// the probe bound whose `format_version` names
-/// `taisan.worker.artifact/1`.
+/// `taisan.worker.artifact/1`. The bound applies to the read itself —
+/// a workspace file is never buffered past it.
 fn manifest_shaped(path: &Path) -> bool {
     let regular = std::fs::symlink_metadata(path)
         .map(|m| m.is_file() && !m.file_type().is_symlink())
@@ -656,17 +657,43 @@ fn manifest_shaped(path: &Path) -> bool {
     if !regular {
         return false;
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = read_bounded(path, 8192) else {
         return false;
     };
-    if bytes.len() > 8192 {
-        return false;
-    }
     serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
         .and_then(|v| v["format_version"].as_str().map(str::to_owned))
         .as_deref()
         == Some("taisan.worker.artifact/1")
+}
+
+/// Read `path` only when it fits `cap` bytes — the reference shim's
+/// `read_bounded`: a worker-writable file is never buffered past the
+/// probe bound.
+fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.len() > cap {
+        return Err(format!("{} exceeds {cap} bytes", path.display()));
+    }
+    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Replace `path` without ever following a link — the reference
+/// shim's `write_no_follow`: unlink whatever sits there, then create
+/// exclusively — a symlink (or any entry) planted between the two
+/// calls fails the exclusive create instead of redirecting the write
+/// outside `out/`.
+fn write_no_follow(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(body))
 }
 
 /// The `taisan.worker.artifact/1` manifest bound to this exact
@@ -705,7 +732,11 @@ fn write_remote_handoff(request: &serde_json::Value, out_dir: &Path, ws: &Path) 
                     "bytes": bytes.len(),
                     "claimed_sha256": workloop_core::domain::sha256_hex("artifact-v1", &bytes),
                 }));
-                if let Err(e) = std::fs::write(out_dir.join("artifact.json"), &bytes) {
+                // The descriptor bytes travel as their own whitelisted
+                // out member; the workspace file stays uncommitted
+                // evidence. A planted symlink at the out path is
+                // replaced, never followed.
+                if let Err(e) = write_no_follow(&out_dir.join("artifact.json"), &bytes) {
                     eprintln!("artifact.json out member: {e}");
                 }
             }
@@ -886,5 +917,59 @@ fn libc_setsid() {
             fn setsid() -> i32;
         }
         setsid();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-fixture-worker-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The manifest-shape probe never buffers a workspace file past
+    /// the bound: an oversized slot is refused by size before any
+    /// read, and even manifest-shaped bytes too large to be a
+    /// manifest are not probed.
+    #[test]
+    fn manifest_shaped_refuses_an_oversized_slot_without_reading_past_the_bound() {
+        let dir = temp_dir("manifest-oversize");
+        let path = dir.join("artifact.json");
+        let oversized = format!(
+            "{{\"format_version\":\"taisan.worker.artifact/1\",\"pad\":\"{}\"}}",
+            "x".repeat(16384)
+        );
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(read_bounded(&path, 8192).is_err());
+        assert!(!manifest_shaped(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A planted symlink at the out-member path is replaced, never
+    /// followed: the write lands as a regular file and the symlink's
+    /// target outside `out/` is untouched.
+    #[test]
+    fn write_no_follow_replaces_a_symlink_without_touching_its_target() {
+        let dir = temp_dir("write-no-follow");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        let member = dir.join("out").join("artifact.json");
+        std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &member).unwrap();
+
+        write_no_follow(&member, b"member-bytes").unwrap();
+
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        let meta = std::fs::symlink_metadata(&member).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&member).unwrap(), b"member-bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
