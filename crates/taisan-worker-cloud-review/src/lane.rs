@@ -1019,7 +1019,10 @@ fn clip_field(s: &str) -> String {
 /// provider's own error vocabulary, matched case-insensitively. The
 /// strong markers are unambiguous credential vocabulary; "unauthorized"
 /// alone is ordinary prose (it appears in tool/diff evidence), so it
-/// counts only as a quoted type value or beside a standalone 401.
+/// counts only as a quoted type value — a bare `401 Unauthorized` or
+/// `Unauthorized 401` ordering is deliberately not admitted: without a
+/// status keyword it is indistinguishable from "line 401: unauthorized
+/// access logged".
 /// Status codes count only when the *immediately preceding word* is a
 /// status keyword — a bare "401" in a timestamp fraction, SHA, or
 /// "error on line 401" is not the HTTP status. Bare "forbidden" is
@@ -1044,29 +1047,6 @@ fn text_has_auth_marker(text: &str) -> bool {
         || lower.contains("'unauthorized'")
         || contains_status_code(&lower, "401")
         || contains_status_code(&lower, "403")
-        || unauthorized_near_code(&lower)
-}
-
-/// "unauthorized" counts as auth provenance only in the canonical
-/// `401 Unauthorized` ordering: a standalone 401 immediately followed
-/// by a separator-only gap (≤10 chars, no word characters) and the
-/// word itself — "line 401 of the diff; unauthorized" is ordinary
-/// prose, never the reason phrase.
-fn unauthorized_near_code(text: &str) -> bool {
-    text.match_indices("401").any(|(i, _)| {
-        let before = text[..i].chars().next_back();
-        let after = text[i + 3..].chars().next();
-        if before.is_some_and(|c| c.is_ascii_alphanumeric())
-            || after.is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            return false;
-        }
-        let rest = &text[i + 3..];
-        let Some(g) = rest.find(|c: char| c.is_ascii_alphanumeric() || c == '_') else {
-            return false;
-        };
-        g <= 10 && rest[g..].starts_with("unauthorized")
-    })
 }
 
 /// A status-code mention whose *immediately preceding word* — the
@@ -1125,7 +1105,6 @@ fn preceding_status_word(prefix: &str) -> bool {
             | "error_code"
             | "http"
             | "error"
-            | "unauthorized"
             | "response_code"
             | "responsecode"
     )
@@ -2520,7 +2499,12 @@ mod tests {
             ),
             (
                 json!({"outcome": "failed",
-                       "detail": "provider returned 401 Unauthorized after 2 attempts"}),
+                       "detail": "provider returned HTTP 401 Unauthorized"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "rejected: \"unauthorized\""}),
                 json!({"result": "failed"}),
             ),
             (
@@ -2626,6 +2610,23 @@ mod tests {
             (
                 json!({"outcome": "failed",
                        "detail": "tool error on line 401 of the diff; unauthorized access logged"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "tool error on line 401: unauthorized access logged"}),
+                json!({"result": "failed"}),
+            ),
+            // "unauthorized" as the word before the code is prose, not
+            // status context — same closed-path as the gap form.
+            (
+                json!({"outcome": "failed",
+                       "detail": "client unauthorized 401 times today"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "provider returned 401 Unauthorized"}),
                 json!({"result": "failed"}),
             ),
         ] {

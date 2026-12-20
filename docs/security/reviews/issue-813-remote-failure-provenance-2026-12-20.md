@@ -33,7 +33,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1195-1208`) gates on
+  bodies.** `read_window` (`lane.rs:1174-1186`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -77,19 +77,19 @@ rather than re-dispatch — so the diff cannot widen any effect.
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1079-1093`) requires a standalone 401/403 (alphanumeric
+  (`lane.rs:1059-1072`) requires a standalone 401/403 (alphanumeric
   neighbors on either side disqualify timestamps, SHAs, counts) whose
   *immediately preceding word* is a status keyword —
-  `preceding_status_word` (`lane.rs:1098-1132`) whole-word matches
+  `preceding_status_word` (`lane.rs:1078-1110`) whole-word matches
   `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
-  `http`/`error`/`unauthorized`/… so "error on line 401",
+  `http`/`error`/`response_code`/`responsecode` so "error on line 401",
   "barcode 401", "https 403", and "session_error" cannot satisfy the
   gate, while "statusCode":401, "status_code: 401", "error_code=401",
   "error: 401", and "HTTP 401" all match. "unauthorized" counts only
-  as a quoted type value or in the canonical `401 Unauthorized`
-  ordering (`unauthorized_near_code`, `lane.rs:1055-1070`). Matching
-  is byte-indexed along real occurrences with char-boundary-safe
-  slicing — arbitrary remote UTF-8 cannot fault the lane.
+  as a quoted type value — it is absent from the status-keyword list,
+  so an unquoted `unauthorized 401` ordering cannot satisfy the gate
+  either. Matching indexes only at `match_indices`/
+  `chars` boundaries — arbitrary remote UTF-8 cannot fault the lane.
 - **The attempt scan is deterministic and O(cap)-bounded.**
   `attempts_carry_auth` keeps the `MAX_ATTEMPT_DIRS`
   lexicographically-smallest real directories in a bounded max-heap —
@@ -145,14 +145,16 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **BUG — bare `401`/`403` substring matching** (post-PR bot review):
   the status-code check only excluded digit neighbors, so timestamp
   fractions, SHAs, and line numbers could park a transient failure as
-  credential repair. **Resolved** — `contains_status_code` now
-  additionally requires a status-context keyword
-  (`status`/`code`/`http`/standalone `error`) inside the preceding
-  24-char window.
+  credential repair. **Resolved** — `contains_status_code` requires a
+  standalone code whose *immediately preceding word* is a status
+  keyword (`preceding_status_word`); see the round-5 disposition for
+  the settled whole-word mechanism.
 - **BLOCKER — char-boundary panic on remote UTF-8** (self-review
-  round 2): the 24-byte context window could start mid-codepoint and
-  panic the lane on multi-byte prose. **Resolved** — the window
-  advances onto a char boundary before slicing.
+  round 2): the byte-window approach could slice mid-codepoint on
+  multi-byte prose. **Resolved** — the window approach was replaced
+  entirely: `contains_status_code`/`preceding_status_word` index only
+  at `match_indices`/`chars` boundaries, so slicing is boundary-safe
+  by construction.
 - **BLOCKER — unsanitized `outcome`/`result` in `what`** (self-review
   round 2): the remote status strings embedded in `remote_failure`'s
   label bypassed `clip_field`, leaving a forge-log-lines path.
@@ -161,8 +163,10 @@ rather than re-dispatch — so the diff cannot widen any effect.
   flattened.
 - **MAJOR — non-deterministic attempt scan** (self-review round 2):
   `read_dir` order made the `MAX_ATTEMPT_DIRS` cap select an
-  OS-dependent subset. **Resolved** — attempt paths are sorted before
-  the cap is applied.
+  OS-dependent subset. **Resolved** — a bounded max-heap retains the
+  lexicographically-smallest real directories, so the selected subset
+  is deterministic (see the round-5 disposition for the O(cap)-memory
+  refinement).
 - **MINOR — bare `forbidden` marker too broad** (self-review round 3):
   generic refusal prose ("forbidden by policy") could misclassify a
   transient failure as credential repair. **Resolved** — the bare
@@ -179,9 +183,10 @@ rather than re-dispatch — so the diff cannot widen any effect.
   before listing, matching the per-level never-follow convention.
 - **BUG — unanchored context keywords** (bot review round 3): plain
   `contains` let "barcode"/"encoded"/"https" satisfy the
-  status-context gate. **Resolved** — `has_status_keyword` requires
-  identifier boundaries around each keyword (explicit
-  `statuscode`/`errorcode` tokens keep the camelCase spellings).
+  status-context gate. **Resolved** — `preceding_status_word`
+  whole-word matches the identifier immediately before the code, so
+  `barcode`/`encoded`/`https`/`session_error` fail while
+  `statusCode`/`status_code`/`error_code` spellings match.
 - **SECURITY — scan cap applied after full collect** (bot review
   round 3): every `read_dir` entry was collected, and non-directory
   entries consumed the 16 slots. **Resolved** — entries are filtered
@@ -199,8 +204,9 @@ rather than re-dispatch — so the diff cannot widen any effect.
   non-alphanumeric neighbors on both sides.
 - **BUG — snake_case status context rejected** (bot review round 4):
   `status_code: 401`/`error_code=401` failed the boundary rule.
-  **Resolved** — `_` counts as a separator for `status`/`code`/`http`
-  but never for `error`, preserving the `session_error` exclusion.
+  **Resolved** — `_` is a word character in `preceding_status_word`,
+  so `status_code`/`error_code` match as whole keywords while
+  `session_error` stays excluded.
 - **DOCS — unmarked private reference** (bot review round 4): the
   `coding-worker-infra#263` citation lacked the private/owner-only
   marker required by the AGENTS.md source-reference rule.
@@ -212,12 +218,18 @@ rather than re-dispatch — so the diff cannot widen any effect.
   the walk uses O(cap) memory and still selects a deterministic
   subset.
 - **BUG — loose auth-marker matching over evidence prose** (bot
-  review round 5): a status keyword anywhere in the 24-byte window
-  satisfied the context gate ("error on line 401"), and bare
-  "unauthorized" matched across the 512 KiB event stream.
-  **Resolved** — the code's *immediately preceding word* must now be
-  a status keyword (whole-word), and "unauthorized" counts only
-  quoted or in `401 Unauthorized` ordering.
+  review round 5): a status keyword anywhere in the context window
+  satisfied the gate ("error on line 401"), and bare "unauthorized"
+  matched across the 512 KiB event stream. **Resolved** — the code's
+  *immediately preceding word* must now be a status keyword
+  (whole-word), and "unauthorized" counts only as a quoted type
+  value — the `401 Unauthorized` ordering path was dropped in round 6
+  because a standalone 401 plus directional gap cannot be told apart
+  from "line 401: unauthorized access logged" (bot review round 6).
+  The same round removed `unauthorized` from the status-keyword list
+  — as a preceding word it re-admitted the same ambiguity
+  ("client unauthorized 401 times"), so unquoted `unauthorized`
+  prose in either ordering now classifies transient.
 
 ## Accepted residuals
 
@@ -232,3 +244,10 @@ rather than re-dispatch — so the diff cannot widen any effect.
   remote prose; a miss classifies transient, never non-retryable, so
   the failure direction is conservative — a retry we could have
   skipped, never a skipped repair.
+- An unquoted `401 Unauthorized` / `Unauthorized 401` reason line
+  *without* a preceding status keyword ("provider returned 401
+  Unauthorized") now classifies transient rather than credential
+  repair — the quoted `"unauthorized"` value, strong markers, and
+  status-word contexts still catch real 401s, and the transient
+  direction costs a bounded retry rather than a false credential
+  park.
