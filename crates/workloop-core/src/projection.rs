@@ -176,6 +176,51 @@ pub struct WorkDetailView {
     pub evidence: Vec<String>,
 }
 
+/// The lifecycle of one derivable Attention version (#806). Items are
+/// derived, never stored; their lifecycle is the position they hold in
+/// that derivation: `open` while the decision is still owed, `resolved`
+/// once the condition no longer derives at all, `acknowledged` once an
+/// `attention_acks` row names the version, and `superseded` when the
+/// derivation can prove the decision is no longer owed — the Work's
+/// outcome is decided, the arm's obligation moved on, or the drop's
+/// recorded cause resolved elsewhere. Superseded items leave the
+/// actionable enumeration on read and the attention reconciler retires
+/// them durably through the ordinary ack effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSupersession {
+    /// The current Execution is `Succeeded` or `Cancelled` — the Work's
+    /// outcome is decided, so recorded arm drops no longer owe a
+    /// re-arm decision. A `Failed` Execution keeps its items: the
+    /// retry/repair decision is still open and a post-retry arm
+    /// re-evaluation may still want them.
+    WorkTerminal,
+    /// A newer arm row exists for the same change: the review
+    /// obligation was re-armed after this drop and the newest arm's
+    /// own lifecycle owns the surface — at most the newest unbound
+    /// drop per change can stay open.
+    ArmSuperseded,
+    /// A `binding_unresolvable` drop whose change now carries a
+    /// durable `change_binding` — the recorded cause resolved
+    /// elsewhere and the bound Work's own lifecycle owns the surface.
+    BindingResolved,
+    /// The arm's bound subject is dead — the bound Work is gone or
+    /// carries no current Execution, which is precisely why the drop
+    /// surfaces unbound. A dead subject owes no re-arm decision.
+    SubjectTerminal,
+}
+
+impl AttentionSupersession {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorkTerminal => "work_terminal",
+            Self::ArmSuperseded => "arm_superseded",
+            Self::BindingResolved => "binding_resolved",
+            Self::SubjectTerminal => "subject_terminal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttentionView {
     /// Identifies the acknowledged version; a condition change resurfaces
@@ -299,13 +344,23 @@ pub(crate) fn derivable_attention_ids(
     work_id: &WorkId,
     now_unix_seconds: i64,
 ) -> Result<Vec<String>, StoreError> {
-    let Some(execution) = current_execution(tx, work_id)? else {
-        return Ok(vec![]);
-    };
-    Ok(attention_views(tx, work_id, &execution, now_unix_seconds)?
+    Ok(derivable_attention_views(tx, work_id, now_unix_seconds)?
         .into_iter()
         .map(|a| a.attention_id)
         .collect())
+}
+
+/// The derivable bound versions themselves, with their reason class —
+/// the bulk-acknowledge candidate set (#806).
+pub(crate) fn derivable_attention_views(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    now_unix_seconds: i64,
+) -> Result<Vec<AttentionView>, StoreError> {
+    let Some(execution) = current_execution(tx, work_id)? else {
+        return Ok(vec![]);
+    };
+    attention_views(tx, work_id, &execution, now_unix_seconds)
 }
 
 /// Dropped review arms whose recorded binding cannot anchor the
@@ -328,6 +383,69 @@ fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>,
     Ok(out)
 }
 
+/// The AttentionView an unbound dropped arm derives — one per arm,
+/// identified by the arm's own scope.
+fn unbound_arm_view(arm: &crate::arm::ReviewArm) -> AttentionView {
+    let closed = arm
+        .closed_reason
+        .clone()
+        .unwrap_or_else(|| "dropped".into());
+    AttentionView {
+        attention_id: format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
+        work_id: None,
+        reason: "review_arm_dropped".into(),
+        evidence: vec![format!(
+            "review arm {} for {} dropped: {}",
+            arm.arm_id, arm.change, closed
+        )],
+        investigation_threshold_seconds: None,
+        next_actor: "operator".into(),
+        next_action:
+            "investigate the dropped review arm; re-arm manually if review is still wanted".into(),
+    }
+}
+
+/// Whether an unbound dropped arm's standing Attention record is
+/// superseded (#806) — the drop is permanent, so the item can only
+/// retire when durable state proves the decision is no longer owed:
+/// the bound subject is dead, a binding landed for a
+/// `binding_unresolvable` drop, or a newer arm row re-armed the change.
+/// A drop none of these cover stays open — the re-arm question is
+/// still genuinely undecided.
+fn unbound_arm_supersession(
+    tx: &dyn ReadView,
+    arm: &crate::arm::ReviewArm,
+) -> Result<Option<AttentionSupersession>, StoreError> {
+    // The bound subject's death: `unbound_dropped_arms` only reaches a
+    // bound arm whose Work is gone or carries no current Execution —
+    // the obligation died with it and no re-arm decision is owed.
+    if arm.bound_work_id.is_some() {
+        return Ok(Some(AttentionSupersession::SubjectTerminal));
+    }
+    // The change's review obligation was picked up again after this
+    // drop — the newest arm's own lifecycle owns the surface, so every
+    // earlier dropped arm for the same change is debris regardless of
+    // what the newer arm went on to do.
+    let superseded = tx
+        .arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
+        .iter()
+        .any(|a| a.recorded_seq > arm.recorded_seq);
+    if superseded {
+        return Ok(Some(AttentionSupersession::ArmSuperseded));
+    }
+    // The drop's recorded cause resolved elsewhere: a durable
+    // change→Work binding exists now for a `binding_unresolvable`
+    // drop. The bound Work's own lifecycle owns the surface.
+    if arm.closed_reason.as_deref() == Some("binding_unresolvable")
+        && tx
+            .change_binding(&arm.change.repository, arm.change.change_request.as_str())?
+            .is_some()
+    {
+        return Ok(Some(AttentionSupersession::BindingResolved));
+    }
+    Ok(None)
+}
+
 /// The unbound Attention versions the global scan derives right now,
 /// before the acknowledgement filter, each with the scope its ack
 /// records under — the arm itself. These are the only ids a work-less
@@ -336,34 +454,105 @@ fn unbound_dropped_arms(tx: &dyn ReadView) -> Result<Vec<crate::arm::ReviewArm>,
 pub(crate) fn derivable_unbound_attention_ids(
     tx: &dyn ReadView,
 ) -> Result<Vec<(WorkId, String)>, StoreError> {
+    Ok(derivable_unbound_attention_views(tx)?
+        .into_iter()
+        .map(|(scope, view)| (scope, view.attention_id))
+        .collect())
+}
+
+/// The derivable unbound versions themselves, with their reason class —
+/// the bulk-acknowledge candidate set for the `att:arm:` scope (#806).
+pub(crate) fn derivable_unbound_attention_views(
+    tx: &dyn ReadView,
+) -> Result<Vec<(WorkId, AttentionView)>, StoreError> {
     Ok(unbound_dropped_arms(tx)?
         .into_iter()
-        .map(|arm| {
-            let closed = arm
-                .closed_reason
-                .clone()
-                .unwrap_or_else(|| "dropped".into());
-            (
-                WorkId(arm.arm_id.clone()),
-                format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed),
-            )
-        })
+        .map(|arm| (WorkId(arm.arm_id.clone()), unbound_arm_view(&arm)))
         .collect())
+}
+
+/// One derivable Attention version the current state supersedes, with
+/// the scope its retirement records under: the Work for bound items,
+/// the arm id for unbound `att:arm:` items.
+#[derive(Debug, Clone)]
+pub struct SupersededAttention {
+    pub scope: WorkId,
+    pub attention_id: String,
+    pub superseded: AttentionSupersession,
+    /// `true` for a Work-bound version, `false` for an `att:arm:`
+    /// item — the scope alone cannot tell them apart.
+    pub bound: bool,
+}
+
+/// The derivable Attention versions a Work's current state supersedes
+/// (#806): a decided Work — `Succeeded` completed or `Cancelled`
+/// operator-stopped — owes no re-arm decision, so its recorded arm
+/// drops are stale by construction. `review_arm_dropped` is the only
+/// reason that derives under a terminal Execution at all; every other
+/// reason is state-gated. A `Failed` Execution is deliberately not
+/// covered: the retry/repair decision is still open, and the arm items
+/// stay actionable (aggregated) until the Work resolves either way.
+fn bound_superseded(
+    work_id: &WorkId,
+    views: &[AttentionView],
+    execution: &Execution,
+) -> Vec<SupersededAttention> {
+    if !matches!(
+        execution.state,
+        ExecutionState::Succeeded | ExecutionState::Cancelled
+    ) {
+        return vec![];
+    }
+    views
+        .iter()
+        .filter(|v| v.reason == "review_arm_dropped")
+        .map(|v| SupersededAttention {
+            scope: work_id.clone(),
+            attention_id: v.attention_id.clone(),
+            superseded: AttentionSupersession::WorkTerminal,
+            bound: true,
+        })
+        .collect()
 }
 
 /// Attention derived from a decidable condition: paused human judgment,
 /// confirmed failure with an eligible retry, or `uncertain` unresolved
 /// beyond its investigation threshold. Queue/CI waits are not Attention.
+/// Open means derivable, unacknowledged, and not superseded (#806).
 fn derive_attention(
     tx: &dyn ReadView,
     work_id: &WorkId,
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<Vec<AttentionView>, StoreError> {
-    let mut out = attention_views(tx, work_id, execution, now_unix_seconds)?;
+    Ok(partition_attention(tx, work_id, execution, now_unix_seconds)?.0)
+}
+
+/// The derivable set split by lifecycle (#806): the open items the
+/// actionable enumeration lists, and the superseded versions the
+/// attention reconciler owes a durable retirement — acked versions are
+/// excluded from the retire set since they already left the surface.
+fn partition_attention(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<(Vec<AttentionView>, Vec<SupersededAttention>), StoreError> {
+    let views = attention_views(tx, work_id, execution, now_unix_seconds)?;
+    let superseded = bound_superseded(work_id, &views, execution);
     let acked = tx.attention_acks(work_id)?;
-    out.retain(|a| !acked.contains(&a.attention_id));
-    Ok(out)
+    let open = views
+        .into_iter()
+        .filter(|a| {
+            !acked.contains(&a.attention_id)
+                && !superseded.iter().any(|s| s.attention_id == a.attention_id)
+        })
+        .collect();
+    let retired = superseded
+        .into_iter()
+        .filter(|s| !acked.contains(&s.attention_id))
+        .collect();
+    Ok((open, retired))
 }
 
 /// The Attention versions the current Execution state derives, with no
@@ -622,16 +811,49 @@ fn attention_views(
     // so the derivation holds in every Execution state until the
     // operator acknowledges it — there is no state change that clears
     // a dropped arm.
+    // The ledger is append-only and one settle/budget event can record
+    // one decision per arm (#806): the actionable surface aggregates to
+    // one item per (bound execution, drop reason), anchored on the
+    // newest decision so a fresh drop re-arms the same item under a
+    // new version id instead of multiplying it, and one
+    // acknowledgement retires every record the group covers.
+    let mut arm_drops: std::collections::BTreeMap<
+        (Option<String>, String),
+        Vec<crate::domain::RecoveryDecision>,
+    > = std::collections::BTreeMap::new();
     for decision in tx.recovery_decisions(work_id)? {
-        if !decision.classification.starts_with("review_arm_dropped:") {
-            continue;
+        if let Some(reason) = decision.classification.strip_prefix("review_arm_dropped:") {
+            arm_drops
+                .entry((
+                    decision.execution_id.as_ref().map(|e| e.0.clone()),
+                    reason.to_string(),
+                ))
+                .or_default()
+                .push(decision);
         }
+    }
+    for ((_, reason), decisions) in arm_drops {
+        let newest = decisions
+            .iter()
+            .max_by_key(|d| d.seq)
+            .expect("a group is never empty");
+        let evidence = if decisions.len() == 1 {
+            vec![newest.detail.clone()]
+        } else {
+            vec![
+                format!(
+                    "{} dropped review arm records under this cause",
+                    decisions.len()
+                ),
+                newest.detail.clone(),
+            ]
+        };
         push(
             "review_arm_dropped",
-            decision.id.clone(),
+            format!("{reason}:{}", newest.id),
             None,
             "investigate the dropped review arm; re-arm manually if review is still wanted",
-            vec![decision.detail.clone()],
+            evidence,
         );
     }
     // No-progress: durable usage says nothing material happened inside the
@@ -985,6 +1207,10 @@ pub fn attention(
 #[derive(Debug, Clone)]
 pub struct AttentionScan {
     pub views: Vec<AttentionView>,
+    /// Derivable versions the current state supersedes (#806) and has
+    /// not yet durably retired — the attention reconciler's work list.
+    /// An already-acked version never appears here.
+    pub superseded: Vec<SupersededAttention>,
     /// Works the pass serviced / Works in the store — equal unless
     /// the bound cut the window.
     pub works_scanned: usize,
@@ -1056,9 +1282,12 @@ pub fn attention_bounded(
         (scanned, deferred, next_cursor)
     };
     let works_scanned = scanned.len();
+    let mut superseded = Vec::new();
     for w in &scanned {
         if let Some(e) = current_execution(tx, w)? {
-            out.extend(derive_attention(tx, w, &e, now_unix_seconds)?);
+            let (open, retired) = partition_attention(tx, w, &e, now_unix_seconds)?;
+            out.extend(open);
+            superseded.extend(retired);
         }
     }
     // D4's unbound half: a dropped review arm with no live bound Work
@@ -1072,36 +1301,29 @@ pub fn attention_bounded(
             // `attention_acks` row under it, and the same
             // acknowledgement filter the per-work derivation applies
             // retires the item here.
-            let closed = arm
-                .closed_reason
-                .clone()
-                .unwrap_or_else(|| "dropped".into());
-            let attention_id = format!("att:arm:{}:review_arm_dropped:{}", arm.arm_id, closed);
+            let view = unbound_arm_view(&arm);
+            let attention_id = view.attention_id.clone();
             if tx
                 .attention_acks(&WorkId(arm.arm_id.clone()))?
                 .contains(&attention_id)
             {
                 continue;
             }
-            out.push(AttentionView {
-                attention_id,
-                work_id: None,
-                reason: "review_arm_dropped".into(),
-                evidence: vec![format!(
-                    "review arm {} for {} dropped: {}",
-                    arm.arm_id, arm.change, closed
-                )],
-                investigation_threshold_seconds: None,
-                next_actor: "operator".into(),
-                next_action:
-                    "investigate the dropped review arm; re-arm manually if review is still wanted"
-                        .into(),
-            });
+            match unbound_arm_supersession(tx, &arm)? {
+                Some(supersession) => superseded.push(SupersededAttention {
+                    scope: WorkId(arm.arm_id.clone()),
+                    attention_id,
+                    superseded: supersession,
+                    bound: false,
+                }),
+                None => out.push(view),
+            }
         }
     }
     Ok(QueryResult::Found {
         value: AttentionScan {
             views: out,
+            superseded,
             works_scanned,
             works_total,
             deferred,

@@ -289,8 +289,15 @@ enum Commands {
         work: Option<String>,
         #[arg(long, requires = "work")]
         expected_version: Option<u64>,
+        /// One Attention version to retire. Exactly one of
+        /// `--attention`/`--reason` is required.
+        #[arg(long, conflicts_with = "reason", required_unless_present = "reason")]
+        attention: Option<String>,
+        /// Retire every open Attention of this reason class under the
+        /// scope in one bounded command (#806). Re-issue to drain a
+        /// remainder the per-command bound left.
         #[arg(long)]
-        attention: String,
+        reason: Option<String>,
     },
     JudgeFindings {
         #[command(flatten)]
@@ -1089,11 +1096,19 @@ fn run(cli: Cli) -> i32 {
             work,
             expected_version,
             attention,
-        } => mutation(request(CommandBody::Acknowledge {
-            work_id: work.map(WorkId),
-            expected_work_version: expected_version,
-            attention_id: attention,
-        })),
+            reason,
+        } => match attention {
+            Some(attention_id) => mutation(request(CommandBody::Acknowledge {
+                work_id: work.map(WorkId),
+                expected_work_version: expected_version,
+                attention_id,
+            })),
+            None => mutation(request(CommandBody::AcknowledgeMany {
+                work_id: work.map(WorkId),
+                expected_work_version: expected_version,
+                reason,
+            })),
+        },
         Commands::JudgeFindings {
             target,
             head,
@@ -2174,7 +2189,7 @@ fn run(cli: Cli) -> i32 {
             };
             let host = config.host.repository.host.clone();
             match store.transact_deferred(|tx| {
-                workloop_core::census::anomaly_census(tx, &bounds, &host).map(|census| {
+                workloop_core::census::anomaly_census(tx, &bounds, &host, now()).map(|census| {
                     let as_of = census.as_of;
                     workloop_core::projection::QueryResult::Found {
                         value: census,
@@ -3520,13 +3535,15 @@ mod tests {
             work,
             expected_version,
             attention,
+            reason,
         } = cli.command
         else {
             panic!("acknowledge subcommand")
         };
         assert_eq!(work, None);
         assert_eq!(expected_version, None);
-        assert_eq!(attention, "att:arm:a:b:c");
+        assert_eq!(attention.as_deref(), Some("att:arm:a:b:c"));
+        assert_eq!(reason, None);
 
         for args in [
             ["taisan", "acknowledge", "--attention", "x", "--work", "w-1"],

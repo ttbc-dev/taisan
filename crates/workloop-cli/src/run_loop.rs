@@ -107,6 +107,19 @@ pub const ATTENTION_WORKS_PER_TICK: usize = 32;
 /// the per-tick limit instead of by the store's whole Work set.
 pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
 
+/// Per-pass bound on the attention reconciler's durable retirements
+/// (#806): the scan's superseded set can hold a backlog thousands
+/// deep, so one pass retires at most this many versions and the next
+/// pass drains the remainder — the same amortization class as the
+/// derivation window itself.
+pub const ATTENTION_RETIRES_PER_TICK: usize = 256;
+
+/// The recorded actor of reconciler-written `attention_acks` rows
+/// (#806) — a durable retirement names the reconciler, not an
+/// operator, matching the `review-arm-gate` convention for
+/// machine-recorded decisions.
+pub const ATTENTION_RECONCILER_ACTOR: &str = "attention-reconciler";
+
 /// How far back a restart reads durable `tick_report` records to
 /// re-derive the schedule (#721). The window must see past a tail of
 /// passes that never consulted a streak — aborted, shutdown or
@@ -1539,7 +1552,28 @@ pub fn run_pass<H: HostDriver>(
             let now = clock();
             let cursor = pass.schedule.attention_cursor;
             let result = pass.store.transact_deferred(|tx| {
-                projection::attention_bounded(tx, scope, now, ATTENTION_WORKS_PER_TICK, cursor)
+                let scan = projection::attention_bounded(
+                    tx,
+                    scope,
+                    now,
+                    ATTENTION_WORKS_PER_TICK,
+                    cursor,
+                )?;
+                // The attention reconciler (#806): versions the scan
+                // proved superseded leave the actionable enumeration
+                // on read, and retire durably here through the
+                // ordinary ack effect — bounded per pass so a deep
+                // backlog drains over passes instead of in one write.
+                if let QueryResult::Found { value, .. } = &scan {
+                    for s in value.superseded.iter().take(ATTENTION_RETIRES_PER_TICK) {
+                        tx.apply(&Effect::InsertAttentionAck {
+                            work_id: s.scope.clone(),
+                            attention_id: s.attention_id.clone(),
+                            actor_id: ATTENTION_RECONCILER_ACTOR.into(),
+                        })?;
+                    }
+                }
+                Ok(scan)
             });
             push!(match result {
                 Ok(QueryResult::Found { value, .. }) => {
@@ -1557,10 +1591,12 @@ pub fn run_pass<H: HostDriver>(
                         .map(|w| w.0.clone())
                         .collect();
                     p.reason = Some(format!(
-                        "works_scanned={}/{} deferred={}",
+                        "works_scanned={}/{} deferred={} retired={}/{}",
                         value.works_scanned,
                         value.works_total,
-                        value.deferred.len()
+                        value.deferred.len(),
+                        value.superseded.len().min(ATTENTION_RETIRES_PER_TICK),
+                        value.superseded.len()
                     ));
                     p
                 }
@@ -2384,7 +2420,7 @@ mod tests {
                 attention.reason.as_deref(),
                 Some(
                     format!(
-                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{total} deferred={}",
+                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{total} deferred={} retired=0/0",
                         total - ATTENTION_WORKS_PER_TICK
                     )
                     .as_str()
@@ -2421,6 +2457,94 @@ mod tests {
             total,
             "ceil(total/bound) passes cover every Work"
         );
+    }
+
+    /// #806: the attention pass is the reconciler's ownership point —
+    /// versions the scan proves superseded retire durably through the
+    /// ordinary ack effect inside the same transaction, under the
+    /// reconciler's machine actor.
+    #[test]
+    fn the_attention_pass_retires_superseded_versions() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let (work, eid) = submit(&store, "k-retire");
+        // A bound arm drop's durable record, then the Execution's
+        // outcome is decided — the re-arm decision is no longer owed.
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: "rd-retire".into(),
+                        work_id: work.clone(),
+                        execution_id: Some(eid.clone()),
+                        classification: "review_arm_dropped:arm_bound".into(),
+                        signature: None,
+                        prerequisites: vec![],
+                        detail: "review arm a-1 dropped: arm_bound".into(),
+                        usage_after: serde_json::to_value(WorkUsage::new(&work))
+                            .unwrap_or_default(),
+                        seq,
+                    },
+                })
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let mut e = tx.execution(&eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut || NOW,
+            &|| false,
+        );
+        let attention = &report.phases[8];
+        assert_eq!(attention.status, "completed");
+        assert_eq!(
+            attention.reason.as_deref(),
+            Some("works_scanned=1/1 deferred=0 retired=1/1"),
+            "the pass retires the superseded version: {attention:?}"
+        );
+        // The retirement is a durable `attention_acks` row under the
+        // reconciler's actor, and the actionable surface is empty.
+        let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
+        assert_eq!(acks.len(), 1, "one retirement row: {acks:?}");
+        let scan = store
+            .transact(|tx| projection::attention_bounded(tx, None, NOW, usize::MAX, 0))
+            .unwrap();
+        let projection::QueryResult::Found { value, .. } = scan else {
+            panic!("the scan resolves")
+        };
+        assert!(value.views.is_empty() && value.superseded.is_empty());
     }
 
     /// The window's remainder is named in service order — the entry
@@ -2623,7 +2747,7 @@ mod tests {
                 attention.reason.as_deref(),
                 Some(
                     format!(
-                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{works_total} deferred={}",
+                        "works_scanned={ATTENTION_WORKS_PER_TICK}/{works_total} deferred={} retired=0/0",
                         works_total - ATTENTION_WORKS_PER_TICK
                     )
                     .as_str()

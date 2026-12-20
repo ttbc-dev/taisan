@@ -22,6 +22,7 @@
 //! | `stale_spec_halts` | `not_applicable_v0.1` — no spec-halt record exists in v0.1; reported explicitly, never dropped |
 //! | `source_gate_holds` | `works.source_gate` ∈ {changed, needs_check}; Executions `waiting` with `waiting_reason = human_judgment` |
 //! | `outbox_holds` | `outbox_holds` rows: pending intents the last drain pass recorded a `skipped`/`credential_blocked`/`deferred` verdict for (#516) |
+//! | `attention` | derivable Attention versions the current state supersedes with no `attention_acks` retirement row — the attention reconciler's outstanding set (#806); a persisting item names a reconciler that is not draining |
 //!
 //! Orphaned-finding ownership resolves the durable chain
 //! occurrence → `review_rounds` → `works` → `works.binding`. `proven`
@@ -133,6 +134,11 @@ pub struct AnomalyCensus {
     /// Pending outbox intents the last drain pass did not attempt,
     /// each with the recorded hold verdict (#516).
     pub outbox_holds: DetectorSection<HeldOutboxIntent>,
+    /// Superseded Attention versions still awaiting the attention
+    /// reconciler's durable retirement (#806) — the reconciler's
+    /// outstanding set, covered by the run loop's bounded attention
+    /// pass rather than an operator action.
+    pub attention: DetectorSection<AttentionAnomaly>,
 }
 
 /// One `judgment_waits` finding.
@@ -284,6 +290,24 @@ pub struct HeldOutboxIntent {
     pub age_events: i64,
     /// `age_events` exceeds the census threshold.
     pub stale: bool,
+}
+
+/// One `attention` item (#806): a derivable Attention version the
+/// current state supersedes that no `attention_acks` row has retired
+/// yet. The item itself is the anomaly class — supersession proved
+/// the decision is no longer owed, so a version that persists across
+/// passes names a reconciler that is not draining.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttentionAnomaly {
+    /// The scope the retirement records under — the Work for bound
+    /// items, the arm id for `att:arm:` items.
+    pub scope: WorkId,
+    pub attention_id: String,
+    /// The proved supersession (`work_terminal` / `arm_superseded` /
+    /// `binding_resolved` / `subject_terminal`).
+    pub superseded: String,
+    /// `true` for a Work-bound version, `false` for an `att:arm:` item.
+    pub bound: bool,
 }
 
 /// One `source_gate_holds` item.
@@ -443,10 +467,13 @@ fn classify_ownership(
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
+/// `now_unix_seconds` stamps the Attention derivation the `attention`
+/// detector reads.
 pub fn anomaly_census(
     tx: &dyn ReadView,
     bounds: &CensusBounds,
     installation_host: &HostInstanceId,
+    now_unix_seconds: i64,
 ) -> Result<AnomalyCensus, StoreError> {
     let limit = bounds.item_limit;
     let as_of = tx.last_seq()?;
@@ -915,6 +942,39 @@ pub fn anomaly_census(
     });
     let outbox_holds = section(true, None, hold_items, limit, Some(hold_context));
 
+    // --- Detector 8: attention reconciler coverage (#806) -------------
+    // The run loop's attention pass owns the durable retirement of
+    // superseded Attention versions; the census lists its outstanding
+    // set so a reconciler that falls behind is visible instead of the
+    // debris looking like open operator work. The unbounded scan is
+    // deliberate here — the census is the inventory, and the per-pass
+    // bounds belong to the run loop's pass, not to the anomaly count.
+    let (attention_items, attention_context) =
+        match crate::projection::attention_bounded(tx, None, now_unix_seconds, usize::MAX, 0)? {
+            crate::projection::QueryResult::Found { value, .. } => {
+                let open = value.views.len();
+                let items: Vec<AttentionAnomaly> = value
+                    .superseded
+                    .iter()
+                    .map(|s| AttentionAnomaly {
+                        scope: s.scope.clone(),
+                        attention_id: s.attention_id.clone(),
+                        superseded: s.superseded.as_str().into(),
+                        bound: s.bound,
+                    })
+                    .collect();
+                (
+                    items,
+                    serde_json::json!({
+                        "open": open,
+                        "superseded_unretired": value.superseded.len(),
+                    }),
+                )
+            }
+            _ => (Vec::new(), serde_json::json!({ "scan": "unavailable" })),
+        };
+    let attention = section(true, None, attention_items, limit, Some(attention_context));
+
     Ok(AnomalyCensus {
         as_of,
         judgment_waits,
@@ -924,5 +984,6 @@ pub fn anomaly_census(
         stale_spec_halts,
         source_gate_holds,
         outbox_holds,
+        attention,
     })
 }

@@ -1068,6 +1068,18 @@ fn decide(
             attention_id,
             now_unix_seconds,
         ),
+        CommandBody::AcknowledgeMany {
+            work_id,
+            expected_work_version,
+            reason,
+        } => decide_acknowledge_many(
+            tx,
+            req,
+            work_id.as_ref(),
+            *expected_work_version,
+            reason.as_deref(),
+            now_unix_seconds,
+        ),
         CommandBody::JudgeFindings {
             work_id,
             expected_work_version,
@@ -4257,6 +4269,110 @@ fn decide_acknowledge(
             attention_id: attention_id.to_string(),
             actor_id: req.actor.external_id.clone(),
         }],
+    ))
+}
+
+/// Bulk acknowledgement by scope and class (#806): retires every
+/// currently derivable, still-open Attention matching `reason` under
+/// the scope in one accepted command, bounded by
+/// `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
+/// single-item acknowledge's, applied per written row; each retirement
+/// is an ordinary `attention_acks` row, so a re-issue after the bound
+/// drains the remainder and a superseded-but-unretired version is
+/// simply another open candidate.
+fn decide_acknowledge_many(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: Option<&WorkId>,
+    expected_version: Option<WorkVersion>,
+    reason: Option<&str>,
+    now_unix_seconds: i64,
+) -> Verdict {
+    let (work, work_id, candidates) = match (work_id, expected_version) {
+        (Some(w), Some(v)) => {
+            let work = match check_work(tx, w, v)? {
+                Ok(work) => work,
+                Err(mut d) => {
+                    fix_command_id(tx, &mut d);
+                    return Ok((d, vec![]));
+                }
+            };
+            let acked = tx.attention_acks(w)?;
+            let candidates = crate::projection::derivable_attention_views(tx, w, now_unix_seconds)?
+                .into_iter()
+                .filter(|view| {
+                    reason.is_none_or(|r| view.reason == r) && !acked.contains(&view.attention_id)
+                })
+                .map(|view| (w.clone(), view.attention_id))
+                .collect();
+            (Some(work.version), Some(w.clone()), candidates)
+        }
+        (None, None) => {
+            let mut candidates = Vec::new();
+            for (scope, view) in crate::projection::derivable_unbound_attention_views(tx)? {
+                if reason.is_none_or(|r| view.reason == r)
+                    && !tx.attention_acks(&scope)?.contains(&view.attention_id)
+                {
+                    candidates.push((scope, view.attention_id));
+                }
+            }
+            (None, None, candidates)
+        }
+        _ => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    work_id.cloned(),
+                    vec!["work_id and expected_work_version must be given together".into()],
+                ),
+                vec![],
+            ));
+        }
+    };
+    if candidates.is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                work_id.clone(),
+                vec![match reason {
+                    Some(r) => {
+                        format!("no open derivable Attention versions of class {r} under the scope")
+                    }
+                    None => "no open derivable Attention versions under the scope".into(),
+                }],
+            ),
+            vec![],
+        ));
+    }
+    let acknowledged = candidates
+        .len()
+        .min(crate::command::MAX_BULK_ATTENTION_ACKS) as u32;
+    let remaining = candidates.len() as u32 - acknowledged;
+    let seq = tx.alloc_seq()?;
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    let effects = candidates
+        .into_iter()
+        .take(acknowledged as usize)
+        .map(|(scope, attention_id)| Effect::InsertAttentionAck {
+            work_id: scope,
+            attention_id,
+            actor_id: req.actor.external_id.clone(),
+        })
+        .collect();
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id,
+            work_version: work,
+            effect: CommandEffect::BulkAttentionAcknowledged {
+                acknowledged,
+                remaining,
+            },
+            committed_at: seq,
+        },
+        effects,
     ))
 }
 

@@ -149,7 +149,7 @@ fn census(store: &SqliteStore) -> AnomalyCensus {
 
 fn census_with(store: &SqliteStore, bounds: &CensusBounds) -> AnomalyCensus {
     store
-        .transact_deferred(|tx| anomaly_census(tx, bounds, &host()))
+        .transact_deferred(|tx| anomaly_census(tx, bounds, &host(), NOW))
         .unwrap()
 }
 
@@ -1230,4 +1230,86 @@ fn census_is_read_only() {
         .unwrap();
     assert_eq!(before, after, "census must not allocate sequence");
     assert_eq!(commands_before, commands_after, "census records nothing");
+}
+
+/// #806: the census lists attention as a covered class — a derivable
+/// Attention version the current state supersedes (a decided Work's
+/// recorded arm drop) is the attention reconciler's outstanding set,
+/// reported by item and counted in context, bounded like every other
+/// section.
+#[test]
+fn the_attention_detector_lists_unretired_superseded_versions() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "att-1");
+    // A bound arm drop's durable record on the Work's ledger.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-1".into(),
+                    work_id: work_id.clone(),
+                    execution_id: Some(eid.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "review arm a-1 dropped: arm_bound".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work_id)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    // Live: the item is open — actionable, not an anomaly.
+    let c = census(&store);
+    assert!(
+        c.attention.items.is_empty() && c.attention.total == 0,
+        "an open item is not a reconciler anomaly: {:?}",
+        c.attention
+    );
+    assert_eq!(
+        c.attention.context.as_ref().and_then(|v| v.get("open")),
+        Some(&serde_json::json!(1)),
+        "the open count is reported: {:?}",
+        c.attention
+    );
+
+    // The outcome is decided — the drop is now the reconciler's
+    // outstanding retirement.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert_eq!(c.attention.total, 1, "{:?}", c.attention);
+    let item = &c.attention.items[0];
+    assert_eq!(item.scope, work_id);
+    assert_eq!(item.superseded, "work_terminal");
+    assert!(item.bound);
+
+    // The reconciler's ordinary ack effect retires it — the anomaly
+    // drains without any census mutation.
+    let attention_id = item.attention_id.clone();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id,
+                attention_id,
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.attention.items.is_empty() && c.attention.total == 0,
+        "a retired version leaves the outstanding set: {:?}",
+        c.attention
+    );
 }

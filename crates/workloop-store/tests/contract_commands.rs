@@ -5664,6 +5664,7 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 ..
             } => *expected_work_version = 99,
             CommandBody::Acknowledge { attention_id, .. } => *attention_id = "att-other".into(),
+            CommandBody::AcknowledgeMany { reason, .. } => *reason = Some("other_reason".into()),
             CommandBody::JudgeFindings { decisions, .. } => decisions.push(FindingDecision {
                 occurrence_id: "occ-other".into(),
                 choice: FindingChoice::Wait,
@@ -5800,6 +5801,24 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-ackmany-seed"), NOW).unwrap(),
+        );
+        // A paused Execution derives an open Attention the class
+        // sweep retires.
+        force_state(&store, &e1, ExecutionState::Paused);
+        let (original, mutant) = pair(req(
+            "mx-ackmany",
+            CommandBody::AcknowledgeMany {
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
+                reason: Some("paused_judgment".into()),
+            },
+        ));
+        cases.push(("acknowledge_many", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (work_id, _) = accepted_with_execution(
             &handle_command(&store, &config(), &submit("mx-judge-seed"), NOW).unwrap(),
         );
@@ -5863,7 +5882,7 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
         cases.push(("adopt", store, original, mutant));
     }
-    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
+    assert_eq!(cases.len(), 13, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
