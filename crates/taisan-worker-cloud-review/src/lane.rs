@@ -15,6 +15,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -705,16 +706,18 @@ fn review_inner(
         MAX_EVIDENCE_BYTES,
         "verdict.json",
     )?;
-    interpret_collected(&cc, &status_doc, &verdict, log)
+    interpret_collected(&cc, &status_doc, &verdict, &results, log)
 }
 
 /// Collected documents → the (status, reason, findings, usage) tuple the
-/// final report carries. Pure over the parsed bodies; every failure is a
-/// typed `LaneFail`, never a silently degraded verdict (INV-005).
+/// final report carries. Pure over the parsed bodies plus the bounded
+/// attempt-event scan under `results_dir`; every failure is a typed
+/// `LaneFail`, never a silently degraded verdict (INV-005).
 fn interpret_collected(
     cc: &CloudConfig,
     status_doc: &Value,
     verdict: &Value,
+    results_dir: &Path,
     log: &mut report::RuntimeLog,
 ) -> Result<(&'static str, &'static str, Vec<Value>, Value), LaneFail> {
     let outcome = status_doc
@@ -727,12 +730,24 @@ fn interpret_collected(
             return Err(LaneFail::deadline("cloud execution timed_out"));
         }
         other => {
-            return Err(LaneFail::unavailable(format!("cloud outcome '{other}'")));
+            return Err(remote_failure(
+                &format!("cloud outcome '{other}'"),
+                status_doc,
+                verdict,
+                results_dir,
+                log,
+            ));
         }
     }
     let result = verdict.get("result").and_then(|v| v.as_str()).unwrap_or("");
     if result != "completed" {
-        return Err(LaneFail::unavailable(format!("verdict result '{result}'")));
+        return Err(remote_failure(
+            &format!("verdict result '{result}'"),
+            status_doc,
+            verdict,
+            results_dir,
+            log,
+        ));
     }
     // `findings` is a required array on a completed verdict — an
     // absent or non-array member is a malformed cloud response, not
@@ -785,6 +800,263 @@ fn interpret_collected(
     } else {
         ("negative", "findings_reported", findings, usage)
     })
+}
+
+// ----------------------------------------------------------------------
+// remote failure classification (#813)
+// ----------------------------------------------------------------------
+
+/// Bound on one attempt's event-stream read — auth provenance lives
+/// in the lowest layer's events; the scan is evidence-hunting over a
+/// bounded window, not a document parse.
+const MAX_ATTEMPT_EVENTS_BYTES: u64 = 512 * 1024;
+/// Bound on the number of attempt directories scanned.
+const MAX_ATTEMPT_DIRS: usize = 16;
+/// Bound on one provenance field clipped into the failure detail.
+const MAX_PROVENANCE_CHARS: usize = 192;
+
+/// Kind tokens carrying an authentication/credential class — a retry
+/// buys the same verdict until the credential is renewed, so the
+/// failure parks for repair instead of re-dispatching.
+const AUTH_KINDS: &[&str] = &[
+    "auth",
+    "auth_error",
+    "authentication",
+    "authentication_error",
+    "credential",
+    "credentials",
+    "unauthorized",
+    "permission_denied",
+];
+
+/// Kind tokens carrying a contract/deterministic class — an identical
+/// re-issue buys the same verdict, so the failure parks rather than
+/// spending the transient-retry account.
+const NONRETRYABLE_KINDS: &[&str] = &[
+    "invalid_judge_output",
+    "fetch_bounds",
+    "contract",
+    "contract_invalid",
+    "invalid_request",
+    "malformed",
+];
+
+/// Classify a failed remote execution or verdict (#813): propagate the
+/// remote's own failure provenance — a typed `error_class` or
+/// `failure` member when the remote emits one, the `(kinds: …)` list
+/// in `status.detail`, the adapter outcome kind `verdict.note` tails,
+/// and the collected attempt-level event streams — into the closed
+/// §6.2 reason codes the recovery taxonomy splits on. Auth/credential
+/// evidence reports `auth_unavailable` (credential renewal, never a
+/// blind retry); a remote-declared non-retryable or contract-class
+/// failure reports `provider_refused` (an identical re-issue buys the
+/// same verdict); anything else keeps `provider_unavailable` and its
+/// bounded transient retry. The provenance rides the failure detail —
+/// through `runtime.log` into the durable `WorkerReport` fact — so a
+/// spent Cloud Run execution is visible, not silent.
+fn remote_failure(
+    what: &str,
+    status_doc: &Value,
+    verdict: &Value,
+    results_dir: &Path,
+    log: &mut report::RuntimeLog,
+) -> LaneFail {
+    let status_detail = status_doc
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let verdict_note = verdict.get("note").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Kind tokens the remote declares — `status.error_class`, the
+    // `failure.class`/`failure.kind` member (shadow-schema name varies
+    // across contract revisions), the `(kinds: …)` attempt list, and
+    // the kind `verdict.note` tails.
+    let mut kinds: Vec<String> = Vec::new();
+    if let Some(k) = status_doc.get("error_class").and_then(|v| v.as_str()) {
+        kinds.push(k.to_string());
+    }
+    for doc in [status_doc, verdict] {
+        if let Some(f) = doc.get("failure") {
+            for key in ["class", "kind"] {
+                if let Some(k) = f.get(key).and_then(|v| v.as_str()) {
+                    kinds.push(k.to_string());
+                }
+            }
+        }
+    }
+    detail_kinds(status_detail, &mut kinds);
+    if let Some(k) = note_kind(verdict_note) {
+        kinds.push(k);
+    }
+
+    let declared_retryable = [status_doc, verdict]
+        .iter()
+        .filter_map(|doc| doc.get("failure"))
+        .filter_map(|f| f.get("retryable"))
+        .find_map(|v| v.as_bool());
+    // Kind matching is case-insensitive like the prose markers —
+    // remote declarations arrive in whatever casing the emitter used.
+    let has_kind = |set: &[&str]| {
+        kinds
+            .iter()
+            .any(|k| set.iter().any(|t| t.eq_ignore_ascii_case(k)))
+    };
+    let auth = has_kind(AUTH_KINDS)
+        || text_has_auth_marker(status_detail)
+        || text_has_auth_marker(verdict_note)
+        || attempts_carry_auth(results_dir);
+    let non_retryable = declared_retryable == Some(false)
+        || (declared_retryable != Some(true) && has_kind(NONRETRYABLE_KINDS));
+
+    let provenance = failure_provenance(status_detail, verdict_note, &kinds);
+    log.note(format!("{what} — remote provenance: {provenance}"));
+    if auth {
+        return LaneFail::auth(format!("{what}: {provenance}"));
+    }
+    if non_retryable {
+        return LaneFail::refused(format!("{what} (non-retryable): {provenance}"));
+    }
+    LaneFail::unavailable(format!("{what}: {provenance}"))
+}
+
+/// The `(kinds: a, b)` attempt-kind list `status.detail` carries —
+/// "judge retry budget exhausted after 3 attempt(s) (kinds: a, b)".
+fn detail_kinds(detail: &str, out: &mut Vec<String>) {
+    let mut rest = detail;
+    while let Some(i) = rest.find("kinds:") {
+        rest = &rest[i + "kinds:".len()..];
+        let end = rest.find(')').unwrap_or(rest.len());
+        for tok in rest[..end].split(|c: char| c == ',' || c.is_whitespace()) {
+            let tok =
+                tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            if !tok.is_empty() {
+                out.push(tok.to_string());
+            }
+        }
+        rest = &rest[end..];
+    }
+}
+
+/// `verdict.note` names the adapter outcome kind after the last ':' —
+/// "adapter outcome error: session_error". A free-form tail that does
+/// not look like a kind token contributes nothing.
+fn note_kind(note: &str) -> Option<String> {
+    let tail = note.rsplit(':').next()?.trim();
+    (tail.len() <= 64
+        && !tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+    .then(|| tail.to_string())
+}
+
+/// The bounded provenance line the failure detail and runtime log
+/// carry — remote-controlled prose clipped per field, never
+/// request-derived data.
+fn failure_provenance(status_detail: &str, verdict_note: &str, kinds: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !kinds.is_empty() {
+        parts.push(format!("kinds: {}", kinds.join(",")));
+    }
+    if !status_detail.is_empty() {
+        parts.push(format!("status.detail: {}", clip_field(status_detail)));
+    }
+    if !verdict_note.is_empty() {
+        parts.push(format!("verdict.note: {}", clip_field(verdict_note)));
+    }
+    if parts.is_empty() {
+        "no remote failure detail".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// One bounded provenance field — remote-controlled prose clipped to
+/// `MAX_PROVENANCE_CHARS` and flattened to a single line: a control
+/// character must not forge extra `runtime.log` lines, since the log
+/// tail lands in the durable report fact's diagnostic.
+fn clip_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_PROVENANCE_CHARS)
+        .collect()
+}
+
+/// Whether bounded remote prose names auth-class provenance — the
+/// provider's own error vocabulary, matched case-insensitively;
+/// status codes count only with non-digit neighbors so "14015" never
+/// reads as a 401.
+fn text_has_auth_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "authentication_error",
+        "authentication error",
+        "invalid credential",
+        "invalid api key",
+        "invalid_api_key",
+        "unauthorized",
+        "forbidden",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+        || contains_status_code(&lower, "401")
+        || contains_status_code(&lower, "403")
+}
+
+fn contains_status_code(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// Whether any collected attempt event stream
+/// (`attempts/<attempt>/events.jsonl`) retains auth-class provenance —
+/// the layer where a `401 authentication_error` survives when the
+/// upper layers flatten it to `session_error`. Absent or unreadable
+/// streams contribute no evidence — never a failure.
+fn attempts_carry_auth(results_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(results_dir.join("attempts")) else {
+        return false;
+    };
+    for entry in entries.flatten().take(MAX_ATTEMPT_DIRS) {
+        // Same never-follow convention as `copy_tree`'s per-level
+        // check: a symlinked attempt directory is skipped, never
+        // descended (`DirEntry::file_type` does not traverse links).
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        {
+            continue;
+        }
+        let path = entry.path().join("events.jsonl");
+        let window = read_window(&path, MAX_ATTEMPT_EVENTS_BYTES);
+        if text_has_auth_marker(&String::from_utf8_lossy(&window)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A bounded read *window* — unlike `read_bounded`, an over-cap file
+/// yields its first `cap` bytes rather than a refusal: the scan hunts
+/// provenance, it does not need the complete body. The same
+/// symlink-refusal and regular-file gate apply; anything else yields
+/// no evidence.
+fn read_window(path: &Path, cap: u64) -> Vec<u8> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = file.take(cap).read_to_end(&mut bytes);
+    bytes
 }
 
 // ----------------------------------------------------------------------
@@ -1955,6 +2227,7 @@ mod tests {
                 {"disposition": "inconclusive", "path": "b.rs", "line": 1,
                  "category": "bug", "claim": "not counted"},
             ]}),
+            &dir,
             &mut log,
         )
         .unwrap();
@@ -1966,6 +2239,7 @@ mod tests {
             &cc,
             &json!({"outcome": "completed"}),
             &json!({"result": "completed", "findings": []}),
+            &dir,
             &mut log,
         )
         .unwrap();
@@ -1984,8 +2258,14 @@ mod tests {
             ]}),
         ] {
             assert!(
-                interpret_collected(&cc, &json!({"outcome": "completed"}), &verdict, &mut log)
-                    .is_err()
+                interpret_collected(
+                    &cc,
+                    &json!({"outcome": "completed"}),
+                    &verdict,
+                    &dir,
+                    &mut log
+                )
+                .is_err()
             );
         }
 
@@ -2018,12 +2298,218 @@ mod tests {
                 ("unavailable", "provider_unavailable"),
             ),
         ] {
-            let err = interpret_collected(&cc, &status_doc, &verdict, &mut log).unwrap_err();
+            let err = interpret_collected(&cc, &status_doc, &verdict, &dir, &mut log).unwrap_err();
             assert_eq!(
                 (err.status, err.reason),
                 want,
                 "for {status_doc} + {verdict}"
             );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813: a failed remote run must propagate its failure class —
+    /// auth/credential evidence reports `auth_unavailable` (credential
+    /// renewal, no blind retry), a remote-declared non-retryable or
+    /// contract-class failure reports `provider_refused` (an identical
+    /// re-issue buys the same verdict), and only genuinely ambiguous
+    /// failures keep the bounded-transient `provider_unavailable`.
+    #[test]
+    fn remote_failures_classify_by_provenance() {
+        let dir = tmpdir("remote-fail");
+        let bp = dir.join("bindings.json");
+        fs::write(&bp, bindings(full_cloud()).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let mut log = report::RuntimeLog::new();
+        let results = dir.join("results");
+        fs::create_dir_all(&results).unwrap();
+
+        // The incident shape: kinds carry only the flattened
+        // `session_error` — ambiguous, so it stays transient. The
+        // detail/note provenance is propagated into the failure
+        // detail either way.
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "detail": "judge retry budget exhausted after 3 attempt(s) (kinds: session_error)"}),
+            &json!({"result": "failed", "note": "adapter outcome error: session_error"}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
+        assert!(err.detail.contains("session_error"), "{}", err.detail);
+
+        // Auth-class kind tokens — typed `error_class`, the detail
+        // kind list, and the verdict-note tail each classify
+        // credential repair, never a doomed re-dispatch.
+        for (status_doc, verdict) in [
+            (
+                json!({"outcome": "failed", "error_class": "auth"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "judge retry budget exhausted after 1 attempt(s) (kinds: auth)"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed"}),
+                json!({"result": "failed", "note": "adapter outcome error: authentication_error"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "judge stopped: APIError statusCode 401"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "completed"}),
+                json!({"result": "failed",
+                       "failure": {"class": "auth", "retryable": true}}),
+            ),
+        ] {
+            let err =
+                interpret_collected(&cc, &status_doc, &verdict, &results, &mut log).unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("unavailable", "auth_unavailable"),
+                "for {status_doc} + {verdict}"
+            );
+        }
+
+        // Remote-declared non-retryable and contract-class kinds park
+        // deterministically — `provider_refused`, never the transient
+        // account.
+        for (status_doc, verdict) in [
+            (
+                json!({"outcome": "failed"}),
+                json!({"result": "failed",
+                       "failure": {"class": "hard_deadline", "retryable": false}}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "judge retry budget exhausted after 3 attempt(s) (kinds: fetch_bounds)"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "completed"}),
+                json!({"result": "failed", "note": "adapter outcome error: invalid_judge_output"}),
+            ),
+        ] {
+            let err =
+                interpret_collected(&cc, &status_doc, &verdict, &results, &mut log).unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("refused", "provider_refused"),
+                "for {status_doc} + {verdict}"
+            );
+        }
+
+        // An explicit `retryable: true` keeps the transient class even
+        // beside a contract-ish kind token — the remote's own
+        // declaration outranks our kind inference.
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed"}),
+            &json!({"result": "failed",
+                    "failure": {"class": "fetch_bounds", "retryable": true}}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
+
+        // Transient kinds stay transient: session/deadline classes buy
+        // a fresh remote run under the bounded account.
+        for (status_doc, verdict) in [
+            (
+                json!({"outcome": "failed",
+                       "detail": "judge retry budget exhausted after 3 attempt(s) (kinds: judge_deadline)"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "completed"}),
+                json!({"result": "failed", "note": "adapter outcome error: session_error"}),
+            ),
+        ] {
+            let err =
+                interpret_collected(&cc, &status_doc, &verdict, &results, &mut log).unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("unavailable", "provider_unavailable"),
+                "for {status_doc} + {verdict}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813: when the upper layers flatten a credential failure to
+    /// `session_error`, the collected attempt-level events still carry
+    /// the `401` provenance — the scan classifies credential repair.
+    /// An absent `attempts/` tree contributes no evidence and never
+    /// fails the interpretation.
+    #[test]
+    fn attempt_events_recover_auth_provenance() {
+        let dir = tmpdir("remote-fail-events");
+        let bp = dir.join("bindings.json");
+        fs::write(&bp, bindings(full_cloud()).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let mut log = report::RuntimeLog::new();
+        let results = dir.join("results");
+        let attempt = results.join("attempts").join("attempt-1");
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(
+            attempt.join("events.jsonl"),
+            "{\"type\":\"error\",\"error\":{\"statusCode\":401,\
+             \"type\":\"authentication_error\",\"message\":\"Invalid credential\",\
+             \"isRetryable\":false}}\n",
+        )
+        .unwrap();
+
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "detail": "judge retry budget exhausted after 3 attempt(s) (kinds: session_error)"}),
+            &json!({"result": "failed", "note": "adapter outcome error: session_error"}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+
+        // A symlinked events file is refused like every collected
+        // read — it contributes no evidence, never a follow.
+        #[cfg(unix)]
+        {
+            let dir2 = tmpdir("remote-fail-symlink");
+            let results2 = dir2.join("results");
+            let attempt2 = results2.join("attempts").join("attempt-1");
+            fs::create_dir_all(&attempt2).unwrap();
+            std::os::unix::fs::symlink(attempt.join("events.jsonl"), attempt2.join("events.jsonl"))
+                .unwrap();
+            let err = interpret_collected(
+                &cc,
+                &json!({"outcome": "failed",
+                        "detail": "judge retry budget exhausted (kinds: session_error)"}),
+                &json!({"result": "failed"}),
+                &results2,
+                &mut log,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("unavailable", "provider_unavailable")
+            );
+            let _ = fs::remove_dir_all(&dir2);
         }
         let _ = fs::remove_dir_all(&dir);
     }

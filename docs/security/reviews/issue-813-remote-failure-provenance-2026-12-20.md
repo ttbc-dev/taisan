@@ -1,0 +1,112 @@
+# Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
+
+- **Reviewed head**: pending commit on `issue-813-agent` — the
+  `origin/main...HEAD` diff as of 2026-12-20.
+- **Reviewer**: implementer self-review against
+  `docs/security/audit-checklist.md`, plus the machine self-review
+  round (verdict `CHANGES_REQUESTED`, 1 major / 2 minor) —
+  dispositions recorded below.
+- **Scope**: `crates/taisan-worker-cloud-review/src/lane.rs`
+  (`interpret_collected` and the new `remote_failure` classification
+  helpers — `detail_kinds`, `note_kind`, `failure_provenance`,
+  `clip_field`, `text_has_auth_marker`, `contains_status_code`,
+  `attempts_carry_auth`, `read_window`), and the outcome-mapping rows
+  in `docs/cloud-review-shim.md`.
+- **Required tier**: `review-policy.md` "Review required", final item —
+  the diff adds a new file-read path over a Worker-visible tree:
+  `results_dir/attempts/*/events.jsonl` (collected cloud-review
+  results) is read for the first time, where only `status.json` and
+  `verdict.json` were read before.
+
+## Verdict
+
+**Approve.** No claimed invariant weakens. The new read path applies
+the repo's never-follow convention identically to the existing
+`read_bounded` (`main.rs:476-494`): `symlink_metadata` plus a
+regular-file gate before open, a byte bound on the read window, and
+no path construction beyond the collected results directory. The
+classification change itself only *narrows* which remote failures earn
+a transient retry — `auth_unavailable` and `provider_refused` park
+rather than re-dispatch — so the diff cannot widen any effect.
+
+## Claims checked at the settling code
+
+- **The events read refuses symlinks, special files, and unbounded
+  bodies.** `read_window` (`lane.rs:1031-1046`) gates on
+  `symlink_metadata` + `is_file()` before `File::open`, then reads at
+  most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
+  planted symlink or FIFO contributes no evidence and is never
+  followed or blocked on (covered by the symlink case in
+  `attempt_events_recover_auth_provenance`). An over-cap file yields
+  its first bounded window rather than an error — correct for an
+  evidence scan, which needs no complete body.
+- **The walk is bounded and cannot escape the results directory.**
+  `attempts_carry_auth` iterates at most `MAX_ATTEMPT_DIRS` (16)
+  entries of `results/attempts/` and reads only the fixed
+  `events.jsonl` name inside each — no remote-supplied path segment
+  is ever joined. Attempt *directories* are gated the same way
+  `copy_tree` gates each level (`file_type().is_dir() &&
+  !is_symlink()`), so a symlinked intermediate is skipped, never
+  descended.
+- **Absent or unreadable evidence fails open to the *prior* class,
+  never to a more privileged one.** Every `Err`/absent path in the
+  scan yields `false`, which can only keep the conservative
+  `provider_unavailable` transient classification — a missing
+  `attempts/` tree (when `collect` does not download it) reproduces
+  the pre-change behavior exactly.
+- **Remote prose cannot forge log lines or smuggle unbounded
+  content.** `failure_provenance` clips `status.detail`/`verdict.note`
+  to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
+  (`lane.rs:974-979`), which maps ASCII control characters to spaces —
+  a remote cannot inject fake `runtime.log` lines into the durable
+  `WorkerReport` diagnostic the log tail feeds
+  (`workloop-exec/src/report_v2.rs:139-162`, bounded to
+  `DETAIL_TAIL_BYTES`). Kind tokens are character-filtered to
+  `[A-Za-z0-9_-]` before use.
+- **No credential, secret, or request-derived data enters the
+  classification or the report.** The scan matches only the provider's
+  fixed error vocabulary (status codes 401/403, `authentication_error`,
+  `invalid credential`, …) against remote-emitted text; the report
+  itself still carries only the closed §6.2 `reason.code` — provenance
+  prose lands in `runtime.log`/the bounded fact detail, never in
+  structured report members, so no remote string becomes a parsed
+  claim.
+- **Recovery mapping reuses the closed taxonomy — no new code.**
+  `auth_unavailable` → `ReviewFailureClass::Credential` → parks
+  `review_credential_denied`; `provider_refused` →
+  `Failure{provider_refused}` → `NonRetryableProvider` → parks
+  `review_refused` (`crates/workloop-core/src/work.rs:11454-11504`,
+  `11676-11680`). Both are operator-decision parks that spend no
+  retry budget — the intended #813 effect — and both codes were
+  already in the §6.2 closed set
+  (`crates/workloop-core/src/worker_v2.rs:1549-1566`).
+- **No mount destination, env passthrough, `out/` whitelist member,
+  frame format, or credential path moved.** The policy's enumerated
+  additions list is otherwise empty for this change.
+
+## Findings and dispositions (self-review round)
+
+- **DOCS — missing per-change review record** (this tier):
+  **Resolved** — this record.
+- **MINOR — provenance text not control-sanitized**: remote prose was
+  written to `runtime.log` verbatim. **Resolved** — `clip_field`
+  flattens control characters to spaces and clips per field.
+- **MINOR — doc row narrower than implementation**
+  (`docs/cloud-review-shim.md:114`): the `provider_refused` row named
+  only `failed` outcomes while any non-`completed`/`timed_out` outcome
+  takes the same path. **Resolved** — the row now names
+  `failed`/`cancelled` for the cloud outcome and `inconclusive`/`failed`
+  for the verdict, matching the auth row's coverage.
+
+## Accepted residuals
+
+- When `collect` does not download `attempts/` into the results dir,
+  auth provenance that survives only in the lowest event layer is
+  invisible and the failure stays transient — safe (bounded retry),
+  not a silent success; the authoritative fix is the infra-side typed
+  `error_class` (coding-worker-infra#263), which this change already
+  consumes when present.
+- Kind-vocabulary inference (`kinds: …`, note tails) is heuristic over
+  remote prose; a miss classifies transient, never non-retryable, so
+  the failure direction is conservative — a retry we could have
+  skipped, never a skipped repair.

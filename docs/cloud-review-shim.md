@@ -110,7 +110,9 @@ remotely — the capture is built from the supervisor-bound checkout
 | --- | --- |
 | verdict `completed`, findings present | `negative` / `findings_reported` |
 | verdict `completed`, no findings | `success` / `completed` |
-| verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` carrying auth-class provenance — a declared `error_class`/`failure.class` kind, an auth marker in `status.detail`/`verdict.note`, or auth evidence in the collected `attempts/*/events.jsonl` | `unavailable` / `auth_unavailable` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` the remote declares non-retryable (`failure.retryable: false`) or a contract-class kind (`invalid_judge_output`, `fetch_bounds`, …) | `refused` / `provider_refused` |
+| any other verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
 | admission refusal / capacity-full on submit | `refused` / `provider_refused` |
 | missing/unreadable staged credential, auth-classified tool failure | `unavailable` / `auth_unavailable` |
 | stale review target (live refs ≠ bound), non-PR node id, missing bindings | `unavailable` / `missing_required_input` |
