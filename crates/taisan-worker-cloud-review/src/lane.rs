@@ -1112,20 +1112,33 @@ fn attempts_carry_auth(results_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(&attempts_root) else {
         return false;
     };
-    // Filter to real, non-symlink directories *before* the cap —
-    // `DirEntry::file_type` never traverses the link (same never-follow
-    // convention as `copy_tree`'s per-level check) and non-directory
-    // entries must not consume scan slots.
-    let mut dirs: Vec<_> = entries
-        .flatten()
-        .filter(|e| {
-            e.file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        })
-        .map(|e| e.path())
+    // Keep only the MAX_ATTEMPT_DIRS lexicographically-smallest real
+    // directories — a bounded max-heap over `DirEntry::file_type`
+    // (which never traverses the link, same never-follow convention as
+    // `copy_tree`'s per-level check). The scan's memory stays bounded
+    // no matter how many entries the remote tree carries, the selected
+    // subset is independent of `read_dir`'s OS-dependent order, and
+    // non-directory entries consume no slots.
+    let mut top: std::collections::BinaryHeap<std::ffi::OsString> =
+        std::collections::BinaryHeap::new();
+    for entry in entries.flatten() {
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        {
+            continue;
+        }
+        top.push(entry.file_name());
+        if top.len() > MAX_ATTEMPT_DIRS {
+            top.pop();
+        }
+    }
+    let mut dirs: Vec<_> = top
+        .into_iter()
+        .map(|name| attempts_root.join(name))
         .collect();
     dirs.sort();
-    for path in dirs.into_iter().take(MAX_ATTEMPT_DIRS) {
+    for path in dirs {
         let window = read_window(&path.join("events.jsonl"), MAX_ATTEMPT_EVENTS_BYTES);
         if text_has_auth_marker(&String::from_utf8_lossy(&window)) {
             return true;

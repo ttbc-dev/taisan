@@ -198,6 +198,12 @@ rather than re-dispatch — so the diff cannot widen any effect.
   `coding-worker-infra#263` citation lacked the private/owner-only
   marker required by the AGENTS.md source-reference rule.
   **Resolved** — the reference is now marked.
+- **SECURITY — scan still enumerates all entries** (bot review round
+  5): collecting every path before the cap left memory unbounded.
+  **Resolved** — a bounded max-heap keeps only the
+  `MAX_ATTEMPT_DIRS` lexicographically-smallest real directories, so
+  the walk uses O(cap) memory and still selects a deterministic
+  subset.
 
 ## Accepted residuals
 
