@@ -2641,20 +2641,13 @@ impl Runner {
     /// directory is the same documented residual the resolution
     /// carries.
     fn settle_dead_incarnation_unrecorded(&self, record: &RequestRecord) {
-        // Absence is provable only once the spawn has outlived the
-        // fork-exec visibility gap — the same bounded window the
-        // unresolved-launch resolution gates its own scans behind
-        // (`UNIDENTIFIED_LAUNCH_ABSENT_SECONDS`): a child forked just
-        // before the bound incarnation died still carries the
-        // service's argv and cwd until its exec, so every scan above
-        // reports empty while a real writer exists, and a stalled
-        // exec can stretch that gap across a crash-to-scan window.
-        // The anchor is the binding record's own write time: start
-        // intent commits before spawn (identity before effect) and
-        // no transition rewrites the record while it stays
-        // `live_unknown`/`started` without a process record, so the
-        // file's mtime bounds the spawn's age. An unreadable or
-        // unnormalizable age fails closed — re-read next pass.
+        // The cheap staleness gate: start intent commits before the
+        // whole pre-spawn sequence (workspace build, declaration
+        // probe, spawn), and no transition rewrites the record while
+        // it stays `live_unknown`/`started` without a process record,
+        // so the binding file's mtime bounds the intent's age from
+        // below. It does NOT bound the spawn's age — that is what the
+        // observed-absence window below is for.
         let intent_age = std::fs::metadata(self.request_dir(record).join("binding.json"))
             .and_then(|m| m.modified())
             .ok()
@@ -2663,8 +2656,19 @@ impl Runner {
         if intent_age.is_none_or(|age| age < UNIDENTIFIED_LAUNCH_ABSENT_SECONDS) {
             return;
         }
-        for signature in self.unrecorded_launch_signatures(record) {
-            match self.port.matching_processes(&signature) {
+        // The signature set is the one the BOUND incarnation committed
+        // with its start intent — never this incarnation's config: a
+        // re-bind between incarnations can swap `worker_argv`,
+        // `profile`, or `verification`, and evidence rebuilt from
+        // serving config would sign a launch that never ran while
+        // missing the one that did. A record committed before the
+        // field existed cannot prove unrecorded custody — the slot
+        // stays held.
+        let Some(signatures) = &record.launch_signatures else {
+            return;
+        };
+        for signature in signatures {
+            match self.port.matching_processes(signature) {
                 Ok(matches) if matches.is_empty() => {}
                 // A live same-signature process — possibly the dead
                 // launch's own writer — or a scan that could not
@@ -2678,8 +2682,41 @@ impl Runner {
         let Ok(occupants) = self.port.processes_in_directory(&dir) else {
             return;
         };
-        if occupants.is_empty() && self.dead_incarnation_sandbox_clear() {
-            let _ = self.prove_swept(record);
+        if !(occupants.is_empty() && self.dead_incarnation_sandbox_clear(record)) {
+            return;
+        }
+        // Every custody scan just completed empty — but absence is
+        // provable only once that observation has STOOD for the
+        // bounded window (`UNIDENTIFIED_LAUNCH_ABSENT_SECONDS`), the
+        // same contract the unresolved-launch resolution anchors on
+        // `uncertain_since`: the intent-age gate above cannot prove
+        // the spawn outlived the fork-exec gap because the pre-spawn
+        // sequence between them is unbounded — a slow launch can put
+        // the spawn past the intent window entirely. Every fork
+        // predates this incarnation (the bound one is dead), so a
+        // child still inside the gap — argv and cwd not yet its own —
+        // is visible by observation-time plus the gap, and a stalled
+        // exec cannot stretch that past the window. The anchor is a
+        // durable marker written on the first complete empty pass; it
+        // is never refreshed or deleted — a later occupant sighting
+        // only delays settle, and that writer's own fork-gap children
+        // carry its signature argv, so no new invisibility window
+        // opens. An unreadable or unnormalizable marker age fails
+        // closed — re-read next pass.
+        let observed = dir.join("sweep_observed.json");
+        let observed_age = std::fs::metadata(&observed)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| Self::now_seconds() - d.as_secs() as i64);
+        match observed_age {
+            Some(age) if age >= UNIDENTIFIED_LAUNCH_ABSENT_SECONDS => {
+                let _ = self.prove_swept(record);
+            }
+            Some(_) => {}
+            None => {
+                let _ = std::fs::File::create(&observed);
+            }
         }
     }
 
@@ -2687,11 +2724,13 @@ impl Runner {
     /// namespace-spelling half of the unrecorded custody picture. A
     /// contained worker's `/proc` cwd reads `/workspace`, never the
     /// host request dir, so the host-dir scan alone cannot see it.
-    /// Only a profile that could have launched contained can have
-    /// left such a tree: without a primitive the query would only
-    /// ever report foreign `/workspace` users and is skipped.
-    fn dead_incarnation_sandbox_clear(&self) -> bool {
-        if self.profile.sandbox_primitive.is_none() {
+    /// Only a bound profile that could have launched contained can
+    /// have left such a tree: the record carries that answer from the
+    /// incarnation that committed the launch, so a serving profile
+    /// without a primitive cannot skip the scan a contained survivor
+    /// would defeat.
+    fn dead_incarnation_sandbox_clear(&self, record: &RequestRecord) -> bool {
+        if !record.launch_contained_possible {
             return true;
         }
         matches!(
@@ -2701,19 +2740,28 @@ impl Runner {
         )
     }
 
-    /// Every command line the dead incarnation's spawn could have
-    /// exec'd for this record — the `swept` proof's signature input:
-    /// a writer that left its launch directory still carries its
-    /// argv. The durable record does not name the gate the launch
-    /// took, so the set enumerates every shape the line could have
-    /// taken rather than re-deriving the dead gate's answer; a shape
-    /// the launch could never have produced simply matches nothing.
-    /// The contained bwrap *outer* argv is intentionally absent:
-    /// `--die-with-parent` binds the sandbox init to the service
-    /// process, so the dead incarnation's contained tree cannot
-    /// outlive it — while the worker's own argv still signs any
-    /// contained shape that somehow survives.
-    fn unrecorded_launch_signatures(&self, record: &RequestRecord) -> Vec<String> {
+    /// Whether this incarnation's profile could launch contained —
+    /// committed with start intent so a later incarnation's custody
+    /// check answers for the bound configuration, not its own.
+    pub(crate) fn contained_launch_possible(&self) -> bool {
+        self.profile.sandbox_primitive.is_some()
+    }
+
+    /// Every command line this incarnation's configuration could
+    /// exec for the record's launch — committed into the record with
+    /// start intent so the dead-incarnation sweep's `swept` proof
+    /// names the launch the BOUND configuration produced, not the
+    /// serving one's: a writer that left its launch directory still
+    /// carries its argv. The durable record does not name the gate
+    /// the launch took, so the set enumerates every shape the line
+    /// could have taken rather than re-deriving the dead gate's
+    /// answer; a shape the launch could never have produced simply
+    /// matches nothing. The contained bwrap *outer* argv is
+    /// intentionally absent: `--die-with-parent` binds the sandbox
+    /// init to the service process, so the dead incarnation's
+    /// contained tree cannot outlive it — while the worker's own
+    /// argv still signs any contained shape that somehow survives.
+    pub(crate) fn launch_signatures(&self, record: &RequestRecord) -> Vec<String> {
         if record.task_kind == "verify" {
             return self.unrecorded_verify_signatures(record);
         }

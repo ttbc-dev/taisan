@@ -222,6 +222,24 @@ pub struct RequestRecord {
     /// unchanged.
     #[serde(default = "default_task_kind")]
     pub task_kind: String,
+    /// Every command line the bound incarnation's configuration could
+    /// have exec'd for this record — committed with start intent
+    /// (`#758`). The dead-incarnation custody check must name the
+    /// launch the *bound* configuration produced: the serving
+    /// incarnation's `worker_argv`/`profile`/`verification` may
+    /// differ after a config re-bind, and signatures reconstructed
+    /// from it would sign a launch that never ran while missing the
+    /// one that did. `None` on a record whose start intent predates
+    /// the field — custody of that launch is unprovable and the
+    /// sweep fails closed.
+    #[serde(default)]
+    pub launch_signatures: Option<Vec<String>>,
+    /// Whether the bound configuration could have launched contained —
+    /// the same input `launch_signatures` was computed from, kept so
+    /// the dead-incarnation sweep's sandbox-workspace namespace scan
+    /// answers for the bound profile, not the serving one.
+    #[serde(default)]
+    pub launch_contained_possible: bool,
     /// `prepared` | `started` | `stopped` | `collected` | `acknowledged`.
     pub state: String,
 }

@@ -760,17 +760,31 @@ intent commits before spawn, so none ever ran, and the binding can never
 launch — its incarnation is dead and no new incarnation may adopt it); a
 recorded leader and identity set inspected gone is proven terminated; a
 `live_unknown`/`started` record with no process record is proven terminated
-only by a complete empty custody enumeration, and only after the record's
-start intent has outlived the bounded spawn-to-visible window — the same
-bound the coordinator's unresolved-launch resolution imposes — so a writer
-still inside the fork-exec gap (argv not yet installed, cwd still the
-service's) can never produce the empty table that reads as absence: no
-process matching any argv shape its launch could have exec'd (a writer
-that left its launch directory still carries the signature), no
-unexplained occupant of the request's directory tree, and no occupant
-under the sandbox workspace root when the endpoint profile carries a
-sandbox primitive (a contained worker's cwd spells `/workspace`, never
-the host dir). A live recorded
+only by a complete empty custody enumeration that has *stood* for the
+bounded spawn-to-visible window — the same bound the coordinator's
+unresolved-launch resolution imposes. The bound's anchor is durable: the
+first pass every custody scan completes empty commits a `sweep_observed`
+marker in the request directory, and `swept` requires that marker's age
+to exceed the window with the current pass again empty — never a single
+instantaneous snapshot. The window must outlast the fork-exec gap, which
+is anchored on observation rather than on the start-intent write because
+the pre-spawn sequence between intent and spawn is itself unbounded —
+intent age alone cannot prove the spawn outlived the gap (a writer still
+inside it — argv not yet installed, cwd still the service's — could
+otherwise produce the empty table that reads as absence). The custody
+evidence is likewise the bound incarnation's: the start-intent commit
+carries every argv shape *its* launch could have exec'd plus whether its
+profile could have run contained, because a later incarnation's
+`worker_argv`/`profile`/`verification` may differ — evidence rebuilt
+from serving configuration would sign a launch that never ran while
+missing the one that did. So the empty enumeration requires: no process
+matching any committed signature (a writer that left its launch
+directory still carries its argv), no unexplained occupant of the
+request's directory tree, and no occupant under the sandbox workspace
+root when the bound launch could have run contained (a contained
+worker's cwd spells `/workspace`, never the host dir). A record whose
+start intent predates the committed-evidence fields cannot prove
+unrecorded custody and keeps the slot. A live recorded
 leader keeps the slot until its recorded deadline enforces, and an
 occupant, a signature match, an inconclusive inspection, or an incomplete
 enumeration stays fail-closed — the sweep never releases on pid-absence,

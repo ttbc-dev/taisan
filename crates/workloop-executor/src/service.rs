@@ -1042,6 +1042,8 @@ impl ExecutorService {
             required_capabilities: gate.required,
             runtime_auth_mount: gate.runtime_auth_mount,
             task_kind,
+            launch_signatures: None,
+            launch_contained_possible: false,
             state: "prepared".into(),
         };
         // A torn prepare leaves `prepared/` without a binding; repair
@@ -1621,6 +1623,14 @@ impl ExecutorService {
         // execution slot and fences every later start for this request
         // (contract §4: persist start intent before returning started).
         record.state = "live_unknown".into();
+        // The custody evidence the settlement sweep (#758) must read:
+        // the signature set this incarnation's configuration could
+        // exec for the launch — committed with the intent itself
+        // because a later incarnation's config may differ, and the
+        // sweep's proof must name the launch the bound configuration
+        // produced, never a reconstruction from serving config.
+        record.launch_signatures = Some(self.runner.launch_signatures(&record));
+        record.launch_contained_possible = self.runner.contained_launch_possible();
         if let Err(e) = self.state.put_request(&record) {
             return json!({
                 "status": "unknown",
