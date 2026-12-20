@@ -1,6 +1,6 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: `ba74b91b` on `issue-813-agent` — the
+- **Reviewed head**: `eb28f291` on `issue-813-agent` — the
   `origin/main...HEAD` diff as of 2026-12-20 (the record itself rides
   the immediately following commit).
 - **Reviewer**: implementer self-review against
@@ -33,7 +33,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1114-1127`) gates on
+  bodies.** `read_window` (`lane.rs:1129-1142`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -60,7 +60,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1005-1010`), which maps ASCII control characters to
+  (`lane.rs:1004-1009`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -70,22 +70,26 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:971-978`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:970-977`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1043-1070`) requires a 401/403 mention to sit after a
-  status-context keyword (`status`/`code`/`http`/standalone `error`
-  within 24 chars) *and* between non-digit neighbors — a millisecond
-  timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line number is not
-  credential repair. The context window backs onto a char boundary
-  before slicing, so arbitrary remote UTF-8 cannot fault the lane.
+  (`lane.rs:1042-1059`) requires a 401/403 mention to sit after a
+  status-context keyword *and* between non-digit neighbors — a
+  millisecond timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line
+  number is not credential repair. `has_status_keyword`
+  (`lane.rs:1068-1079`) anchors the keywords at identifier boundaries
+  so "barcode"/"encoded"/"https"/"session_error" cannot satisfy the
+  context gate, while "statusCode"/"errorCode" spellings still match.
+  The context window backs onto a char boundary before slicing, so
+  arbitrary remote UTF-8 cannot fault the lane.
 - **The attempt scan is deterministic and bounded.** `read_dir` order
   is OS-dependent, so `attempts_carry_auth` sorts attempt paths and
-  caps the walk at `MAX_ATTEMPT_DIRS` — the evidence subset the bound
-  selects does not vary run to run.
+  caps the walk at `MAX_ATTEMPT_DIRS`; non-directory and symlinked
+  entries are filtered by `DirEntry::file_type` (no link traversal)
+  *before* the cap so they cannot consume scan slots.
 - **Kind-vocabulary inference fails conservative, never
   non-retryable.** A provenance miss classifies
   `provider_unavailable` — a bounded retry we could have skipped,
@@ -166,6 +170,17 @@ rather than re-dispatch — so the diff cannot widen any effect.
   2): `read_dir` would follow a symlinked `attempts` directory out of
   the results tree. **Resolved** — `symlink_metadata` gates the root
   before listing, matching the per-level never-follow convention.
+- **BUG — unanchored context keywords** (bot review round 3): plain
+  `contains` let "barcode"/"encoded"/"https" satisfy the
+  status-context gate. **Resolved** — `has_status_keyword` requires
+  identifier boundaries around each keyword (explicit
+  `statuscode`/`errorcode` tokens keep the camelCase spellings).
+- **SECURITY — scan cap applied after full collect** (bot review
+  round 3): every `read_dir` entry was collected, and non-directory
+  entries consumed the 16 slots. **Resolved** — entries are filtered
+  to real non-symlink directories via `DirEntry::file_type` before
+  sorting and the cap, so non-directories can't consume slots and no
+  symlink is traversed.
 
 ## Accepted residuals
 

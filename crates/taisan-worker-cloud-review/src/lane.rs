@@ -1054,14 +1054,28 @@ fn contains_status_code(text: &str, code: &str) -> bool {
             ctx_start += 1;
         }
         let ctx = &text[ctx_start..i];
-        // `_error`-suffixed kind tokens ("session_error") are not the
-        // status context — the keyword must stand on its own.
-        ctx.contains("status")
-            || ctx.contains("code")
-            || ctx.contains("http")
-            || ctx.contains(" error")
-            || ctx.starts_with("error")
+        has_status_keyword(ctx)
     })
+}
+
+/// A status-context keyword standing on its own — the caller passes
+/// lowercased text, so "statuscode"/"errorcode" are listed explicitly
+/// to catch the common camelCase provider spellings. The character
+/// before must not be alphanumeric/underscore (so "barcode",
+/// "encoded", and "session_error" do not count) and the character
+/// after must not be alphanumeric/underscore either (so "https" and
+/// "statuses" do not count).
+fn has_status_keyword(ctx: &str) -> bool {
+    ["statuscode", "errorcode", "status", "code", "http", "error"]
+        .iter()
+        .any(|kw| {
+            ctx.match_indices(kw).any(|(j, _)| {
+                let before = ctx[..j].chars().next_back();
+                let after = ctx[j + kw.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
 }
 
 /// Whether any collected attempt event stream
@@ -1085,18 +1099,20 @@ fn attempts_carry_auth(results_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(&attempts_root) else {
         return false;
     };
-    let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    // Filter to real, non-symlink directories *before* the cap —
+    // `DirEntry::file_type` never traverses the link (same never-follow
+    // convention as `copy_tree`'s per-level check) and non-directory
+    // entries must not consume scan slots.
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        })
+        .map(|e| e.path())
+        .collect();
     dirs.sort();
     for path in dirs.into_iter().take(MAX_ATTEMPT_DIRS) {
-        // Same never-follow convention as `copy_tree`'s per-level
-        // check: a symlinked attempt directory is skipped, never
-        // descended.
-        let Ok(ft) = fs::symlink_metadata(&path).map(|m| m.file_type()) else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
         let window = read_window(&path.join("events.jsonl"), MAX_ATTEMPT_EVENTS_BYTES);
         if text_has_auth_marker(&String::from_utf8_lossy(&window)) {
             return true;
@@ -2518,6 +2534,14 @@ mod tests {
             (
                 json!({"outcome": "failed",
                        "detail": "run 3f0a401b9c2d failed with kinds: session_error"}),
+                json!({"result": "failed"}),
+            ),
+            // Words that merely *contain* a context keyword
+            // (barcode→code, encoded→code, https→http, session_error→
+            // error) are not status context either.
+            (
+                json!({"outcome": "failed",
+                       "detail": "request barcode 401 rejected; callback https 403 logged"}),
                 json!({"result": "failed"}),
             ),
         ] {
