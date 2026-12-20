@@ -510,6 +510,17 @@ impl ExecutorService {
                         "status": "started",
                         "process": {"evidence_ref": p.evidence_ref, "identity_digest": p.identity_digest},
                     }),
+                    // A record the settlement sweep already closed to
+                    // a durable proof names a verdict, not an
+                    // unresolved outcome: re-running admission answers
+                    // the dead-incarnation refusal the coordinator's
+                    // resend path adopts as never-started evidence
+                    // (#758) — the only shape `dispatch` can reach
+                    // past the fences, since a `stopped` binding can
+                    // never launch again.
+                    None if r.state == "stopped" && r.bound_incarnation_id != self.incarnation => {
+                        self.dispatch(command)
+                    }
                     None => json!({
                         "status": "unknown",
                         "reason": "process_identity_unavailable",
@@ -1486,6 +1497,22 @@ impl ExecutorService {
                 "status": "refused",
                 "reason": "request_identity_mismatch",
                 "diagnostic": "start names a different prepared set or launch configuration",
+            });
+        }
+        // A `stopped` binding can never start again, and one bound to
+        // a dead incarnation answers the same refusal a `prepared`
+        // binding does: the command names an incarnation this service
+        // does not run. The settlement sweep (#758) closes
+        // dead-incarnation residue to durable proofs — this answer is
+        // the verdict the coordinator's resend path adopts as
+        // never-started evidence, and it lands ahead of the
+        // stop-intent fence's `request_identity_mismatch`, which is
+        // ambiguous under any incarnation.
+        if record.state == "stopped" && record.bound_incarnation_id != self.incarnation {
+            return json!({
+                "status": "refused",
+                "reason": "incarnation_mismatch",
+                "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
         // Durable stop intent fences any delayed start — checked

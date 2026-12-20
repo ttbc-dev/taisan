@@ -857,8 +857,12 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     assert_eq!(receipt.result["status"], "prepared");
 
     // Reboot: a fresh service over the same state root mints a new
-    // incarnation. A new incarnation may not create a start for the
-    // bound request — typed refusal, never a liveness guess.
+    // incarnation. The settlement sweep (#758) closes the dead
+    // incarnation's `prepared` record — its start intent can never
+    // commit, so custody is provably absent — and the observe replays
+    // the durable `never_started` proof bound to the dead incarnation.
+    // A new incarnation may not create a start for the bound request
+    // either — typed refusal, never a liveness guess.
     let service2 =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service reboots");
     assert_ne!(service2.incarnation(), first_incarnation);
@@ -870,8 +874,9 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     let command = ExecutorCommandV1::new(id, "op-observe", OperationKind::Observe, json!({}))
         .expect("command");
     let receipt = issue_command(&service2, &command).expect("receipt");
-    assert_eq!(receipt.result["status"], "unknown");
-    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+    assert_eq!(receipt.result["proof"]["incarnation_id"], first_incarnation);
 
     let id = ExecutorIdentity {
         bound_incarnation_id: first_incarnation,
@@ -2659,11 +2664,11 @@ fn staged_credentials_are_removed_after_start_refusal_or_prepare_expiry() {
     );
 }
 
-/// A `prepared` record bound to a dead incarnation reaches the same
-/// removal point as a live-bound one: the incarnation filter must not
-/// strand its staged credential — a new incarnation cannot adopt a
-/// bound request, so after a restart the deadline sweep is the only
-/// removal path the file has.
+/// A `prepared` record bound to a dead incarnation can never launch —
+/// no incarnation may adopt a bound request — so the settlement sweep
+/// (#758) closes it to a `never_started` proof on the first pass and
+/// the staged credential's retention ends with that proof, the same
+/// removal point a live-bound record reaches at stop proof.
 #[test]
 fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential() {
     let dir = test_dir("cred-dead-incarnation");
@@ -2704,8 +2709,10 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
     drop(service_a);
 
     // The reboot mints a fresh incarnation; the record stays bound to
-    // the dead one. Before the bound deadline the file keeps the same
-    // retention a live-bound record has.
+    // the dead one — and the first command's settlement pass closes
+    // it: `prepared` can never produce a writer (its start intent can
+    // never commit), so the `never_started` proof lands and the staged
+    // credential's retention ends with it.
     let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port))
         .expect("service reboots");
     assert_ne!(service_b.incarnation(), incarnation_a);
@@ -2715,25 +2722,18 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
         OperationKind::Observe,
         json!({}),
     );
-    assert!(
-        staged.is_file(),
-        "a dead-incarnation prepared record keeps the same retention as a live-bound one until expiry"
-    );
-
-    // Past the bound deadline the record can never launch under any
-    // incarnation — the next sweep releases the staged credential.
-    while now_ms() <= deadline * 1000 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let _ = issue(
-        &service_b,
-        "op-observe-2",
-        OperationKind::Observe,
-        json!({}),
+    let proof = service_fixture_state(&dir)
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("never_started proof");
+    assert_eq!(proof.manner, "never_started");
+    assert_eq!(
+        proof.incarnation_id, incarnation_a,
+        "the proof binds the dead incarnation the record is bound to"
     );
     assert!(
         !staged.exists(),
-        "a prepared record bound to a dead incarnation releases its staged credential at expiry"
+        "a prepared record bound to a dead incarnation releases its staged credential at settlement"
     );
 }
 
@@ -3072,6 +3072,637 @@ fn an_unverifiable_group_member_is_never_a_silent_stopped() {
             .state,
         "started"
     );
+}
+
+// ---------------------------------------------------------------------
+// Dead-incarnation settlement sweep (#758)
+//
+// A binding whose `bound_incarnation_id` is not the serving
+// incarnation's is re-evaluated on every command: provable custody
+// closes to a durable `stopped` proof bound to the dead incarnation —
+// `never_started` for a `prepared` record, `exit` for a recorded
+// identity set inspected gone, `swept` for an unrecorded spawn whose
+// directory tree enumerates completely empty — and ambiguous custody
+// stays fail-closed forever.
+// ---------------------------------------------------------------------
+
+/// A scripted process table with the declaration probe every
+/// `prepare` drives.
+fn scripted_port() -> ScriptedProcessControl {
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    port
+}
+
+fn booted_service(config: &EndpointConfig, port: &ScriptedProcessControl) -> ExecutorService {
+    ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service")
+}
+
+/// The identity a coordinator resends for a dead-incarnation binding:
+/// the current request defaults bound to the recorded incarnation.
+fn dead_identity(service: &ExecutorService, incarnation: &str) -> ExecutorIdentity {
+    ExecutorIdentity {
+        bound_incarnation_id: incarnation.into(),
+        ..identity(service)
+    }
+}
+
+/// The incident shape: a recorded start whose spawn outcome never
+/// durably landed — `live_unknown`, no process record — on a
+/// incarnation that is now dead. The request's directory tree is the
+/// only working directory the launch could have spawned into; its
+/// complete empty enumeration proves nothing attributable survives,
+/// so the sweep closes the binding to a `swept` proof that frees the
+/// single execution slot.
+#[test]
+fn the_sweep_settles_a_dead_incarnations_unrecorded_start_and_frees_the_slot() {
+    let dir = test_dir("sweep-unrecorded");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The spawn ran but its outcome was never recorded — and the
+    // writer is gone before any incarnation can prove it.
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    assert_ne!(service2.incarnation(), first_incarnation);
+    // The first command on the new incarnation runs the sweep.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"], first_incarnation,
+        "the proof binds the incarnation that held the start — what the coordinator's terminal path releases"
+    );
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(proof.manner, "swept");
+    assert_eq!(proof.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // The reclaimed slot admits the next request's start.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+}
+
+/// The slot holder the sweep must never touch: a live writer bound to
+/// the serving incarnation, recorded leader alive, inside its bound
+/// deadline. Re-running the sweep changes nothing — no proof, no
+/// signal, the record stays `started`.
+#[test]
+fn a_live_writer_within_its_deadline_is_never_swept() {
+    let fx = fixture("sweep-live-writer");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "running");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live writer inside its bound deadline is never released"
+    );
+    assert!(
+        fx.port.signals().is_empty(),
+        "the sweep signals nothing on a live in-deadline writer"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started"
+    );
+}
+
+/// The unrecorded-spawn arm's fail-closed side: the dead
+/// incarnation's start left a live process in the request's
+/// directory tree — custody is attributable, so the sweep writes no
+/// proof and the slot stays held. A scan that cannot prove
+/// completeness fails closed the same way.
+#[test]
+fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
+    let dir = test_dir("sweep-survivor");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The writer the endpoint never recorded is still alive in the
+    // request's workspace — custody is uncertain, never absent.
+
+    let service2 = booted_service(&config, &port);
+    // First pass: the enumeration cannot prove completeness.
+    port.fail_next_directory_scan("process table read unavailable");
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "an incomplete custody enumeration never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Second pass: the complete enumeration finds the attributable
+    // survivor — ambiguous custody, still no proof.
+    let observe2 = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe2).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live attributable process in the request tree never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // The held slot still refuses a second writer.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(port.spawn_calls(), 1);
+}
+
+/// Boot reconciliation: every residue the dead incarnation left
+/// settles on the first pass — a `prepared` record is provably
+/// never-started (its start intent can never commit now), and a
+/// `started` record whose recorded leader and identity set inspected
+/// gone is proven terminated.
+#[test]
+fn stale_bindings_settle_on_boot() {
+    let dir = test_dir("sweep-boot");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    // Request A: started under the first incarnation, leader since gone.
+    let _ = prepare(&service, "op-prepare-a", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start-a", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    // Request B: staged but never started — `prepared` holds the
+    // reservation without any process question at all.
+    let lc = launch_config(deadline);
+    let b_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service)
+    };
+    let prepare_b = ExecutorCommandV1::new(
+        b_identity.clone(),
+        "op-prepare-b",
+        OperationKind::Prepare,
+        prepare_payload(&lc),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &prepare_b).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let service2 = booted_service(&config, &port);
+    // One command is enough — the sweep settles every foreign record
+    // before dispatching it.
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            request_id: "e-9:inv:9".into(),
+            invocation_id: "inv-42".into(),
+            request_digest: sha256_hex("taisan.test.request", b"other"),
+            ..dead_identity(&service2, &first_incarnation)
+        },
+        "op-observe-b",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+
+    let proof_a = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("exit proof");
+    assert_eq!(proof_a.manner, "exit");
+    assert_eq!(proof_a.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    let proof_b = state
+        .stop_proof("e-9:inv:9")
+        .expect("proof")
+        .expect("never_started proof");
+    assert_eq!(proof_b.manner, "never_started");
+    assert_eq!(proof_b.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request("e-9:inv:9")
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// A re-driven start for a settled binding converges to one answer:
+/// `refused:incarnation_mismatch` — the verdict the coordinator's
+/// resend path adopts as never-started evidence — whether the
+/// redelivery replays the recorded (unreceipted) operation or mints a
+/// fresh operation id. No second spawn, no second outcome.
+#[test]
+fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
+    let dir = test_dir("sweep-redelivery");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+
+    // Model the incident's durable gap: the start operation is
+    // recorded but its receipt never landed (`receipt_body: null`).
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    let service2 = booted_service(&config, &port);
+    // Sweep the binding first (any command triggers it).
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // The resend of the recorded start operation — an unreceipted
+    // replay re-runs admission, which names the settled verdict.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // A fresh operation id redriving the same start reaches the same
+    // answer through dispatch — one settled outcome either way.
+    let start_again = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The incident's own consumer: after the sweep reclaims the slot a
+/// dead-incarnation verify binding held, a subsequent verify
+/// invocation prepares and dispatches the verifier normally.
+#[test]
+fn a_verify_invocation_dispatches_after_the_sweep_reclaims_the_slot() {
+    let dir = test_dir("sweep-verify");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let ep_config = verify_endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&ep_config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let config = verify_launch_config(deadline);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+
+    let service2 = booted_service(&ep_config, &port);
+    // The dead-incarnation verify binding sweeps to `swept`.
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            bound_incarnation_id: first_incarnation.clone(),
+            ..verify_identity(&service2, &task_bytes)
+        },
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .request(VERIFY_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // A subsequent verify invocation dispatches its verifier.
+    let task2_bytes = verify_task_body("inv-v2/patch", "", &produced, argv_set, vec![]);
+    let config2 = verify_launch_config(deadline);
+    let identity2 = ExecutorIdentity {
+        request_id: "verify/inv-v2/patch".into(),
+        invocation_id: "verify/inv-v2/patch".into(),
+        request_digest: sha256_hex("taisan.test.request", &task2_bytes),
+        ..verify_identity(&service2, &task2_bytes)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        identity2.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task2_bytes, &bundle, &config2),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        identity2,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    let commands = port.spawned_commands();
+    assert!(
+        commands
+            .last()
+            .is_some_and(|c| c.contains("taisan-verifier") && c.contains(" run ")),
+        "the verifier dispatched for the reclaimed slot: {commands:?}"
+    );
+}
+
+/// The sweep is idempotent: once a binding is settled, further passes
+/// change nothing — the durable proof replays, no record regresses,
+/// nothing signals or respawns.
+#[test]
+fn the_sweep_is_idempotent_across_passes() {
+    let dir = test_dir("sweep-idempotent");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let _ = start(&service, "op-start", deadline);
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command")
+    };
+    let receipt = issue_command(&service2, &observe("op-observe")).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+
+    // A second and third pass over the settled binding: identical
+    // durable state, identical answers.
+    let receipt2 = issue_command(&service2, &observe("op-observe-2")).expect("receipt");
+    assert_eq!(receipt2.result["status"], "stopped");
+    let receipt3 = issue_command(&service2, &observe("op-observe-3")).expect("receipt");
+    assert_eq!(receipt3.result["status"], "stopped");
+
+    let proof_again = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(
+        proof_again.proof_digest, proof.proof_digest,
+        "the durable proof is written once and replays"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert_eq!(port.spawn_calls(), 1);
 }
 
 // ---------------------------------------------------------------------

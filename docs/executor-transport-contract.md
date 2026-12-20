@@ -298,14 +298,19 @@ bound incarnation. It may not create a new start or infer process exit from
 reboot.
 
 A `stopped` proof's `manner` names how the terminal state was proven:
-`signaled`, `exit`, or `never_started`. The last applies when durable stop
-intent lands on a `prepared` record — start intent commits before spawn
-(identity before effect), so such a record can never have produced a
-process; the proof carries no leader or snapshot identities, binds the
-record's incarnation like every `stopped` answer, and advances the record
-to `stopped`. Both `request_stop` and `observe` return it for that shape,
-so a coordinator driving residue to its verdict closes the reservation the
-`prepared` record held (#756).
+`signaled`, `exit`, `never_started`, or `swept`. `never_started` applies
+when durable stop intent lands on a `prepared` record — start intent
+commits before spawn (identity before effect), so such a record can never
+have produced a process; the proof carries no leader or snapshot
+identities, binds the record's incarnation like every `stopped` answer,
+and advances the record to `stopped`. Both `request_stop` and `observe`
+return it for that shape, so a coordinator driving residue to its verdict
+closes the reservation the `prepared` record held (#756). `swept` is the
+incarnation-settlement sweep's close of a `live_unknown`/`started` record
+whose spawn outcome never durably landed: the bound incarnation is dead
+and a complete custody enumeration of the request's directory tree finds
+no process attributable to it — honest that no writer exists, never that
+the spawn never ran (#758, §8).
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
@@ -742,6 +747,24 @@ new incarnation cannot adopt the old request, clear its reservation, or fence
 the old process by declaration alone. Recovery uses the normal Core path and
 a new request identity only after the old writer is proven stopped and
 unresolved effects satisfy their existing release guards.
+
+The endpoint runs a settlement sweep on boot and periodically (#758): a
+request record whose `bound_incarnation_id` differs from the serving
+incarnation is re-evaluated for custody, because a dead-incarnation residue
+can otherwise hold the single execution slot without expiry. The sweep
+settles only provable shapes to a durable `stopped` proof the coordinator's
+terminal path adopts: a `prepared` record is provably never-started (start
+intent commits before spawn, so none ever ran, and the binding can never
+launch — its incarnation is dead and no new incarnation may adopt it); a
+recorded leader and identity set inspected gone is proven terminated; a
+`live_unknown`/`started` record with no process record is proven terminated
+only by a complete empty custody enumeration of the request's directory
+tree. A live recorded leader keeps the slot until its recorded deadline
+enforces, and an occupant, an inconclusive inspection, or an incomplete
+enumeration stays fail-closed — the sweep never releases on pid-absence,
+elapsed time, or incarnation identity alone. A replayed `start` for a
+settled dead-incarnation record answers `refused:incarnation_mismatch`;
+`observe` and `request_stop` replay the durable proof.
 
 ## 9. Refusal and failure vocabulary
 

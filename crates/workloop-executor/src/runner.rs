@@ -2419,19 +2419,6 @@ impl Runner {
             return;
         };
         for record in requests {
-            // A `prepared` request whose bound deadline already passed
-            // can never launch — `launch` refuses it the same
-            // `limit_exceeded` — so its staged credential's retention
-            // ends here instead of lingering for an acknowledgement
-            // that may never arrive. This holds whatever incarnation
-            // bound the record: a new incarnation cannot adopt a bound
-            // request, and at expiry no incarnation can launch it, so
-            // a record orphaned by a restart reaches the same removal
-            // point instead of keeping the file forever.
-            if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
-                self.release_credential(&record);
-                continue;
-            }
             // A `collected` record's staged bodies are retained for
             // the acknowledgement, but only for a bounded window
             // anchored on the collection record's own timestamp
@@ -2442,9 +2429,8 @@ impl Runner {
             // stays `collected`: a late `op_acknowledge` still
             // digests against the durable collection identity,
             // commits its tombstone, and answers `acknowledged`.
-            // Like the `prepared` release this runs before the
-            // incarnation check — a record orphaned by a restart
-            // reaches the same removal point.
+            // This runs before the incarnation check — a record
+            // orphaned by a restart reaches the same removal point.
             if record.state == "collected" {
                 match self.state.collection(&record.request_id) {
                     Ok(Some(collection))
@@ -2462,7 +2448,31 @@ impl Runner {
                 }
                 continue;
             }
+            // Settlement sweep for a binding whose bound incarnation
+            // is dead (#758): the endpoint re-evaluates custody from
+            // its own durable records and the process table, so a
+            // dead-incarnation residue can never hold the single
+            // execution slot without expiry. Provable shapes settle
+            // to the durable `stopped` proof the coordinator's
+            // terminal path adopts; ambiguous custody stays
+            // fail-closed — the sweep never releases on
+            // pid-absence, elapsed time, or incarnation identity
+            // alone.
             if record.bound_incarnation_id != current_incarnation {
+                self.settle_dead_incarnation(&record);
+                continue;
+            }
+            // A `prepared` request whose bound deadline already passed
+            // can never launch — `launch` refuses it the same
+            // `limit_exceeded` — so its staged credential's retention
+            // ends here instead of lingering for an acknowledgement
+            // that may never arrive. (A `prepared` record bound to a
+            // dead incarnation reaches full settlement above instead:
+            // it can never launch, so its `never_started` proof —
+            // which releases the credential the same way — is the
+            // terminal close.)
+            if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
+                self.release_credential(&record);
                 continue;
             }
             if !record.is_live() {
@@ -2472,6 +2482,154 @@ impl Runner {
                 continue;
             };
             let _ = self.enforce_deadline(&record, &process);
+        }
+    }
+
+    /// The dead-incarnation settlement sweep's per-record arm (#758):
+    /// re-evaluate a binding whose `bound_incarnation_id` is not this
+    /// service's incarnation and close it to durable terminal evidence
+    /// when custody is provable — never on pid-absence, elapsed time,
+    /// or heartbeat-miss alone. Provable shapes:
+    ///
+    /// - `prepared`: start intent (`live_unknown`) was never
+    ///   committed, so `launch` never ran and no spawn can exist —
+    ///   the binding is provably never-started, and it can never
+    ///   launch now (the bound incarnation is dead; a new incarnation
+    ///   cannot adopt it). Durable stop intent plus the `prepared`
+    ///   record is the `never_started` proof the request_stop path
+    ///   writes (#756).
+    /// - `started`/`live_unknown` with a process record: recorded
+    ///   identities answer custody — all inspected gone proves
+    ///   termination (`exit` proof); a live recorded leader keeps the
+    ///   slot until the recorded local deadline enforces it.
+    /// - `started`/`live_unknown` with no process record: the dead
+    ///   incarnation's start was dispatched but its spawn outcome
+    ///   never durably landed — custody is the process table, not
+    ///   the record. The request's own directory tree is the only
+    ///   working directory its launch could have spawned into, so a
+    ///   complete empty enumeration proves nothing attributable
+    ///   survives (`swept` proof); an occupant — or a scan that
+    ///   cannot prove completeness — stays fail-closed.
+    fn settle_dead_incarnation(&self, record: &RequestRecord) {
+        // A durable proof is terminal evidence — replay-safe no-op
+        // except repairing a record advance a torn pass could have
+        // lost.
+        if self
+            .state
+            .stop_proof(&record.request_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            if record.is_live() || record.state == "prepared" {
+                let mut advanced = record.clone();
+                advanced.state = "stopped".into();
+                let _ = self.state.put_request(&advanced);
+            }
+            return;
+        }
+        match record.state.as_str() {
+            "prepared" => {
+                // The stop intent the `never_started` proof rests on:
+                // durable intent before the terminal claim, the same
+                // ordering the request_stop path runs. An intent that
+                // already committed — a torn request_stop — keeps its
+                // recorded operation id; only an absent one is written.
+                if self
+                    .state
+                    .stop_intent(&record.request_id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let intent = crate::state::StopIntent {
+                        operation_id: "incarnation-settlement".into(),
+                        recorded_at_unix_seconds: Self::now_seconds(),
+                        state: "requested".into(),
+                    };
+                    let _ = self.state.put_stop_intent(&record.request_id, &intent);
+                }
+                if self
+                    .state
+                    .stop_intent(&record.request_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let _ = self.prove_never_started(record, "");
+                }
+            }
+            "started" | "live_unknown" => match self.state.process(&record.request_id) {
+                Ok(Some(process)) => self.settle_dead_incarnation_process(record, &process),
+                Ok(None) => self.settle_dead_incarnation_unrecorded(record),
+                // An unreadable process record is ambiguous custody —
+                // fail closed and re-read on the next pass.
+                Err(_) => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// The recorded-identity custody arm: inspect the recorded
+    /// leader, then the recorded descendant set plus live group
+    /// members — the same sequence `observe` runs for its own
+    /// incarnation. A proven-gone set earns the `exit` proof; a live
+    /// remainder answers to the recorded deadline, not the sweep.
+    fn settle_dead_incarnation_process(&self, record: &RequestRecord, process: &ProcessRecord) {
+        match self.port.inspect(&process.leader) {
+            ProcessEvidence::Alive { .. } => {
+                // A writer the endpoint can prove live holds the slot
+                // until its recorded deadline — the same bound the
+                // current-incarnation arm enforces.
+                let _ = self.enforce_deadline(record, process);
+            }
+            ProcessEvidence::Stopped { exit_code, .. } => {
+                let mut updated = process.clone();
+                if updated.leader_exit_code.is_none() {
+                    updated.leader_exit_code = Some(exit_code);
+                    let _ = self.state.put_process(&record.request_id, &updated);
+                }
+                match self.remaining_identities(&updated) {
+                    // The recorded leader is proven gone and every
+                    // recorded identity inspected stopped — the dead
+                    // incarnation's writer is proven terminated.
+                    Ok(alive) if alive.is_empty() => {
+                        let _ = self.prove_stopped(record, &updated, "exit", "");
+                    }
+                    // Surviving recorded members still run on the
+                    // authorized interval — a dead leader does not
+                    // exempt the request's identity set from its
+                    // bound deadline.
+                    Ok(_) => {
+                        let _ = self.enforce_deadline(record, &updated);
+                    }
+                    // An inconclusive custody read is never absence.
+                    Err(_) => {}
+                }
+            }
+            ProcessEvidence::Unknown { .. } => {}
+        }
+    }
+
+    /// The unrecorded-spawn custody arm: `live_unknown`/`started`
+    /// with no process record means the dead incarnation's start was
+    /// dispatched but its spawn outcome never durably landed — an
+    /// unrecorded writer may exist. The request's directory tree is
+    /// the only working directory its launch could have spawned
+    /// into, and the dead incarnation can never spawn again, so a
+    /// complete empty enumeration is stable proof nothing
+    /// attributable survives — the endpoint-side existence check the
+    /// settlement contract names. An occupant — or a scan that
+    /// cannot prove completeness — stays fail-closed and is
+    /// re-read on the next pass.
+    fn settle_dead_incarnation_unrecorded(&self, record: &RequestRecord) {
+        let Ok(dir) = self.request_dir(record).canonicalize() else {
+            return;
+        };
+        if let Ok(occupants) = self.port.processes_in_directory(&dir)
+            && occupants.is_empty()
+        {
+            let _ = self.prove_swept(record);
         }
     }
 
@@ -2767,8 +2925,35 @@ impl Runner {
     /// coordinator adopts it through the normal terminal path and
     /// releases the slot the `prepared` residue held (#756).
     fn prove_never_started(&self, record: &RequestRecord, operation_id: &str) -> StopProof {
+        self.prove_unrecorded(record, "never_started", operation_id)
+    }
+
+    /// The settlement sweep's terminal proof (#758): a `live_unknown`/
+    /// `started` record whose start outcome never durably landed, on a
+    /// dead incarnation, with a complete empty custody enumeration of
+    /// the request's directory tree — the spawn question the durable
+    /// record can never answer resolved by the endpoint's own
+    /// existence check. `swept` is honest about what was proven:
+    /// nothing attributable to this request survives, not that the
+    /// spawn never ran. It binds the record's incarnation like every
+    /// `stopped` answer so the coordinator adopts it through the
+    /// normal terminal path.
+    fn prove_swept(&self, record: &RequestRecord) -> StopProof {
+        self.prove_unrecorded(record, "swept", "")
+    }
+
+    /// Persist a `stopped` proof carrying no recorded identities,
+    /// release the request's staged grants, and advance the record to
+    /// `stopped` — the shared tail of the `never_started` and `swept`
+    /// proofs.
+    fn prove_unrecorded(
+        &self,
+        record: &RequestRecord,
+        manner: &str,
+        operation_id: &str,
+    ) -> StopProof {
         let mut proof = StopProof {
-            manner: "never_started".into(),
+            manner: manner.into(),
             leader_identity_digest: String::new(),
             snapshot_digest: String::new(),
             incarnation_id: record.bound_incarnation_id.clone(),

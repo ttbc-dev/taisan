@@ -306,9 +306,14 @@ pub struct StopIntent {
 /// The durable stop proof (contract §4, §5): every recorded identity
 /// inspected gone, bound to the incarnation that ran them. `manner`
 /// is `signaled` (request_stop path), `exit` (natural exit proved by
-/// inspection), or `never_started` (a `prepared` record closed by
+/// inspection), `never_started` (a `prepared` record closed by
 /// durable stop intent — the identity set is empty by construction,
-/// not by inspection).
+/// not by inspection), or `swept` (the dead-incarnation settlement
+/// sweep's close of a `live_unknown`/`started` record whose spawn
+/// outcome never durably landed: the bound incarnation is dead and
+/// a complete custody enumeration of the request's directory tree
+/// finds nothing attributable alive — honest that no process exists,
+/// never that the spawn never ran; #758).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopProof {
