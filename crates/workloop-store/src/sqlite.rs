@@ -3068,25 +3068,27 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
         transport_retries_used: row.get(2)?,
         equivalent_failure_streak: row.get(3)?,
         equivalent_signature: row.get(4)?,
-        automatic_seconds_used: row.get::<_, i64>(5)? as u64,
-        first_dispatch_unix_seconds: row.get(6)?,
-        last_dispatch_unix_seconds: row.get(7)?,
-        last_progress_unix_seconds: row.get(8)?,
-        human_wait_seconds_total: row.get::<_, i64>(9)? as u64,
+        // `automatic_seconds_used` stays unselected: the column is a
+        // retired slot (#817); the consumed figure derives from
+        // `first_dispatch_unix_seconds` and `human_wait_seconds_total`.
+        first_dispatch_unix_seconds: row.get(5)?,
+        last_dispatch_unix_seconds: row.get(6)?,
+        last_progress_unix_seconds: row.get(7)?,
+        human_wait_seconds_total: row.get::<_, i64>(8)? as u64,
         last_progress_basis: row
-            .get::<_, Option<String>>(10)?
+            .get::<_, Option<String>>(9)?
             .and_then(|s| MaterialProgressBasis::parse(&s)),
         // NULL on rows migrated from a pre-cursor store — the pair then
         // sorts least-recently-serviced until its first service lands.
         merge_check_services: row
-            .get::<_, Option<String>>(11)?
+            .get::<_, Option<String>>(10)?
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
         // Same NULL decode: a source on a migrated row sorts
         // least-recently-serviced until its first service lands (#809).
         source_refresh_services: row
-            .get::<_, Option<String>>(12)?
+            .get::<_, Option<String>>(11)?
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
@@ -3094,7 +3096,7 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
 }
 
 const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used, \
-    equivalent_failure_streak, equivalent_signature, automatic_seconds_used, \
+    equivalent_failure_streak, equivalent_signature, \
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
@@ -5201,19 +5203,18 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "INSERT INTO work_usage (work_id, fix_invocations_used, \
                      transport_retries_used, equivalent_failure_streak, \
-                     equivalent_signature, automatic_seconds_used, \
+                     equivalent_signature, \
                      first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
                      merge_check_services, source_refresh_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
                         usage.transport_retries_used,
                         usage.equivalent_failure_streak,
                         usage.equivalent_signature,
-                        usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
                         usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,
@@ -6456,12 +6457,12 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "UPDATE work_usage SET fix_invocations_used=?2, \
                      transport_retries_used=?3, equivalent_failure_streak=?4, \
-                     equivalent_signature=?5, automatic_seconds_used=?6, \
-                     first_dispatch_unix_seconds=?7, \
-                     last_dispatch_unix_seconds=?8, \
-                     last_progress_unix_seconds=?9, \
-                     human_wait_seconds_total=?10, last_progress_basis=?11, \
-                     merge_check_services=?12, source_refresh_services=?13 \
+                     equivalent_signature=?5, \
+                     first_dispatch_unix_seconds=?6, \
+                     last_dispatch_unix_seconds=?7, \
+                     last_progress_unix_seconds=?8, \
+                     human_wait_seconds_total=?9, last_progress_basis=?10, \
+                     merge_check_services=?11, source_refresh_services=?12 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -6469,7 +6470,6 @@ impl TxView for Tx<'_> {
                         usage.transport_retries_used,
                         usage.equivalent_failure_streak,
                         usage.equivalent_signature,
-                        usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
                         usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,

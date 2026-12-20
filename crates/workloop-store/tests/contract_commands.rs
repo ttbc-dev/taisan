@@ -18437,6 +18437,185 @@ fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
     );
 }
 
+// ---- #817: the retired work_usage.automatic_seconds_used column ----
+
+/// #817 — the reported checkup discrepancy, reproduced: a bare read of
+/// the `work_usage.automatic_seconds_used` column always sees the zero
+/// default while the consumed figure every gate enforces — elapsed
+/// since first dispatch minus recorded human-decision waiting — can
+/// exceed the ceiling. The column is a retired slot, not a projection
+/// of the consumed figure: it is never written and never read.
+#[test]
+fn the_stored_automatic_seconds_column_stays_at_its_zero_default() {
+    let root = temp_root("auto-seconds-col-retired");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 50);
+
+    // The checkup's read: the raw column.
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored, 0,
+        "the retired column is never written — its zero is not a consumed figure"
+    );
+
+    // The authoritative read: the derived figure, `limit + 50` here,
+    // is what enforcement charges — the sweep settles the ceiling and
+    // the retry refusal names the consumed seconds.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("as2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{} s used of {} s limit", limit + 50, limit)),
+        "enforcement names the derived figure, not the column: {evidence}"
+    );
+}
+
+/// #817: a nonzero figure planted in the retired column — the shape a
+/// legacy or externally-written row could carry — is never read into
+/// accounting, and usage writes leave it untouched.
+#[test]
+fn a_nonzero_stored_automatic_seconds_column_is_never_read() {
+    let root = temp_root("auto-seconds-col-ignored");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as3"), NOW).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE work_usage SET automatic_seconds_used=99999999 WHERE work_id=?1",
+        [&work_id.0],
+    )
+    .unwrap();
+
+    // A usage-row write leaves the planted figure untouched — the
+    // column is write-retired as well.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW - 100);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let stored: i64 = conn
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 99999999, "usage writes never touch the column");
+
+    // The planted figure never reaches enforcement: the derived
+    // 100 consumed seconds are far inside the ceiling, so the sweep
+    // leaves the Execution queued.
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert!(e.terminal_code.is_none());
+}
+
+/// #817: the derivation — not the column — carries the consumed figure
+/// across a store reopen: recorded human-decision waiting still
+/// subtracts from elapsed, the ceiling still fires on the derived
+/// figure, and the ledger `usage_after` snapshot no longer echoes the
+/// retired column.
+#[test]
+fn the_derived_automatic_seconds_survive_a_store_reopen() {
+    let root = temp_root("auto-seconds-reopen");
+    let db = root.join("store.db");
+    let work_id;
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("as6"), NOW).unwrap(),
+        );
+        work_id = w;
+        e1 = e;
+        // 14,600 elapsed seconds, 100 recorded as human waiting →
+        // derived consumption 14,500, over the 14,400 ceiling.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - 14_600);
+                usage.human_wait_seconds_total = 100;
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+    }
+
+    // The reopened store reads the same derivation: the sweep fires
+    // the ceiling on the derived 14,500.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // An extension lifting the limit to exactly the derived figure is
+    // refused naming it — the excluded 100 seconds of human waiting
+    // are still charged out, across the reopen.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as7", &work_id, 1, 100, "lands exactly on consumed"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("automatic_seconds_used 14500")),
+        "the refusal names the derived figure across the reopen: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // A clearing extension is accepted — and its ledger snapshot
+    // carries no retired-column echo.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as8", &work_id, 1, 200, "clears the derived figure"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.usage_after.get("automatic_seconds_used").is_none(),
+        "the retired column leaves no misleading zero in the ledger snapshot: {}",
+        row.usage_after
+    );
+}
+
 /// #709: the rationale lands verbatim on the durable ledger, so it is
 /// byte-bounded like the resume note — an over-bound text is a typed
 /// `invalid_request` refusal whose evidence names a length and a

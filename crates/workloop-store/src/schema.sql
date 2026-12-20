@@ -148,6 +148,12 @@ CREATE TABLE IF NOT EXISTS work_usage (
     transport_retries_used INTEGER NOT NULL DEFAULT 0,
     equivalent_failure_streak INTEGER NOT NULL DEFAULT 0,
     equivalent_signature TEXT,
+    -- Retired slot (#817): consumed automatic seconds are derived at
+    -- read time from first_dispatch/human_wait below — nothing reads
+    -- or writes this column. Kept so existing stores stay format-
+    -- compatible; reads must use the derivation, never this value.
+    -- Dropping the column outright is a store-format decision needing
+    -- its own user_version consideration, not an additive change.
     automatic_seconds_used INTEGER NOT NULL DEFAULT 0,
     first_dispatch_unix_seconds INTEGER,
     -- The latest invocation-request admission; the no-progress clock
