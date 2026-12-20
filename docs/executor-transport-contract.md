@@ -330,7 +330,12 @@ through the replay of an operation whose receipt was lost. The durable proof
 is the commit point for the terminal record state: the record's advance to
 `stopped` and the release of its staged grants only follow the proof commit,
 so a lost proof write leaves the record in its provable state for the next
-pass rather than freeing the slot without terminal evidence.
+pass rather than freeing the slot without terminal evidence. The `stopped`
+answer itself is held to the same rule: it is produced only when the durable
+proof is committed and bound to a proving operation — a prove or binding
+write that cannot land answers `unknown`/`unavailable` and leaves the record
+provable, because a stored `stopped` receipt replays byte-for-byte and a
+`stopped` answer over uncommitted evidence could never authorize collection.
 
 Cancellation remains a Core decision. Core records cancellation before it
 sends `request_stop`. If no start was authorized, Core refuses later starts

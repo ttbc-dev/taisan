@@ -3552,6 +3552,245 @@ fn a_replayed_request_stop_binds_a_swept_proof_to_its_operation() {
     assert_eq!(receipt.result["status"], "collected");
 }
 
+/// The `stopped` answer itself is backed by the committed proof:
+/// when the prove's `put_stop_proof` cannot land, observe must
+/// answer the transient `unavailable` and leave the record in its
+/// provable state — never store a `stopped` receipt no collect can
+/// authorize (the stored receipt replays byte-for-byte forever).
+#[test]
+fn a_lost_proof_commit_on_observe_answers_unavailable() {
+    let fx = fixture("observe-lost-proof-commit");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    fx.port.exit_all(0);
+
+    // Only the proof commit fails — the directory blocker breaks the
+    // atomic rename while the record advance could still land.
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no `stopped` answer without committed evidence — the slot stays held"
+    );
+
+    // The write lands again: a fresh operation re-runs the prove and
+    // earns the real `stopped` answer.
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "exit");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The same commit-point gate on the request_stop dispatch: a proof
+/// commit that cannot land answers `unavailable` with the intent
+/// still `requested` and the record still provable — never `proven`
+/// intent plus a `stopped` record over missing evidence.
+#[test]
+fn a_lost_proof_commit_on_request_stop_holds_the_intent_and_slot() {
+    let fx = fixture("stop-lost-proof-commit");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    fx.port.exit_all(0);
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the slot stays held while the terminal evidence is unwritten"
+    );
+    assert_eq!(
+        fx.state
+            .stop_intent(REQUEST_ID)
+            .expect("intent")
+            .expect("stop intent")
+            .state,
+        "requested",
+        "the intent is not marked proven over a proof that never committed"
+    );
+
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = issue(
+        &fx.service,
+        "op-stop-2",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The replay half of the answer's commit point: a durable proof
+/// whose `proving_operation_id` is still unbound — the sweep's own
+/// write — must not earn a `stopped` answer while the adoption
+/// write cannot land; the replay answers the transient
+/// `unavailable`, and the same replay binds and answers `stopped`
+/// once writes land again.
+#[test]
+#[cfg(unix)]
+fn a_replayed_stop_on_an_unbound_proof_answers_unavailable_until_it_binds() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("sweep-replayed-stop-unbound");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // The unreceipted RequestStop is recorded before the sweep runs.
+    let stop_command = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let op = OpRecord {
+        operation_id: "op-stop".into(),
+        operation_kind: OperationKind::RequestStop.as_str().into(),
+        command_body_b64: workloop_executor::auth::base64_nopad_encode(
+            &stop_command.to_canonical_bytes().expect("canonical"),
+        ),
+        command_digest: stop_command.command_digest.clone(),
+        receipt_body_b64: None,
+        receipt_digest: None,
+    };
+    state.put_operation(REQUEST_ID, &op).expect("seed op");
+
+    // A command for a different request runs the sweep without any
+    // operation adopting the proof: `swept` lands unbound.
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&launch_config(deadline)),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(
+        state
+            .stop_proof(REQUEST_ID)
+            .expect("proof")
+            .expect("swept proof")
+            .proving_operation_id,
+        "",
+        "the sweep's proof is committed but proves no operation yet"
+    );
+
+    // The request dir refuses the adoption write — the replay must
+    // not answer `stopped` over a proof collect cannot authorize.
+    let request_dir = state.request_path(REQUEST_ID);
+    let original = std::fs::metadata(&request_dir).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o500);
+    std::fs::set_permissions(&request_dir, read_only).unwrap();
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+
+    // The op's `unknown` answer is durable like every receipt — the
+    // resend replays it; a fresh operation id runs the adoption anew,
+    // binds the proof, and earns the `stopped` collect authorizes.
+    std::fs::set_permissions(&request_dir, original).unwrap();
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    let stop2 = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop-2",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &stop2).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .stop_proof(REQUEST_ID)
+            .expect("proof")
+            .expect("swept proof")
+            .proving_operation_id,
+        "op-stop-2"
+    );
+}
+
 /// The slot holder the sweep must never touch: a live writer bound to
 /// the serving incarnation, recorded leader alive, inside its bound
 /// deadline. Re-running the sweep changes nothing — no proof, no

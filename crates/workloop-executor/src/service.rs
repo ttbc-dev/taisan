@@ -545,15 +545,28 @@ impl ExecutorService {
                         // observe and request_stop dispatch paths
                         // do, so a collect naming this operation's
                         // receipt finds its authorization on the
-                        // proving operation. A torn-away record
-                        // still answers `stopped` — the proof is
-                        // the terminal evidence.
-                        let proof = match &record {
-                            Some(r) => self.runner.finalize_proof(r, proof, &command.operation_id),
-                            None => proof,
-                        };
-                        let sequence = self.next_sequence(&command.request_id);
-                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                        // proving operation.
+                        if let Some(r) = &record {
+                            let _ = self.runner.finalize_proof(r, proof, &command.operation_id);
+                        }
+                        // `stopped` is only ever backed by a
+                        // committed, operation-bound durable proof:
+                        // a finalize write that could not land
+                        // leaves the proof unbound, and answering
+                        // `stopped` then stores a receipt no collect
+                        // can ever authorize — the answer is the
+                        // transient `unavailable` instead.
+                        match self.state.stop_proof(&command.request_id).ok().flatten() {
+                            Some(proof) if !proof.proving_operation_id.is_empty() => {
+                                let sequence = self.next_sequence(&command.request_id);
+                                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                            }
+                            _ => json!({
+                                "status": "unknown",
+                                "reason": "unavailable",
+                                "diagnostic": "the stop proof could not be committed",
+                            }),
+                        }
                     }
                     None => self.dispatch(command),
                 }
@@ -1756,18 +1769,35 @@ impl ExecutorService {
                 "sequence": sequence,
             }),
             ObserveOutcome::Stopped { proof } => {
-                let proof = self
+                let _ = self
                     .runner
                     .finalize_proof(&record, proof, &command.operation_id);
-                // A durable proof frees the execution slot — advance
-                // the record even when this proof replays a write an
-                // earlier observation lost.
-                if record.is_live() {
-                    let mut record = record;
-                    record.state = "stopped".into();
-                    let _ = self.state.put_request(&record);
+                // `stopped` is only ever backed by a committed,
+                // operation-bound durable proof — the answer's
+                // commit point, the same rule the prove functions
+                // run. A prove or finalize write that could not
+                // land leaves the record in its provable state for
+                // the next pass rather than storing a `stopped`
+                // receipt no collect can ever authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        // A durable proof frees the execution slot —
+                        // advance the record even when this proof
+                        // replays a write an earlier observation lost.
+                        if record.is_live() {
+                            let mut record = record;
+                            record.state = "stopped".into();
+                            let _ = self.state.put_request(&record);
+                        }
+                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                        "sequence": sequence,
+                    }),
                 }
-                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
             }
             ObserveOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
@@ -1836,17 +1866,33 @@ impl ExecutorService {
         }
         match self.runner.stop(&record, &self.incarnation) {
             StopOutcome::Stopped { proof } => {
-                let proof = self
+                let _ = self
                     .runner
                     .finalize_proof(&record, proof, &command.operation_id);
-                let mut done = intent;
-                done.state = "proven".into();
-                let _ = self.state.put_stop_intent(&record.request_id, &done);
-                let mut record = record;
-                record.state = "stopped".into();
-                let _ = self.state.put_request(&record);
-                let sequence = self.next_sequence(&record.request_id);
-                self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                // Same commit point `observe` runs: only a
+                // committed, operation-bound durable proof earns
+                // `stopped` — the `proven` intent, the record
+                // advance, and the answer are its commit tail. A
+                // lost write leaves intent `requested` and the
+                // record provable rather than a `stopped` receipt
+                // collect can never authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        let mut done = intent;
+                        done.state = "proven".into();
+                        let _ = self.state.put_stop_intent(&record.request_id, &done);
+                        let mut record = record;
+                        record.state = "stopped".into();
+                        let _ = self.state.put_request(&record);
+                        let sequence = self.next_sequence(&record.request_id);
+                        self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                    }),
+                }
             }
             StopOutcome::StopRequested => json!({"status": "stop_requested"}),
             StopOutcome::Unknown { code, detail } => json!({
