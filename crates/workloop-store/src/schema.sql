@@ -1,6 +1,6 @@
--- workloop v37 store: current-state tables enforcing structural
+-- workloop v38 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 37` marks the format; a stamped older file with
+-- `PRAGMA user_version = 38` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -73,7 +73,9 @@
 -- the producer's recorded decidability claim (#787); v37 adds
 -- work_usage.source_refresh_services, the bounded per-source service
 -- cursor the source-refresh queue's least-recently-serviced ordering
--- reads (#809).
+-- reads (#809); v38 adds executions.stop_cause, the typed cause
+-- recorded with a `fail` stop intent so writer-stop settlement names
+-- the reason — not the mechanism — as the terminal code (#816).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -177,6 +179,11 @@ CREATE TABLE IF NOT EXISTS executions (
     state TEXT NOT NULL,
     waiting_reason TEXT,
     desired_action TEXT,
+    -- The typed cause recorded with a `fail` stop intent (#816),
+    -- carried through writer-stop settlement to the terminal code;
+    -- null on rows written before the column existed and on intents
+    -- recorded without a named cause — their settle keeps `stopped`.
+    stop_cause TEXT,
     terminal_code TEXT,
     pause_reason TEXT,
     repair_prerequisites TEXT NOT NULL DEFAULT '[]',

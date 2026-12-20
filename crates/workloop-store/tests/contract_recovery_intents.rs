@@ -2358,6 +2358,7 @@ fn paused_successor(store: &SqliteStore, w: &WorkId) -> ExecutionId {
                     state: ExecutionState::Paused,
                     waiting_reason: None,
                     desired_action: None,
+                    stop_cause: None,
                     terminal_code: None,
                     pause_reason: Some("test pause".into()),
                     repair_prerequisites: vec![],

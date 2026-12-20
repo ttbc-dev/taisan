@@ -4700,12 +4700,13 @@ fn a_limit_exceeded_collect_without_the_capability_fails_the_execution() {
     );
 }
 
-/// e-44 (#670): an Execution that already settled `failed|stopped`
-/// keeps its recorded outcome when a permanent collection refusal
-/// lands afterward. The work-wide time bound recorded `stopping|fail`
-/// before the writer's collection verdict arrived; the late `invalid`
-/// row is durable evidence under its own closed class, never a
-/// rewrite of the already-recorded terminal outcome.
+/// e-44 (#670): an Execution that already settled terminal keeps its
+/// recorded outcome when a permanent collection refusal lands
+/// afterward. The work-wide time bound recorded `stopping|fail` with
+/// its `automatic_time_exhausted` cause (#816) before the writer's
+/// collection verdict arrived; the late `invalid` row is durable
+/// evidence under its own closed class, never a rewrite of the
+/// already-recorded terminal outcome.
 #[test]
 fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
     let rig = rig("late-invalid");
@@ -4715,7 +4716,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
 
     sup.consume_requests(&rig.store, NOW).unwrap();
     // The `automatic_time_exhausted` mint's own shape: the Execution
-    // records `stopping|fail` ahead of the stop proof.
+    // records `stopping|fail` with its cause ahead of the stop proof.
     let exec = rig
         .store
         .transact(|tx| tx.execution(&seeded.execution_id))
@@ -4724,6 +4725,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
     let mut stopping = exec.clone();
     stopping.state = ExecutionState::Stopping;
     stopping.desired_action = Some(DesiredAction::Fail);
+    stopping.stop_cause = Some("automatic_time_exhausted".into());
     rig.store
         .transact(|tx| {
             tx.apply(&Effect::UpdateExecution {
@@ -4732,8 +4734,9 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
             })
         })
         .unwrap();
-    // The bound stop proof settles `failed|stopped` — before the
-    // collect question is ever answered, exactly the e-44 ordering.
+    // The bound stop proof settles `failed|automatic_time_exhausted` —
+    // before the collect question is ever answered, exactly the e-44
+    // ordering.
     drive_remote(
         &rig.store,
         &config(),
@@ -4750,7 +4753,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
         .expect("execution row");
     assert_eq!(
         (execution.state, execution.terminal_code.as_deref()),
-        (ExecutionState::Failed, Some("stopped")),
+        (ExecutionState::Failed, Some("automatic_time_exhausted")),
         "the stop proof settles the recorded failure first"
     );
     // The late answer: the endpoint seals the permanent refusal —
@@ -4783,12 +4786,15 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
         .expect("execution row");
     assert_eq!(
         (execution.state.clone(), execution.terminal_code.clone()),
-        (ExecutionState::Failed, Some("stopped".to_string())),
+        (
+            ExecutionState::Failed,
+            Some("automatic_time_exhausted".to_string())
+        ),
         "the late refusal never rewrites a terminal outcome: {execution:?}"
     );
     assert_eq!(
         execution.outcome.as_ref().map(|o| o.code.as_deref()),
-        Some(Some("stopped")),
+        Some(Some("automatic_time_exhausted")),
         "the recorded outcome keeps its own cause"
     );
 }

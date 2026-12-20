@@ -851,6 +851,66 @@ fn a_moved_conflict_escalation_does_not_double_surface() {
     assert_eq!(value[0].reason, "paused_judgment");
 }
 
+/// #816: an unbindable conflict escalated over an `uncertain`
+/// Execution carrying a recorded `fail` intent supersedes that intent
+/// with the repair pause — the fail's recorded cause goes with the
+/// intent rather than lingering on the now-pause-bound record.
+#[test]
+fn a_conflict_escalation_drops_the_superseded_fail_cause() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "conflict-uncertain-fail");
+    // The shape a fail stop intent leaves on an unverifiable writer:
+    // `uncertain` + `desired=fail` + its recorded cause (#816).
+    store
+        .transact(|tx| {
+            let execution = tx.active_execution(&work_id)?.expect("active execution");
+            let mut next = execution.clone();
+            next.state = ExecutionState::Uncertain;
+            next.desired_action = Some(DesiredAction::Fail);
+            next.stop_cause = Some("automatic_time_exhausted".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: execution.state,
+            })
+        })
+        .unwrap();
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: None,
+        target_revision: None,
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-uncertain-fail-1",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/a.rs", "src/b.rs"],
+        ),
+        NOW,
+    )
+    .unwrap();
+
+    let e = store
+        .transact(|tx| tx.active_execution(&work_id))
+        .unwrap()
+        .expect("active execution");
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(
+        e.desired_action,
+        Some(DesiredAction::Pause),
+        "the escalation supersedes the recorded fail intent"
+    );
+    assert_eq!(
+        e.stop_cause, None,
+        "the superseded intent's cause goes with it"
+    );
+}
+
 #[test]
 fn a_resolved_conflict_escalation_does_not_resurface_after_resume() {
     let store = SqliteStore::in_memory(2).unwrap();
