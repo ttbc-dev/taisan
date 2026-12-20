@@ -116,12 +116,12 @@ remotely — the capture is built from the supervisor-bound checkout
 | verdict `completed`, findings present | `negative` / `findings_reported` |
 | verdict `completed`, no findings | `success` / `completed` |
 | cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` carrying auth-class provenance — a declared `error_class`/`failure.class` kind (on the documents or on error-typed `attempts/*/events.jsonl` events), an auth marker in `status.detail`/`verdict.note`, or auth evidence in those events' error-bearing members | `unavailable` / `auth_unavailable` |
-| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` the remote declares non-retryable (`failure.retryable: false` on either document) or a contract-class kind (`invalid_judge_output`, `fetch_bounds`, …, on the documents or on error-typed events) — an explicit `retryable: true` on either document suppresses kind inference and keeps the transient class | `refused` / `provider_refused` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` the remote declares non-retryable (`failure.retryable: false` on either document) or a contract-class kind (`invalid_judge_output`, `fetch_bounds`, …, on the documents or on error-typed events) — an explicit `retryable: true` on either document suppresses this contract-class kind inference and keeps the transient class (auth-class provenance is never suppressed) | `refused` / `provider_refused` |
 | any other verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
 | admission refusal / capacity-full on submit | `refused` / `provider_refused` |
 | missing/unreadable staged credential, auth-classified tool failure | `unavailable` / `auth_unavailable` |
 | stale review target (live refs ≠ bound), non-PR node id, missing bindings | `unavailable` / `missing_required_input` |
-| request deadline or cloud `timed_out` | `limit_reached` / `deadline_reached` |
+| request deadline (including a collect that exhausts it on a terminal path) or cloud `timed_out` — including a retained `outcome: "timed_out"` status document on a `failed`/`cancelled` terminal | `limit_reached` / `deadline_reached` |
 | non-review role with no `--delegate` configured | `failed` / `unsupported_role` |
 
 Only `disposition == "finding"` verdict members map to `findings[]`:

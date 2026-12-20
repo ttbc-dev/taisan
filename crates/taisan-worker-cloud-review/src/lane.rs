@@ -717,7 +717,14 @@ fn finish_cloud_review(
         "collect",
     );
     if remote != "succeeded" {
-        if collected.is_err() {
+        if let Err(out) = &collected {
+            // A collect that consumed the request deadline reports
+            // the deadline class, never a transient retry — same
+            // split `cwctl_fail` applies on the success path (a
+            // spent *tool* bound still classifies residual evidence).
+            if out.timed_out && remaining(deadline).is_zero() {
+                return Err(LaneFail::deadline("collect hit the request deadline"));
+            }
             log.note(format!(
                 "collect on terminal '{remote}' produced no evidence"
             ));
@@ -991,9 +998,17 @@ fn terminal_failure(results_dir: &Path, remote: &str, log: &mut report::RuntimeL
     let read = |name: &str| {
         read_json_bounded(&results_dir.join(name), MAX_EVIDENCE_BYTES, name).unwrap_or(Value::Null)
     };
+    let status_doc = read("status.json");
+    // A retained `timed_out` outcome settles the deadline class the
+    // succeeded path reports in `interpret_collected` — the remote's
+    // own timeout declaration outranks provenance inference, on
+    // either path.
+    if status_doc.get("outcome").and_then(|v| v.as_str()) == Some("timed_out") {
+        return LaneFail::deadline("cloud execution timed_out");
+    }
     remote_failure(
         &format!("cloud run ended '{remote}'"),
-        &read("status.json"),
+        &status_doc,
         &read("verdict.json"),
         results_dir,
         log,
@@ -3108,6 +3123,24 @@ mod tests {
             ("unavailable", "auth_unavailable")
         );
         let _ = fs::remove_dir_all(&dir);
+
+        // A retained `timed_out` outcome settles the deadline class —
+        // the same mapping the succeeded path applies, and it
+        // outranks retained auth provenance (verdict round 10).
+        let dir = tmpdir("terminal-timed-out");
+        let results = dir.join("results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(
+            results.join("status.json"),
+            r#"{"outcome":"timed_out","error_class":"auth"}"#,
+        )
+        .unwrap();
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("limit_reached", "deadline_reached")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #813 (verdict round 9): kind tokens *declared* on error-typed
@@ -3266,6 +3299,27 @@ mod tests {
         assert_eq!(
             (err.status, err.reason),
             ("unavailable", "provider_unavailable")
+        );
+
+        // A collect that finds the request deadline already spent
+        // reports the deadline class — residual evidence never turns
+        // an exhausted budget into a transient retry (verdict
+        // round 10).
+        let err = finish_cloud_review(
+            &cfg,
+            &[],
+            Some(Instant::now() - Duration::from_secs(1)),
+            &mut log,
+            &cc,
+            "job".into(),
+            "run".into(),
+            "failed",
+            &dir.join("results3"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("limit_reached", "deadline_reached")
         );
         let _ = fs::remove_dir_all(&dir);
     }

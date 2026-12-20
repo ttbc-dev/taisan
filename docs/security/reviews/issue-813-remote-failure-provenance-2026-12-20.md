@@ -35,7 +35,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1358-1372`) gates on
+  bodies.** `read_window` (`lane.rs:1373-1387`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -63,7 +63,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1068-1074`), which maps ASCII control characters to
+  (`lane.rs:1083-1089`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -73,16 +73,16 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:1034-1042`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:1049-1057`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1116-1131`) requires a standalone 401/403 (alphanumeric
+  (`lane.rs:1131-1146`) requires a standalone 401/403 (alphanumeric
   neighbors on either side disqualify timestamps, SHAs, counts) whose
   *immediately preceding word* is a status keyword —
-  `preceding_status_word` (`lane.rs:1135-1169`) whole-word matches
+  `preceding_status_word` (`lane.rs:1150-1184`) whole-word matches
   `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
   `http`/`error`/`response_code`/`responsecode` so "error on line 401",
   "barcode 401", "https 403", and "session_error" cannot satisfy the
@@ -101,7 +101,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   independent of `read_dir` order.
 - **Only error-typed event lines carry provenance from the events
   stream — and only their error-bearing members.** The scan gates
-  each line through `event_evidence` (`lane.rs:1275-1352`): a line
+  each line through `event_evidence` (`lane.rs:1290-1368`): a line
   parses under the crate's duplicate-member rule
   (`parse_unique_members`, same as `read_json_bounded` — a
   duplicate-member line refuses rather than last-winning a
@@ -207,7 +207,8 @@ rather than re-dispatch — so the diff cannot widen any effect.
   `find_map` took the first `failure.retryable`, so a `true` on
   `status_doc` hid a `false` on the verdict. **Resolved** — all
   declarations are collected: any `false` parks `provider_refused`,
-  a `true` only overrides kind inference when no `false` exists.
+  a `true` only overrides non-retryable kind inference — auth-class
+  provenance is evaluated unconditionally — when no `false` exists.
 - **SECURITY — `attempts` root not symlink-gated** (bot review round
   2): `read_dir` would follow a symlinked `attempts` directory out of
   the results tree. **Resolved** — `symlink_metadata` gates the root
@@ -268,7 +269,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   misclassification this change exists to remove. **Resolved** —
   the terminal path collects best-effort and classifies whatever
   evidence survived through the same `remote_failure`
-  (`terminal_failure`, `lane.rs:990-1002`); a collect that exits
+  (`terminal_failure`, `lane.rs:997-1016`); a collect that exits
   non-zero still has its retained artifacts classified, and only
   absent or unusable evidence reports the same
   `provider_unavailable` as before.
@@ -332,6 +333,28 @@ rather than re-dispatch — so the diff cannot widen any effect.
   same kind set — `AUTH_KINDS` and `NONRETRYABLE_KINDS` both
   match, so a contract-class declaration on the events layer parks
   `provider_refused` identically.
+- **BUG — terminal path never reached the deadline class** (bot
+  review round 10): `terminal_failure` passed retained documents
+  straight to `remote_failure`, which has no `timed_out` arm, and
+  `finish_cloud_review` discarded the collect outcome — so a
+  retained `outcome:"timed_out"` status document or a collect that
+  exhausted the request deadline on a `failed`/`cancelled` terminal
+  reported transient/auth/refused instead of
+  `limit_reached`/`deadline_reached`. **Resolved** —
+  `terminal_failure` maps a retained `timed_out` outcome to
+  `LaneFail::deadline` before provenance inference (same arm as
+  `interpret_collected`), and the terminal collect path applies
+  `cwctl_fail`'s deadline split: a spent request deadline reports
+  `deadline_reached`, a spent tool bound still classifies residual
+  evidence.
+- **DOCS — `retryable: true` suppression scope overstated** (bot
+  review round 10): the shim row claimed an explicit
+  `retryable: true` "suppresses kind inference and keeps the
+  transient class", but auth-class provenance is evaluated
+  unconditionally — `failure.class: auth` with `retryable: true`
+  still parks `auth_unavailable`. **Resolved** — the row and the
+  round-2 disposition now scope the suppression to contract-class
+  kind inference.
 
 ## Accepted residuals
 
