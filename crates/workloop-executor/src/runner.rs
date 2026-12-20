@@ -3248,6 +3248,30 @@ impl Runner {
             proof.proving_operation_id = operation_id.into();
             let _ = self.state.put_stop_proof(&record.request_id, &proof);
         }
+        // Whoever observes the durable commit runs the release tail
+        // `prove_stopped` / `prove_unrecorded` run: the staged
+        // credential and the egress proxy ended their retention with
+        // the proof, and the record advance frees the slot the
+        // provable state held. Checking durable state — not this
+        // call's own write — also repairs a bound proof whose earlier
+        // pass died inside the tail, and keeps every grant held when
+        // the write could not land: never a release without the
+        // proof.
+        if self
+            .state
+            .stop_proof(&record.request_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            self.release_credential(record);
+            self.release_egress_proxy(record);
+            if record.is_live() || record.state == "prepared" {
+                let mut advanced = record.clone();
+                advanced.state = "stopped".into();
+                let _ = self.state.put_request(&advanced);
+            }
+        }
         proof
     }
 
@@ -4793,5 +4817,172 @@ mod tests {
         // or the ledger stores a degraded receipt that poisons replay.
         let encoded = INLINE_COLLECT_BUDGET.div_ceil(3) * 4;
         assert!(encoded + INLINE_RECEIPT_RESERVE <= MAX_RECEIPT_BYTES);
+    }
+
+    /// A `started` record with its staged credential still mounted —
+    /// the shape a prove pass leaves when its own proof write failed.
+    fn live_record(dir_state: &EndpointState, request_id: &str) -> RequestRecord {
+        let record = RequestRecord {
+            installation_id: "inst".into(),
+            endpoint_id: "ep".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: "inc-dead".into(),
+            request_id: request_id.into(),
+            invocation_id: "inv".into(),
+            request_digest: "r".repeat(64),
+            prepared_id: "prep".into(),
+            launch_config_body: serde_json::json!({}),
+            launch_config_digest: "l".repeat(64),
+            input_manifest_digest: "m".repeat(64),
+            workspace_grant: "writable".into(),
+            work_id: "w".into(),
+            deadline_unix_seconds: i64::MAX,
+            limits: workloop_core::executor::ExecutorLimits::default(),
+            stop_grace_ms: 1000,
+            required_capabilities: Vec::new(),
+            runtime_auth_mount: true,
+            task_kind: "worker".into(),
+            launch_signatures: None,
+            launch_contained_possible: false,
+            state: "started".into(),
+        };
+        dir_state.put_request(&record).expect("record");
+        record
+    }
+
+    fn unbound_proof(record: &RequestRecord) -> StopProof {
+        StopProof {
+            manner: "exit".into(),
+            leader_identity_digest: "i".repeat(64),
+            snapshot_digest: "s".repeat(64),
+            incarnation_id: record.bound_incarnation_id.clone(),
+            proven_at_unix_seconds: Runner::now_seconds(),
+            proving_operation_id: String::new(),
+            proof_digest: "p".repeat(64),
+        }
+    }
+
+    #[test]
+    fn a_finalize_commit_runs_the_proofs_release_tail() {
+        // The prove pass's lost write held the whole commit tail —
+        // grants and the record advance. The binding retry that lands
+        // the durable proof is the commit and runs that tail: the
+        // staged credential's retention ended with the proof, and the
+        // record advance frees the slot the provable state held.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-1");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+
+        let bound = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+        assert_eq!(bound.proving_operation_id, "op-observe");
+        assert!(
+            runner
+                .state
+                .stop_proof(&record.request_id)
+                .expect("proof")
+                .is_some_and(|p| p.proving_operation_id == "op-observe"),
+            "the bound proof is durable"
+        );
+        assert!(
+            !credential.is_file(),
+            "the commit that lands the proof removes the staged credential"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bound_proofs_replay_repairs_the_torn_tail() {
+        // An earlier finalize committed the bound proof and died
+        // inside the release tail: durable bound proof, live record,
+        // staged credential still mounted. Re-pointing nothing to
+        // rewrite, finalize still observes the durable proof and runs
+        // the idempotent tail — the same repair observe/stop's
+        // existing-proof arms run.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-3");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        let mut proof = unbound_proof(&record);
+        proof.proving_operation_id = "op-earlier".into();
+        runner
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .expect("durable bound proof");
+
+        let _ = runner.finalize_proof(&record, proof, "op-later");
+        assert!(
+            !credential.is_file(),
+            "the bound proof's torn release tail is repaired"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "stopped"
+        );
+        // The earlier binding stands — a bound proof is never
+        // re-pointed at a different operation.
+        assert_eq!(
+            runner
+                .state
+                .stop_proof(&record.request_id)
+                .expect("proof")
+                .expect("proof")
+                .proving_operation_id,
+            "op-earlier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finalize_write_failure_releases_nothing() {
+        // The durable proof is the commit point: a finalize write that
+        // cannot land holds the staged grants and the provable record
+        // state for the next pass — never a release without the proof.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-2");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // Poison the proof path: a directory where the proof file
+        // belongs makes every write_record fail.
+        std::fs::create_dir(runner.request_dir(&record).join("stop_proof.json"))
+            .expect("poisoned proof path");
+
+        let proof = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+        assert_eq!(proof.proving_operation_id, "op-observe");
+        assert!(
+            !matches!(runner.state.stop_proof(&record.request_id), Ok(Some(_))),
+            "no durable proof"
+        );
+        assert!(credential.is_file(), "no release without the durable proof");
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "started"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

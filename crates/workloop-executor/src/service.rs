@@ -514,8 +514,22 @@ impl ExecutorService {
                 // replay — the recorded-process settle arm's `exit`
                 // proof leaves the ProcessRecord behind, so
                 // consulting it first would answer `started` with a
-                // dead writer's identity.
-                Some(r) if r.state == "stopped" && r.bound_incarnation_id != self.incarnation => {
+                // dead writer's identity. Settled means the durable
+                // proof OR a record state only a proof can produce:
+                // collect/acknowledge advance the record while the
+                // proof — and that stale ProcessRecord — persist, and
+                // a proof that no longer reads back still must not
+                // fall through to the stale `started`.
+                Some(r)
+                    if r.bound_incarnation_id != self.incarnation
+                        && ((!r.is_live() && r.state != "prepared")
+                            || self
+                                .state
+                                .stop_proof(&r.request_id)
+                                .ok()
+                                .flatten()
+                                .is_some()) =>
+                {
                     self.dispatch(command)
                 }
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
@@ -1540,29 +1554,33 @@ impl ExecutorService {
         // manner names a writer that ran or may have — `unknown`
         // keeps the resend possibly-live so the follow-on probe
         // adopts the durable stop proof instead of fabricating a
-        // never-started verdict. The fence lands ahead of the
-        // stop-intent fence's `request_identity_mismatch`, which is
-        // ambiguous under any incarnation.
-        if record.state == "stopped" && record.bound_incarnation_id != self.incarnation {
-            let never_started = self
-                .state
-                .stop_proof(&record.request_id)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.manner == "never_started");
-            return if never_started {
-                json!({
-                    "status": "refused",
-                    "reason": "incarnation_mismatch",
-                    "diagnostic": "a new incarnation cannot adopt a bound request",
-                })
-            } else {
-                json!({
-                    "status": "unknown",
-                    "reason": "incarnation_mismatch",
-                    "diagnostic": "the binding settled under a dead incarnation — its durable stop proof is the start's terminal verdict",
-                })
-            };
+        // never-started verdict. The gate is the durable proof OR a
+        // record state only a proof can produce: collect/acknowledge
+        // advance the record while the proof — and the ProcessRecord
+        // an `exit` settle leaves behind — persist, so a later replay
+        // must never read that stale record back as `started`; and a
+        // proof that no longer reads back fails closed to the
+        // non-`never_started` verdict rather than falling through.
+        // The fence lands ahead of the stop-intent fence's
+        // `request_identity_mismatch`, which is ambiguous under any
+        // incarnation.
+        if record.bound_incarnation_id != self.incarnation {
+            let proof = self.state.stop_proof(&record.request_id).ok().flatten();
+            if proof.is_some() || (!record.is_live() && record.state != "prepared") {
+                return if proof.is_some_and(|p| p.manner == "never_started") {
+                    json!({
+                        "status": "refused",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "a new incarnation cannot adopt a bound request",
+                    })
+                } else {
+                    json!({
+                        "status": "unknown",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "the binding settled under a dead incarnation — its durable stop proof is the start's terminal verdict",
+                    })
+                };
+            }
         }
         // Durable stop intent fences any delayed start — checked
         // before the recorded process answer so an Invocation whose
