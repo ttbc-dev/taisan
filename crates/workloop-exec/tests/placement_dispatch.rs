@@ -1586,6 +1586,58 @@ fn a_pending_remote_request_with_an_adopted_terminal_proof_is_consumed() {
     );
 }
 
+/// The same consume on a `never_started`-manner proof: the binding
+/// still consumes — any bound terminal proof spends the start slot —
+/// but the detail reports the never-started terminal class, never
+/// "may have run" over evidence the endpoint proved did not run.
+#[test]
+fn a_pending_remote_request_with_a_never_started_proof_reports_never_ran() {
+    let root = tmp_root("verdict-never-started");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, _e, rid) = admit(&store, "verdict-never-started", &cfg);
+    seed_request_start_verdict(
+        &store,
+        &rid,
+        "inc-dead",
+        serde_json::json!({"status": "unknown", "reason": "incarnation_mismatch"}),
+    );
+    seed_terminal_observe(&store, &rid, "inc-dead", "never_started");
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a settled binding never reaches the driver"
+    );
+    assert!(
+        !pending_ids(&store).contains(&rid),
+        "the request is consumed, not parked on the drift gate forever"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
+    assert_eq!(refusals[0].0, "request.placement_unavailable");
+    assert!(
+        refusals[0].1.contains("never_started") && refusals[0].1.contains("never ran"),
+        "a never-started proof reports the never-started terminal class"
+    );
+    assert!(
+        !refusals[0].1.contains("may have run"),
+        "never-started evidence is never reported possibly-ran"
+    );
+}
+
 /// A pending remote-bound request whose binding reconcile fenced —
 /// the ambiguous dead-incarnation verdict's outcome — parks pending
 /// without faulting the consume pass: the named Attention owns the

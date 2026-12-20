@@ -3721,27 +3721,34 @@ impl<P: ProcessControlPort> Supervisor<P> {
             None
         };
         if let Some(terminal) = adopted_terminal {
-            // `swept`/`exit` prove the writer gone, never that it
-            // never ran — the detail names the adopted manner, not
-            // the never-started wording.
+            // The detail names the adopted manner's terminal class:
+            // a `never_started` proof reports the start never ran,
+            // while `swept`/`exit`/`signaled` prove the writer gone
+            // without proving it never ran.
             let manner = terminal
                 .result
                 .get("proof")
                 .and_then(|p| p.get("manner"))
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown");
+            let detail = if manner == "never_started" {
+                "the endpoint's bound `never_started` proof proves the recorded start \
+                 never ran — and the binding's recorded incarnation can never dispatch \
+                 it again"
+                    .to_string()
+            } else {
+                format!(
+                    "the endpoint's bound `{manner}` proof proves the writer gone \
+                     — the recorded start may have run — and the binding's recorded \
+                     incarnation can never dispatch it again"
+                )
+            };
             let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
             return self.refuse_dispatch(
                 store,
                 request,
                 &invocation_id.0,
-                DispatchRefusal::PlacementUnavailable {
-                    detail: format!(
-                        "the endpoint's bound `{manner}` proof proves the writer gone \
-                         — the recorded start may have run — and the binding's recorded \
-                         incarnation can never dispatch it again"
-                    ),
-                },
+                DispatchRefusal::PlacementUnavailable { detail },
                 now_unix_seconds,
             );
         }

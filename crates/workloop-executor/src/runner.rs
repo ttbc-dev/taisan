@@ -2524,21 +2524,22 @@ impl Runner {
         // except repairing what a pass torn between proof commit and
         // the release tail could have lost: the staged grants, whose
         // retention the proof ended, and the record advance.
-        if self
-            .state
-            .stop_proof(&record.request_id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            self.release_credential(record);
-            self.release_egress_proxy(record);
-            if record.is_live() || record.state == "prepared" {
-                let mut advanced = record.clone();
-                advanced.state = "stopped".into();
-                let _ = self.state.put_request(&advanced);
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(_)) => {
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                if record.is_live() || record.state == "prepared" {
+                    let mut advanced = record.clone();
+                    advanced.state = "stopped".into();
+                    let _ = self.state.put_request(&advanced);
+                }
+                return;
             }
-            return;
+            Ok(None) => {}
+            // Sealed-record corruption is a `Corrupt` error, never a
+            // silent absence — never write fresh evidence or release
+            // grants over an unreadable record.
+            Err(_) => return,
         }
         match record.state.as_str() {
             "prepared" => {
@@ -2547,27 +2548,21 @@ impl Runner {
                 // ordering the request_stop path runs. An intent that
                 // already committed — a torn request_stop — keeps its
                 // recorded operation id; only an absent one is written.
-                if self
-                    .state
-                    .stop_intent(&record.request_id)
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    let intent = crate::state::StopIntent {
-                        operation_id: "incarnation-settlement".into(),
-                        recorded_at_unix_seconds: Self::now_seconds(),
-                        state: "requested".into(),
-                    };
-                    let _ = self.state.put_stop_intent(&record.request_id, &intent);
+                match self.state.stop_intent(&record.request_id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let intent = crate::state::StopIntent {
+                            operation_id: "incarnation-settlement".into(),
+                            recorded_at_unix_seconds: Self::now_seconds(),
+                            state: "requested".into(),
+                        };
+                        let _ = self.state.put_stop_intent(&record.request_id, &intent);
+                    }
+                    // A corrupt intent is never an absent one — fail
+                    // closed rather than write over sealed state.
+                    Err(_) => return,
                 }
-                if self
-                    .state
-                    .stop_intent(&record.request_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if matches!(self.state.stop_intent(&record.request_id), Ok(Some(_))) {
                     let _ = self.prove_never_started(record, "");
                 }
             }
@@ -4983,6 +4978,68 @@ mod tests {
                 .state,
             "started"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settle_pass_never_writes_over_corrupt_sealed_state() {
+        // Corruption is a `Corrupt` error, never a silent absence: a
+        // poisoned stop intent or stop proof is fail-closed — the
+        // sweep writes no fresh intent or proof over it and releases
+        // no staged grants.
+        let dir =
+            std::env::temp_dir().join(format!("runner-settle-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let mut record = live_record(&runner.state, "req-corrupt");
+        record.state = "prepared".into();
+        runner.state.put_request(&record).expect("record");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // Poison the sealed intent: a truncated body fails the digest
+        // check on read.
+        let intent_path = runner.request_dir(&record).join("stop_intent.json");
+        std::fs::write(&intent_path, b"{\"corrupt\":").expect("poisoned intent");
+
+        runner.settle_dead_incarnation(&record);
+
+        assert!(
+            runner.state.stop_intent(&record.request_id).is_err(),
+            "the corrupt intent is left for a repair pass, never overwritten"
+        );
+        assert!(
+            matches!(runner.state.stop_proof(&record.request_id), Ok(None)),
+            "no proof is written over corrupt sealed state"
+        );
+        assert!(
+            credential.is_file(),
+            "no grant release over corrupt sealed state"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "prepared",
+            "the record is not advanced"
+        );
+
+        // A corrupt proof is the same fail-closed shape: the repair
+        // tail runs only on a readable durable proof.
+        let proof_path = runner.request_dir(&record).join("stop_proof.json");
+        std::fs::write(&proof_path, b"{\"corrupt\":").expect("poisoned proof");
+        runner.settle_dead_incarnation(&record);
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "the corrupt proof is never overwritten"
+        );
+        assert!(
+            runner.state.stop_intent(&record.request_id).is_err(),
+            "the corrupt intent is still untouched"
+        );
+        assert!(credential.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
