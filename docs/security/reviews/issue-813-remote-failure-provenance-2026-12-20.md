@@ -1,6 +1,6 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: `eb28f291` on `issue-813-agent` — the
+- **Reviewed head**: `b07ee3b2` on `issue-813-agent` — the
   `origin/main...HEAD` diff as of 2026-12-20 (the record itself rides
   the immediately following commit).
 - **Reviewer**: implementer self-review against
@@ -33,7 +33,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1129-1142`) gates on
+  bodies.** `read_window` (`lane.rs:1142-1155`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -60,7 +60,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1004-1009`), which maps ASCII control characters to
+  (`lane.rs:1011-1016`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -70,17 +70,17 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:970-977`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:977-984`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1042-1059`) requires a 401/403 mention to sit after a
+  (`lane.rs:1049-1071`) requires a 401/403 mention to sit after a
   status-context keyword *and* between non-digit neighbors — a
   millisecond timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line
   number is not credential repair. `has_status_keyword`
-  (`lane.rs:1068-1079`) anchors the keywords at identifier boundaries
+  (`lane.rs:1081-1094`) anchors the keywords at identifier boundaries
   so "barcode"/"encoded"/"https"/"session_error" cannot satisfy the
   context gate, while "statusCode"/"errorCode" spellings still match.
   The context window backs onto a char boundary before slicing, so
@@ -181,6 +181,23 @@ rather than re-dispatch — so the diff cannot widen any effect.
   to real non-symlink directories via `DirEntry::file_type` before
   sorting and the cap, so non-directories can't consume slots and no
   symlink is traversed.
+- **SECURITY — unbounded kind-token accumulation** (bot review round
+  4): `detail_kinds` collected every token from a multi-MiB remote
+  detail into an unbounded `Vec` before clipping. **Resolved** —
+  `MAX_KIND_TOKENS` (32) caps collection; classification needs
+  presence, not the full stream.
+- **BUG — SHA-embedded status codes** (bot review round 4): a 401/403
+  inside a hex SHA (letter neighbors) matched when a context keyword
+  sat nearby. **Resolved** — the code must now stand alone with
+  non-alphanumeric neighbors on both sides.
+- **BUG — snake_case status context rejected** (bot review round 4):
+  `status_code: 401`/`error_code=401` failed the boundary rule.
+  **Resolved** — `_` counts as a separator for `status`/`code`/`http`
+  but never for `error`, preserving the `session_error` exclusion.
+- **DOCS — unmarked private reference** (bot review round 4): the
+  `coding-worker-infra#263` citation lacked the private/owner-only
+  marker required by the AGENTS.md source-reference rule.
+  **Resolved** — the reference is now marked.
 
 ## Accepted residuals
 
@@ -188,8 +205,9 @@ rather than re-dispatch — so the diff cannot widen any effect.
   auth provenance that survives only in the lowest event layer is
   invisible and the failure stays transient — safe (bounded retry),
   not a silent success; the authoritative fix is the infra-side typed
-  `error_class` (coding-worker-infra#263), which this change already
-  consumes when present.
+  `error_class` (private/owner-only source-repo reference:
+  `coding-worker-infra#263`), which this change already consumes when
+  present.
 - Kind-vocabulary inference (`kinds: …`, note tails) is heuristic over
   remote prose; a miss classifies transient, never non-retryable, so
   the failure direction is conservative — a retry we could have

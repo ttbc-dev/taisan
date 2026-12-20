@@ -814,6 +814,10 @@ const MAX_ATTEMPT_EVENTS_BYTES: u64 = 512 * 1024;
 const MAX_ATTEMPT_DIRS: usize = 16;
 /// Bound on one provenance field clipped into the failure detail.
 const MAX_PROVENANCE_CHARS: usize = 192;
+/// Bound on declared kind tokens collected for classification — the
+/// classification needs presence, not the full remote token stream,
+/// so a detail packed with tokens cannot amplify memory.
+const MAX_KIND_TOKENS: usize = 32;
 
 /// Kind tokens carrying an authentication/credential class — a retry
 /// buys the same verdict until the credential is renewed, so the
@@ -951,6 +955,9 @@ fn detail_kinds(detail: &str, out: &mut Vec<String>) {
                 tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
             if let Some(t) = kind_token(tok) {
                 out.push(t);
+                if out.len() >= MAX_KIND_TOKENS {
+                    return;
+                }
             }
         }
         rest = &rest[end..];
@@ -1041,9 +1048,14 @@ const STATUS_CTX_CHARS: usize = 24;
 
 fn contains_status_code(text: &str, code: &str) -> bool {
     text.match_indices(code).any(|(i, _)| {
+        // The code must stand alone: any alphanumeric neighbor — a
+        // timestamp fraction's digits or a SHA's hex letters — means
+        // the digits are part of a longer token, not an HTTP status.
         let before = text[..i].chars().next_back();
         let after = text[i + code.len()..].chars().next();
-        if before.is_some_and(|c| c.is_ascii_digit()) || after.is_some_and(|c| c.is_ascii_digit()) {
+        if before.is_some_and(|c| c.is_ascii_alphanumeric())
+            || after.is_some_and(|c| c.is_ascii_alphanumeric())
+        {
             return false;
         }
         // The context window is a byte span — land on a char
@@ -1060,20 +1072,21 @@ fn contains_status_code(text: &str, code: &str) -> bool {
 
 /// A status-context keyword standing on its own — the caller passes
 /// lowercased text, so "statuscode"/"errorcode" are listed explicitly
-/// to catch the common camelCase provider spellings. The character
-/// before must not be alphanumeric/underscore (so "barcode",
-/// "encoded", and "session_error" do not count) and the character
-/// after must not be alphanumeric/underscore either (so "https" and
-/// "statuses" do not count).
+/// to catch the common camelCase provider spellings. Keyword
+/// neighbors must not be alphanumeric (so "barcode", "encoded", and
+/// "https" do not count). Underscore counts as a word separator for
+/// "status"/"code"/"http" (so "status_code: 401" and "error_code=401"
+/// match) but never for "error" — otherwise "_error"-suffixed kind
+/// tokens like "session_error" would satisfy the context gate.
 fn has_status_keyword(ctx: &str) -> bool {
     ["statuscode", "errorcode", "status", "code", "http", "error"]
         .iter()
         .any(|kw| {
             ctx.match_indices(kw).any(|(j, _)| {
+                let touches = |c: char| c.is_ascii_alphanumeric() || (c == '_' && *kw == "error");
                 let before = ctx[..j].chars().next_back();
                 let after = ctx[j + kw.len()..].chars().next();
-                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                !before.is_some_and(touches) && !after.is_some_and(touches)
             })
         })
 }
@@ -2445,6 +2458,11 @@ mod tests {
             (
                 json!({"outcome": "failed",
                        "detail": "judge stopped: APIError statusCode 401"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "provider responded (status_code: 403)"}),
                 json!({"result": "failed"}),
             ),
             (
