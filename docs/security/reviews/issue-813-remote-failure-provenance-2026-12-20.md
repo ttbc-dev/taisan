@@ -1,18 +1,19 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: `028e787f` on `issue-813-agent` — the
-  `origin/main...HEAD` diff as of 2026-12-20 (the record itself rides
-  the immediately following commit).
+- **Reviewed head**: `a10682ff` + this commit on `issue-813-agent` —
+  the `origin/main...HEAD` diff as of 2026-12-21 (the record itself
+  rides the immediately following commit).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine self-review
   round (verdict `CHANGES_REQUESTED`, 1 major / 2 minor) —
   dispositions recorded below.
 - **Scope**: `crates/taisan-worker-cloud-review/src/lane.rs`
   (`interpret_collected` and the new `remote_failure` classification
-  helpers — `detail_kinds`, `note_kind`, `kind_token`,
-  `failure_provenance`, `clip_field`, `text_has_auth_marker`, `contains_status_code`,
-  `attempts_carry_auth`, `read_window`), and the outcome-mapping rows
-  in `docs/cloud-review-shim.md`.
+  helpers — `finish_cloud_review`, `terminal_failure`,
+  `detail_kinds`, `note_kind`, `kind_token`, `failure_provenance`,
+  `clip_field`, `text_has_auth_marker`, `contains_status_code`,
+  `attempts_carry_auth`, `event_auth_text`, `read_window`), and
+  the outcome-mapping rows in `docs/cloud-review-shim.md`.
 - **Required tier**: `review-policy.md` "Review required", final item —
   the diff adds a new file-read path over a Worker-visible tree:
   `results_dir/attempts/*/events.jsonl` (collected cloud-review
@@ -33,7 +34,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1174-1186`) gates on
+  bodies.** `read_window` (`lane.rs:1287-1303`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -61,7 +62,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1011-1016`), which maps ASCII control characters to
+  (`lane.rs:1061-1071`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -71,16 +72,16 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:977-984`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:1027-1037`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1059-1072`) requires a standalone 401/403 (alphanumeric
+  (`lane.rs:1109-1126`) requires a standalone 401/403 (alphanumeric
   neighbors on either side disqualify timestamps, SHAs, counts) whose
   *immediately preceding word* is a status keyword —
-  `preceding_status_word` (`lane.rs:1078-1110`) whole-word matches
+  `preceding_status_word` (`lane.rs:1128-1157`) whole-word matches
   `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
   `http`/`error`/`response_code`/`responsecode` so "error on line 401",
   "barcode 401", "https 403", and "session_error" cannot satisfy the
@@ -97,6 +98,22 @@ rather than re-dispatch — so the diff cannot widen any effect.
   `DirEntry::file_type` (no link traversal) before selection, memory
   never grows with the remote entry count, and the chosen subset is
   independent of `read_dir` order.
+- **Only error-typed event lines carry provenance from the events
+  stream — and only their error-bearing members.** The scan gates
+  each line through `event_auth_text` (`lane.rs:1235-1284`): the
+  line must parse as a JSON event carrying a *non-null, non-empty*
+  `error`/`error_class`/`failure`/`message`/`detail`/`summary`/
+  `reason` member or an error/failed/failure/fatal
+  `type`/`event`/`kind`/`status`/`level`, and marker matching runs
+  only over those error-bearing members' text — sibling payload
+  fields (`output`, `details`, …) on the same event are out of
+  scope. A telemetry schema that stamps `"error": null` on every
+  event carries no evidence. Tool and read results embed the
+  *reviewed source* as payload — that source can carry this crate's
+  own marker vocabulary verbatim (`"authentication_error"`,
+  `"unauthorized"`, `status_code: 403` fixtures) — and malformed
+  non-JSON lines contribute nothing, so reviewed code and stream
+  noise cannot false-positive the scan.
 - **Kind-vocabulary inference fails conservative, never
   non-retryable.** A provenance miss classifies
   `provider_unavailable` — a bounded retry we could have skipped,
@@ -230,6 +247,30 @@ rather than re-dispatch — so the diff cannot widen any effect.
   — as a preceding word it re-admitted the same ambiguity
   ("client unauthorized 401 times"), so unquoted `unauthorized`
   prose in either ordering now classifies transient.
+- **BUG — poll-terminal path bypassed provenance entirely** (bot
+  review round 7): a `failed`/`cancelled` remote terminal returned
+  `provider_unavailable` before `collect` ran, so a remote auth
+  failure that ended the job would burn transient retries — the
+  misclassification this change exists to remove. **Resolved** —
+  the terminal path collects best-effort and classifies whatever
+  evidence survived through the same `remote_failure`
+  (`terminal_failure`, `lane.rs:983-996`); a collect that fails or
+  yields nothing reports the same `provider_unavailable` as before.
+  The collect-then-classify wiring is exercised end-to-end by
+  `terminal_remote_collects_and_classifies`, which drives
+  `finish_cloud_review` through a fake `cwctl` (pi review FIND-001).
+- **BUG — events scan matched markers in reviewed-source payloads**
+  (bot review round 7): the raw substring scan covered every event
+  kind, so tool/read results embedding the code under review (which
+  can carry this crate's own marker vocabulary) could park a
+  transient failure for credential repair. **Resolved** — the scan
+  gates each line through `event_auth_text`; only error-typed JSON
+  events carry provenance, marker matching runs only over the
+  error-bearing members' text (pi review FIND-004: sibling payload
+  fields on an error event stay out of scope), and a `null` or
+  empty-string error member carries no evidence (pi review
+  FIND-002: a telemetry schema stamping `"error": null` on every
+  event cannot void the gate).
 
 ## Accepted residuals
 
@@ -244,6 +285,17 @@ rather than re-dispatch — so the diff cannot widen any effect.
   remote prose; a miss classifies transient, never non-retryable, so
   the failure direction is conservative — a retry we could have
   skipped, never a skipped repair.
+- Auth evidence surviving only in non-error event kinds or in
+  malformed non-JSON event lines classifies transient — conservative
+  direction; a real remote credential failure surfaces as an error
+  event carrying the status context.
+- Marker vocabulary inside the error-bearing member *itself* (e.g.
+  a failed tool's stderr echoing reviewed source into `"error"`)
+  can still false-positive toward `auth_unavailable` — the wrong
+  direction for a false classification. The member scoping narrows
+  this to harness-emitted error text only; fully separating
+  provider provenance from tool output needs a typed error schema
+  on the emit side (same infra follow-up as above).
 - An unquoted `401 Unauthorized` / `Unauthorized 401` reason line
   *without* a preceding status keyword ("provider returned 401
   Unauthorized") now classifies transient rather than credential

@@ -673,14 +673,37 @@ fn review_inner(
     // --- poll to terminal ----------------------------------------------------
     let remote = poll(cfg, &cw_env, deadline, log, &job, &run_id)?;
     log.note(format!("remote terminal state: {remote}"));
-    if remote != "succeeded" {
-        return Err(LaneFail::unavailable(format!("cloud run ended '{remote}'")));
-    }
+    finish_cloud_review(
+        cfg, &cw_env, deadline, log, &cc, job, run_id, &remote, &results,
+    )
+}
 
+/// Everything after a terminal poll state: collect the results, then
+/// translate them into the (status, reason, findings, usage) report.
+///
+/// A non-`succeeded` terminal still collects best-effort — a failed
+/// run can retain status/verdict/attempt evidence whose provenance
+/// decides between a transient retry and a repair park (#813). The
+/// classification runs whether or not collect itself succeeded: a
+/// collect that exits non-zero can still have left artifacts behind,
+/// and whatever exists decides — absent evidence fails open to the
+/// plain `provider_unavailable`.
+#[allow(clippy::too_many_arguments)]
+fn finish_cloud_review(
+    cfg: &Config,
+    cw_env: &[(String, String)],
+    deadline: Option<Instant>,
+    log: &mut report::RuntimeLog,
+    cc: &CloudConfig,
+    job: String,
+    run_id: String,
+    remote: &str,
+    results: &Path,
+) -> ReviewOutcome {
     // --- collect --------------------------------------------------------------
-    cwctl(
+    let collected = cwctl(
         cfg,
-        &cw_env,
+        cw_env,
         CWCTL_TIMEOUT,
         deadline,
         log,
@@ -692,8 +715,16 @@ fn review_inner(
             results.to_string_lossy().into_owned(),
         ],
         "collect",
-    )
-    .map_err(|o| cwctl_fail(o, deadline, "collect"))?;
+    );
+    if remote != "succeeded" {
+        if collected.is_err() {
+            log.note(format!(
+                "collect on terminal '{remote}' produced no evidence"
+            ));
+        }
+        return Err(terminal_failure(results, remote, log));
+    }
+    collected.map_err(|o| cwctl_fail(o, deadline, "collect"))?;
 
     // --- verdict -> report -----------------------------------------------------
     let status_doc = read_json_bounded(
@@ -706,7 +737,7 @@ fn review_inner(
         MAX_EVIDENCE_BYTES,
         "verdict.json",
     )?;
-    interpret_collected(&cc, &status_doc, &verdict, &results, log)
+    interpret_collected(cc, &status_doc, &verdict, results, log)
 }
 
 /// Collected documents → the (status, reason, findings, usage) tuple the
@@ -943,6 +974,26 @@ fn remote_failure(
     LaneFail::unavailable(format!("{what}: {provenance}"))
 }
 
+/// Classify a non-`succeeded` remote terminal state (#813): whatever
+/// evidence the failed run retained — status/verdict documents and
+/// the collected attempt events — decides the §6.2 reason through the
+/// same `remote_failure` provenance the documents path uses. Absent
+/// or unreadable documents contribute no members, so the
+/// classification fails open to `provider_unavailable`, never to a
+/// repair park.
+fn terminal_failure(results_dir: &Path, remote: &str, log: &mut report::RuntimeLog) -> LaneFail {
+    let read = |name: &str| {
+        read_json_bounded(&results_dir.join(name), MAX_EVIDENCE_BYTES, name).unwrap_or(Value::Null)
+    };
+    remote_failure(
+        &format!("cloud run ended '{remote}'"),
+        &read("status.json"),
+        &read("verdict.json"),
+        results_dir,
+        log,
+    )
+}
+
 /// The `(kinds: a, b)` attempt-kind list `status.detail` carries —
 /// "judge retry budget exhausted after 3 attempt(s) (kinds: a, b)".
 fn detail_kinds(detail: &str, out: &mut Vec<String>) {
@@ -1159,11 +1210,74 @@ fn attempts_carry_auth(results_dir: &Path) -> bool {
     dirs.sort();
     for path in dirs {
         let window = read_window(&path.join("events.jsonl"), MAX_ATTEMPT_EVENTS_BYTES);
-        if text_has_auth_marker(&String::from_utf8_lossy(&window)) {
+        let text = String::from_utf8_lossy(&window);
+        if text
+            .lines()
+            .any(|l| event_auth_text(l).is_some_and(|t| text_has_auth_marker(&t)))
+        {
             return true;
         }
     }
     false
+}
+
+/// The provenance text one events.jsonl line can carry — `Some` only
+/// for an *error-typed* JSON event, and only the error-bearing
+/// members' content. The stream is the reviewer agent's telemetry:
+/// tool and read results embed the *reviewed source* as payload, and
+/// that source can carry this crate's own marker vocabulary verbatim
+/// ("authentication_error" in a fixture is code, not a credential
+/// failure) — so a marker in a non-error event, a sibling payload
+/// field of an error event, or a malformed non-JSON line is prose,
+/// never provenance. An `error`-family member that is null or an
+/// empty string does not make a line error-typed either — telemetry
+/// schemas that stamp the member on every event would otherwise void
+/// the gate.
+fn event_auth_text(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let obj = v.as_object()?;
+    let member = |k: &str| {
+        obj.get(k)
+            .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.is_empty()))
+    };
+    let mut errorish = ["error", "error_class", "failure"]
+        .iter()
+        .any(|k| member(k).is_some());
+    for key in ["type", "event", "kind", "status", "level"] {
+        if let Some(t) = obj.get(key).and_then(|v| v.as_str())
+            && matches!(
+                t.to_ascii_lowercase().as_str(),
+                "error" | "failed" | "failure" | "fatal"
+            )
+        {
+            errorish = true;
+        }
+    }
+    if !errorish {
+        return None;
+    }
+    // Evidence lives inside the error-bearing members — serialized so
+    // structured fields keep their key context (a `"statusCode":401`
+    // member must still match the status-word gate). Sibling payload
+    // fields never join.
+    let mut parts = Vec::new();
+    for key in [
+        "error",
+        "error_class",
+        "failure",
+        "message",
+        "detail",
+        "summary",
+        "reason",
+    ] {
+        if let Some(v) = obj.get(key) {
+            parts.push(match v {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            });
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// A bounded read *window* — unlike `read_bounded`, an over-cap file
@@ -2794,6 +2908,191 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir3);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813 (verdict round 7): marker vocabulary inside non-error
+    /// events — tool/read result payloads embedding the *reviewed
+    /// source*, which can carry this crate's own markers verbatim —
+    /// contributes no auth evidence. Only error-typed event lines do.
+    #[test]
+    fn non_error_events_carry_no_auth_evidence() {
+        let dir = tmpdir("remote-fail-event-gate");
+        let bp = dir.join("bindings.json");
+        fs::write(&bp, bindings(full_cloud()).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let mut log = report::RuntimeLog::new();
+        let results = dir.join("results");
+        let attempt = results.join("attempts").join("attempt-1");
+        fs::create_dir_all(&attempt).unwrap();
+        // Every marker class in non-provenance positions: a tool
+        // result echoing reviewed source (strong marker + status
+        // context + quoted value), a non-error event kind, a
+        // telemetry schema that stamps `"error": null` on every
+        // event, an error event whose *sibling payload* embeds the
+        // reviewed source, and a malformed non-JSON tail line that
+        // *would* match if scanned.
+        fs::write(
+            attempt.join("events.jsonl"),
+            "{\"type\":\"tool_result\",\"tool\":\"read\",\
+             \"output\":\"\\\"authentication_error\\\" fixture; status_code: 403; \\\"unauthorized\\\"\"}\n\
+             {\"type\":\"info\",\"message\":\"reviewed the authentication_error marker list\"}\n\
+             {\"type\":\"tool_result\",\"error\":null,\
+             \"output\":\"status_code: 403 in the reviewed fixture\"}\n\
+             {\"type\":\"error\",\"error\":\"provider timeout\",\
+             \"details\":\"read \\\"authentication_error\\\" from lane.rs\"}\n\
+             stray tail: error 401 authentication_error\n",
+        )
+        .unwrap();
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "detail": "judge retry budget exhausted (kinds: session_error)"}),
+            &json!({"result": "failed"}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813 (verdict round 7): a remote run ending `failed`/`cancelled`
+    /// classifies through the same provenance layer — retained evidence
+    /// parks for repair, absent evidence fails open to the transient
+    /// account.
+    #[test]
+    fn terminal_failure_classifies_remote_provenance() {
+        let mut log = report::RuntimeLog::new();
+
+        // No collected evidence at all — fail open to transient.
+        let dir = tmpdir("terminal-empty");
+        let results = dir.join("results");
+        fs::create_dir_all(&results).unwrap();
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
+
+        // A retained status document declares the credential class.
+        fs::write(
+            results.join("status.json"),
+            r#"{"outcome":"failed","error_class":"auth"}"#,
+        )
+        .unwrap();
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // A remote-declared non-retryable failure parks as refused.
+        let dir = tmpdir("terminal-refused");
+        let results = dir.join("results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(
+            results.join("verdict.json"),
+            r#"{"result":"failed","failure":{"retryable":false}}"#,
+        )
+        .unwrap();
+        let err = terminal_failure(&results, "cancelled", &mut log);
+        assert_eq!((err.status, err.reason), ("refused", "provider_refused"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Auth evidence surviving only in the attempt events parks
+        // for credential repair.
+        let dir = tmpdir("terminal-events");
+        let results = dir.join("results");
+        let attempt = results.join("attempts").join("attempt-1");
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(
+            attempt.join("events.jsonl"),
+            "{\"type\":\"error\",\"error\":{\"statusCode\":401}}\n",
+        )
+        .unwrap();
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813 (verdict round 7, pi FIND-001): the post-poll wiring
+    /// itself — a `failed`/`cancelled` terminal runs collect and
+    /// classifies whatever evidence it retained, never an early
+    /// transient exit; a collect that leaves nothing fails open the
+    /// same way.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_remote_collects_and_classifies() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("terminal-wiring");
+        let bp = dir.join("bindings.json");
+        fs::write(&bp, bindings(full_cloud()).to_string()).unwrap();
+        let cc = load_cloud_config(&bp).unwrap().unwrap();
+        let mut log = report::RuntimeLog::new();
+
+        // A fake cwctl whose `collect` stages an auth-declaring
+        // status.json into the results dir it is handed.
+        let fake = dir.join("cwctl");
+        fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"collect\" ]; then\n\
+               mkdir -p \"$5\"\n\
+               printf '%s' '{\"error_class\":\"auth\"}' > \"$5/status.json\"\n\
+             fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::tests::test_cfg(&dir.join("cfg"));
+        cfg.cwctl = fake.to_string_lossy().into_owned();
+        let results = dir.join("results");
+        let err = finish_cloud_review(
+            &cfg,
+            &[],
+            None,
+            &mut log,
+            &cc,
+            "job".into(),
+            "run".into(),
+            "failed",
+            &results,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+
+        // A collect that exits non-zero leaves no evidence — the
+        // terminal still classifies open to the transient account.
+        let fake_fail = dir.join("cwctl-fail");
+        fs::write(&fake_fail, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.cwctl = fake_fail.to_string_lossy().into_owned();
+        let err = finish_cloud_review(
+            &cfg,
+            &[],
+            None,
+            &mut log,
+            &cc,
+            "job".into(),
+            "run".into(),
+            "cancelled",
+            &dir.join("results2"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -78,7 +78,10 @@ remotely — the capture is built from the supervisor-bound checkout
     deadline, `cwctl review-pilot cancel` is attempted best-effort and
     the report is `limit_reached/deadline_reached`.
 11. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
-    `report/2`.
+    `report/2`. On a `failed`/`cancelled` terminal the collect still
+    runs best-effort and whatever evidence survived classifies through
+    the same provenance layer (table below); a collect that fails or
+    yields nothing reports `provider_unavailable` as before.
 
 ## Request ↔ cloud-request mapping
 
@@ -110,7 +113,7 @@ remotely — the capture is built from the supervisor-bound checkout
 | --- | --- |
 | verdict `completed`, findings present | `negative` / `findings_reported` |
 | verdict `completed`, no findings | `success` / `completed` |
-| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` carrying auth-class provenance — a declared `error_class`/`failure.class` kind, an auth marker in `status.detail`/`verdict.note`, or auth evidence in the collected `attempts/*/events.jsonl` | `unavailable` / `auth_unavailable` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` carrying auth-class provenance — a declared `error_class`/`failure.class` kind, an auth marker in `status.detail`/`verdict.note`, or auth evidence in the collected `attempts/*/events.jsonl` error events | `unavailable` / `auth_unavailable` |
 | cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` the remote declares non-retryable (`failure.retryable: false` on either document) or a contract-class kind (`invalid_judge_output`, `fetch_bounds`, …) — an explicit `retryable: true` on either document suppresses kind inference and keeps the transient class | `refused` / `provider_refused` |
 | any other verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
 | admission refusal / capacity-full on submit | `refused` / `provider_refused` |
