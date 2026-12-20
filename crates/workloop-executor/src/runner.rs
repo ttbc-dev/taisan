@@ -29,6 +29,7 @@ use workloop_core::provenance::{
 };
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
+use workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS;
 use workloop_exec::{adapter, bounded, containment, isolation, self_effect};
 
 use crate::state::{
@@ -183,20 +184,6 @@ pub enum StopOutcome {
         code: &'static str,
         detail: String,
     },
-}
-
-/// Whether the recorded process group still belongs to the launch —
-/// the owner-slot attribution `stop_escalation` requires before a
-/// group signal and `remaining_identities` requires before members
-/// count toward a proof.
-enum GroupAttribution {
-    /// Members of the recorded group (possibly none). `Ours` covers
-    /// both the live-owner case and a straggler-held group whose
-    /// leader already exited.
-    Ours(Vec<ProcessIdentity>),
-    /// The owner slot holds a different process: the group number
-    /// was recycled after ours emptied — every member is foreign.
-    Foreign,
 }
 
 pub enum CollectOutcome {
@@ -2306,8 +2293,28 @@ impl Runner {
     /// dominates anything the process table could say.
     pub fn observe(&self, record: &RequestRecord, current_incarnation: &str) -> ObserveOutcome {
         // Durable terminal evidence replays across incarnations.
-        if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
-            return ObserveOutcome::Stopped { proof };
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(proof)) => {
+                // A torn prove pass can leave the staged grants behind —
+                // the proof ended their retention, so the replay repairs
+                // the same release tail `prove_stopped` runs.
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                return ObserveOutcome::Stopped { proof };
+            }
+            Ok(None) => {}
+            // A sealed record that cannot be read is a `Corrupt` (or
+            // io) error, never a silent absence — the same fail-closed
+            // the settlement sweep runs: never answer `stopped`, never
+            // let a prove pass write fresh evidence over the
+            // unreadable record. `unavailable` names the unreadable
+            // store — the operation-ledger convention.
+            Err(e) => {
+                return ObserveOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("stop proof unreadable: {e}"),
+                };
+            }
         }
         if record.bound_incarnation_id != current_incarnation {
             return ObserveOutcome::Unknown {
@@ -2428,24 +2435,11 @@ impl Runner {
     /// deadline binds the whole recorded identity set: a leader that
     /// already exited leaves surviving descendants on authorized
     /// time, and a fully-gone request earns its stop proof here.
-    pub fn enforce_deadlines(&self, _current_incarnation: &str) {
+    pub fn enforce_deadlines(&self, current_incarnation: &str) {
         let Ok(requests) = self.state.requests() else {
             return;
         };
         for record in requests {
-            // A `prepared` request whose bound deadline already passed
-            // can never launch — `launch` refuses it the same
-            // `limit_exceeded` — so its staged credential's retention
-            // ends here instead of lingering for an acknowledgement
-            // that may never arrive. This holds whatever incarnation
-            // bound the record: a new incarnation cannot adopt a bound
-            // request, and at expiry no incarnation can launch it, so
-            // a record orphaned by a restart reaches the same removal
-            // point instead of keeping the file forever.
-            if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
-                self.release_credential(&record);
-                continue;
-            }
             // A `collected` record's staged bodies are retained for
             // the acknowledgement, but only for a bounded window
             // anchored on the collection record's own timestamp
@@ -2456,9 +2450,8 @@ impl Runner {
             // stays `collected`: a late `op_acknowledge` still
             // digests against the durable collection identity,
             // commits its tombstone, and answers `acknowledged`.
-            // Like the `prepared` release this runs before the
-            // incarnation check — a record orphaned by a restart
-            // reaches the same removal point.
+            // This runs before the incarnation check — a record
+            // orphaned by a restart reaches the same removal point.
             if record.state == "collected" {
                 match self.state.collection(&record.request_id) {
                     Ok(Some(collection))
@@ -2476,61 +2469,408 @@ impl Runner {
                 }
                 continue;
             }
+            // Settlement sweep for a binding whose bound incarnation
+            // is dead (#758): the endpoint re-evaluates custody from
+            // its own durable records and the process table, so a
+            // dead-incarnation residue can never hold the single
+            // execution slot without expiry. Provable shapes settle
+            // to the durable `stopped` proof the coordinator's
+            // terminal path adopts; ambiguous custody stays
+            // fail-closed — the sweep never releases on
+            // pid-absence, elapsed time, or incarnation identity
+            // alone.
+            if record.bound_incarnation_id != current_incarnation {
+                self.settle_dead_incarnation(&record);
+                continue;
+            }
+            // A `prepared` request whose bound deadline already passed
+            // can never launch — `launch` refuses it the same
+            // `limit_exceeded` — so its staged credential's retention
+            // ends here instead of lingering for an acknowledgement
+            // that may never arrive. (A `prepared` record bound to a
+            // dead incarnation reaches full settlement above instead:
+            // it can never launch, so its `never_started` proof —
+            // which releases the credential the same way — is the
+            // terminal close.)
+            if record.state == "prepared" && self.local_deadline_ms(&record).is_none() {
+                self.release_credential(&record);
+                continue;
+            }
             if !record.is_live() {
                 continue;
             }
             let Ok(Some(process)) = self.state.process(&record.request_id) else {
                 continue;
             };
-            // Deadline enforcement is incarnation-independent: the
-            // local cutoff was sealed in endpoint time at launch, and
-            // a restart must not orphan enforcement for a worker the
-            // dead incarnation spawned — otherwise the orphaned
-            // `started`/`live_unknown` record holds the single
-            // execution slot forever (no later command can inspect a
-            // foreign-incarnation record, so the sweep is its only
-            // removal path). Past the sealed deadline the recorded
-            // identities are unauthorized runtime under any
-            // incarnation; `prove_stopped` advances the record and
-            // frees the slot.
             let _ = self.enforce_deadline(&record, &process);
         }
     }
 
-    /// Members of the recorded group still attributable to this
-    /// launch. `pgid` is the leader's pid (`process_group(0)`), so the
-    /// member at `pid == pgid` is the owner slot: a live owner whose
-    /// start differs from the recorded leader's proves the number was
-    /// recycled after the leader died — and a group can never be
-    /// recycled while a member lives, so the whole enumeration is
-    /// then a foreign family, never ours to inspect or signal (the
-    /// exec side's `proof_identities` applies the same attribution).
-    /// An absent owner is a straggler-held group of ours. A failed
-    /// enumeration is an error, never an empty set.
-    fn group_attribution(&self, process: &ProcessRecord) -> Result<GroupAttribution, String> {
-        let Some(pgid) = process.leader.pgid else {
-            return Ok(GroupAttribution::Ours(Vec::new()));
+    /// The dead-incarnation settlement sweep's per-record arm (#758):
+    /// re-evaluate a binding whose `bound_incarnation_id` is not this
+    /// service's incarnation and close it to durable terminal evidence
+    /// when custody is provable — never on pid-absence, elapsed time,
+    /// or heartbeat-miss alone. Provable shapes:
+    ///
+    /// - `prepared`: start intent (`live_unknown`) was never
+    ///   committed, so `launch` never ran and no spawn can exist —
+    ///   the binding is provably never-started, and it can never
+    ///   launch now (the bound incarnation is dead; a new incarnation
+    ///   cannot adopt it). Durable stop intent plus the `prepared`
+    ///   record is the `never_started` proof the request_stop path
+    ///   writes (#756).
+    /// - `started`/`live_unknown` with a process record: recorded
+    ///   identities answer custody — all inspected gone proves
+    ///   termination (`exit` proof); a live recorded leader keeps the
+    ///   slot until the recorded local deadline enforces it.
+    /// - `started`/`live_unknown` with no process record: the dead
+    ///   incarnation's start was dispatched but its spawn outcome
+    ///   never durably landed — custody is the process table, not
+    ///   the record. The launch's argv signature finds a writer that
+    ///   left its spawn directory, the request's own directory tree
+    ///   is the only working directory an uncontained launch could
+    ///   have spawned into, and a contained tree's cwd spells the
+    ///   sandbox workspace — so `swept` requires a complete empty
+    ///   enumeration across all three. An occupant, a signature
+    ///   match, or a scan that cannot prove completeness stays
+    ///   fail-closed.
+    fn settle_dead_incarnation(&self, record: &RequestRecord) {
+        // A durable proof is terminal evidence — replay-safe no-op
+        // except repairing what a pass torn between proof commit and
+        // the release tail could have lost: the staged grants, whose
+        // retention the proof ended, and the record advance.
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(_)) => {
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                if record.is_live() || record.state == "prepared" {
+                    let mut advanced = record.clone();
+                    advanced.state = "stopped".into();
+                    let _ = self.state.put_request(&advanced);
+                }
+                return;
+            }
+            Ok(None) => {}
+            // Sealed-record corruption is a `Corrupt` error, never a
+            // silent absence — never write fresh evidence or release
+            // grants over an unreadable record.
+            Err(_) => return,
+        }
+        match record.state.as_str() {
+            "prepared" => {
+                // The stop intent the `never_started` proof rests on:
+                // durable intent before the terminal claim, the same
+                // ordering the request_stop path runs. An intent that
+                // already committed — a torn request_stop — keeps its
+                // recorded operation id; only an absent one is written.
+                match self.state.stop_intent(&record.request_id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let intent = crate::state::StopIntent {
+                            operation_id: "incarnation-settlement".into(),
+                            recorded_at_unix_seconds: Self::now_seconds(),
+                            state: "requested".into(),
+                        };
+                        let _ = self.state.put_stop_intent(&record.request_id, &intent);
+                    }
+                    // A corrupt intent is never an absent one — fail
+                    // closed rather than write over sealed state.
+                    Err(_) => return,
+                }
+                if matches!(self.state.stop_intent(&record.request_id), Ok(Some(_))) {
+                    let _ = self.prove_never_started(record, "");
+                }
+            }
+            "started" | "live_unknown" => match self.state.process(&record.request_id) {
+                Ok(Some(process)) => self.settle_dead_incarnation_process(record, &process),
+                Ok(None) => self.settle_dead_incarnation_unrecorded(record),
+                // An unreadable process record is ambiguous custody —
+                // fail closed and re-read on the next pass.
+                Err(_) => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// The recorded-identity custody arm: inspect the recorded
+    /// leader, then the recorded descendant set plus live group
+    /// members — the same sequence `observe` runs for its own
+    /// incarnation. A proven-gone set earns the `exit` proof; a live
+    /// remainder answers to the recorded deadline, not the sweep.
+    fn settle_dead_incarnation_process(&self, record: &RequestRecord, process: &ProcessRecord) {
+        match self.port.inspect(&process.leader) {
+            ProcessEvidence::Alive { .. } => {
+                // A writer the endpoint can prove live holds the slot
+                // until its recorded deadline — the same bound the
+                // current-incarnation arm enforces.
+                let _ = self.enforce_deadline(record, process);
+            }
+            ProcessEvidence::Stopped { exit_code, .. } => {
+                let mut updated = process.clone();
+                if updated.leader_exit_code.is_none() {
+                    updated.leader_exit_code = Some(exit_code);
+                    let _ = self.state.put_process(&record.request_id, &updated);
+                }
+                match self.remaining_identities(&updated) {
+                    // The recorded leader is proven gone and every
+                    // recorded identity inspected stopped — the dead
+                    // incarnation's writer is proven terminated.
+                    Ok(alive) if alive.is_empty() => {
+                        let _ = self.prove_stopped(record, &updated, "exit", "");
+                    }
+                    // Surviving recorded members still run on the
+                    // authorized interval — a dead leader does not
+                    // exempt the request's identity set from its
+                    // bound deadline.
+                    Ok(_) => {
+                        let _ = self.enforce_deadline(record, &updated);
+                    }
+                    // An inconclusive custody read is never absence.
+                    Err(_) => {}
+                }
+            }
+            ProcessEvidence::Unknown { .. } => {}
+        }
+    }
+
+    /// The unrecorded-spawn custody arm: `live_unknown`/`started`
+    /// with no process record means the dead incarnation's start was
+    /// dispatched but its spawn outcome never durably landed — an
+    /// unrecorded writer may exist. Proving nothing attributable
+    /// survives is the same absence contract the unresolved-launch
+    /// resolution runs: the launch *signature* finds a writer that
+    /// left its spawn directory (argv survives chdir), the request's
+    /// directory tree still catches an argv-escaped descendant that
+    /// kept its cwd, and a contained tree's cwd spells the sandbox
+    /// workspace the host-dir scan cannot see. Every enumeration
+    /// must complete and come back empty; an occupant, a signature
+    /// match, or a scan that cannot prove completeness stays
+    /// fail-closed and is re-read on the next pass. The one handle
+    /// this shape lacks is a recorded launch group — no process
+    /// record exists — so a descendant that escaped BOTH argv and
+    /// directory is the same documented residual the resolution
+    /// carries.
+    fn settle_dead_incarnation_unrecorded(&self, record: &RequestRecord) {
+        // The cheap staleness gate: start intent commits before the
+        // whole pre-spawn sequence (workspace build, declaration
+        // probe, spawn), and no transition rewrites the record while
+        // it stays `live_unknown`/`started` without a process record,
+        // so the binding file's mtime bounds the intent's age from
+        // below. It does NOT bound the spawn's age — that is what the
+        // observed-absence window below is for.
+        let intent_age = std::fs::metadata(self.request_dir(record).join("binding.json"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| Self::now_seconds() - d.as_secs() as i64);
+        if intent_age.is_none_or(|age| age < UNIDENTIFIED_LAUNCH_ABSENT_SECONDS) {
+            return;
+        }
+        // The signature set is the one the BOUND incarnation committed
+        // with its start intent — never this incarnation's config: a
+        // re-bind between incarnations can swap `worker_argv`,
+        // `profile`, or `verification`, and evidence rebuilt from
+        // serving config would sign a launch that never ran while
+        // missing the one that did. A record committed before the
+        // field existed cannot prove unrecorded custody — the slot
+        // stays held.
+        let Some(signatures) = &record.launch_signatures else {
+            return;
         };
-        let members = self
-            .port
-            .group_members(pgid)
-            .map_err(|detail| format!("process group enumeration failed: {detail}"))?;
-        let foreign = members
-            .iter()
-            .any(|m| m.pid == pgid && m.started_at != process.leader.started_at);
-        Ok(if foreign {
-            GroupAttribution::Foreign
-        } else {
-            GroupAttribution::Ours(members)
-        })
+        for signature in signatures {
+            match self.port.matching_processes(signature) {
+                Ok(matches) if matches.is_empty() => {}
+                // A live same-signature process — possibly the dead
+                // launch's own writer — or a scan that could not
+                // complete: either way absence is unproven.
+                _ => return,
+            }
+        }
+        let Ok(dir) = self.request_dir(record).canonicalize() else {
+            return;
+        };
+        let Ok(occupants) = self.port.processes_in_directory(&dir) else {
+            return;
+        };
+        if !(occupants.is_empty() && self.dead_incarnation_sandbox_clear(record)) {
+            return;
+        }
+        // Every custody scan just completed empty — but absence is
+        // provable only once that observation has STOOD for the
+        // bounded window (`UNIDENTIFIED_LAUNCH_ABSENT_SECONDS`), the
+        // same contract the unresolved-launch resolution anchors on
+        // `uncertain_since`: the intent-age gate above cannot prove
+        // the spawn outlived the fork-exec gap because the pre-spawn
+        // sequence between them is unbounded — a slow launch can put
+        // the spawn past the intent window entirely. Every fork
+        // predates this incarnation (the bound one is dead), so a
+        // child still inside the gap — argv and cwd not yet its own —
+        // is visible by observation-time plus the gap, and a stalled
+        // exec cannot stretch that past the window. The anchor is a
+        // durable marker written on the first complete empty pass; it
+        // is never refreshed or deleted — a later occupant sighting
+        // only delays settle, and that writer's own fork-gap children
+        // carry its signature argv, so no new invisibility window
+        // opens. An unreadable or unnormalizable marker age fails
+        // closed — re-read next pass.
+        let observed = dir.join("sweep_observed.json");
+        let observed_age = std::fs::metadata(&observed)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| Self::now_seconds() - d.as_secs() as i64);
+        match observed_age {
+            Some(age) if age >= UNIDENTIFIED_LAUNCH_ABSENT_SECONDS => {
+                let _ = self.prove_swept(record);
+            }
+            Some(_) => {}
+            None => {
+                let _ = std::fs::File::create(&observed);
+            }
+        }
+    }
+
+    /// Whether the sandbox workspace root holds no process — the
+    /// namespace-spelling half of the unrecorded custody picture. A
+    /// contained worker's `/proc` cwd reads `/workspace`, never the
+    /// host request dir, so the host-dir scan alone cannot see it.
+    /// Only a bound profile that could have launched contained can
+    /// have left such a tree: the record carries that answer from the
+    /// incarnation that committed the launch, so a serving profile
+    /// without a primitive cannot skip the scan a contained survivor
+    /// would defeat.
+    fn dead_incarnation_sandbox_clear(&self, record: &RequestRecord) -> bool {
+        if !record.launch_contained_possible {
+            return true;
+        }
+        matches!(
+            self.port
+                .processes_in_namespace_dir(Path::new(containment::SANDBOX_WORKSPACE)),
+            Ok(occupants) if occupants.is_empty()
+        )
+    }
+
+    /// Whether this incarnation's profile could launch contained —
+    /// committed with start intent so a later incarnation's custody
+    /// check answers for the bound configuration, not its own.
+    pub(crate) fn contained_launch_possible(&self) -> bool {
+        self.profile.sandbox_primitive.is_some()
+    }
+
+    /// Every command line this incarnation's configuration could
+    /// exec for the record's launch — committed into the record with
+    /// start intent so the dead-incarnation sweep's `swept` proof
+    /// names the launch the BOUND configuration produced, not the
+    /// serving one's: a writer that left its launch directory still
+    /// carries its argv. The durable record does not name the gate
+    /// the launch took, so the set enumerates every shape the line
+    /// could have taken rather than re-deriving the dead gate's
+    /// answer; a shape the launch could never have produced simply
+    /// matches nothing. The contained bwrap *outer* argv is
+    /// intentionally absent: `--die-with-parent` binds the sandbox
+    /// init to the service process, so the dead incarnation's
+    /// contained tree cannot outlive it — while the worker's own
+    /// argv still signs any contained shape that somehow survives.
+    pub(crate) fn launch_signatures(&self, record: &RequestRecord) -> Vec<String> {
+        if record.task_kind == "verify" {
+            return self.unrecorded_verify_signatures(record);
+        }
+        let dir = self.request_dir(record);
+        let mut signatures = Vec::new();
+        // The uncontained exec'd line: host paths throughout.
+        let mut host = self.worker_argv.clone();
+        host.extend([
+            "run".into(),
+            "--request".into(),
+            self.prepared_request(record).to_string_lossy().into_owned(),
+            "--out".into(),
+            dir.join("out").to_string_lossy().into_owned(),
+        ]);
+        signatures.push(host.join(" "));
+        // The contained worker's own exec'd line: sandbox spellings.
+        // The shape is not request-unique — a match can be another
+        // request's live contained worker — but an unexplained
+        // same-argv process keeps custody unproven either way, which
+        // is the conservative answer.
+        if self.profile.sandbox_primitive.is_some() {
+            let mut inner = self.worker_argv.clone();
+            inner.extend([
+                "run".into(),
+                "--request".into(),
+                containment::SANDBOX_REQUEST.into(),
+                "--out".into(),
+                containment::SANDBOX_OUT.into(),
+            ]);
+            signatures.push(inner.join(" "));
+        }
+        signatures
+    }
+
+    /// The verify leader's possible exec'd lines — the verifier
+    /// always runs host-side with host-path args, so its argv is a
+    /// request-unique signature in every gate mode. `--enforcement`,
+    /// `--egress-proxy`, and `--sandbox` depend on the dead gate's
+    /// answer and the task's declared egress, neither of which the
+    /// record carries: enumerate every shape a spawn could have
+    /// produced — one it could not produces no match.
+    fn unrecorded_verify_signatures(&self, record: &RequestRecord) -> Vec<String> {
+        let Some(verification) = &self.verification else {
+            // No configured boundary means no verify launch could
+            // ever have spawned — nothing to sign.
+            return Vec::new();
+        };
+        let dir = self.request_dir(record);
+        let spec = dir.join("scratch/verify-sandbox.json");
+        let mut signatures = Vec::new();
+        // A hygiene launch could never carry egress or a spec; a
+        // contained one always carries the spec and carries egress
+        // only when the task declared hosts — the record cannot name
+        // which, so both are enumerated.
+        for (enforcement, egress, sandbox) in [
+            ("hygiene", false, false),
+            ("contained", false, true),
+            ("contained", true, true),
+        ] {
+            let mut argv = verification.verifier_argv.clone();
+            argv.extend([
+                "run".into(),
+                "--task".into(),
+                self.prepared_request(record).to_string_lossy().into_owned(),
+                "--workspace".into(),
+                dir.join("workspace").to_string_lossy().into_owned(),
+                "--out".into(),
+                dir.join("out").to_string_lossy().into_owned(),
+                "--enforcement".into(),
+                enforcement.into(),
+            ]);
+            if let Some(toolchain) = &verification.toolchain {
+                argv.extend([
+                    "--toolchain".into(),
+                    toolchain.to_string_lossy().into_owned(),
+                ]);
+            }
+            for cache in &verification.caches {
+                argv.extend(["--cache".into(), cache.to_string_lossy().into_owned()]);
+            }
+            if egress {
+                argv.extend([
+                    "--egress-proxy".into(),
+                    workloop_exec::egress::RELAY_PROXY_URL.to_string(),
+                ]);
+            }
+            if sandbox {
+                argv.extend(["--sandbox".into(), spec.to_string_lossy().into_owned()]);
+            }
+            signatures.push(argv.join(" "));
+        }
+        signatures
     }
 
     /// Every identity the stop path must account for: the recorded
     /// descendant set plus every live member of the leader's group —
     /// orphans that kept the group stay covered. A failed group read
     /// is an error, never an empty proof set, and an inconclusive
-    /// liveness read is uncertainty, never a silent absence. Members
-    /// of a recycled group are foreign: never counted, never ours.
+    /// liveness read is uncertainty, never a silent absence.
     fn remaining_identities(
         &self,
         process: &ProcessRecord,
@@ -2545,25 +2885,74 @@ impl Runner {
                 }
             }
         }
-        if let GroupAttribution::Ours(members) = self.group_attribution(process)? {
-            for member in members {
-                if member.pid == process.leader.pid {
-                    continue;
-                }
-                match self.port.inspect(&member) {
-                    ProcessEvidence::Alive { identity } => {
-                        if !alive.iter().any(|a| a.pid == identity.pid) {
-                            alive.push(identity);
+        if let Some(pgid) = process.leader.pgid {
+            match self.port.group_members(pgid) {
+                Ok(members) => {
+                    // pgid == the leader's pid (spawn sets
+                    // process_group(0)), so the member at that slot
+                    // owns the group: a different start there means
+                    // the number was recycled — a group cannot be
+                    // recycled while a member lives, so a foreign
+                    // owner also proves no member of ours remains.
+                    // The whole enumeration is a foreign family the
+                    // custody read must not count in either
+                    // direction. An absent owner slot is a
+                    // straggler-held group of ours and stays ours.
+                    if !Self::group_owner_is_foreign(&members, &process.leader, pgid) {
+                        for member in members {
+                            if member.pid == process.leader.pid {
+                                continue;
+                            }
+                            match self.port.inspect(&member) {
+                                ProcessEvidence::Alive { identity } => {
+                                    if !alive.iter().any(|a| a.pid == identity.pid) {
+                                        alive.push(identity);
+                                    }
+                                }
+                                ProcessEvidence::Stopped { .. } => {}
+                                ProcessEvidence::Unknown { reason } => {
+                                    return Err(format!(
+                                        "group member inspection inconclusive: {reason}"
+                                    ));
+                                }
+                            }
                         }
                     }
-                    ProcessEvidence::Stopped { .. } => {}
-                    ProcessEvidence::Unknown { reason } => {
-                        return Err(format!("group member inspection inconclusive: {reason}"));
-                    }
+                }
+                Err(detail) => {
+                    return Err(format!("process group enumeration failed: {detail}"));
                 }
             }
         }
         Ok(alive)
+    }
+
+    /// The owner slot attributes the recorded group: `pgid` is the
+    /// leader's pid, so a member there whose start differs from the
+    /// recorded leader's means the number was recycled by an
+    /// unrelated process — the group is not ours to inspect or
+    /// signal. An absent owner slot means only stragglers (or
+    /// nothing) still hold the group: it stays ours.
+    fn group_owner_is_foreign(
+        members: &[ProcessIdentity],
+        leader: &ProcessIdentity,
+        pgid: i32,
+    ) -> bool {
+        members
+            .iter()
+            .any(|m| m.pid == pgid && m.started_at != leader.started_at)
+    }
+
+    /// `signal_group` is a bare `killpg` — it carries no identity
+    /// verification — so the group is signaled only while no
+    /// verifiably-foreign process owns the owner slot. An absent or
+    /// recorded owner means the group is still ours (or nothing);
+    /// an inconclusive enumeration is fail-closed: no signal.
+    fn group_is_ours(&self, process: &ProcessRecord, pgid: i32) -> bool {
+        match self.port.group_members(pgid) {
+            Ok(members) => !Self::group_owner_is_foreign(&members, &process.leader, pgid),
+            Err(_) => false,
+        }
     }
 
     // -----------------------------------------------------------------
@@ -2574,8 +2963,27 @@ impl Runner {
     /// caller writes the durable intent first (identity before
     /// effect); a replayed intent returns its durable state.
     pub fn stop(&self, record: &RequestRecord, current_incarnation: &str) -> StopOutcome {
-        if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
-            return StopOutcome::Stopped { proof };
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(proof)) => {
+                // Same torn-tail repair `observe` runs: the proof ended
+                // the staged grants' retention, so the replay releases
+                // whatever a crashed prove pass left behind.
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                return StopOutcome::Stopped { proof };
+            }
+            Ok(None) => {}
+            // A sealed record that cannot be read is a `Corrupt` (or
+            // io) error, never a silent absence — never release grants
+            // and never let the escalation's prove pass write a fresh
+            // proof over the unreadable record. `unavailable` names
+            // the unreadable store — the operation-ledger convention.
+            Err(e) => {
+                return StopOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("stop proof unreadable: {e}"),
+                };
+            }
         }
         if record.bound_incarnation_id != current_incarnation {
             return StopOutcome::Unknown {
@@ -2655,19 +3063,12 @@ impl Runner {
     fn stop_escalation(&self, record: &RequestRecord, process: &ProcessRecord) -> StopOutcome {
         // TERM: group first so members that kept the pgid die
         // together, then each recorded identity that re-verifies —
-        // escaped descendants (setsid) are covered individually. The
-        // group signal is delivered only while the group is
-        // attributable to this launch: a persisted record outlives
-        // the tree it names, and once the number is recycled
-        // `kill(-pgid)` would reach a foreign family — a stale record
-        // carried across a restart can sit arbitrarily old before the
-        // deadline sweep escalates it. An unreadable attribution also
-        // fails closed; `all_stopped` surfaces the same failed read.
+        // escaped descendants (setsid) are covered individually.
+        // `signal_group` is a bare `killpg`: it runs only while no
+        // verifiably-foreign process owns the group — a recycled
+        // pgid must never carry our signal.
         if let Some(pgid) = process.leader.pgid
-            && matches!(
-                self.group_attribution(process),
-                Ok(GroupAttribution::Ours(_))
-            )
+            && self.group_is_ours(process, pgid)
         {
             let _ = self.port.signal_group(pgid, SIGTERM);
         }
@@ -2698,12 +3099,9 @@ impl Runner {
                 }
             }
         }
-        // Escalate — under the same attribution gate as TERM.
+        // Escalate.
         if let Some(pgid) = process.leader.pgid
-            && matches!(
-                self.group_attribution(process),
-                Ok(GroupAttribution::Ours(_))
-            )
+            && self.group_is_ours(process, pgid)
         {
             let _ = self.port.signal_group(pgid, SIGKILL);
         }
@@ -2801,7 +3199,18 @@ impl Runner {
                 "incarnation_id": proof.incarnation_id,
             })),
         );
-        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        // The durable proof is the commit point for the terminal
+        // state: a request freed without it leaves a `stopped` record
+        // no settle arm ever retries — custody released, proof absent.
+        // On a lost write the provable state stands and the next pass
+        // (or a later stop/observe) re-runs the prove.
+        if self
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .is_err()
+        {
+            return proof;
+        }
         self.release_credential(record);
         // The verifier is proven gone: its declared-host grant ends
         // with it.
@@ -2826,8 +3235,37 @@ impl Runner {
     /// coordinator adopts it through the normal terminal path and
     /// releases the slot the `prepared` residue held (#756).
     fn prove_never_started(&self, record: &RequestRecord, operation_id: &str) -> StopProof {
+        self.prove_unrecorded(record, "never_started", operation_id)
+    }
+
+    /// The settlement sweep's terminal proof (#758): a `live_unknown`/
+    /// `started` record whose start outcome never durably landed, on a
+    /// dead incarnation, with a complete empty custody enumeration —
+    /// no process matching any launch signature, no unexplained
+    /// occupant of the request's directory tree, and none under the
+    /// sandbox workspace when the launch could have run contained —
+    /// the spawn question the durable record can never answer resolved
+    /// by the endpoint's own existence check. `swept` is honest about
+    /// what was proven: nothing attributable to this request survives,
+    /// not that the spawn never ran. It binds the record's incarnation
+    /// like every `stopped` answer so the coordinator adopts it
+    /// through the normal terminal path.
+    fn prove_swept(&self, record: &RequestRecord) -> StopProof {
+        self.prove_unrecorded(record, "swept", "")
+    }
+
+    /// Persist a `stopped` proof carrying no recorded identities,
+    /// release the request's staged grants, and advance the record to
+    /// `stopped` — the shared tail of the `never_started` and `swept`
+    /// proofs.
+    fn prove_unrecorded(
+        &self,
+        record: &RequestRecord,
+        manner: &str,
+        operation_id: &str,
+    ) -> StopProof {
         let mut proof = StopProof {
-            manner: "never_started".into(),
+            manner: manner.into(),
             leader_identity_digest: String::new(),
             snapshot_digest: String::new(),
             incarnation_id: record.bound_incarnation_id.clone(),
@@ -2844,7 +3282,18 @@ impl Runner {
                 "incarnation_id": proof.incarnation_id,
             })),
         );
-        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        // The durable proof is the commit point — the same rule
+        // `prove_stopped` runs: releases and the record advance are
+        // the proof's commit tail, so a lost proof write returns
+        // with the record still settle-eligible and the grants held
+        // for the retry.
+        if self
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .is_err()
+        {
+            return proof;
+        }
         self.release_credential(record);
         // The verifier's declared-host grant ends with the proof —
         // the same release `prove_stopped` runs.
@@ -2869,6 +3318,34 @@ impl Runner {
         if proof.proving_operation_id.is_empty() {
             proof.proving_operation_id = operation_id.into();
             let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        }
+        // Whoever observes the durable commit runs the release tail
+        // `prove_stopped` / `prove_unrecorded` run: the staged
+        // credential and the egress proxy ended their retention with
+        // the proof, and the record advance frees the slot the
+        // provable state held. Checking durable state — not this
+        // call's own write — also repairs a bound proof whose earlier
+        // pass died inside the tail, and keeps every grant held when
+        // the write could not land: never a release without the
+        // proof. The tail keys on a *bound* durable proof — the
+        // `stopped` answer's commit point is a proof carrying a
+        // proving operation, so an unbound durable proof whose
+        // binding write just failed leaves the record provable and
+        // the grants held for the binding retry (contract §4).
+        if self
+            .state
+            .stop_proof(&record.request_id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| !p.proving_operation_id.is_empty())
+        {
+            self.release_credential(record);
+            self.release_egress_proxy(record);
+            if record.is_live() || record.state == "prepared" {
+                let mut advanced = record.clone();
+                advanced.state = "stopped".into();
+                let _ = self.state.put_request(&advanced);
+            }
         }
         proof
     }
@@ -4415,5 +4892,451 @@ mod tests {
         // or the ledger stores a degraded receipt that poisons replay.
         let encoded = INLINE_COLLECT_BUDGET.div_ceil(3) * 4;
         assert!(encoded + INLINE_RECEIPT_RESERVE <= MAX_RECEIPT_BYTES);
+    }
+
+    /// A `started` record with its staged credential still mounted —
+    /// the shape a prove pass leaves when its own proof write failed.
+    fn live_record(dir_state: &EndpointState, request_id: &str) -> RequestRecord {
+        let record = RequestRecord {
+            installation_id: "inst".into(),
+            endpoint_id: "ep".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: "inc-dead".into(),
+            request_id: request_id.into(),
+            invocation_id: "inv".into(),
+            request_digest: "r".repeat(64),
+            prepared_id: "prep".into(),
+            launch_config_body: serde_json::json!({}),
+            launch_config_digest: "l".repeat(64),
+            input_manifest_digest: "m".repeat(64),
+            workspace_grant: "writable".into(),
+            work_id: "w".into(),
+            deadline_unix_seconds: i64::MAX,
+            limits: workloop_core::executor::ExecutorLimits::default(),
+            stop_grace_ms: 1000,
+            required_capabilities: Vec::new(),
+            runtime_auth_mount: true,
+            task_kind: "worker".into(),
+            launch_signatures: None,
+            launch_contained_possible: false,
+            state: "started".into(),
+        };
+        dir_state.put_request(&record).expect("record");
+        record
+    }
+
+    fn unbound_proof(record: &RequestRecord) -> StopProof {
+        StopProof {
+            manner: "exit".into(),
+            leader_identity_digest: "i".repeat(64),
+            snapshot_digest: "s".repeat(64),
+            incarnation_id: record.bound_incarnation_id.clone(),
+            proven_at_unix_seconds: Runner::now_seconds(),
+            proving_operation_id: String::new(),
+            proof_digest: "p".repeat(64),
+        }
+    }
+
+    #[test]
+    fn a_finalize_commit_runs_the_proofs_release_tail() {
+        // The prove pass's lost write held the whole commit tail —
+        // grants and the record advance. The binding retry that lands
+        // the durable proof is the commit and runs that tail: the
+        // staged credential's retention ended with the proof, and the
+        // record advance frees the slot the provable state held.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-1");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+
+        let bound = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+        assert_eq!(bound.proving_operation_id, "op-observe");
+        assert!(
+            runner
+                .state
+                .stop_proof(&record.request_id)
+                .expect("proof")
+                .is_some_and(|p| p.proving_operation_id == "op-observe"),
+            "the bound proof is durable"
+        );
+        assert!(
+            !credential.is_file(),
+            "the commit that lands the proof removes the staged credential"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bound_proofs_replay_repairs_the_torn_tail() {
+        // An earlier finalize committed the bound proof and died
+        // inside the release tail: durable bound proof, live record,
+        // staged credential still mounted. Re-pointing nothing to
+        // rewrite, finalize still observes the durable proof and runs
+        // the idempotent tail — the same repair observe/stop's
+        // existing-proof arms run.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-3");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        let mut proof = unbound_proof(&record);
+        proof.proving_operation_id = "op-earlier".into();
+        runner
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .expect("durable bound proof");
+
+        let _ = runner.finalize_proof(&record, proof, "op-later");
+        assert!(
+            !credential.is_file(),
+            "the bound proof's torn release tail is repaired"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "stopped"
+        );
+        // The earlier binding stands — a bound proof is never
+        // re-pointed at a different operation.
+        assert_eq!(
+            runner
+                .state
+                .stop_proof(&record.request_id)
+                .expect("proof")
+                .expect("proof")
+                .proving_operation_id,
+            "op-earlier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finalize_write_failure_releases_nothing() {
+        // The durable proof is the commit point: a finalize write that
+        // cannot land holds the staged grants and the provable record
+        // state for the next pass — never a release without the proof.
+        let dir = std::env::temp_dir().join(format!("runner-finalize-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-2");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // Poison the proof path: a directory where the proof file
+        // belongs makes every write_record fail.
+        std::fs::create_dir(runner.request_dir(&record).join("stop_proof.json"))
+            .expect("poisoned proof path");
+
+        let proof = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+        assert_eq!(proof.proving_operation_id, "op-observe");
+        assert!(
+            !matches!(runner.state.stop_proof(&record.request_id), Ok(Some(_))),
+            "no durable proof"
+        );
+        assert!(credential.is_file(), "no release without the durable proof");
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "started"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settle_pass_never_writes_over_corrupt_sealed_state() {
+        // Corruption is a `Corrupt` error, never a silent absence: a
+        // poisoned stop intent or stop proof is fail-closed — the
+        // sweep writes no fresh intent or proof over it and releases
+        // no staged grants.
+        let dir =
+            std::env::temp_dir().join(format!("runner-settle-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let mut record = live_record(&runner.state, "req-corrupt");
+        record.state = "prepared".into();
+        runner.state.put_request(&record).expect("record");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // Poison the sealed intent: a truncated body fails the digest
+        // check on read.
+        let intent_path = runner.request_dir(&record).join("stop_intent.json");
+        std::fs::write(&intent_path, b"{\"corrupt\":").expect("poisoned intent");
+
+        runner.settle_dead_incarnation(&record);
+
+        assert!(
+            runner.state.stop_intent(&record.request_id).is_err(),
+            "the corrupt intent is left for a repair pass, never overwritten"
+        );
+        assert!(
+            matches!(runner.state.stop_proof(&record.request_id), Ok(None)),
+            "no proof is written over corrupt sealed state"
+        );
+        assert!(
+            credential.is_file(),
+            "no grant release over corrupt sealed state"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "prepared",
+            "the record is not advanced"
+        );
+
+        // A corrupt proof is the same fail-closed shape: the repair
+        // tail runs only on a readable durable proof.
+        let proof_path = runner.request_dir(&record).join("stop_proof.json");
+        std::fs::write(&proof_path, b"{\"corrupt\":").expect("poisoned proof");
+        runner.settle_dead_incarnation(&record);
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "the corrupt proof is never overwritten"
+        );
+        assert!(
+            runner.state.stop_intent(&record.request_id).is_err(),
+            "the corrupt intent is still untouched"
+        );
+        assert!(credential.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_and_stop_fail_closed_on_a_corrupt_sealed_proof() {
+        // The sealed proof's `Corrupt` error is never a silent
+        // absence: `observe`/`stop` hold the same fail-closed line
+        // the settlement sweep does — an unreadable proof answers
+        // `unknown`, and no prove pass writes fresh evidence over it
+        // or releases the staged grants.
+        let dir = std::env::temp_dir().join(format!("runner-op-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let mut record = live_record(&runner.state, "req-op-corrupt");
+        record.state = "prepared".into();
+        runner.state.put_request(&record).expect("record");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // The prepared+intent pair would prove never-started if the
+        // corrupt proof read as absent.
+        runner
+            .state
+            .put_stop_intent(
+                &record.request_id,
+                &crate::state::StopIntent {
+                    operation_id: "op-stop".into(),
+                    recorded_at_unix_seconds: Runner::now_seconds(),
+                    state: "requested".into(),
+                },
+            )
+            .expect("intent");
+        let proof_path = runner.request_dir(&record).join("stop_proof.json");
+        std::fs::write(&proof_path, b"{\"corrupt\":").expect("poisoned proof");
+
+        let outcome = runner.observe(&record, "inc-dead");
+        assert!(
+            matches!(outcome, ObserveOutcome::Unknown { .. }),
+            "observe answers unknown over the corrupt proof, never a prove pass"
+        );
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "observe never writes over the corrupt sealed proof"
+        );
+        assert!(credential.is_file(), "observe releases nothing");
+
+        let outcome = runner.stop(&record, "inc-dead");
+        assert!(
+            matches!(outcome, StopOutcome::Unknown { .. }),
+            "stop answers unknown over the corrupt proof, never a prove pass"
+        );
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "stop never writes over the corrupt sealed proof"
+        );
+        assert!(credential.is_file(), "stop releases nothing");
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "prepared",
+            "the record is not advanced"
+        );
+
+        // The same line holds on the prove_stopped fall-through
+        // shape: a live `started` record whose sealed proof is
+        // corrupt answers unknown too — the corrupt record is not
+        // masked by a fresh `exit` proof.
+        let record2 = live_record(&runner.state, "req-op-corrupt-live");
+        let credential2 = runner.request_dir(&record2).join("runtime-auth");
+        std::fs::write(&credential2, b"staged-secret").expect("credential");
+        let proof_path2 = runner.request_dir(&record2).join("stop_proof.json");
+        std::fs::write(&proof_path2, b"{\"corrupt\":").expect("poisoned proof");
+        let outcome = runner.observe(&record2, "inc-dead");
+        assert!(
+            matches!(outcome, ObserveOutcome::Unknown { .. }),
+            "observe on a started record answers unknown over the corrupt proof"
+        );
+        let outcome = runner.stop(&record2, "inc-dead");
+        assert!(
+            matches!(outcome, StopOutcome::Unknown { .. }),
+            "stop on a started record answers unknown over the corrupt proof"
+        );
+        assert!(
+            runner.state.stop_proof(&record2.request_id).is_err(),
+            "the corrupt proof is never overwritten by prove_stopped"
+        );
+        assert!(credential2.is_file(), "stop releases nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recycled_group_owner_never_counts_or_signals_foreign_members() {
+        // The settlement sweep's recorded-identity arm holds the
+        // same owner check the supervisor applies: a dead leader's
+        // pgid recycled by an unrelated process group means the
+        // whole enumeration is a foreign family — it must not count
+        // as surviving recorded identities, and `signal_group` (a
+        // bare `killpg`) must never run against it.
+        let dir = std::env::temp_dir().join(format!("runner-recycled-pgid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let port = Arc::new(workloop_exec::scripted::ScriptedProcessControl::new());
+        let runner = Runner::new(
+            port.clone(),
+            EndpointState::open(dir.join("state")).expect("state"),
+            workloop_core::worker::default_isolation_profile(),
+            vec!["fixture-worker".into()],
+            None,
+            u64::MAX,
+            0,
+            0,
+        );
+        let record = live_record(&runner.state, "req-recycled");
+        // The recorded writer: a leader plus a recorded descendant
+        // that left its group (setsid) — still ours, still alive.
+        let leader = port
+            .spawn(
+                &["fixture-worker".into()],
+                &dir,
+                &workloop_core::ports::WorkerEnv::default(),
+            )
+            .expect("leader");
+        let descendant = port.adopt_child(leader.pid);
+        let descendant_identity = ProcessIdentity {
+            pid: descendant,
+            started_at: format!("scripted-lstart-{descendant}"),
+            pgid: Some(descendant),
+        };
+        let process = ProcessRecord {
+            evidence_ref: "ev".into(),
+            identity_digest: "i".repeat(64),
+            leader: leader.clone(),
+            descendants: vec![descendant_identity],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: None,
+            // Expired — the deadline arm would fire if any recorded
+            // identity reads alive.
+            local_deadline_unix_ms: 1,
+        };
+        runner
+            .state
+            .put_process(&record.request_id, &process)
+            .expect("process");
+        // The leader exits; its pid is recycled as a foreign group
+        // leader that gains a foreign member — the recorded pgid now
+        // names a family that is not ours.
+        port.exit(leader.pid, 0);
+        port.recycle_as(leader.pid, "unrelated-daemon", &dir);
+        port.adopt_child_in_group(leader.pid, "unrelated-member");
+
+        runner.settle_dead_incarnation(&record);
+
+        assert!(
+            !port.signals().iter().any(|s| s.pgid.is_some()),
+            "a recycled foreign group is never signaled: {:?}",
+            port.signals()
+        );
+        assert!(
+            port.signals().iter().any(|s| s.pid == Some(descendant)),
+            "the recorded surviving descendant is still verified-signaled: {:?}",
+            port.signals()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unbound_proofs_failed_binding_leaves_the_record_provable() {
+        // Contract §4: a binding write that cannot land leaves the
+        // record provable — the release/advance tail keys on a
+        // committed AND operation-bound durable proof, so an unbound
+        // durable proof whose binding write just failed releases no
+        // grants and advances no record.
+        let dir =
+            std::env::temp_dir().join(format!("runner-finalize-unbound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-unbound");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // A durable proof no operation produced — the sweep's
+        // unbound shape — committed before the binding attempt.
+        runner
+            .state
+            .put_stop_proof(&record.request_id, &unbound_proof(&record))
+            .expect("unbound durable proof");
+        // Fail only the proof write: the atomic write's tmp path as
+        // a directory makes put_stop_proof fail while the read and
+        // the rest of the request dir stay writable.
+        std::fs::create_dir(runner.request_dir(&record).join("stop_proof.tmp-partial"))
+            .expect("poisoned tmp path");
+
+        let _ = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+
+        assert!(
+            !matches!(
+                runner.state.stop_proof(&record.request_id),
+                Ok(Some(ref p)) if !p.proving_operation_id.is_empty()
+            ),
+            "the durable proof stays unbound"
+        );
+        assert!(
+            credential.is_file(),
+            "no grant release over a failed binding write"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "started",
+            "the record stays provable"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

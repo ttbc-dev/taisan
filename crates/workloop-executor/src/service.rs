@@ -147,7 +147,7 @@ impl ExecutorService {
             config.max_clock_offset_ms,
         );
         let transfers = TransferStore::new(config.state_root.join("transfers"));
-        Ok(Self {
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -157,7 +157,13 @@ impl ExecutorService {
             runner,
             transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     /// Boot over an injected process-control port — the seam the
@@ -186,7 +192,7 @@ impl ExecutorService {
             config.max_clock_offset_ms,
         );
         let transfers = TransferStore::new(config.state_root.join("transfers"));
-        Ok(Self {
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -196,7 +202,13 @@ impl ExecutorService {
             runner,
             transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     fn now_seconds() -> i64 {
@@ -505,6 +517,34 @@ impl ExecutorService {
                 // stored, so the replayed command re-evaluates the
                 // slot fresh.
                 Some(r) if r.state == "prepared" => self.dispatch(command),
+                // A record the settlement sweep already closed to a
+                // durable proof names a verdict, not an unresolved
+                // outcome: re-running admission answers the
+                // manner-appropriate settled verdict the
+                // coordinator's resend path adopts (#758). The
+                // verdict check runs before the process-record
+                // replay — the recorded-process settle arm's `exit`
+                // proof leaves the ProcessRecord behind, so
+                // consulting it first would answer `started` with a
+                // dead writer's identity. Settled means the durable
+                // proof OR a record state only a proof can produce:
+                // collect/acknowledge advance the record while the
+                // proof — and that stale ProcessRecord — persist, and
+                // a proof that no longer reads back still must not
+                // fall through to the stale `started`.
+                Some(r)
+                    if r.bound_incarnation_id != self.incarnation
+                        && ((!r.is_live() && r.state != "prepared")
+                            // A corrupt proof reads `Err`, never
+                            // absent — fail closed to the settled
+                            // verdict like a readable proof.
+                            || matches!(
+                                self.state.stop_proof(&r.request_id),
+                                Ok(Some(_)) | Err(_)
+                            )) =>
+                {
+                    self.dispatch(command)
+                }
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
                     Some(p) => json!({
                         "status": "started",
@@ -525,8 +565,35 @@ impl ExecutorService {
             OperationKind::RequestStop => {
                 match self.state.stop_proof(&command.request_id).ok().flatten() {
                     Some(proof) => {
-                        let sequence = self.next_sequence(&command.request_id);
-                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                        // The replayed stop adopts a proof no
+                        // operation proved (the settlement sweep's
+                        // `swept`/`never_started` carry an empty
+                        // proving id): bind it the same way the
+                        // observe and request_stop dispatch paths
+                        // do, so a collect naming this operation's
+                        // receipt finds its authorization on the
+                        // proving operation.
+                        if let Some(r) = &record {
+                            let _ = self.runner.finalize_proof(r, proof, &command.operation_id);
+                        }
+                        // `stopped` is only ever backed by a
+                        // committed, operation-bound durable proof:
+                        // a finalize write that could not land
+                        // leaves the proof unbound, and answering
+                        // `stopped` then stores a receipt no collect
+                        // can ever authorize — the answer is the
+                        // transient `unavailable` instead.
+                        match self.state.stop_proof(&command.request_id).ok().flatten() {
+                            Some(proof) if !proof.proving_operation_id.is_empty() => {
+                                let sequence = self.next_sequence(&command.request_id);
+                                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                            }
+                            _ => json!({
+                                "status": "unknown",
+                                "reason": "unavailable",
+                                "diagnostic": "the stop proof could not be committed",
+                            }),
+                        }
                     }
                     None => self.dispatch(command),
                 }
@@ -1029,6 +1096,8 @@ impl ExecutorService {
             required_capabilities: gate.required,
             runtime_auth_mount: gate.runtime_auth_mount,
             task_kind,
+            launch_signatures: None,
+            launch_contained_possible: false,
             state: "prepared".into(),
         };
         // A torn prepare leaves `prepared/` without a binding; repair
@@ -1488,6 +1557,54 @@ impl ExecutorService {
                 "diagnostic": "start names a different prepared set or launch configuration",
             });
         }
+        // A `stopped` binding can never start again, and one bound to
+        // a dead incarnation answers the verdict the settlement sweep
+        // (#758) sealed — split by proof manner because the
+        // coordinator's resend path classifies every
+        // `refused:incarnation_mismatch` as never-started evidence:
+        // a `never_started` proof is the only one that honestly
+        // proves the start ran nothing (LaunchRefused). Every other
+        // manner names a writer that ran or may have — `unknown`
+        // keeps the resend possibly-live so the follow-on probe
+        // adopts the durable stop proof instead of fabricating a
+        // never-started verdict. The gate is the durable proof OR a
+        // record state only a proof can produce: collect/acknowledge
+        // advance the record while the proof — and the ProcessRecord
+        // an `exit` settle leaves behind — persist, so a later replay
+        // must never read that stale record back as `started`; and a
+        // proof that no longer reads back fails closed to the
+        // non-`never_started` verdict rather than falling through.
+        // The fence lands ahead of the stop-intent fence's
+        // `request_identity_mismatch`, which is ambiguous under any
+        // incarnation.
+        if record.bound_incarnation_id != self.incarnation {
+            let proof = self.state.stop_proof(&record.request_id);
+            // A corrupt proof is never a silent absence — sealed-state
+            // corruption fails closed to the settled verdict like a
+            // readable proof, never falls through to the stale
+            // ProcessRecord's `started`.
+            if matches!(proof, Ok(Some(_)) | Err(_))
+                || (!record.is_live() && record.state != "prepared")
+            {
+                return if proof
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.manner == "never_started")
+                {
+                    json!({
+                        "status": "refused",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "a new incarnation cannot adopt a bound request",
+                    })
+                } else {
+                    json!({
+                        "status": "unknown",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "the binding settled under a dead incarnation — its durable stop proof is the start's terminal verdict",
+                    })
+                };
+            }
+        }
         // Durable stop intent fences any delayed start — checked
         // before the recorded process answer so an Invocation whose
         // stop already committed never reports live again (contract
@@ -1574,6 +1691,14 @@ impl ExecutorService {
         // execution slot and fences every later start for this request
         // (contract §4: persist start intent before returning started).
         record.state = "live_unknown".into();
+        // The custody evidence the settlement sweep (#758) must read:
+        // the signature set this incarnation's configuration could
+        // exec for the launch — committed with the intent itself
+        // because a later incarnation's config may differ, and the
+        // sweep's proof must name the launch the bound configuration
+        // produced, never a reconstruction from serving config.
+        record.launch_signatures = Some(self.runner.launch_signatures(&record));
+        record.launch_contained_possible = self.runner.contained_launch_possible();
         if let Err(e) = self.state.put_request(&record) {
             return json!({
                 "status": "unknown",
@@ -1685,18 +1810,35 @@ impl ExecutorService {
                 "sequence": sequence,
             }),
             ObserveOutcome::Stopped { proof } => {
-                let proof = self
+                let _ = self
                     .runner
                     .finalize_proof(&record, proof, &command.operation_id);
-                // A durable proof frees the execution slot — advance
-                // the record even when this proof replays a write an
-                // earlier observation lost.
-                if record.is_live() {
-                    let mut record = record;
-                    record.state = "stopped".into();
-                    let _ = self.state.put_request(&record);
+                // `stopped` is only ever backed by a committed,
+                // operation-bound durable proof — the answer's
+                // commit point, the same rule the prove functions
+                // run. A prove or finalize write that could not
+                // land leaves the record in its provable state for
+                // the next pass rather than storing a `stopped`
+                // receipt no collect can ever authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        // A durable proof frees the execution slot —
+                        // advance the record even when this proof
+                        // replays a write an earlier observation lost.
+                        if record.is_live() {
+                            let mut record = record;
+                            record.state = "stopped".into();
+                            let _ = self.state.put_request(&record);
+                        }
+                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                        "sequence": sequence,
+                    }),
                 }
-                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
             }
             ObserveOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
@@ -1765,17 +1907,33 @@ impl ExecutorService {
         }
         match self.runner.stop(&record, &self.incarnation) {
             StopOutcome::Stopped { proof } => {
-                let proof = self
+                let _ = self
                     .runner
                     .finalize_proof(&record, proof, &command.operation_id);
-                let mut done = intent;
-                done.state = "proven".into();
-                let _ = self.state.put_stop_intent(&record.request_id, &done);
-                let mut record = record;
-                record.state = "stopped".into();
-                let _ = self.state.put_request(&record);
-                let sequence = self.next_sequence(&record.request_id);
-                self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                // Same commit point `observe` runs: only a
+                // committed, operation-bound durable proof earns
+                // `stopped` — the `proven` intent, the record
+                // advance, and the answer are its commit tail. A
+                // lost write leaves intent `requested` and the
+                // record provable rather than a `stopped` receipt
+                // collect can never authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        let mut done = intent;
+                        done.state = "proven".into();
+                        let _ = self.state.put_stop_intent(&record.request_id, &done);
+                        let mut record = record;
+                        record.state = "stopped".into();
+                        let _ = self.state.put_request(&record);
+                        let sequence = self.next_sequence(&record.request_id);
+                        self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                    }),
+                }
             }
             StopOutcome::StopRequested => json!({"status": "stop_requested"}),
             StopOutcome::Unknown { code, detail } => json!({

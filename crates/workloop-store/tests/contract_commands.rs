@@ -6280,13 +6280,15 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
             Ok(())
         })
         .unwrap();
-    // The exhaustion-stop shape: `stopping` + `desired=fail` as the
-    // runtime-limit/automatic-time sweep records it — unlike a cancel
-    // decision, that transition does not retire `pending` intents.
+    // The exhaustion-stop shape: `stopping` + `desired=fail` + the
+    // recorded cause as the runtime-limit/automatic-time sweep records
+    // it — unlike a cancel decision, that transition does not retire
+    // `pending` intents.
     let mut parked = read_execution(&store, &e1);
     let from = parked.state.clone();
     parked.state = ExecutionState::Stopping;
     parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
     apply_effects(
         &store,
         &[Effect::UpdateExecution {
@@ -6351,7 +6353,14 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         ExecutionState::Failed,
         "an unattemptable pending intent never wedges the settle"
     );
-    assert_eq!(e.terminal_code.as_deref(), Some("stopped"));
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure"),
+        "the detail names the stop mechanism; the code carries the cause"
+    );
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -6381,6 +6390,329 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         None,
         "the failed settle releases the Work's issue claims"
     );
+}
+/// #816: a `fail` stop intent recorded without a cause — a row
+/// predating `stop_cause`, or a `stopping` record that never named one
+/// — still settles `failed`, but the terminal code keeps `stopped`,
+/// the unknown-provenance code, rather than inventing a cause.
+#[test]
+fn a_causeless_fail_stop_settles_with_the_unknown_provenance_code() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fw2"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-fw2".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("stopped"),
+        "no recorded cause means no invented provenance"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("stopped")
+    );
+}
+/// #816: the work-wide automatic-time mint records its cause on the
+/// stop intent, and the writer-stop settle reports the cause — not the
+/// stop mechanism — as the terminal code the production checkup lost.
+#[test]
+fn the_automatic_time_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ate1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "admission puts the Execution on a live lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let limit = WorkPolicy::default().automatic_time_limit_seconds as i64;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit - 60);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Fail));
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the mint records the typed cause on the intent"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure")
+    );
+    assert_eq!(e.stop_cause, None, "the settle consumes the intent's cause");
+    // A replayed exit report is inert — the recorded outcome stands.
+    let recorded_seq = outcome.recorded_seq;
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        e.outcome.as_ref().map(|o| o.recorded_seq),
+        Some(recorded_seq),
+        "a replayed stop proof never rewrites the recorded outcome"
+    );
+}
+/// #816: the per-Execution runtime bound records its own cause through
+/// the same stop — `runtime_budget_exhausted`, not the mechanism.
+#[test]
+fn the_runtime_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rtb1"), NOW).unwrap());
+    let mut running = read_execution(&store, &e1);
+    let from = running.state.clone();
+    running.state = ExecutionState::Running;
+    running.started_seq = Some(1);
+    running.started_unix_seconds = Some(NOW - running.budget.runtime_limit_seconds as i64 - 60);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: running,
+            expected_state: from,
+        }],
+    );
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("runtime_budget_exhausted"),
+        "the runtime mint records its own typed cause"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rtb1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+/// #816: an unverifiable writer mid-stop moves the Execution to
+/// `uncertain` keeping the recorded intent — and its cause — so a
+/// later stop proof still settles on the recorded reason.
+#[test]
+fn an_uncertain_fail_stop_keeps_its_recorded_cause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("unc1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause follows the intent through uncertainty"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+}
+/// #816: the recorded cause is durable — a store restart between the
+/// stop intent and the writer-gone proof settles on the same recorded
+/// cause, not a re-derived or forgotten one.
+#[test]
+fn a_recorded_stop_cause_survives_a_store_restart() {
+    let root = std::env::temp_dir().join(format!("workloop-stop-cause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (_work_id, e1_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("rsc1"), NOW).unwrap(),
+        );
+        e1 = e1_;
+        let mut parked = read_execution(&store, &e1);
+        let from = parked.state.clone();
+        parked.state = ExecutionState::Stopping;
+        parked.desired_action = Some(DesiredAction::Fail);
+        parked.stop_cause = Some("automatic_time_exhausted".into());
+        apply_effects(
+            &store,
+            &[Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            }],
+        );
+    }
+    let store = SqliteStore::open(&db, 1).expect("the recorded intent reopens");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause is durable across a restart"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rsc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the settle reports the durably recorded cause"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 /// A repeat cancel while the first cancel's stop is still resolving is
 /// the same contractual idempotent no-op as `desired=fail`: no version
@@ -11958,7 +12290,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12023,7 +12355,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12075,7 +12407,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12168,7 +12500,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12266,7 +12598,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12375,7 +12707,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12435,7 +12767,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 37, "the upgrade lands on the current format");
+    assert_eq!(version, 38, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -12517,7 +12849,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -17018,7 +17350,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -17124,7 +17456,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37, "the upgrade lands on the current format");
+        assert_eq!(version, 38, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -18434,6 +18766,185 @@ fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
         row.usage_after,
         serde_json::to_value(&usage).unwrap(),
         "the ledger snapshot carries the recorded row, not the derivation"
+    );
+}
+
+// ---- #817: the retired work_usage.automatic_seconds_used column ----
+
+/// #817 — the reported checkup discrepancy, reproduced: a bare read of
+/// the `work_usage.automatic_seconds_used` column always sees the zero
+/// default while the consumed figure every gate enforces — elapsed
+/// since first dispatch minus recorded human-decision waiting — can
+/// exceed the ceiling. The column is a retired slot, not a projection
+/// of the consumed figure: it is never written and never read.
+#[test]
+fn the_stored_automatic_seconds_column_stays_at_its_zero_default() {
+    let root = temp_root("auto-seconds-col-retired");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 50);
+
+    // The checkup's read: the raw column.
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored, 0,
+        "the retired column is never written — its zero is not a consumed figure"
+    );
+
+    // The authoritative read: the derived figure, `limit + 50` here,
+    // is what enforcement charges — the sweep settles the ceiling and
+    // the retry refusal names the consumed seconds.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("as2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{} s used of {} s limit", limit + 50, limit)),
+        "enforcement names the derived figure, not the column: {evidence}"
+    );
+}
+
+/// #817: a nonzero figure planted in the retired column — the shape a
+/// legacy or externally-written row could carry — is never read into
+/// accounting, and usage writes leave it untouched.
+#[test]
+fn a_nonzero_stored_automatic_seconds_column_is_never_read() {
+    let root = temp_root("auto-seconds-col-ignored");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as3"), NOW).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE work_usage SET automatic_seconds_used=99999999 WHERE work_id=?1",
+        [&work_id.0],
+    )
+    .unwrap();
+
+    // A usage-row write leaves the planted figure untouched — the
+    // column is write-retired as well.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW - 100);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let stored: i64 = conn
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 99999999, "usage writes never touch the column");
+
+    // The planted figure never reaches enforcement: the derived
+    // 100 consumed seconds are far inside the ceiling, so the sweep
+    // leaves the Execution queued.
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert!(e.terminal_code.is_none());
+}
+
+/// #817: the derivation — not the column — carries the consumed figure
+/// across a store reopen: recorded human-decision waiting still
+/// subtracts from elapsed, the ceiling still fires on the derived
+/// figure, and the ledger `usage_after` snapshot no longer echoes the
+/// retired column.
+#[test]
+fn the_derived_automatic_seconds_survive_a_store_reopen() {
+    let root = temp_root("auto-seconds-reopen");
+    let db = root.join("store.db");
+    let work_id;
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("as6"), NOW).unwrap(),
+        );
+        work_id = w;
+        e1 = e;
+        // 14,600 elapsed seconds, 100 recorded as human waiting →
+        // derived consumption 14,500, over the 14,400 ceiling.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - 14_600);
+                usage.human_wait_seconds_total = 100;
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+    }
+
+    // The reopened store reads the same derivation: the sweep fires
+    // the ceiling on the derived 14,500.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // An extension lifting the limit to exactly the derived figure is
+    // refused naming it — the excluded 100 seconds of human waiting
+    // are still charged out, across the reopen.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as7", &work_id, 1, 100, "lands exactly on consumed"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("automatic_seconds_used 14500")),
+        "the refusal names the derived figure across the reopen: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // A clearing extension is accepted — and its ledger snapshot
+    // carries no retired-column echo.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as8", &work_id, 1, 200, "clears the derived figure"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.usage_after.get("automatic_seconds_used").is_none(),
+        "the retired column leaves no misleading zero in the ledger snapshot: {}",
+        row.usage_after
     );
 }
 

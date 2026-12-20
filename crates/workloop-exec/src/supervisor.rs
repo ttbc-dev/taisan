@@ -46,8 +46,10 @@ use crate::spawn_retry::spawn_with_retry;
 /// The window only has to outlast the fork-exec visibility gap between
 /// `spawn` returning `Unknown` and the child appearing in the process
 /// table; it is deliberately generous because a false absence is the
-/// one outcome that could admit a second writer.
-const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
+/// one outcome that could admit a second writer. The endpoint's
+/// dead-incarnation sweep mirrors the same bound before proving its
+/// `swept` absence (#758) — this constant is the single source.
+pub const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
 
 /// Consecutive incomplete absence scans an unidentified launch
 /// tolerates before the unprovable absence is surfaced to the
@@ -3692,6 +3694,65 @@ impl<P: ProcessControlPort> Supervisor<P> {
             );
         }
 
+        // The same terminal for a start the resend could not prove
+        // never-started: the endpoint's `unknown`/`started` verdict
+        // spent the one start slot the request admits, and the bound
+        // `stopped` proof reconcile's probe then adopted is durable
+        // evidence the writer is gone (#758). The recorded binding
+        // can never dispatch the request again — without this gate
+        // the drift park repeats forever on a settled binding. Only
+        // the adopted proof admits the consume: a sealed `unknown`
+        // verdict alone is still possibly-live, and a binding with
+        // no recorded start belongs to dispatch.
+        let has_recorded_start = recorded_ops
+            .iter()
+            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        let adopted_terminal = if has_recorded_start {
+            store
+                .transact(|tx| tx.executor_binding(&request.request_id))?
+                .and_then(|b| b.fields().ok())
+                .and_then(|f| {
+                    crate::remote_reconcile::terminal_receipt(
+                        &recorded_ops,
+                        &f.bound_incarnation_id,
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(terminal) = adopted_terminal {
+            // The detail names the adopted manner's terminal class:
+            // a `never_started` proof reports the start never ran,
+            // while `swept`/`exit`/`signaled` prove the writer gone
+            // without proving it never ran.
+            let manner = terminal
+                .result
+                .get("proof")
+                .and_then(|p| p.get("manner"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown");
+            let detail = if manner == "never_started" {
+                "the endpoint's bound `never_started` proof proves the recorded start \
+                 never ran — and the binding's recorded incarnation can never dispatch \
+                 it again"
+                    .to_string()
+            } else {
+                format!(
+                    "the endpoint's bound `{manner}` proof proves the writer gone \
+                     — the recorded start may have run — and the binding's recorded \
+                     incarnation can never dispatch it again"
+                )
+            };
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable { detail },
+                now_unix_seconds,
+            );
+        }
+
         let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
         let unavailable = |detail: String| DispatchRefusal::PlacementUnavailable { detail };
         let endpoint = request.placement.as_ref().and_then(|p| p.endpoint.as_ref());
@@ -3735,9 +3796,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // stored transient answer as possibly-live would otherwise
         // wait on one another forever, and the wire's fresh verdict is
         // the only thing that clears the probe (#756 review).
-        let has_recorded_start = recorded_ops
-            .iter()
-            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
         if !has_recorded_start
             && crate::remote_reconcile::remote_slot_busy(
                 store,
