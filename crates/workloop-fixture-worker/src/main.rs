@@ -285,7 +285,7 @@ fn git_rev_parse(ws: &Path, rev: &str) -> Option<String> {
 /// commit a real Worker leaves for handoff. A no-op outside a git
 /// worktree; inside one a failed add/commit is a worker-side failure.
 /// `remote` selects the remote-custody manifest gate below.
-fn git_commit_produced(ws: &Path, remote: bool) {
+fn git_commit_produced(ws: &Path, remote: bool, slot_before: SlotCustody) {
     let is_repo = Command::new("git")
         .arg("-C")
         .arg(ws)
@@ -351,20 +351,22 @@ fn git_commit_produced(ws: &Path, remote: bool) {
     // manifest slot: the bound manifest rides the collection channel
     // (`out/artifact.json`), so a staged slot that is untracked at
     // HEAD — the fixture's own manifest write or a runtime leftover —
-    // or whose *committed* bytes are manifest-shaped — predecessor
+    // or whose pre-run HEAD blob is manifest-shaped — predecessor
     // debris or the re-staged bytes of a `git rm` — is dropped from
-    // the index. A slot committed at HEAD as anything else is
-    // repository content and stays; the `Unfulfillable` collision
-    // verdict applies unchanged. The committed tree decides, never
-    // the runtime-writable workspace file: letting the current bytes
-    // classify the slot would let an untrusted runtime launder
-    // tracked content into the debris class. `.gitignore` decides
-    // repository content, never evidence — a staged slot is dropped
-    // either way.
+    // the index. The strip decision keys on the pre-run custody
+    // state, never the workspace file, the index, or post-run HEAD:
+    // the runtime controls all three, and a gate keyed on them would
+    // let it reclassify tracked repository content as debris — by
+    // staging the overwrite, or by committing it — and have the
+    // sweep launder the overwrite into a silent `D`. A slot that
+    // started as repository content is never stripped and stays; the
+    // `Unfulfillable` collision verdict applies unchanged.
+    // `.gitignore` decides repository content, never evidence — a
+    // staged slot is dropped either way.
     if remote {
         let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
         if slot_staged
-            && (!head_tracks(ws, "artifact.json") || head_manifest_shaped(ws, "artifact.json"))
+            && !matches!(slot_before, SlotCustody::Content)
             && !run(&[
                 "rm",
                 "-qf",
@@ -449,6 +451,11 @@ fn run_request(args: &Args, ws: &Path) {
         }
     }
     let remote = remote_invocation();
+    // The slot's custody classification is fixed before the fixture
+    // touches the workspace: the runtime (and the post-run sweep) can
+    // move HEAD, the index, and the workspace file, so only the
+    // pre-run HEAD tree is the repository's own word.
+    let slot_before = slot_custody_at_head(ws, "artifact.json");
     // A producing run leaves real workspace content — `produced.txt`
     // bound to this invocation — so the produced commit carries a
     // delta beyond the artifact manifest itself (the same shape the
@@ -476,7 +483,7 @@ fn run_request(args: &Args, ws: &Path) {
     // requires it. Locally the ordering is unchanged: the manifest
     // lands after the commit so a `git add -A` can never capture it
     // into the produced revision. The write honors the same gate the
-    // reference shim applies: a slot the committed tree holds as
+    // reference shim applies: a slot the pre-run HEAD tree holds as
     // anything but manifest-shaped debris is repository content and
     // is never rewritten — overwriting it would only let the strip
     // gate stage a `D` of tracked content; the preserved file keeps
@@ -494,12 +501,12 @@ fn run_request(args: &Args, ws: &Path) {
             std::process::exit(2);
         }
         let slot = ws.join(&args.file);
-        if !tracked_non_manifest(ws, &args.file) {
+        if !matches!(slot_before, SlotCustody::Content) {
             write_artifact(&slot, &bound_manifest(&request));
         }
     }
     if (args.git_commit || remote) && !read_only {
-        git_commit_produced(ws, remote);
+        git_commit_produced(ws, remote, slot_before);
     }
     if !remote && behavior == "clean-exit" && !read_only {
         write_artifact(&ws.join(&args.file), &bound_manifest(&request));
@@ -736,18 +743,37 @@ fn head_manifest_shaped(ws: &Path, name: &str) -> bool {
             == Some("taisan.worker.artifact/1")
 }
 
-/// Whether the workspace repository commits `name` as repository
-/// content the manifest write must not touch — the reference shim's
-/// `artifact_json_tracked && !tracked_manifest_debris` gate, probed
-/// against the committed tree: the workspace file is runtime-
-/// writable, so letting it classify the slot would let an untrusted
-/// runtime launder repository content into the debris class. A
-/// committed non-manifest blob is preserved for the `Unfulfillable`
-/// collision verdict; committed manifest debris is superseded shim
-/// evidence the write replaces, and anything absent at HEAD takes
-/// the write.
-fn tracked_non_manifest(ws: &Path, name: &str) -> bool {
-    head_tracks(ws, name) && !head_manifest_shaped(ws, name)
+/// The reserved slot's custody classification, captured from the
+/// HEAD tree *before the fixture touches the workspace* and threaded
+/// through the post-run gates. The workspace file, the index, and
+/// post-run HEAD are all runtime-writable: a gate that re-reads any
+/// of them lets an untrusted runtime reclassify tracked repository
+/// content as manifest debris — by staging the overwrite, or by
+/// committing it — and have the fixture overwrite the slot and the
+/// produced sweep launder the overwrite into a silent `D` of tracked
+/// content.
+#[derive(Clone, Copy)]
+enum SlotCustody {
+    /// HEAD carries no entry: the slot is free evidence space.
+    Absent,
+    /// HEAD carries a manifest-shaped regular-file entry: superseded
+    /// shim evidence the write supersedes and the sweep drops.
+    Debris,
+    /// HEAD carries any other entry: repository content the fixture
+    /// never rewrites and the sweep never strips.
+    Content,
+}
+
+/// Classify the slot from the HEAD tree as it stands now. Called
+/// before the fixture touches the workspace.
+fn slot_custody_at_head(ws: &Path, name: &str) -> SlotCustody {
+    if !head_tracks(ws, name) {
+        SlotCustody::Absent
+    } else if head_manifest_shaped(ws, name) {
+        SlotCustody::Debris
+    } else {
+        SlotCustody::Content
+    }
 }
 
 /// Replace `path` without ever following a link — the reference
@@ -1097,16 +1123,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The remote manifest write never rewrites a slot the committed
-    /// tree holds as repository content — the reference shim's
-    /// `artifact_json_tracked && !tracked_manifest_debris` gate,
-    /// probed at HEAD: committed manifest-shaped debris is
-    /// superseded, any other committed bytes are untouchable, and an
-    /// untracked path always takes the write. The runtime-writable
-    /// file never decides the class — a runtime overwrite cannot
-    /// launder tracked content into debris.
+    /// The remote manifest write never rewrites a slot whose pre-run
+    /// HEAD tree holds repository content: committed manifest-shaped
+    /// debris is superseded, any other committed entry is
+    /// untouchable, and an untracked path always takes the write. The
+    /// classification is captured before the fixture touches the
+    /// workspace, so a runtime overwrite — staged or committed —
+    /// cannot launder tracked content into debris.
     #[test]
-    fn tracked_non_manifest_gates_the_remote_manifest_write() {
+    fn slot_custody_classifies_the_prerun_head_tree() {
         let dir = temp_dir("tracked-slot");
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -1124,24 +1149,36 @@ mod tests {
 
         // An untracked slot always takes the write.
         std::fs::write(&slot, b"{\"real\":true}").unwrap();
-        assert!(!tracked_non_manifest(&dir, "artifact.json"));
+        assert!(matches!(
+            slot_custody_at_head(&dir, "artifact.json"),
+            SlotCustody::Absent
+        ));
 
         // Committed repository content is refused.
         git(&["add", "artifact.json"]);
         git(&["commit", "-m", "track slot"]);
-        assert!(tracked_non_manifest(&dir, "artifact.json"));
+        assert!(matches!(
+            slot_custody_at_head(&dir, "artifact.json"),
+            SlotCustody::Content
+        ));
 
         // A runtime overwrite cannot launder the slot into the
         // debris class: manifest-shaped worktree bytes over committed
-        // non-manifest content stay repository content — refused.
+        // non-manifest content stay repository content — refused. A
+        // committed overwrite moves HEAD into the debris class, which
+        // is exactly why the gates read the pre-run capture instead of
+        // the post-run tree.
         std::fs::write(&slot, b"{\"format_version\":\"taisan.worker.artifact/1\"}").unwrap();
-        assert!(tracked_non_manifest(&dir, "artifact.json"));
-
-        // The same shape committed at HEAD is superseded debris —
-        // writable.
+        assert!(matches!(
+            slot_custody_at_head(&dir, "artifact.json"),
+            SlotCustody::Content
+        ));
         git(&["add", "artifact.json"]);
-        git(&["commit", "-m", "commit debris"]);
-        assert!(!tracked_non_manifest(&dir, "artifact.json"));
+        git(&["commit", "-m", "runtime commits the overwrite"]);
+        assert!(matches!(
+            slot_custody_at_head(&dir, "artifact.json"),
+            SlotCustody::Debris
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

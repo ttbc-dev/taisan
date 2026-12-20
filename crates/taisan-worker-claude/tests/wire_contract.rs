@@ -3417,6 +3417,80 @@ fn a_remote_overwrite_of_tracked_content_stays_in_the_produced_commit() {
     );
 }
 
+/// The runtime cannot launder tracked content into the debris class
+/// by *committing* its overwrite: post-run HEAD then carries
+/// manifest-shaped bytes at the slot, so a gate that re-reads HEAD
+/// would read debris, rewrite the slot, and have the sweep launder
+/// the overwrite into a silent `D` of tracked content. The custody
+/// classification is captured from the pre-run HEAD tree, so the
+/// committed overwrite stays in the produced commit as the runtime's
+/// own modification — and the collection's `Unfulfillable` collision
+/// verdict stands.
+#[test]
+fn a_committed_runtime_overwrite_never_strips_tracked_content() {
+    let dir = tmp("remote-committed-laundered-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+    let base = git(&ws, &["rev-parse", "HEAD"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-committed-laundered", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_WRITE_MANIFEST", "1"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", &base, "HEAD"]),
+        "M\tartifact.json\nA\tproduced.txt",
+        "the runtime's committed overwrite stays — a `D` would be laundered evidence"
+    );
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "{\"format_version\":\"taisan.worker.artifact/1\",\"worker\":\"fake\",\"request_id\":\"x\",\"invocation_id\":\"x\",\"status\":\"success\",\"reason\":{},\"claimed_head\":null,\"claimed_checks\":[]}",
+        "the produced slot entry is the runtime's own bytes, never a drop"
+    );
+    // The shim's write gate skipped: the workspace file is the
+    // runtime's bytes, and the member binds those same bytes — the
+    // collection refuses `Unfulfillable` with the produced slot present.
+    let workspace_slot = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("artifact.json")).unwrap(),
+        workspace_slot,
+        "the member binds the workspace bytes, which the collection refuses Unfulfillable"
+    );
+}
+
 /// Without the remote marker even a manifest-shaped tracked
 /// `artifact.json` is repository content: the supersede is a
 /// remote-custody rule for predecessor produced commits, and a local

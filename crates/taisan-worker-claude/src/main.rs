@@ -463,6 +463,7 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
                 "unavailable",
                 &reason,
                 &*adapter,
+                slot_custody_at_head(&workspace),
             )?;
             return Ok(0);
         }
@@ -481,6 +482,11 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         // place, and the write path records the collision honestly.
         clear_stale_manifest(&workspace);
     }
+    // The slot's custody classification is fixed before the runtime
+    // runs: the runtime can move HEAD, the index, and the workspace
+    // file, so only the pre-run HEAD tree is the repository's own
+    // word.
+    let slot_before = slot_custody_at_head(&workspace);
     // The adapter translates the neutral launch spec into the
     // runtime's own flag spelling (and any config files it needs
     // staged under the out dir); the shim never names a flag.
@@ -508,7 +514,14 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         &mut *adapter,
     )?;
     write_report(
-        &request, &input_dir, out_dir, &workspace, &outcome, &provider, &*adapter,
+        &request,
+        &input_dir,
+        out_dir,
+        &workspace,
+        &outcome,
+        &provider,
+        &*adapter,
+        slot_before,
     )?;
     Ok(0)
 }
@@ -1554,6 +1567,7 @@ fn extract_result_block(text: &str) -> Option<Value> {
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_report(
     request: &WorkerRequestV2,
     input_dir: &Path,
@@ -1562,6 +1576,7 @@ fn write_report(
     outcome: &RuntimeOutcome,
     provider: &ProviderConfig,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) -> Result<(), String> {
     let read_only = request.workspace.read_only;
     let block = extract_result_block(&outcome.result_text);
@@ -1753,8 +1768,9 @@ fn write_report(
         &report,
         report["claimed_head"].as_str(),
         adapter,
+        slot_before,
     );
-    if let Some(produced) = finish_remote_produced(request, workspace) {
+    if let Some(produced) = finish_remote_produced(request, workspace, slot_before) {
         // The report's head claim names the commit collection
         // actually promotes, so the claim check compares like-for-
         // like. The manifest's embedded `claimed_head` stays the
@@ -1793,6 +1809,7 @@ fn write_simple_report(
     status: &str,
     reason: &str,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) -> Result<(), String> {
     let code = reason.split(':').next().unwrap_or("internal_error");
     let mut report = json!({
@@ -1838,8 +1855,9 @@ fn write_simple_report(
         &report,
         git_rev_parse_head(workspace).as_deref(),
         adapter,
+        slot_before,
     );
-    if let Some(produced) = finish_remote_produced(request, workspace) {
+    if let Some(produced) = finish_remote_produced(request, workspace, slot_before) {
         report["claimed_head"] = json!(produced);
         report["continuation"]["workspace_commit"] = json!(produced);
         report["report_digest"] = json!(report_v2_digest(&report_canonical_body(&report)));
@@ -1869,22 +1887,28 @@ fn write_simple_report(
 /// manifest as tracked bytes — shim evidence, not repository
 /// content, which this invocation's own manifest supersedes in the
 /// workspace (the produced sweep then drops the slot from the
-/// index). Any other failed write is a stderr diagnostic too, not a
-/// shim failure: the supervisor's artifact evidence then records
-/// `missing` honestly, while `report.json` still carries the run's
-/// claims.
+/// index). The remote gate reads the slot's pre-run custody state —
+/// the HEAD tree captured before the runtime ran — never the
+/// runtime-writable workspace file, index, or post-run HEAD: an
+/// untrusted runtime controls all three, and a gate keyed on them
+/// would let it reclassify tracked repository content as debris and
+/// decide what the shim may overwrite. Any other failed write is a
+/// stderr diagnostic too, not a shim failure: the supervisor's
+/// artifact evidence then records `missing` honestly, while
+/// `report.json` still carries the run's claims.
 fn write_artifact_manifest(
     request: &WorkerRequestV2,
     workspace: &Path,
     report: &Value,
     claimed_head: Option<&str>,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) {
     if request.workspace.read_only {
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_at_head(workspace) && !tracked_manifest_debris(workspace) {
+    if matches!(slot_before, SlotCustody::Content) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1938,7 +1962,11 @@ fn remote_invocation() -> bool {
 /// identity rides the invocation — the managed repo's config is
 /// never written. A git failure is a stderr diagnostic, never a shim
 /// failure: the collection then records the honest absence.
-fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option<String> {
+fn finish_remote_produced(
+    request: &WorkerRequestV2,
+    workspace: &Path,
+    slot_before: SlotCustody,
+) -> Option<String> {
     if !remote_invocation() || request.workspace.read_only {
         return None;
     }
@@ -1967,24 +1995,25 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
     // The produced commit never carries the manifest slot. The slot
     // is dropped from the index when it is untracked at HEAD — the
     // shim's own manifest write or a runtime leftover, never
-    // repository content — or when the slot's *committed* bytes are
+    // repository content — or when the slot's committed bytes are
     // manifest-shaped: predecessor debris, a runtime-committed
     // manifest, or the re-staged bytes of a worker `git rm` (the
     // removal stands — the produced tip carries `D artifact.json`).
-    // A slot committed at HEAD as anything else — a non-manifest
-    // payload, a symlink, a directory — is repository content and
-    // stays; the collection's `Unfulfillable` collision verdict
-    // applies unchanged. The committed tree decides, never the
-    // runtime-writable workspace file: letting the current bytes
-    // classify the slot would let an untrusted runtime launder
-    // tracked content into the debris class and stage a `D` of
-    // repository content. `.gitignore` decides repository content,
-    // never evidence — an ignored slot is never staged, an
-    // un-ignored one is dropped here either way.
+    // The strip decision keys on the pre-run custody state, never the
+    // workspace file, the index, or post-run HEAD: the runtime
+    // controls all three, and a gate keyed on them would let it
+    // reclassify tracked repository content as debris — by staging
+    // the overwrite, or by committing it — and have the sweep
+    // launder the overwrite into a silent `D`. A slot that started
+    // as repository content — a non-manifest payload, a symlink, a
+    // gitlink, a directory — is never stripped and stays; the
+    // collection's `Unfulfillable` collision verdict applies
+    // unchanged. `.gitignore` decides repository content, never
+    // evidence — an ignored slot is never staged, an un-ignored one
+    // is dropped here either way.
     let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
-    let slot_at_head = artifact_json_at_head(workspace);
     if slot_staged
-        && (!slot_at_head || tracked_manifest_debris(workspace))
+        && !matches!(slot_before, SlotCustody::Content)
         && !run(&[
             "rm",
             "-qf",
@@ -2104,6 +2133,40 @@ fn artifact_json_entry_mode(workspace: &Path) -> Option<String> {
 /// because it runs before the runtime, where index and HEAD agree.
 fn artifact_json_at_head(workspace: &Path) -> bool {
     artifact_json_entry_mode(workspace).is_some()
+}
+
+/// The reserved slot's custody classification, captured from the
+/// HEAD tree *before the runtime runs* and threaded through the
+/// post-run gates. The workspace file, the index, and post-run HEAD
+/// are all runtime-writable: a gate that re-reads any of them lets
+/// an untrusted runtime reclassify tracked repository content as
+/// manifest debris — by staging the overwrite, or by committing it —
+/// and have the shim overwrite the slot and the produced sweep
+/// launder the overwrite into a silent `D` of tracked content.
+#[derive(Clone, Copy)]
+enum SlotCustody {
+    /// HEAD carries no `artifact.json` entry: the slot is free
+    /// evidence space.
+    Absent,
+    /// HEAD carries a manifest-shaped regular-file entry: superseded
+    /// shim evidence the write supersedes and the sweep drops.
+    Debris,
+    /// HEAD carries any other entry: repository content the shim
+    /// never rewrites and the sweep never strips.
+    Content,
+}
+
+/// Classify the slot from the HEAD tree as it stands now. Called
+/// before the runtime runs; under a local launch a tracked slot is
+/// always content, because a local launch commits no manifest.
+fn slot_custody_at_head(workspace: &Path) -> SlotCustody {
+    if !artifact_json_at_head(workspace) {
+        SlotCustody::Absent
+    } else if tracked_manifest_debris(workspace) {
+        SlotCustody::Debris
+    } else {
+        SlotCustody::Content
+    }
 }
 
 /// Whether the committed `artifact.json` is superseded shim evidence
