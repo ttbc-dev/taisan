@@ -1,6 +1,6 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: `a10682ff` + this commit on `issue-813-agent` —
+- **Reviewed head**: `0fe4d715` + this commit on `issue-813-agent` —
   the `origin/main...HEAD` diff as of 2026-12-21 (the record itself
   rides the immediately following commit).
 - **Reviewer**: implementer self-review against
@@ -34,7 +34,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1287-1303`) gates on
+  bodies.** `read_window` (`lane.rs:1298-1312`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -62,7 +62,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1061-1071`), which maps ASCII control characters to
+  (`lane.rs:1062-1068`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -72,16 +72,16 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:1027-1037`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:1028-1036`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1109-1126`) requires a standalone 401/403 (alphanumeric
+  (`lane.rs:1110-1125`) requires a standalone 401/403 (alphanumeric
   neighbors on either side disqualify timestamps, SHAs, counts) whose
   *immediately preceding word* is a status keyword —
-  `preceding_status_word` (`lane.rs:1128-1157`) whole-word matches
+  `preceding_status_word` (`lane.rs:1129-1163`) whole-word matches
   `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
   `http`/`error`/`response_code`/`responsecode` so "error on line 401",
   "barcode 401", "https 403", and "session_error" cannot satisfy the
@@ -100,20 +100,25 @@ rather than re-dispatch — so the diff cannot widen any effect.
   independent of `read_dir` order.
 - **Only error-typed event lines carry provenance from the events
   stream — and only their error-bearing members.** The scan gates
-  each line through `event_auth_text` (`lane.rs:1235-1284`): the
-  line must parse as a JSON event carrying a *non-null, non-empty*
-  `error`/`error_class`/`failure`/`message`/`detail`/`summary`/
-  `reason` member or an error/failed/failure/fatal
-  `type`/`event`/`kind`/`status`/`level`, and marker matching runs
-  only over those error-bearing members' text — sibling payload
-  fields (`output`, `details`, …) on the same event are out of
-  scope. A telemetry schema that stamps `"error": null` on every
-  event carries no evidence. Tool and read results embed the
-  *reviewed source* as payload — that source can carry this crate's
-  own marker vocabulary verbatim (`"authentication_error"`,
-  `"unauthorized"`, `status_code: 403` fixtures) — and malformed
-  non-JSON lines contribute nothing, so reviewed code and stream
-  noise cannot false-positive the scan.
+  each line through `event_auth_text` (`lane.rs:1240-1291`): a line
+  parses under the crate's duplicate-member rule
+  (`parse_unique_members`, same as `read_json_bounded` — a
+  duplicate-member line refuses rather than last-winning a
+  different gate value) and becomes error-typed only via a
+  *content-bearing* `error`/`error_class`/`failure` member (null,
+  `false`, `0`, empty string, or an empty array/object carries
+  nothing — a telemetry schema stamping `"error": false` on every
+  event cannot void the gate) or an
+  error/failed/failure/fatal-valued `type`/`event`/`kind`/`status`/
+  `level`. Marker matching then runs only over the error-bearing
+  members plus the post-gate description members
+  `message`/`detail`/`summary`/`reason` — sibling payload fields
+  (`output`, `details`, …) on the same event are out of scope.
+  Tool and read results embed the *reviewed source* as payload —
+  that source can carry this crate's own marker vocabulary verbatim
+  (`"authentication_error"`, `"unauthorized"`, `status_code: 403`
+  fixtures) — and malformed non-JSON lines contribute nothing, so
+  reviewed code and stream noise cannot false-positive the scan.
 - **Kind-vocabulary inference fails conservative, never
   non-retryable.** A provenance miss classifies
   `provider_unavailable` — a bounded retry we could have skipped,
@@ -254,8 +259,10 @@ rather than re-dispatch — so the diff cannot widen any effect.
   misclassification this change exists to remove. **Resolved** —
   the terminal path collects best-effort and classifies whatever
   evidence survived through the same `remote_failure`
-  (`terminal_failure`, `lane.rs:983-996`); a collect that fails or
-  yields nothing reports the same `provider_unavailable` as before.
+  (`terminal_failure`, `lane.rs:984-996`); a collect that exits
+  non-zero still has its retained artifacts classified, and only
+  absent or unusable evidence reports the same
+  `provider_unavailable` as before.
   The collect-then-classify wiring is exercised end-to-end by
   `terminal_remote_collects_and_classifies`, which drives
   `finish_cloud_review` through a fake `cwctl` (pi review FIND-001).
@@ -271,6 +278,35 @@ rather than re-dispatch — so the diff cannot widen any effect.
   empty-string error member carries no evidence (pi review
   FIND-002: a telemetry schema stamping `"error": null` on every
   event cannot void the gate).
+- **SECURITY — duplicate members last-win on events lines** (bot
+  review round 8): `event_auth_text` parsed each line with plain
+  `serde_json::from_str`, so duplicated `type`/`error` members
+  could last-win a different gate or marker value — asymmetric
+  against `read_json_bounded`'s `parse_unique_members` rule for the
+  same trust class. **Resolved** — each line parses with
+  `parse_unique_members`; a duplicate-member line refuses and
+  contributes no evidence (conservative direction).
+- **SECURITY — falsy error members void the gate** (bot review
+  round 8): the member filter rejected only null and empty strings,
+  so telemetry stamping `"error": false`/`0`/`{}`/`[]` on every
+  event admitted every line — reopening the sibling-payload scan
+  the gate exists to close. **Resolved** — an error-family member
+  counts only when it carries content (`true`, a non-zero number,
+  a non-empty string, or a non-empty array/object); falsy members
+  are also excluded from the extracted scan text.
+- **DOCS — shim collect-fail wording** (bot review round 8): step
+  11 said a failed collect reports `provider_unavailable` as
+  before, but classification still runs over artifacts a failed
+  collect retained. **Resolved** — step 11 now says a non-zero
+  collect's partial artifacts still classify; only absent/unusable
+  evidence reports `provider_unavailable`.
+- **DOCS — record misstated the gate members** (bot review round
+  8): the claims section listed `message`/`detail`/`summary`/
+  `reason` as gate triggers; they are post-gate extraction members
+  only. **Resolved** — the claims section now separates the gate
+  (content-bearing `error`/`error_class`/`failure` or error-valued
+  `type`/`event`/`kind`/`status`/`level`) from the extraction set,
+  and line refs are refreshed.
 
 ## Accepted residuals
 
@@ -296,6 +332,14 @@ rather than re-dispatch — so the diff cannot widen any effect.
   this to harness-emitted error text only; fully separating
   provider provenance from tool output needs a typed error schema
   on the emit side (same infra follow-up as above).
+- A schema stamping a *content-bearing but non-error* member on
+  every event — `"error": true`, or a non-empty object such as
+  `"error": {"code": 0}` — still admits the gate and re-opens the
+  sibling `message`/`detail`/`summary`/`reason` scan: an affirmative
+  error flag or a populated error object is indistinguishable from
+  a real one at this layer. Same conservative-toward-credential
+  direction as the residual above; a typed emit-side schema closes
+  it.
 - An unquoted `401 Unauthorized` / `Unauthorized 401` reason line
   *without* a preceding status keyword ("provider returned 401
   Unauthorized") now classifies transient rather than credential

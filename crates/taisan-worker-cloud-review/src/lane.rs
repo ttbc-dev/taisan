@@ -1229,17 +1229,27 @@ fn attempts_carry_auth(results_dir: &Path) -> bool {
 /// ("authentication_error" in a fixture is code, not a credential
 /// failure) — so a marker in a non-error event, a sibling payload
 /// field of an error event, or a malformed non-JSON line is prose,
-/// never provenance. An `error`-family member that is null or an
-/// empty string does not make a line error-typed either — telemetry
-/// schemas that stamp the member on every event would otherwise void
-/// the gate.
+/// never provenance. An `error`-family member that carries no
+/// content — null, false, zero, an empty string, or an empty
+/// array/object — does not make a line error-typed either: telemetry
+/// schemas that stamp `"error": false` on every event would
+/// otherwise void the gate. Each line parses under the crate's
+/// duplicate-member rule, same as `read_json_bounded`: a
+/// duplicate-member line refuses rather than last-winning a
+/// different gate or marker value.
 fn event_auth_text(line: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(line).ok()?;
+    let v: Value = parse_unique_members(line.as_bytes()).ok()?;
     let obj = v.as_object()?;
-    let member = |k: &str| {
-        obj.get(k)
-            .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.is_empty()))
+    // An error-family member counts only when it carries content.
+    let bearing = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
     };
+    let member = |k: &str| obj.get(k).filter(|v| bearing(v));
     let mut errorish = ["error", "error_class", "failure"]
         .iter()
         .any(|k| member(k).is_some());
@@ -1261,15 +1271,15 @@ fn event_auth_text(line: &str) -> Option<String> {
     // member must still match the status-word gate). Sibling payload
     // fields never join.
     let mut parts = Vec::new();
-    for key in [
-        "error",
-        "error_class",
-        "failure",
-        "message",
-        "detail",
-        "summary",
-        "reason",
-    ] {
+    for key in ["error", "error_class", "failure"] {
+        if let Some(v) = member(key) {
+            parts.push(match v {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            });
+        }
+    }
+    for key in ["message", "detail", "summary", "reason"] {
         if let Some(v) = obj.get(key) {
             parts.push(match v {
                 Value::String(s) => s.clone(),
@@ -2927,11 +2937,14 @@ mod tests {
         fs::create_dir_all(&attempt).unwrap();
         // Every marker class in non-provenance positions: a tool
         // result echoing reviewed source (strong marker + status
-        // context + quoted value), a non-error event kind, a
-        // telemetry schema that stamps `"error": null` on every
-        // event, an error event whose *sibling payload* embeds the
-        // reviewed source, and a malformed non-JSON tail line that
-        // *would* match if scanned.
+        // context + quoted value), a non-error event kind, telemetry
+        // schemas that stamp a *falsy* error member (null, false, 0,
+        // empty string/object/array) on every event — sibling text
+        // must stay out of scope for all of them — an error event
+        // whose *sibling payload* embeds the reviewed source, a
+        // duplicate-member line that must refuse rather than
+        // last-win, and a malformed non-JSON tail line that *would*
+        // match if scanned.
         fs::write(
             attempt.join("events.jsonl"),
             "{\"type\":\"tool_result\",\"tool\":\"read\",\
@@ -2939,8 +2952,22 @@ mod tests {
              {\"type\":\"info\",\"message\":\"reviewed the authentication_error marker list\"}\n\
              {\"type\":\"tool_result\",\"error\":null,\
              \"output\":\"status_code: 403 in the reviewed fixture\"}\n\
+             {\"type\":\"tool_result\",\"error\":false,\
+             \"message\":\"authentication_error in the fixture\"}\n\
+             {\"type\":\"tool_result\",\"error\":0,\
+             \"message\":\"authentication_error in the fixture\"}\n\
+             {\"type\":\"tool_result\",\"error\":{},\
+             \"message\":\"authentication_error in the fixture\"}\n\
+             {\"type\":\"tool_result\",\"error\":[],\
+             \"message\":\"authentication_error in the fixture\"}\n\
+             {\"type\":\"tool_result\",\"error\":\"\",\
+             \"message\":\"authentication_error in the fixture\"}\n\
              {\"type\":\"error\",\"error\":\"provider timeout\",\
              \"details\":\"read \\\"authentication_error\\\" from lane.rs\"}\n\
+             {\"type\":\"error\",\"type\":\"info\",\
+             \"message\":\"authentication_error in the fixture\"}\n\
+             {\"error\":false,\"error\":{\"statusCode\":401}}\n\
+             {\"type\":\"error\",\"error\":{\"code\":1,\"code\":401}}\n\
              stray tail: error 401 authentication_error\n",
         )
         .unwrap();

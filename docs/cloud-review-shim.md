@@ -80,8 +80,10 @@ remotely — the capture is built from the supervisor-bound checkout
 11. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
     `report/2`. On a `failed`/`cancelled` terminal the collect still
     runs best-effort and whatever evidence survived classifies through
-    the same provenance layer (table below); a collect that fails or
-    yields nothing reports `provider_unavailable` as before.
+    the same provenance layer (table below) — a collect that exits
+    non-zero after leaving partial artifacts classifies those too
+    (an auth/refused result is still possible); only absent or
+    unusable evidence reports `provider_unavailable` as before.
 
 ## Request ↔ cloud-request mapping
 
