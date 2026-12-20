@@ -4741,6 +4741,88 @@ fn a_settled_binding_replays_the_verdict_past_collect_and_acknowledge() {
     assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
 }
 
+/// A torn settle can leave the record still `started` while its
+/// proof is durable — if that proof file then corrupts, sealed-state
+/// corruption is never a silent absence: the replay fails closed to
+/// the settled verdict instead of falling through to the retained
+/// ProcessRecord's `started` with the dead writer's identity. Both
+/// redelivery shapes — the unreceipted replay (resume → dispatch)
+/// and a fresh operation (start_command direct) — take the fence.
+#[test]
+fn a_live_record_with_a_corrupt_proof_still_answers_the_settled_verdict() {
+    let dir = test_dir("corrupt-proof-live-record");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+
+    // Unreceipt the start so the replay drives resume → dispatch.
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    // The torn-settle artifact: the proof file is corrupt while the
+    // record still reads `started` — the ProcessRecord is retained.
+    std::fs::write(
+        state.request_path(REQUEST_ID).join("stop_proof.json"),
+        b"{corrupt",
+    )
+    .expect("corrupt proof");
+
+    let service2 = booted_service(&config, &port);
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // The same verdict for a fresh operation id on the same binding.
+    let start_again = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the record is untouched — only the verdict is fenced"
+    );
+}
+
 /// The `never_started` half of the settled verdict: a recorded but
 /// unanswered start (its `limit_exceeded` busy answer is never
 /// sealed) on a binding the sweep settled as never-ran replays

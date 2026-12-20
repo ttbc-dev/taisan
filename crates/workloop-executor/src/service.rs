@@ -523,12 +523,13 @@ impl ExecutorService {
                 Some(r)
                     if r.bound_incarnation_id != self.incarnation
                         && ((!r.is_live() && r.state != "prepared")
-                            || self
-                                .state
-                                .stop_proof(&r.request_id)
-                                .ok()
-                                .flatten()
-                                .is_some()) =>
+                            // A corrupt proof reads `Err`, never
+                            // absent — fail closed to the settled
+                            // verdict like a readable proof.
+                            || matches!(
+                                self.state.stop_proof(&r.request_id),
+                                Ok(Some(_)) | Err(_)
+                            )) =>
                 {
                     self.dispatch(command)
                 }
@@ -1565,9 +1566,19 @@ impl ExecutorService {
         // `request_identity_mismatch`, which is ambiguous under any
         // incarnation.
         if record.bound_incarnation_id != self.incarnation {
-            let proof = self.state.stop_proof(&record.request_id).ok().flatten();
-            if proof.is_some() || (!record.is_live() && record.state != "prepared") {
-                return if proof.is_some_and(|p| p.manner == "never_started") {
+            let proof = self.state.stop_proof(&record.request_id);
+            // A corrupt proof is never a silent absence — sealed-state
+            // corruption fails closed to the settled verdict like a
+            // readable proof, never falls through to the stale
+            // ProcessRecord's `started`.
+            if matches!(proof, Ok(Some(_)) | Err(_))
+                || (!record.is_live() && record.state != "prepared")
+            {
+                return if proof
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.manner == "never_started")
+                {
                     json!({
                         "status": "refused",
                         "reason": "incarnation_mismatch",

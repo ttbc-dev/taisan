@@ -1,15 +1,19 @@
 # Per-change security review — issue #758 (dead-incarnation executor-binding settlement)
 
-- **Reviewed head**: the `issue-758-agent` branch tip at review time —
-  `13ee891bda212e13f2e1fca912617fc908483025`; this record file itself
-  and the round-10 finding dispositions it documents after that head
-  are the only content not covered by the pin.
+- **Reviewed head**: `4bcec9b222ec72bec6a8fb6d1d4d11ff4b5ca534`, which
+  carries every code disposition through round 10. The round-11 code
+  dispositions (the `service.rs` start-fence `Err` fail-closed fixes
+  and their `contract.rs` regression test) were uncommitted at this
+  pin and land in the commit carrying this record's own update —
+  auditors should read them as committed alongside this file's text.
+  Only the round-11 code changes, this record file's own text, and
+  any review-round findings after that head sit outside the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus ten independent
+  `docs/security/audit-checklist.md`, plus eleven independent
   shadow-review rounds (verdicts `fff483d98c06`, `109f237338eb`,
   `aa3786d4aca6`, `80bebe9b3ae5`, `6ef344588b93`, `676f74dac41e`,
-  `554384c77754`, `35449f0eb858`, `b2ac7bc19cc3`, `474bf3d13a17`) —
-  every finding's disposition is recorded below.
+  `554384c77754`, `35449f0eb858`, `b2ac7bc19cc3`, `474bf3d13a17`,
+  `3d2324acff97`) — every finding's disposition is recorded below.
 - **Scope**: `crates/workloop-executor/src/{runner,service,state}.rs`,
   `crates/workloop-executor/tests/contract.rs`,
   `crates/workloop-exec/src/{supervisor,remote_reconcile}.rs`,
@@ -174,6 +178,21 @@ requests whose recorded binding can never dispatch again.
   `exit`-manner proof, so the writer genuinely ran and `started` is
   the true recorded verdict, while `unknown`/`refused` answers would
   fault or fence a converging drive path.
+- **Verdict `3d2324acff97` — the dead-incarnation start fences in
+  `resume` and `start_command` read `stop_proof` via
+  `.ok().flatten()`, so a torn settle that committed the proof but
+  lost the record advance (`started`/`live_unknown`) plus a corrupted
+  `stop_proof.json` fell through to the retained ProcessRecord's
+  `started`** (`service.rs`). **Resolved** — both fences treat an
+  `Err` read like a readable proof and answer the settled
+  `unknown:incarnation_mismatch` verdict — sealed-state corruption is
+  never a silent absence (test
+  `a_live_record_with_a_corrupt_proof_still_answers_the_settled_verdict`).
+  The second finding — this record's pinned head predating the
+  commit carrying the round-10 code — is resolved by re-pinning the
+  record to `4bcec9b2`, the head that carries those dispositions;
+  the round-11 fix itself lands in the commit carrying this record's
+  update and is named explicitly in the pin clause above.
 
 ## Accepted residues
 
