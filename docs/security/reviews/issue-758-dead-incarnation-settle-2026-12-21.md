@@ -1,25 +1,26 @@
 # Per-change security review — issue #758 (dead-incarnation executor-binding settlement)
 
-- **Reviewed head**: `abe5c17e336b1f0a493c07b68934bc0c8e51102c`, which
-  carries every code disposition through round 11. The round-12 code
-  dispositions (the `runner.rs` recycled-group-owner check and the
-  `finalize_proof` bound-proof tail gate, plus their regression
-  tests) were uncommitted at this pin and land in the commit
-  carrying this record's own update — auditors should read them as
-  committed alongside this file's text. Only the round-12 code
-  changes, this record file's own text, and any review-round
-  findings after that head sit outside the pin. **Process note**:
-  because each round's code lands in the same commit as this
-  record's own update, the pin re-points at the commit carrying
-  each round's dispositions as soon as that hash exists — the pin
-  is re-set on every round that adds code, never left trailing.
+- **Reviewed head**: `900c2b6a4d8fd44811832033695922b5f4b1a6c2`,
+  which carries every code disposition through round 12. The
+  round-13 code disposition (the window-paced bound re-probes a
+  dead-incarnation pending request buys before its incarnation
+  fence, in `remote_reconcile.rs` plus its regression tests) was
+  uncommitted at this pin and lands in the commit carrying this
+  record's own updates — auditors should read it as committed
+  alongside this file's text. Only the post-round-12 code changes,
+  this record file's own text, and any review-round findings after
+  that head sit outside the pin. **Process note**: because each
+  round's code lands in the same commit as this record's own
+  update, the pin re-points at the commit carrying each round's
+  dispositions as soon as that hash exists — the pin is re-set on
+  every round that adds code, never left trailing.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus twelve independent
+  `docs/security/audit-checklist.md`, plus thirteen independent
   shadow-review rounds (verdicts `fff483d98c06`, `109f237338eb`,
   `aa3786d4aca6`, `80bebe9b3ae5`, `6ef344588b93`, `676f74dac41e`,
   `554384c77754`, `35449f0eb858`, `b2ac7bc19cc3`, `474bf3d13a17`,
-  `3d2324acff97`, `61016ed5ade2`) — every finding's disposition is
-  recorded below.
+  `3d2324acff97`, `61016ed5ade2`, `ea305cc2e279`) — every finding's
+  disposition is recorded below.
 - **Scope**: `crates/workloop-executor/src/{runner,service,state}.rs`,
   `crates/workloop-executor/tests/contract.rs`,
   `crates/workloop-exec/src/{supervisor,remote_reconcile}.rs`,
@@ -218,6 +219,52 @@ requests whose recorded binding can never dispatch again.
   contract §4. The third finding — this record's pin again
   predating the round-11 commit — is resolved by re-pinning to
   `abe5c17e`, with the round-12 code named in the pin clause above.
+- **Verdict `ea305cc2e279` — a pending request under a dead
+  incarnation fenced on its first non-adoptable bound probe, before
+  the endpoint's own settle sweep could mature the stop proof the
+  contract's follow-on-probe path adopts: the durable fence froze
+  every later mint, so the adopted-terminal consume gate was
+  unreachable and the request parked forever on a named Attention
+  a self-resolving answer could have spared** (`remote_reconcile.rs`).
+  **Resolved** — for a request with no Invocation the
+  non-adoptable probe now defers one shared
+  `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` window per attempt
+  (`defer_pending_probe`), so three probes span the two serial
+  bounds the endpoint's own settle can need in full plus pass
+  latency, and only a fourth non-adoptable answer lands the
+  `incarnation_changed` fence: a `swept`-manner proof lands
+  inside the probe window, and the adopted receipt then settles
+  the cursor the consume gate reads. The spent-probe ordinal
+  rides the defer slot's sub-second residue as a negative offset
+  (`pending_probes_spent` reads `next_attempt_unix_ms` back);
+  every other cursor writer — `count_fault`, `reset_cursor`,
+  the operator's lift row — produces a whole-milliseconds value
+  whose residue is zero, so wire-fault or restart history can
+  restart the window in full but never shorten it below the
+  endpoint's own settle bound. The defer preserves
+  `consecutive_faults` rather than spending it — the transport
+  retry budget bounds wire faults only, so pacing can never
+  shrink the window through the budget check either. A probe the
+  wire faults
+  instead goes through the generic replay arm and can exhaust
+  there as `transport_exhausted` — the fence class names the
+  drive that spent the budget, so the operator-visible class
+  forks between an unreachable endpoint and one that keeps
+  answering without the proof. The resend arm's ambiguous-verdict
+  fall-through
+  (`refused:request_identity_mismatch` above all — durable stop
+  intent answers before the record is consulted, yet the record can
+  still mature the bound proof) delegates to the same probe path
+  rather than fencing on the verdict pass (tests
+  `a_dead_incarnation_pending_start_adopts_a_late_bound_proof`,
+  `a_dead_incarnation_pending_start_with_stop_intent_adopts_a_late_bound_proof`,
+  `a_dead_incarnation_pending_start_probe_is_paced_by_the_shared_window`,
+  `a_lifted_incarnation_fence_rearms_the_pending_probe_and_adopts`,
+  `a_dead_incarnation_pending_probe_window_restarts_after_transport_faults`,
+  `a_dead_incarnation_pending_start_adopts_on_the_final_probe_before_the_fence`;
+  the one-probe-then-fence pending tests updated to assert the
+  bounded budget). A live Invocation keeps the immediate fence —
+  an unresolved writer's custody question is never deferred.
 
 ## Accepted residues
 
@@ -239,3 +286,23 @@ requests whose recorded binding can never dispatch again.
 - Settlement work is sweep-pass paced; a dead binding's slot is
   released on proof, not on incarnation turnover, so residue can hold
   the slot for one bounded observation window plus pass latency.
+- The pending-request probe window is three shared
+  `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds — probes pace one
+  window apart (`defer_pending_probe`), so the fourth non-adoptable
+  answer lands the fence after ~90s, past the two serial bounds a
+  `swept` proof can need (the intent-age gate, then the
+  `sweep_observed` marker; worst ~60s+ from a young binding). The
+  window's spent count is the defer slot's own sub-second residue,
+  so a transport-faulted pass arriving through the generic replay
+  arm clears the mark and restarts the window rather than
+  shortening it — a fail-slower skew, never a fail-closed
+  regression. An
+  endpoint whose settle outlasts even that window still fences
+  first — the named Attention then owns the resolution as the
+  contract's fenced-park terminal (`docs/remote-executor.md`), and
+  lifting the fence — the operator's row write clearing
+  `fenced_class` and the probe marks; there is no in-tree lift
+  command — re-arms the probe (test
+  `a_lifted_incarnation_fence_rearms_the_pending_probe_and_adopts`).
+  The recorded-exit and proof-already-durable shapes converge
+  inside the window.

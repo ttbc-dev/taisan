@@ -28,7 +28,9 @@ use workloop_exec::remote_reconcile::{
     CredentialDeliveryOutcome, RemoteTransport, StartOutcome, TransportError, ensure_started,
     reconcile_once,
 };
-use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
+use workloop_exec::supervisor::{
+    PosixProcessControl, Supervisor, UNIDENTIFIED_LAUNCH_ABSENT_SECONDS,
+};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -2405,8 +2407,10 @@ fn a_dead_incarnation_pending_refused_binding_settles() {
 /// receipt remained while a writer may be live. On the dead-incarnation
 /// resend the endpoint replays the recorded spawn, the `started`
 /// verdict seals over the stale row, and the changed-incarnation rule
-/// fences the possibly-live writer — the binding is retained, never
-/// settled on the strength of a resendable receipt (#756 review).
+/// fences the possibly-live writer — but only after the bounded probes
+/// spend the persisted fault budget, since the endpoint's own settle
+/// sweep may still commit the stop proof a later probe adopts (#756,
+/// #758 reviews).
 #[test]
 fn a_dead_incarnation_pending_start_that_spawned_fences() {
     let store = rig("dead-spawned");
@@ -2424,20 +2428,46 @@ fn a_dead_incarnation_pending_start_that_spawned_fences() {
                 "status": "started",
                 "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
             })),
-            // The one incarnation-change probe: no bound stop proof.
+            // The bounded incarnation-change probes: no bound stop
+            // proof on any of them.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
             Step::Answer(running()),
         ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
     assert_eq!(transport.sent.len(), 2);
+    assert!(
+        report.fenced.is_empty(),
+        "the first non-adoptable probe counts a fault, never the fence"
+    );
+    assert_eq!(report.faults.len(), 1);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a possibly-live writer is never settled away"
+    );
+
+    // The probes pace one shared window apart; only a fourth
+    // non-adoptable answer — once the settle window the endpoint can
+    // need in full has elapsed — lands the unchanged incarnation
+    // fence.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
+    assert_eq!(transport.sent.len(), 5);
     assert_eq!(
         report.fenced,
         vec![(
             seeded.request_id.clone(),
             RemoteFenceClass::IncarnationChanged
         )],
-        "a possibly-live writer under a changed incarnation fences"
+        "a possibly-live writer under a changed incarnation fences once the probe budget exhausts"
     );
     assert!(
         !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
@@ -2457,8 +2487,11 @@ fn a_dead_incarnation_pending_start_that_spawned_fences() {
 }
 
 /// The same resend under an endpoint whose record cannot prove the
-/// start outcome: `unknown` seals over the stale busy status, the
-/// writer stays possibly-live, and the changed incarnation fences it.
+/// start outcome: `unknown` seals over the stale busy status and the
+/// writer stays possibly-live. The changed incarnation still answers
+/// it — but only once the bounded probes spend their fault budget:
+/// until then the endpoint's own settle sweep can still commit the
+/// bound proof a later probe adopts (#758).
 #[test]
 fn a_dead_incarnation_pending_start_unproven_fences() {
     let store = rig("dead-unknown");
@@ -2471,13 +2504,25 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
         "boot-2",
         vec![
             Step::Answer(unknown("process_identity_unavailable")),
-            // The incarnation-change probe cannot produce a bound
+            // The incarnation-change probes cannot produce a bound
             // stop proof either.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
             Step::Answer(unknown("process_identity_unavailable")),
         ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
 
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
     assert_eq!(
         report.fenced,
         vec![(
@@ -2488,6 +2533,368 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
     assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
 }
 
+/// The adoption path the bounded probes buy: the endpoint's own
+/// dead-incarnation settle sweep commits the bound stop proof on its
+/// shared `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` window — past the first
+/// probe. A later probe under the recorded binding then adopts that
+/// durable proof, and the following pass settles the cursor the
+/// consume gate reads — the pending row closes as the recorded
+/// placement refusal instead of parking on the named Attention (#758).
+#[test]
+fn a_dead_incarnation_pending_start_adopts_a_late_bound_proof() {
+    let store = rig("dead-late-proof");
+    let seeded = seed_pending(&store, "dead-late-proof", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            // The resend: the endpoint's record cannot yet prove the
+            // start outcome — the settle sweep's window has not
+            // matured.
+            Step::Answer(unknown("incarnation_mismatch")),
+            // The first probe: no bound proof yet — a fault, never
+            // the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The second probe: the sweep committed the bound stop
+            // proof in between — the endpoint replays durable
+            // evidence across its restart.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the matured bound proof is adopted under the recorded binding"
+    );
+    assert!(report.fenced.is_empty());
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 31).unwrap();
+    assert!(
+        transport.sent.len() == 3,
+        "only the two probes went on the wire"
+    );
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted terminal proof settles the pending start"
+    );
+    assert!(report.faults.is_empty());
+    assert!(report.fenced.is_empty());
+}
+
+/// The same late adoption through the ambiguous verdict: durable
+/// stop intent answers the resend `refused:request_identity_mismatch`
+/// before the record is consulted, but that record can still mature
+/// the bound proof — the intent-based refusal no longer fences
+/// immediately, so the probe window reaches the adoption the fence
+/// would have frozen out (#758).
+#[test]
+fn a_dead_incarnation_pending_start_with_stop_intent_adopts_a_late_bound_proof() {
+    let store = rig("dead-stopintent-late");
+    let seeded = seed_pending(&store, "dead-stopintent-late", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            // The resend: durable stop intent refuses before the
+            // process record is consulted.
+            Step::Answer(refused("request_identity_mismatch")),
+            // The first probe: the record has not settled yet.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The second probe: the sweep committed the bound proof.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the matured bound proof is adopted past the ambiguous verdict"
+    );
+    assert!(report.fenced.is_empty());
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 31).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted terminal proof settles the pending start"
+    );
+    assert!(report.fenced.is_empty());
+}
+
+/// The pending probes pace on the persisted `next_attempt` — one
+/// shared `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` window per attempt,
+/// the same clock the endpoint's own settle sweep needs. A pass
+/// inside the window sends nothing and reports `held`; the request
+/// re-probes once the slot lands, not before (#758 review).
+#[test]
+fn a_dead_incarnation_pending_start_probe_is_paced_by_the_shared_window() {
+    let store = rig("dead-paced");
+    let seeded = seed_pending(&store, "dead-paced", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // The first probe: no bound proof yet — a defer, never
+            // the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The re-probe once the slot lands.
+            Step::Answer(unknown("process_identity_unavailable")),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert_eq!(report.faults.len(), 1);
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + UNIDENTIFIED_LAUNCH_ABSENT_SECONDS) * 1000 - 1,
+        "the next probe paces one shared window out — the residue marks the spent probe"
+    );
+
+    // A pass inside the window sends nothing and reports held.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert_eq!(report.held, vec![seeded.request_id.clone()]);
+    assert_eq!(transport.sent.len(), 2, "nothing goes on the wire early");
+
+    // The slot lands — the probe resumes the settlement question.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(transport.sent.len(), 3, "the paced re-probe");
+    assert_eq!(report.faults.len(), 1);
+    assert!(report.fenced.is_empty());
+}
+
+/// The fence that lands before the proof matures is still
+/// recoverable: lifting it — the operator's row write clearing
+/// `fenced_class` and the spent probe count; there is no in-tree
+/// lift command — re-arms the pending probe, and a late-committed
+/// bound proof adopts through the same arm the fence had frozen
+/// (#758 review).
+#[test]
+fn a_lifted_incarnation_fence_rearms_the_pending_probe_and_adopts() {
+    let store = rig("dead-lifted");
+    let seeded = seed_pending(&store, "dead-lifted", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // Probes 1–4: the proof has not matured — the fourth
+            // non-adoptable answer lands the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The re-armed probe: the sweep committed the bound proof.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    for now in [NOW, NOW + 30, NOW + 60, NOW + 90] {
+        reconcile_once(&store, &config(), &mut transport, now).unwrap();
+    }
+    assert_eq!(
+        cursor(&store, &seeded.request_id).and_then(|c| c.fenced_class),
+        Some("incarnation_changed".to_string()),
+        "the elapsed probe window landed the fence"
+    );
+
+    // The lift is the operator's row write — the named Attention owns
+    // the resolution; clearing the fence and the spent count re-arms
+    // the probe window.
+    let prior = cursor(&store, &seeded.request_id).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    fenced_class: None,
+                    consecutive_faults: 0,
+                    next_attempt_unix_ms: 0,
+                    updated_seq: prior.updated_seq + 1,
+                    ..prior.clone()
+                },
+                expected_seq: prior.updated_seq,
+            })
+        })
+        .unwrap();
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 91).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the lifted fence re-arms the probe — the matured proof adopts"
+    );
+    assert!(report.fenced.is_empty());
+
+    reconcile_once(&store, &config(), &mut transport, NOW + 92).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted proof settles the pending start"
+    );
+}
+
+/// Wire-fault history never spends the probe window: the arm marks
+/// its own defers in `next_attempt`'s sub-second residue, and every
+/// other cursor writer (`count_fault` included) leaves the residue
+/// zero — a pass arriving through the transport-fault path starts
+/// the window fresh. The window can restart, never shorten (#758
+/// review, pi FIND-010).
+#[test]
+fn a_dead_incarnation_pending_probe_window_restarts_after_transport_faults() {
+    let store = rig("dead-window-restart");
+    let seeded = seed_pending(&store, "dead-window-restart", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+    // Probes 1–2 answer; the script then runs dry — probe 3 faults
+    // on the wire and its unreceipted row stays for the generic
+    // replay stage, whose own fault clears the probe mark. The
+    // default retry budget (3) stays on the wire faults only —
+    // probe defers never spend it.
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+        ],
+    );
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then probe 1");
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + 30) * 1000 - 1,
+        "the first defer marks one spent probe in the slot's residue"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+
+    // Probe 3 faults on the wire — the defer still records the arm's
+    // own count.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + 90) * 1000 - 3,
+        "three arm defers mark three spent probes"
+    );
+
+    // The unreceipted probe replays through the generic arm and
+    // faults again — count_fault paces it, clearing the probe mark.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms
+            % 1000,
+        0,
+        "a non-defer cursor write clears the spent mark — the window restarts"
+    );
+
+    // The recovered endpoint still gets the full window: the replay
+    // lands and four more probes run before the fence — the fault
+    // history did not shorten it.
+    transport
+        .script
+        .extend((0..5).map(|_| Step::Answer(unknown("process_identity_unavailable"))));
+    for (i, now) in [NOW + 90, NOW + 120, NOW + 150].iter().enumerate() {
+        let report = reconcile_once(&store, &config(), &mut transport, *now).unwrap();
+        assert!(
+            report.fenced.is_empty(),
+            "probe {} of the restarted window never fences early",
+            i + 1
+        );
+    }
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 180).unwrap();
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "only the restarted window elapsing lands the fence"
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// The window's last slot still adopts: a proof maturing between the
+/// third and fourth probes is adopted on the fourth — the adoption
+/// arm runs before the fence check (#758 review, pi FIND-011).
+#[test]
+fn a_dead_incarnation_pending_start_adopts_on_the_final_probe_before_the_fence() {
+    let store = rig("dead-final-probe");
+    let seeded = seed_pending(&store, "dead-final-probe", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // Probes 1–3: the proof has not matured.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            // Probe 4 — the window's last slot: the sweep committed
+            // the bound proof just in time.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    for (i, now) in [NOW, NOW + 30, NOW + 60].iter().enumerate() {
+        let report = reconcile_once(&store, &config(), &mut transport, *now).unwrap();
+        assert!(
+            report.fenced.is_empty(),
+            "probe {} never fences early",
+            i + 1
+        );
+    }
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the final probe adopts the proof matured inside the window"
+    );
+    assert!(
+        report.fenced.is_empty(),
+        "adoption outranks the fence on the window's last slot"
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW + 91).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted proof settles the pending start"
+    );
+}
+
 /// Only `refused:incarnation_mismatch` (or `known_not_started`)
 /// proves a dead-incarnation start never ran — the endpoint checks
 /// the process record and the `prepared` state before the incarnation
@@ -2495,7 +2902,10 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
 /// passed `prepared`. A `refused:request_identity_mismatch` answer is
 /// ambiguous instead: durable stop intent produces it *before* the
 /// process record is consulted, so it cannot settle the binding — the
-/// possibly-live writer fences (#756 review).
+/// possibly-live writer takes the bounded-probe path: the record the
+/// intent-based verdict hid can still mature a bound proof a later
+/// probe adopts, and only the exhausted budget fences (#756, #758
+/// reviews).
 #[test]
 fn a_dead_incarnation_pending_start_identity_refusal_fences() {
     let store = rig("dead-stopintent");
@@ -2506,11 +2916,29 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
 
     let mut transport = FakeTransport::new(
         "boot-2",
-        vec![Step::Answer(refused("request_identity_mismatch"))],
+        vec![
+            Step::Answer(refused("request_identity_mismatch")),
+            // The bounded probes: live, never a bound proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
-    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(
+        report.fenced.is_empty(),
+        "an ambiguous refusal spends the probe window before fencing"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
     assert_eq!(
         report.fenced,
         vec![(
@@ -2533,8 +2961,8 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
 /// before the process record is consulted) seals over the row. The
 /// sealed verdict classifies `UnknownStart` — ambiguous under *every*
 /// incarnation — so the possibly-live binding takes the ordinary
-/// probe-and-fence path: one bound observe, then the
-/// changed-incarnation fence — never a settle (#756 review).
+/// probe-and-fence path: the bounded bound observes, then the
+/// changed-incarnation fence — never a settle (#756, #758 reviews).
 #[test]
 fn a_dead_incarnation_replayed_identity_refusal_fences() {
     let store = rig("dead-ambig-replay");
@@ -2546,15 +2974,34 @@ fn a_dead_incarnation_replayed_identity_refusal_fences() {
 
     let mut transport = FakeTransport::new(
         "boot-2",
-        vec![Step::Answer(refused("request_identity_mismatch"))],
+        vec![
+            Step::Answer(refused("request_identity_mismatch")),
+            // The bounded probes: a live `running` answer is never a
+            // bound stop proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
     assert_eq!(
         transport.sent.len(),
         2,
-        "the replayed start, then the one bound probe before fencing"
+        "the replayed start, then the first bound probe"
     );
+    assert!(
+        report.fenced.is_empty(),
+        "the ambiguous refusal spends the probe window before the fence"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
     assert_eq!(
         report.fenced,
         vec![(
@@ -2582,9 +3029,9 @@ fn a_dead_incarnation_replayed_identity_refusal_fences() {
 /// The same ambiguous verdict already sealed — a stored
 /// `refused:request_identity_mismatch` on a dead-incarnation pending
 /// start — is possibly-live, never `NeverStarted`: the pass drives
-/// the one bound probe the dead-incarnation rule allows, then fences
-/// — a stored refusal that is not a never-started proof cannot close
-/// the writer question (#756 review).
+/// the bounded probes the dead-incarnation rule allows, then fences —
+/// a stored refusal that is not a never-started proof cannot close
+/// the writer question (#756, #758 reviews).
 #[test]
 fn a_dead_incarnation_stored_identity_refusal_fences() {
     let store = rig("dead-ambig-stored");
@@ -2593,14 +3040,31 @@ fn a_dead_incarnation_stored_identity_refusal_fences() {
     prepared(&store, &seeded);
     seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
 
-    let mut transport = FakeTransport::new("boot-2", vec![]);
-    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
-
-    assert_eq!(
-        transport.sent.len(),
-        1,
-        "one bound observe probe — the fault answers the fence"
+    // Each bound probe answers `running` — live, never a bound stop
+    // proof — so the passes spend the probe window, and only the
+    // fourth non-adoptable answer lands the fence.
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 1, "the first bound observe probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert_eq!(transport.sent.len(), 4, "the bounded probes");
     assert_eq!(
         report.fenced,
         vec![(
