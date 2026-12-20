@@ -958,10 +958,15 @@ fn reconcile_one_inner(
     // answer `started`/`unknown` — possibly-live — before the
     // incarnation gate is ever reached, so `refused` naming
     // `incarnation_mismatch` (or an explicit `known_not_started`) is
-    // durable proof the start never ran. Every other refusal is
-    // ambiguous — durable stop intent answers
-    // `request_identity_mismatch` before the process record is
-    // consulted — so it fences rather than settles.
+    // durable proof the start never ran. The endpoint's settled
+    // dead-incarnation records uphold that split (#758): only a
+    // `never_started` proof earns the refusal, every other manner
+    // answers `unknown` — possibly-live — so a writer that ran is
+    // probed and its durable stop proof adopted, never classified
+    // never-started. Every other refusal is ambiguous — durable
+    // stop intent answers `request_identity_mismatch` before the
+    // process record is consulted — so it fences rather than
+    // settles.
     if session_incarnation != fields.bound_incarnation_id
         && invocation.is_none()
         && writer_state(&ops, &fields.bound_incarnation_id) == WriterState::UnreceiptedStart

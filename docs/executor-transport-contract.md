@@ -770,8 +770,13 @@ leader keeps the slot until its recorded deadline enforces, and an
 occupant, a signature match, an inconclusive inspection, or an incomplete
 enumeration stays fail-closed — the sweep never releases on pid-absence,
 elapsed time, or incarnation identity alone. A replayed `start` for a
-settled dead-incarnation record answers `refused:incarnation_mismatch`;
-`observe` and `request_stop` replay the durable proof.
+settled dead-incarnation record answers the manner-appropriate verdict:
+`never_started` earns `refused:incarnation_mismatch` — the only answer
+the coordinator may adopt as never-started proof — while every other
+manner names a writer that ran or may have, so the record answers
+`unknown` naming `incarnation_mismatch` and the follow-on probe adopts
+the durable stop proof as the terminal verdict; `observe` and
+`request_stop` replay the durable proof.
 
 ## 9. Refusal and failure vocabulary
 

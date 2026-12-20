@@ -508,8 +508,8 @@ impl ExecutorService {
                 // A record the settlement sweep already closed to a
                 // durable proof names a verdict, not an unresolved
                 // outcome: re-running admission answers the
-                // dead-incarnation refusal the coordinator's resend
-                // path adopts as never-started evidence (#758). The
+                // manner-appropriate settled verdict the
+                // coordinator's resend path adopts (#758). The
                 // verdict check runs before the process-record
                 // replay — the recorded-process settle arm's `exit`
                 // proof leaves the ProcessRecord behind, so
@@ -1502,20 +1502,38 @@ impl ExecutorService {
             });
         }
         // A `stopped` binding can never start again, and one bound to
-        // a dead incarnation answers the same refusal a `prepared`
-        // binding does: the command names an incarnation this service
-        // does not run. The settlement sweep (#758) closes
-        // dead-incarnation residue to durable proofs — this answer is
-        // the verdict the coordinator's resend path adopts as
-        // never-started evidence, and it lands ahead of the
+        // a dead incarnation answers the verdict the settlement sweep
+        // (#758) sealed — split by proof manner because the
+        // coordinator's resend path classifies every
+        // `refused:incarnation_mismatch` as never-started evidence:
+        // a `never_started` proof is the only one that honestly
+        // proves the start ran nothing (LaunchRefused). Every other
+        // manner names a writer that ran or may have — `unknown`
+        // keeps the resend possibly-live so the follow-on probe
+        // adopts the durable stop proof instead of fabricating a
+        // never-started verdict. The fence lands ahead of the
         // stop-intent fence's `request_identity_mismatch`, which is
         // ambiguous under any incarnation.
         if record.state == "stopped" && record.bound_incarnation_id != self.incarnation {
-            return json!({
-                "status": "refused",
-                "reason": "incarnation_mismatch",
-                "diagnostic": "a new incarnation cannot adopt a bound request",
-            });
+            let never_started = self
+                .state
+                .stop_proof(&record.request_id)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.manner == "never_started");
+            return if never_started {
+                json!({
+                    "status": "refused",
+                    "reason": "incarnation_mismatch",
+                    "diagnostic": "a new incarnation cannot adopt a bound request",
+                })
+            } else {
+                json!({
+                    "status": "unknown",
+                    "reason": "incarnation_mismatch",
+                    "diagnostic": "the binding settled under a dead incarnation — its durable stop proof is the start's terminal verdict",
+                })
+            };
         }
         // Durable stop intent fences any delayed start — checked
         // before the recorded process answer so an Invocation whose

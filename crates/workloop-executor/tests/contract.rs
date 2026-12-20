@@ -3712,13 +3712,15 @@ fn stale_bindings_settle_on_boot() {
     );
 }
 
-/// A re-driven start for a settled binding converges to one answer:
-/// `refused:incarnation_mismatch` — the verdict the coordinator's
-/// resend path adopts as never-started evidence — whether the
-/// redelivery replays the recorded (unreceipted) operation or mints a
-/// fresh operation id. No second spawn, no second outcome.
+/// A re-driven start for a `swept` binding converges to one answer:
+/// `unknown` naming `incarnation_mismatch` — spawn was dispatched, so
+/// the record can never claim never-started; the possibly-live answer
+/// routes the coordinator's resend to the probe that adopts the
+/// durable `swept` proof — whether the redelivery replays the
+/// recorded (unreceipted) operation or mints a fresh operation id.
+/// No second spawn, no second outcome.
 #[test]
-fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
+fn a_redelivered_start_on_a_swept_binding_replays_the_probe_answer() {
     let dir = test_dir("sweep-redelivery");
     write_credentials(&dir);
     let config = endpoint_config(&dir);
@@ -3778,7 +3780,7 @@ fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
     // The resend of the recorded start operation — an unreceipted
     // replay re-runs admission, which names the settled verdict.
     let receipt = issue_command(&service2, &start_command).expect("receipt");
-    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["status"], "unknown");
     assert_eq!(receipt.result["reason"], "incarnation_mismatch");
 
     // A fresh operation id redriving the same start reaches the same
@@ -3794,7 +3796,7 @@ fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
     )
     .expect("command");
     let receipt = issue_command(&service2, &start_again).expect("receipt");
-    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["status"], "unknown");
     assert_eq!(receipt.result["reason"], "incarnation_mismatch");
 
     assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
@@ -3811,10 +3813,12 @@ fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
 /// The recorded-process variant of the settled-redelivery answer:
 /// the sweep closes a dead incarnation's `started` record to an
 /// `exit` proof and leaves the durable ProcessRecord behind — the
-/// unreceipted replay must still reach the settled refusal, never
-/// answer `started` with a dead writer's identity.
+/// unreceipted replay answers `unknown` naming `incarnation_mismatch`
+/// (possibly-live, so the follow-on probe adopts the `exit` proof a
+/// ran writer earned), never `started` with a dead writer's identity
+/// and never `refused` — the writer ran.
 #[test]
-fn a_redelivered_start_on_a_process_settled_binding_answers_the_settled_refusal() {
+fn a_redelivered_start_on_a_process_settled_binding_replays_the_probe_answer() {
     let dir = test_dir("sweep-redelivery-process");
     write_credentials(&dir);
     let config = endpoint_config(&dir);
@@ -3876,11 +3880,135 @@ fn a_redelivered_start_on_a_process_settled_binding_answers_the_settled_refusal(
     );
 
     // The unreceipted replay reaches the settled verdict — never the
-    // stale process record's `started` answer.
+    // stale process record's `started` answer, and never a
+    // never-started refusal for a writer that ran.
     let receipt = issue_command(&service2, &start_command).expect("receipt");
-    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["status"], "unknown");
     assert_eq!(receipt.result["reason"], "incarnation_mismatch");
     assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+}
+
+/// The `never_started` half of the settled verdict: a recorded but
+/// unanswered start (its `limit_exceeded` busy answer is never
+/// sealed) on a binding the sweep settled as never-ran replays
+/// `refused:incarnation_mismatch` — the only answer the coordinator's
+/// resend path may adopt as never-started evidence, under both
+/// redelivery shapes.
+#[test]
+fn a_redelivered_start_on_a_never_started_binding_answers_the_settled_refusal() {
+    let dir = test_dir("sweep-redelivery-never-started");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    // The slot's live holder under the first incarnation.
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    assert_eq!(
+        start(&service, "op-start", deadline).result["status"],
+        "started"
+    );
+
+    // A second request prepares, then its recorded start meets the
+    // taken slot: `limit_exceeded` is never sealed, so the operation
+    // stands recorded and unanswered while the record stays
+    // `prepared` — provably never-ran.
+    let config2 = launch_config(deadline);
+    let other_digest = sha256_hex("taisan.test.request", b"other");
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: other_digest.clone(),
+        ..identity(&service)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config2),
+    )
+    .expect("command");
+    assert_eq!(
+        issue_command(&service, &prepare2).expect("receipt").result["status"],
+        "prepared"
+    );
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &other_digest[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        state
+            .operation("e-9:inv:9", "op-start-2")
+            .expect("op")
+            .expect("recorded")
+            .receipt_body_b64
+            .is_none(),
+        "the transient busy answer was never sealed"
+    );
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    // The sweep closes both dead-incarnation records — the live
+    // holder to `exit`, the prepared binding to `never_started`.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(
+        state
+            .stop_proof("e-9:inv:9")
+            .expect("proof")
+            .expect("never_started proof")
+            .manner,
+        "never_started"
+    );
+
+    // The resend of the recorded (still unanswered) start operation —
+    // same bytes, dead binding — answers the never-started refusal.
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // A fresh operation id redriving the same start reaches the same
+    // answer through dispatch.
+    let start2_again = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            bound_incarnation_id: first_incarnation,
+            request_id: "e-9:inv:9".into(),
+            invocation_id: "inv-42".into(),
+            request_digest: other_digest.clone(),
+            ..identity(&service2)
+        },
+        "op-start-2-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &other_digest[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns");
 }
 
 /// The incident's own consumer: after the sweep reclaims the slot a
