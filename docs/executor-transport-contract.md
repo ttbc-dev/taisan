@@ -308,8 +308,10 @@ return it for that shape, so a coordinator driving residue to its verdict
 closes the reservation the `prepared` record held (#756). `swept` is the
 incarnation-settlement sweep's close of a `live_unknown`/`started` record
 whose spawn outcome never durably landed: the bound incarnation is dead
-and a complete custody enumeration of the request's directory tree finds
-no process attributable to it — honest that no writer exists, never that
+and a complete custody enumeration — every launch signature the record
+could have exec'd, the request's directory tree, and the sandbox
+workspace root when the launch could have run contained — finds no
+process attributable to it — honest that no writer exists, never that
 the spawn never ran (#758, §8).
 
 `exited` means the leader process exited. It does not prove that descendants
@@ -758,9 +760,14 @@ intent commits before spawn, so none ever ran, and the binding can never
 launch — its incarnation is dead and no new incarnation may adopt it); a
 recorded leader and identity set inspected gone is proven terminated; a
 `live_unknown`/`started` record with no process record is proven terminated
-only by a complete empty custody enumeration of the request's directory
-tree. A live recorded leader keeps the slot until its recorded deadline
-enforces, and an occupant, an inconclusive inspection, or an incomplete
+only by a complete empty custody enumeration: no process matching any
+argv shape its launch could have exec'd (a writer that left its launch
+directory still carries the signature), no unexplained occupant of the
+request's directory tree, and no occupant under the sandbox workspace
+root when the endpoint profile carries a sandbox primitive (a contained
+worker's cwd spells `/workspace`, never the host dir). A live recorded
+leader keeps the slot until its recorded deadline enforces, and an
+occupant, a signature match, an inconclusive inspection, or an incomplete
 enumeration stays fail-closed — the sweep never releases on pid-absence,
 elapsed time, or incarnation identity alone. A replayed `start` for a
 settled dead-incarnation record answers `refused:incarnation_mismatch`;

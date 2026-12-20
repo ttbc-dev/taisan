@@ -31,7 +31,7 @@ use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
-use workloop_executor::state::EndpointState;
+use workloop_executor::state::{EndpointState, StopProof};
 
 const INSTALLATION: &str = "inst-fixture";
 const ENDPOINT: &str = "ep-fixture";
@@ -3240,10 +3240,11 @@ fn a_live_writer_within_its_deadline_is_never_swept() {
 }
 
 /// The unrecorded-spawn arm's fail-closed side: the dead
-/// incarnation's start left a live process in the request's
-/// directory tree — custody is attributable, so the sweep writes no
-/// proof and the slot stays held. A scan that cannot prove
-/// completeness fails closed the same way.
+/// incarnation's start left a live writer whose argv still carries
+/// the launch signature — custody is attributable wherever its cwd
+/// sits, so the sweep writes no proof and the slot stays held. A
+/// signature scan that cannot prove completeness fails closed the
+/// same way.
 #[test]
 fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
     let dir = test_dir("sweep-survivor");
@@ -3261,12 +3262,13 @@ fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
     });
     let receipt = start(&service, "op-start", deadline);
     assert_eq!(receipt.result["status"], "unknown");
-    // The writer the endpoint never recorded is still alive in the
-    // request's workspace — custody is uncertain, never absent.
+    // The writer the endpoint never recorded is still alive —
+    // custody is uncertain, never absent.
 
     let service2 = booted_service(&config, &port);
-    // First pass: the enumeration cannot prove completeness.
-    port.fail_next_directory_scan("process table read unavailable");
+    // First pass: the signature enumeration cannot prove
+    // completeness — a gap is never an absence.
+    port.fail_next_process_scan("process table read unavailable");
     let observe = ExecutorCommandV1::new(
         dead_identity(&service2, &first_incarnation),
         "op-observe",
@@ -3288,8 +3290,8 @@ fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
         "live_unknown"
     );
 
-    // Second pass: the complete enumeration finds the attributable
-    // survivor — ambiguous custody, still no proof.
+    // Second pass: the complete enumeration matches the survivor's
+    // launch signature — ambiguous custody, still no proof.
     let observe2 = ExecutorCommandV1::new(
         dead_identity(&service2, &first_incarnation),
         "op-observe-2",
@@ -3343,6 +3345,281 @@ fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "limit_exceeded");
     assert_eq!(port.spawn_calls(), 1);
+}
+
+/// Why the signature scan exists: the dead incarnation's writer
+/// moved off its spawn directory — a chdir, or a contained tree
+/// whose cwd never spelled the host path — so the request's
+/// directory tree reports no occupant while the writer lives. The
+/// launch's argv still signs it: no proof, slot held.
+#[test]
+fn an_unrecorded_survivor_outside_the_request_tree_keeps_the_slot() {
+    let dir = test_dir("sweep-escaped-cwd");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The writer moved off the request tree — the directory
+    // enumeration can no longer attribute it, but its argv still
+    // carries the launch signature.
+    port.set_cwd(port.spawned()[0].pid, &std::env::temp_dir());
+
+    let service2 = booted_service(&config, &port);
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live writer that left its launch directory never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+}
+
+/// Every enumeration member must complete before absence is proven:
+/// a failed signature scan and a failed directory scan are gaps,
+/// never answers — and each pass re-enumerates, so the binding
+/// settles once the whole custody picture comes back empty.
+#[test]
+fn an_incomplete_custody_enumeration_keeps_the_slot() {
+    let dir = test_dir("sweep-incomplete");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    // Pass 1: the signature enumeration fails — the directory scan
+    // is never reached, and its queued failure survives to pass 2.
+    port.fail_next_process_scan("process table read unavailable");
+    port.fail_next_directory_scan("directory enumeration unavailable");
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a signature scan that cannot complete never proves absence"
+    );
+    // Pass 2: signatures complete empty; the directory enumeration
+    // fails — still no custody picture, still no proof.
+    let _ = observe("op-observe-2");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a directory scan that cannot complete never proves absence"
+    );
+    // Pass 3: every enumeration completes empty — the sweep settles.
+    let receipt = observe("op-observe-3");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+}
+
+/// A contained launch's cwd never spells the host request dir —
+/// `/proc` reads the sandbox workspace root — so the host directory
+/// enumeration alone cannot see a contained survivor. Under a
+/// profile carrying a sandbox primitive the sweep enumerates the
+/// namespace spelling too; an occupant there keeps the slot until
+/// the tree is gone.
+#[test]
+fn a_contained_cwd_under_the_sandbox_root_keeps_the_slot() {
+    let dir = test_dir("sweep-namespace-cwd");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let mut launch = launch_config(deadline);
+    launch["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    let prepare = ExecutorCommandV1::new(
+        identity(&service),
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&launch),
+    )
+    .expect("command");
+    assert_eq!(
+        issue_command(&service, &prepare).expect("receipt").result["status"],
+        "prepared"
+    );
+    // The incident shape, fabricated: the dead incarnation's start
+    // outcome never durably landed — `live_unknown`, no process
+    // record.
+    let mut record = state.request(REQUEST_ID).expect("request").expect("record");
+    record.state = "live_unknown".into();
+    state.put_request(&record).expect("record");
+    // A live process whose cwd spells the sandbox workspace — a
+    // contained tree's namespace view the host-dir scan cannot see.
+    let contained = port.adopt_child_with(9999, "worker-sidecar");
+    port.set_cwd(contained, Path::new("/workspace"));
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live process under the sandbox workspace is unexplained custody"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the namespace occupant is gone the custody picture is
+    // complete — the sweep settles.
+    port.exit_all(0);
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+}
+
+/// A prove pass torn between proof commit and the release tail —
+/// durable `swept`/`exit`/`signaled` proof on disk, staged credential
+/// still in the request dir — leaves the grant behind while every
+/// later path replays the proof. The replays repair the same release
+/// tail `prove_stopped` runs: the sweep's existing-proof arm, then
+/// `observe` and `request_stop` on the settled record.
+#[test]
+fn a_torn_stop_proof_still_releases_the_staged_credential() {
+    let dir = test_dir("sweep-torn-proof");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let _ = start(&service, "op-start", deadline);
+    port.exit_all(0);
+
+    // The torn pass: the durable proof committed, the staged
+    // credential still on disk, the record never advanced.
+    let credential = state.request_path(REQUEST_ID).join("runtime-auth");
+    std::fs::write(&credential, b"staged-secret").expect("credential");
+    state
+        .put_stop_proof(
+            REQUEST_ID,
+            &StopProof {
+                manner: "swept".into(),
+                leader_identity_digest: String::new(),
+                snapshot_digest: String::new(),
+                incarnation_id: first_incarnation.clone(),
+                proven_at_unix_seconds: now_seconds(),
+                proving_operation_id: "op-prove".into(),
+                proof_digest: "d".repeat(64),
+            },
+        )
+        .expect("proof");
+
+    let service2 = booted_service(&config, &port);
+    let dead_observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    // The sweep's existing-proof arm repairs the staged grants and
+    // the record advance the torn pass lost.
+    let receipt = dead_observe("op-observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert!(
+        !credential.is_file(),
+        "the replay repairs the release tail a torn prove pass lost"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // `observe` and `request_stop` on the settled record run the
+    // same repair on whatever residue reappears.
+    for (op, kind) in [
+        ("op-observe-2", OperationKind::Observe),
+        ("op-stop", OperationKind::RequestStop),
+    ] {
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            kind,
+            json!({}),
+        )
+        .expect("command");
+        let receipt = issue_command(&service2, &command).expect("receipt");
+        assert_eq!(receipt.result["status"], "stopped");
+        assert!(
+            !credential.is_file(),
+            "the {kind:?} replay releases a staged credential the proof already ended"
+        );
+    }
 }
 
 /// Boot reconciliation: every residue the dead incarnation left

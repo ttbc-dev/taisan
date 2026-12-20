@@ -2293,6 +2293,11 @@ impl Runner {
     pub fn observe(&self, record: &RequestRecord, current_incarnation: &str) -> ObserveOutcome {
         // Durable terminal evidence replays across incarnations.
         if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
+            // A torn prove pass can leave the staged grants behind —
+            // the proof ended their retention, so the replay repairs
+            // the same release tail `prove_stopped` runs.
+            self.release_credential(record);
+            self.release_egress_proxy(record);
             return ObserveOutcome::Stopped { proof };
         }
         if record.bound_incarnation_id != current_incarnation {
@@ -2505,15 +2510,19 @@ impl Runner {
     /// - `started`/`live_unknown` with no process record: the dead
     ///   incarnation's start was dispatched but its spawn outcome
     ///   never durably landed — custody is the process table, not
-    ///   the record. The request's own directory tree is the only
-    ///   working directory its launch could have spawned into, so a
-    ///   complete empty enumeration proves nothing attributable
-    ///   survives (`swept` proof); an occupant — or a scan that
-    ///   cannot prove completeness — stays fail-closed.
+    ///   the record. The launch's argv signature finds a writer that
+    ///   left its spawn directory, the request's own directory tree
+    ///   is the only working directory an uncontained launch could
+    ///   have spawned into, and a contained tree's cwd spells the
+    ///   sandbox workspace — so `swept` requires a complete empty
+    ///   enumeration across all three. An occupant, a signature
+    ///   match, or a scan that cannot prove completeness stays
+    ///   fail-closed.
     fn settle_dead_incarnation(&self, record: &RequestRecord) {
         // A durable proof is terminal evidence — replay-safe no-op
-        // except repairing a record advance a torn pass could have
-        // lost.
+        // except repairing what a pass torn between proof commit and
+        // the release tail could have lost: the staged grants, whose
+        // retention the proof ended, and the record advance.
         if self
             .state
             .stop_proof(&record.request_id)
@@ -2521,6 +2530,8 @@ impl Runner {
             .flatten()
             .is_some()
         {
+            self.release_credential(record);
+            self.release_egress_proxy(record);
             if record.is_live() || record.state == "prepared" {
                 let mut advanced = record.clone();
                 advanced.state = "stopped".into();
@@ -2614,23 +2625,164 @@ impl Runner {
     /// The unrecorded-spawn custody arm: `live_unknown`/`started`
     /// with no process record means the dead incarnation's start was
     /// dispatched but its spawn outcome never durably landed — an
-    /// unrecorded writer may exist. The request's directory tree is
-    /// the only working directory its launch could have spawned
-    /// into, and the dead incarnation can never spawn again, so a
-    /// complete empty enumeration is stable proof nothing
-    /// attributable survives — the endpoint-side existence check the
-    /// settlement contract names. An occupant — or a scan that
-    /// cannot prove completeness — stays fail-closed and is
-    /// re-read on the next pass.
+    /// unrecorded writer may exist. Proving nothing attributable
+    /// survives is the same absence contract the unresolved-launch
+    /// resolution runs: the launch *signature* finds a writer that
+    /// left its spawn directory (argv survives chdir), the request's
+    /// directory tree still catches an argv-escaped descendant that
+    /// kept its cwd, and a contained tree's cwd spells the sandbox
+    /// workspace the host-dir scan cannot see. Every enumeration
+    /// must complete and come back empty; an occupant, a signature
+    /// match, or a scan that cannot prove completeness stays
+    /// fail-closed and is re-read on the next pass. The one handle
+    /// this shape lacks is a recorded launch group — no process
+    /// record exists — so a descendant that escaped BOTH argv and
+    /// directory is the same documented residual the resolution
+    /// carries.
     fn settle_dead_incarnation_unrecorded(&self, record: &RequestRecord) {
+        for signature in self.unrecorded_launch_signatures(record) {
+            match self.port.matching_processes(&signature) {
+                Ok(matches) if matches.is_empty() => {}
+                // A live same-signature process — possibly the dead
+                // launch's own writer — or a scan that could not
+                // complete: either way absence is unproven.
+                _ => return,
+            }
+        }
         let Ok(dir) = self.request_dir(record).canonicalize() else {
             return;
         };
-        if let Ok(occupants) = self.port.processes_in_directory(&dir)
-            && occupants.is_empty()
-        {
+        let Ok(occupants) = self.port.processes_in_directory(&dir) else {
+            return;
+        };
+        if occupants.is_empty() && self.dead_incarnation_sandbox_clear() {
             let _ = self.prove_swept(record);
         }
+    }
+
+    /// Whether the sandbox workspace root holds no process — the
+    /// namespace-spelling half of the unrecorded custody picture. A
+    /// contained worker's `/proc` cwd reads `/workspace`, never the
+    /// host request dir, so the host-dir scan alone cannot see it.
+    /// Only a profile that could have launched contained can have
+    /// left such a tree: without a primitive the query would only
+    /// ever report foreign `/workspace` users and is skipped.
+    fn dead_incarnation_sandbox_clear(&self) -> bool {
+        if self.profile.sandbox_primitive.is_none() {
+            return true;
+        }
+        matches!(
+            self.port
+                .processes_in_namespace_dir(Path::new(containment::SANDBOX_WORKSPACE)),
+            Ok(occupants) if occupants.is_empty()
+        )
+    }
+
+    /// Every command line the dead incarnation's spawn could have
+    /// exec'd for this record — the `swept` proof's signature input:
+    /// a writer that left its launch directory still carries its
+    /// argv. The durable record does not name the gate the launch
+    /// took, so the set enumerates every shape the line could have
+    /// taken rather than re-deriving the dead gate's answer; a shape
+    /// the launch could never have produced simply matches nothing.
+    /// The contained bwrap *outer* argv is intentionally absent:
+    /// `--die-with-parent` binds the sandbox init to the service
+    /// process, so the dead incarnation's contained tree cannot
+    /// outlive it — while the worker's own argv still signs any
+    /// contained shape that somehow survives.
+    fn unrecorded_launch_signatures(&self, record: &RequestRecord) -> Vec<String> {
+        if record.task_kind == "verify" {
+            return self.unrecorded_verify_signatures(record);
+        }
+        let dir = self.request_dir(record);
+        let mut signatures = Vec::new();
+        // The uncontained exec'd line: host paths throughout.
+        let mut host = self.worker_argv.clone();
+        host.extend([
+            "run".into(),
+            "--request".into(),
+            self.prepared_request(record).to_string_lossy().into_owned(),
+            "--out".into(),
+            dir.join("out").to_string_lossy().into_owned(),
+        ]);
+        signatures.push(host.join(" "));
+        // The contained worker's own exec'd line: sandbox spellings.
+        // The shape is not request-unique — a match can be another
+        // request's live contained worker — but an unexplained
+        // same-argv process keeps custody unproven either way, which
+        // is the conservative answer.
+        if self.profile.sandbox_primitive.is_some() {
+            let mut inner = self.worker_argv.clone();
+            inner.extend([
+                "run".into(),
+                "--request".into(),
+                containment::SANDBOX_REQUEST.into(),
+                "--out".into(),
+                containment::SANDBOX_OUT.into(),
+            ]);
+            signatures.push(inner.join(" "));
+        }
+        signatures
+    }
+
+    /// The verify leader's possible exec'd lines — the verifier
+    /// always runs host-side with host-path args, so its argv is a
+    /// request-unique signature in every gate mode. `--enforcement`,
+    /// `--egress-proxy`, and `--sandbox` depend on the dead gate's
+    /// answer and the task's declared egress, neither of which the
+    /// record carries: enumerate every shape a spawn could have
+    /// produced — one it could not produces no match.
+    fn unrecorded_verify_signatures(&self, record: &RequestRecord) -> Vec<String> {
+        let Some(verification) = &self.verification else {
+            // No configured boundary means no verify launch could
+            // ever have spawned — nothing to sign.
+            return Vec::new();
+        };
+        let dir = self.request_dir(record);
+        let spec = dir.join("scratch/verify-sandbox.json");
+        let mut signatures = Vec::new();
+        // A hygiene launch could never carry egress or a spec; a
+        // contained one always carries the spec and carries egress
+        // only when the task declared hosts — the record cannot name
+        // which, so both are enumerated.
+        for (enforcement, egress, sandbox) in [
+            ("hygiene", false, false),
+            ("contained", false, true),
+            ("contained", true, true),
+        ] {
+            let mut argv = verification.verifier_argv.clone();
+            argv.extend([
+                "run".into(),
+                "--task".into(),
+                self.prepared_request(record).to_string_lossy().into_owned(),
+                "--workspace".into(),
+                dir.join("workspace").to_string_lossy().into_owned(),
+                "--out".into(),
+                dir.join("out").to_string_lossy().into_owned(),
+                "--enforcement".into(),
+                enforcement.into(),
+            ]);
+            if let Some(toolchain) = &verification.toolchain {
+                argv.extend([
+                    "--toolchain".into(),
+                    toolchain.to_string_lossy().into_owned(),
+                ]);
+            }
+            for cache in &verification.caches {
+                argv.extend(["--cache".into(), cache.to_string_lossy().into_owned()]);
+            }
+            if egress {
+                argv.extend([
+                    "--egress-proxy".into(),
+                    workloop_exec::egress::RELAY_PROXY_URL.to_string(),
+                ]);
+            }
+            if sandbox {
+                argv.extend(["--sandbox".into(), spec.to_string_lossy().into_owned()]);
+            }
+            signatures.push(argv.join(" "));
+        }
+        signatures
     }
 
     /// Every identity the stop path must account for: the recorded
@@ -2691,6 +2843,11 @@ impl Runner {
     /// effect); a replayed intent returns its durable state.
     pub fn stop(&self, record: &RequestRecord, current_incarnation: &str) -> StopOutcome {
         if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
+            // Same torn-tail repair `observe` runs: the proof ended
+            // the staged grants' retention, so the replay releases
+            // whatever a crashed prove pass left behind.
+            self.release_credential(record);
+            self.release_egress_proxy(record);
             return StopOutcome::Stopped { proof };
         }
         if record.bound_incarnation_id != current_incarnation {
@@ -2930,14 +3087,16 @@ impl Runner {
 
     /// The settlement sweep's terminal proof (#758): a `live_unknown`/
     /// `started` record whose start outcome never durably landed, on a
-    /// dead incarnation, with a complete empty custody enumeration of
-    /// the request's directory tree — the spawn question the durable
-    /// record can never answer resolved by the endpoint's own
-    /// existence check. `swept` is honest about what was proven:
-    /// nothing attributable to this request survives, not that the
-    /// spawn never ran. It binds the record's incarnation like every
-    /// `stopped` answer so the coordinator adopts it through the
-    /// normal terminal path.
+    /// dead incarnation, with a complete empty custody enumeration —
+    /// no process matching any launch signature, no unexplained
+    /// occupant of the request's directory tree, and none under the
+    /// sandbox workspace when the launch could have run contained —
+    /// the spawn question the durable record can never answer resolved
+    /// by the endpoint's own existence check. `swept` is honest about
+    /// what was proven: nothing attributable to this request survives,
+    /// not that the spawn never ran. It binds the record's incarnation
+    /// like every `stopped` answer so the coordinator adopts it
+    /// through the normal terminal path.
     fn prove_swept(&self, record: &RequestRecord) -> StopProof {
         self.prove_unrecorded(record, "swept", "")
     }

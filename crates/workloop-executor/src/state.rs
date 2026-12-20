@@ -311,9 +311,11 @@ pub struct StopIntent {
 /// not by inspection), or `swept` (the dead-incarnation settlement
 /// sweep's close of a `live_unknown`/`started` record whose spawn
 /// outcome never durably landed: the bound incarnation is dead and
-/// a complete custody enumeration of the request's directory tree
-/// finds nothing attributable alive — honest that no process exists,
-/// never that the spawn never ran; #758).
+/// a complete custody enumeration — every launch signature, the
+/// request's directory tree, and the sandbox workspace when the
+/// launch could have run contained — finds nothing attributable
+/// alive — honest that no process exists, never that the spawn
+/// never ran; #758).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopProof {
