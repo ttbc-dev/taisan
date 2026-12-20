@@ -3808,6 +3808,81 @@ fn a_redelivered_start_on_a_swept_binding_answers_the_settled_refusal() {
     );
 }
 
+/// The recorded-process variant of the settled-redelivery answer:
+/// the sweep closes a dead incarnation's `started` record to an
+/// `exit` proof and leaves the durable ProcessRecord behind — the
+/// unreceipted replay must still reach the settled refusal, never
+/// answer `started` with a dead writer's identity.
+#[test]
+fn a_redelivered_start_on_a_process_settled_binding_answers_the_settled_refusal() {
+    let dir = test_dir("sweep-redelivery-process");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    // Same durable gap: the start op is recorded, its receipt lost.
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    let service2 = booted_service(&config, &port);
+    // The sweep's recorded-process arm: leader inspected gone, every
+    // recorded identity stopped — `exit` proof, record `stopped`,
+    // and the ProcessRecord stays as evidence.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert!(
+        state.process(REQUEST_ID).expect("process").is_some(),
+        "the recorded-process settle leaves the durable ProcessRecord"
+    );
+
+    // The unreceipted replay reaches the settled verdict — never the
+    // stale process record's `started` answer.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+}
+
 /// The incident's own consumer: after the sweep reclaims the slot a
 /// dead-incarnation verify binding held, a subsequent verify
 /// invocation prepares and dispatches the verifier normally.

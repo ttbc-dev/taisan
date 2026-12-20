@@ -505,22 +505,24 @@ impl ExecutorService {
                 // stored, so the replayed command re-evaluates the
                 // slot fresh.
                 Some(r) if r.state == "prepared" => self.dispatch(command),
+                // A record the settlement sweep already closed to a
+                // durable proof names a verdict, not an unresolved
+                // outcome: re-running admission answers the
+                // dead-incarnation refusal the coordinator's resend
+                // path adopts as never-started evidence (#758). The
+                // verdict check runs before the process-record
+                // replay — the recorded-process settle arm's `exit`
+                // proof leaves the ProcessRecord behind, so
+                // consulting it first would answer `started` with a
+                // dead writer's identity.
+                Some(r) if r.state == "stopped" && r.bound_incarnation_id != self.incarnation => {
+                    self.dispatch(command)
+                }
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
                     Some(p) => json!({
                         "status": "started",
                         "process": {"evidence_ref": p.evidence_ref, "identity_digest": p.identity_digest},
                     }),
-                    // A record the settlement sweep already closed to
-                    // a durable proof names a verdict, not an
-                    // unresolved outcome: re-running admission answers
-                    // the dead-incarnation refusal the coordinator's
-                    // resend path adopts as never-started evidence
-                    // (#758) — the only shape `dispatch` can reach
-                    // past the fences, since a `stopped` binding can
-                    // never launch again.
-                    None if r.state == "stopped" && r.bound_incarnation_id != self.incarnation => {
-                        self.dispatch(command)
-                    }
                     None => json!({
                         "status": "unknown",
                         "reason": "process_identity_unavailable",
