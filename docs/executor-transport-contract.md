@@ -298,14 +298,21 @@ bound incarnation. It may not create a new start or infer process exit from
 reboot.
 
 A `stopped` proof's `manner` names how the terminal state was proven:
-`signaled`, `exit`, or `never_started`. The last applies when durable stop
-intent lands on a `prepared` record — start intent commits before spawn
-(identity before effect), so such a record can never have produced a
-process; the proof carries no leader or snapshot identities, binds the
-record's incarnation like every `stopped` answer, and advances the record
-to `stopped`. Both `request_stop` and `observe` return it for that shape,
-so a coordinator driving residue to its verdict closes the reservation the
-`prepared` record held (#756).
+`signaled`, `exit`, `never_started`, or `swept`. `never_started` applies
+when durable stop intent lands on a `prepared` record — start intent
+commits before spawn (identity before effect), so such a record can never
+have produced a process; the proof carries no leader or snapshot
+identities, binds the record's incarnation like every `stopped` answer,
+and advances the record to `stopped`. Both `request_stop` and `observe`
+return it for that shape, so a coordinator driving residue to its verdict
+closes the reservation the `prepared` record held (#756). `swept` is the
+incarnation-settlement sweep's close of a `live_unknown`/`started` record
+whose spawn outcome never durably landed: the bound incarnation is dead
+and a complete custody enumeration — every launch signature the record
+could have exec'd, the request's directory tree, and the sandbox
+workspace root when the launch could have run contained — finds no
+process attributable to it — honest that no writer exists, never that
+the spawn never ran (#758, §8).
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
@@ -314,7 +321,21 @@ stop-proof receipt only when that set is gone. If `request_stop` first returns
 `stop_requested`, the coordinator later issues a new `observe` operation to
 obtain the final stop proof. Replaying the stop operation returns its original
 receipt and does not change its result. `collect` names the stop-proof receipt
-that authorizes output collection.
+that authorizes output collection; the authorizing receipt is the one recorded
+on the operation the proof names as its proving operation. The operation that
+first answers `stopped` for a proof no operation produced — the settlement
+sweep's `swept`/`never_started` carry no proving operation — binds itself as
+that operation when it answers, whether it answered through dispatch or
+through the replay of an operation whose receipt was lost. The durable proof
+is the commit point for the terminal record state: the record's advance to
+`stopped` and the release of its staged grants only follow the proof commit,
+so a lost proof write leaves the record in its provable state for the next
+pass rather than freeing the slot without terminal evidence. The `stopped`
+answer itself is held to the same rule: it is produced only when the durable
+proof is committed and bound to a proving operation — a prove or binding
+write that cannot land answers `unknown`/`unavailable` and leaves the record
+provable, because a stored `stopped` receipt replays byte-for-byte and a
+`stopped` answer over uncommitted evidence could never authorize collection.
 
 Cancellation remains a Core decision. Core records cancellation before it
 sends `request_stop`. If no start was authorized, Core refuses later starts
@@ -742,6 +763,53 @@ new incarnation cannot adopt the old request, clear its reservation, or fence
 the old process by declaration alone. Recovery uses the normal Core path and
 a new request identity only after the old writer is proven stopped and
 unresolved effects satisfy their existing release guards.
+
+The endpoint runs a settlement sweep on boot and periodically (#758): a
+request record whose `bound_incarnation_id` differs from the serving
+incarnation is re-evaluated for custody, because a dead-incarnation residue
+can otherwise hold the single execution slot without expiry. The sweep
+settles only provable shapes to a durable `stopped` proof the coordinator's
+terminal path adopts: a `prepared` record is provably never-started (start
+intent commits before spawn, so none ever ran, and the binding can never
+launch — its incarnation is dead and no new incarnation may adopt it); a
+recorded leader and identity set inspected gone is proven terminated; a
+`live_unknown`/`started` record with no process record is proven terminated
+only by a complete empty custody enumeration that has *stood* for the
+bounded spawn-to-visible window — the same bound the coordinator's
+unresolved-launch resolution imposes. The bound's anchor is durable: the
+first pass every custody scan completes empty commits a `sweep_observed`
+marker in the request directory, and `swept` requires that marker's age
+to exceed the window with the current pass again empty — never a single
+instantaneous snapshot. The window must outlast the fork-exec gap, which
+is anchored on observation rather than on the start-intent write because
+the pre-spawn sequence between intent and spawn is itself unbounded —
+intent age alone cannot prove the spawn outlived the gap (a writer still
+inside it — argv not yet installed, cwd still the service's — could
+otherwise produce the empty table that reads as absence). The custody
+evidence is likewise the bound incarnation's: the start-intent commit
+carries every argv shape *its* launch could have exec'd plus whether its
+profile could have run contained, because a later incarnation's
+`worker_argv`/`profile`/`verification` may differ — evidence rebuilt
+from serving configuration would sign a launch that never ran while
+missing the one that did. So the empty enumeration requires: no process
+matching any committed signature (a writer that left its launch
+directory still carries its argv), no unexplained occupant of the
+request's directory tree, and no occupant under the sandbox workspace
+root when the bound launch could have run contained (a contained
+worker's cwd spells `/workspace`, never the host dir). A record whose
+start intent predates the committed-evidence fields cannot prove
+unrecorded custody and keeps the slot. A live recorded
+leader keeps the slot until its recorded deadline enforces, and an
+occupant, a signature match, an inconclusive inspection, or an incomplete
+enumeration stays fail-closed — the sweep never releases on pid-absence,
+elapsed time, or incarnation identity alone. A replayed `start` for a
+settled dead-incarnation record answers the manner-appropriate verdict:
+`never_started` earns `refused:incarnation_mismatch` — the only answer
+the coordinator may adopt as never-started proof — while every other
+manner names a writer that ran or may have, so the record answers
+`unknown` naming `incarnation_mismatch` and the follow-on probe adopts
+the durable stop proof as the terminal verdict; `observe` and
+`request_stop` replay the durable proof.
 
 ## 9. Refusal and failure vocabulary
 

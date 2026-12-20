@@ -958,10 +958,15 @@ fn reconcile_one_inner(
     // answer `started`/`unknown` — possibly-live — before the
     // incarnation gate is ever reached, so `refused` naming
     // `incarnation_mismatch` (or an explicit `known_not_started`) is
-    // durable proof the start never ran. Every other refusal is
-    // ambiguous — durable stop intent answers
-    // `request_identity_mismatch` before the process record is
-    // consulted — so it fences rather than settles.
+    // durable proof the start never ran. The endpoint's settled
+    // dead-incarnation records uphold that split (#758): only a
+    // `never_started` proof earns the refusal, every other manner
+    // answers `unknown` — possibly-live — so a writer that ran is
+    // probed and its durable stop proof adopted, never classified
+    // never-started. Every other refusal is ambiguous — durable
+    // stop intent answers `request_identity_mismatch` before the
+    // process record is consulted — so it takes the same
+    // probe-and-fence path rather than settling.
     if session_incarnation != fields.bound_incarnation_id
         && invocation.is_none()
         && writer_state(&ops, &fields.bound_incarnation_id) == WriterState::UnreceiptedStart
@@ -995,30 +1000,6 @@ fn reconcile_one_inner(
                 let status = receipt.result.get("status").and_then(|s| s.as_str());
                 let reason = receipt.result.get("reason").and_then(|r| r.as_str());
                 match (status, reason) {
-                    // The possibly-live answers take the ordinary
-                    // incarnation-fence path: one probe under the
-                    // recorded binding may still adopt a stop proof
-                    // committed just before the restart.
-                    (Some("started"), _) | (Some("unknown"), _) => {
-                        let ops =
-                            store.transact(|tx| tx.executor_operations_for_request(&request_id))?;
-                        return reconcile_driven(
-                            store,
-                            config,
-                            transport,
-                            session_incarnation,
-                            &fields,
-                            &ops,
-                            request,
-                            invocation,
-                            execution,
-                            prior,
-                            &policy,
-                            max_faults,
-                            now_unix_seconds,
-                            report,
-                        );
-                    }
                     // A replay-fence refusal keeps its own class.
                     (Some("refused"), Some("conflicting_replay")) => {
                         return emit_fence(
@@ -1039,15 +1020,35 @@ fn reconcile_one_inner(
                         report.awaiting_dispatch.push(request_id.clone());
                         return reset_cursor(store, &request_id, &prior);
                     }
-                    // Every other refusal — `request_identity_mismatch`
-                    // above all — cannot prove the start never ran.
+                    // Every other answer is possibly-live —
+                    // `started`/`unknown` outright, and the ambiguous
+                    // refusals (`request_identity_mismatch` above all)
+                    // which durable stop intent answers before the
+                    // process record is consulted, so they can never
+                    // prove the start never ran on their own. All take
+                    // the ordinary incarnation-fence path: the bounded
+                    // probes under the recorded binding may still
+                    // adopt a stop proof the endpoint's own settle
+                    // sweep commits — the ambiguous refusal included,
+                    // whose underlying record can still mature the
+                    // bound proof the intent-based verdict hid —
+                    // before the fault budget exhausts into the fence.
                     _ => {
-                        return emit_fence(
+                        let ops =
+                            store.transact(|tx| tx.executor_operations_for_request(&request_id))?;
+                        return reconcile_driven(
                             store,
                             config,
-                            &request_id,
-                            RemoteFenceClass::IncarnationChanged,
-                            "the resent pending start's verdict cannot prove the start never ran",
+                            transport,
+                            session_incarnation,
+                            &fields,
+                            &ops,
+                            request,
+                            invocation,
+                            execution,
+                            prior,
+                            &policy,
+                            max_faults,
                             now_unix_seconds,
                             report,
                         );
@@ -1283,19 +1284,66 @@ fn reconcile_driven(
                 )?;
                 reset_cursor(store, &request_id, &prior)
             }
-            Some(_) | None => emit_fence(
-                store,
-                config,
-                &request_id,
-                RemoteFenceClass::IncarnationChanged,
-                &format!(
+            Some(_) | None => {
+                let detail = format!(
                     "responder incarnation {session_incarnation} differs from bound \
                      {} with a possibly-live writer",
                     fields.bound_incarnation_id
-                ),
-                now_unix_seconds,
-                report,
-            ),
+                );
+                if invocation.is_none() {
+                    // A pending request's only possibly-live residue
+                    // is the start slot, and the endpoint settles that
+                    // question on its own bounded window: the
+                    // dead-incarnation sweep commits the durable stop
+                    // proof once the shared
+                    // `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds
+                    // mature — the intent-age gate, then the
+                    // `sweep_observed` marker, two serial windows at
+                    // worst. Fencing on the first non-adoptable probe
+                    // would freeze every later mint (§14) and park
+                    // the request on a named Attention a
+                    // self-resolving answer could have spared — the
+                    // probe instead paces one window per attempt, and
+                    // only the window the endpoint's settle can need
+                    // in full elapsing claims the fence. The spent
+                    // count rides `next_attempt`'s sub-second residue
+                    // (`pending_probes_spent`), which only this arm
+                    // writes nonzero — fault history accrued through
+                    // any other cursor writer starts the window
+                    // fresh rather than spending it.
+                    if pending_probes_spent(prior.as_ref()) >= PENDING_PROBE_WINDOWS {
+                        emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::IncarnationChanged,
+                            &detail,
+                            now_unix_seconds,
+                            report,
+                        )
+                    } else {
+                        defer_pending_probe(
+                            store,
+                            &request_id,
+                            &prior,
+                            pending_probes_spent(prior.as_ref()) + 1,
+                            &detail,
+                            now_unix_seconds,
+                            report,
+                        )
+                    }
+                } else {
+                    emit_fence(
+                        store,
+                        config,
+                        &request_id,
+                        RemoteFenceClass::IncarnationChanged,
+                        &detail,
+                        now_unix_seconds,
+                        report,
+                    )
+                }
+            }
         };
     }
 
@@ -1790,7 +1838,12 @@ pub(crate) fn reset_cursor(
     let Some(prior) = prior else {
         return Ok(());
     };
-    if prior.consecutive_faults == 0 {
+    // Both counters gate the no-op: `next_attempt` carries the
+    // pending probe's spent count in its sub-second residue, and the
+    // defer leaves `consecutive_faults` untouched — a residue
+    // surviving a productive reset would spend the next window's
+    // probes before they ran.
+    if prior.consecutive_faults == 0 && prior.next_attempt_unix_ms == 0 {
         return Ok(());
     }
     store.transact(|tx| {
@@ -1855,6 +1908,78 @@ pub(crate) fn count_fault(
                 consecutive_faults: faults,
                 fenced_class: None,
                 next_attempt_unix_ms: next_attempt,
+                updated_seq: expected + 1,
+                settled: prior.as_ref().is_some_and(|c| c.settled),
+            },
+            expected_seq: expected,
+        })
+    })?;
+    report
+        .faults
+        .push((request_id.to_string(), detail.to_string()));
+    Ok(())
+}
+
+/// The one-window probe passes a pending request gets under a dead
+/// incarnation before the `incarnation_changed` fence: the
+/// endpoint's own settle can need two serial
+/// `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds — the intent-age
+/// gate, then the `sweep_observed` marker — so probes pacing one
+/// window apart span that in full plus a pass of latency, and only
+/// the fourth non-adoptable answer claims the fence.
+const PENDING_PROBE_WINDOWS: u32 = 3;
+
+/// The spent probe count this arm has accumulated — the sub-second
+/// residue `defer_pending_probe` leaves on `next_attempt_unix_ms`
+/// as a negative offset (slot − spent), so the backoff gate still
+/// opens on the slot. Every other cursor writer (`count_fault`,
+/// `reset_cursor`, the operator's lift row) produces a
+/// whole-milliseconds value, so a zero residue is a fresh window:
+/// fault history accrued through the transport/replay paths can
+/// extend the window's restart, but never shorten it below the
+/// endpoint's own settle bound.
+fn pending_probes_spent(prior: Option<&ExecutorReconcile>) -> u32 {
+    let residue = prior.map_or(0, |c| c.next_attempt_unix_ms.rem_euclid(1000));
+    if residue == 0 {
+        0
+    } else {
+        (1000 - residue) as u32
+    }
+}
+
+/// Defer the pending request's next bound probe one shared
+/// `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` out — the pace the
+/// endpoint's own settle sweep runs on — recording the attempt so
+/// the persisted backoff gate holds the pass closed until the
+/// slot. `probes_used` rides the sub-second residue of
+/// `next_attempt_unix_ms` as a negative offset — `pending_probes_spent`
+/// reads it back — so the pace stays readable to the backoff gate
+/// while the spent count stays this arm's own. `consecutive_faults`
+/// is preserved, not spent: the transport budget bounds wire faults
+/// only — letting probe pacing consume it would shrink the window
+/// below the endpoint's settle bound the first time a probe
+/// faulted on the wire.
+fn defer_pending_probe(
+    store: &impl Store,
+    request_id: &str,
+    prior: &Option<ExecutorReconcile>,
+    probes_used: u32,
+    detail: &str,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let expected = prior.as_ref().map_or(0, |c| c.updated_seq);
+    let faults = prior.as_ref().map_or(0, |c| c.consecutive_faults);
+    store.transact(|tx| {
+        tx.apply(&Effect::UpsertExecutorReconcile {
+            cursor: ExecutorReconcile {
+                request_id: request_id.to_string(),
+                consecutive_faults: faults,
+                fenced_class: None,
+                next_attempt_unix_ms: (now_unix_seconds
+                    + crate::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS)
+                    .saturating_mul(1000)
+                    - i64::from(probes_used),
                 updated_seq: expected + 1,
                 settled: prior.as_ref().is_some_and(|c| c.settled),
             },
