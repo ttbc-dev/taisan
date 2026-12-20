@@ -2293,13 +2293,28 @@ impl Runner {
     /// dominates anything the process table could say.
     pub fn observe(&self, record: &RequestRecord, current_incarnation: &str) -> ObserveOutcome {
         // Durable terminal evidence replays across incarnations.
-        if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
-            // A torn prove pass can leave the staged grants behind —
-            // the proof ended their retention, so the replay repairs
-            // the same release tail `prove_stopped` runs.
-            self.release_credential(record);
-            self.release_egress_proxy(record);
-            return ObserveOutcome::Stopped { proof };
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(proof)) => {
+                // A torn prove pass can leave the staged grants behind —
+                // the proof ended their retention, so the replay repairs
+                // the same release tail `prove_stopped` runs.
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                return ObserveOutcome::Stopped { proof };
+            }
+            Ok(None) => {}
+            // A sealed record that cannot be read is a `Corrupt` (or
+            // io) error, never a silent absence — the same fail-closed
+            // the settlement sweep runs: never answer `stopped`, never
+            // let a prove pass write fresh evidence over the
+            // unreadable record. `unavailable` names the unreadable
+            // store — the operation-ledger convention.
+            Err(e) => {
+                return ObserveOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("stop proof unreadable: {e}"),
+                };
+            }
         }
         if record.bound_incarnation_id != current_incarnation {
             return ObserveOutcome::Unknown {
@@ -2948,13 +2963,27 @@ impl Runner {
     /// caller writes the durable intent first (identity before
     /// effect); a replayed intent returns its durable state.
     pub fn stop(&self, record: &RequestRecord, current_incarnation: &str) -> StopOutcome {
-        if let Ok(Some(proof)) = self.state.stop_proof(&record.request_id) {
-            // Same torn-tail repair `observe` runs: the proof ended
-            // the staged grants' retention, so the replay releases
-            // whatever a crashed prove pass left behind.
-            self.release_credential(record);
-            self.release_egress_proxy(record);
-            return StopOutcome::Stopped { proof };
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(proof)) => {
+                // Same torn-tail repair `observe` runs: the proof ended
+                // the staged grants' retention, so the replay releases
+                // whatever a crashed prove pass left behind.
+                self.release_credential(record);
+                self.release_egress_proxy(record);
+                return StopOutcome::Stopped { proof };
+            }
+            Ok(None) => {}
+            // A sealed record that cannot be read is a `Corrupt` (or
+            // io) error, never a silent absence — never release grants
+            // and never let the escalation's prove pass write a fresh
+            // proof over the unreadable record. `unavailable` names
+            // the unreadable store — the operation-ledger convention.
+            Err(e) => {
+                return StopOutcome::Unknown {
+                    code: "unavailable",
+                    detail: format!("stop proof unreadable: {e}"),
+                };
+            }
         }
         if record.bound_incarnation_id != current_incarnation {
             return StopOutcome::Unknown {
@@ -5091,6 +5120,96 @@ mod tests {
             "the corrupt intent is still untouched"
         );
         assert!(credential.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_and_stop_fail_closed_on_a_corrupt_sealed_proof() {
+        // The sealed proof's `Corrupt` error is never a silent
+        // absence: `observe`/`stop` hold the same fail-closed line
+        // the settlement sweep does — an unreadable proof answers
+        // `unknown`, and no prove pass writes fresh evidence over it
+        // or releases the staged grants.
+        let dir = std::env::temp_dir().join(format!("runner-op-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let mut record = live_record(&runner.state, "req-op-corrupt");
+        record.state = "prepared".into();
+        runner.state.put_request(&record).expect("record");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // The prepared+intent pair would prove never-started if the
+        // corrupt proof read as absent.
+        runner
+            .state
+            .put_stop_intent(
+                &record.request_id,
+                &crate::state::StopIntent {
+                    operation_id: "op-stop".into(),
+                    recorded_at_unix_seconds: Runner::now_seconds(),
+                    state: "requested".into(),
+                },
+            )
+            .expect("intent");
+        let proof_path = runner.request_dir(&record).join("stop_proof.json");
+        std::fs::write(&proof_path, b"{\"corrupt\":").expect("poisoned proof");
+
+        let outcome = runner.observe(&record, "inc-dead");
+        assert!(
+            matches!(outcome, ObserveOutcome::Unknown { .. }),
+            "observe answers unknown over the corrupt proof, never a prove pass"
+        );
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "observe never writes over the corrupt sealed proof"
+        );
+        assert!(credential.is_file(), "observe releases nothing");
+
+        let outcome = runner.stop(&record, "inc-dead");
+        assert!(
+            matches!(outcome, StopOutcome::Unknown { .. }),
+            "stop answers unknown over the corrupt proof, never a prove pass"
+        );
+        assert!(
+            runner.state.stop_proof(&record.request_id).is_err(),
+            "stop never writes over the corrupt sealed proof"
+        );
+        assert!(credential.is_file(), "stop releases nothing");
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "prepared",
+            "the record is not advanced"
+        );
+
+        // The same line holds on the prove_stopped fall-through
+        // shape: a live `started` record whose sealed proof is
+        // corrupt answers unknown too — the corrupt record is not
+        // masked by a fresh `exit` proof.
+        let record2 = live_record(&runner.state, "req-op-corrupt-live");
+        let credential2 = runner.request_dir(&record2).join("runtime-auth");
+        std::fs::write(&credential2, b"staged-secret").expect("credential");
+        let proof_path2 = runner.request_dir(&record2).join("stop_proof.json");
+        std::fs::write(&proof_path2, b"{\"corrupt\":").expect("poisoned proof");
+        let outcome = runner.observe(&record2, "inc-dead");
+        assert!(
+            matches!(outcome, ObserveOutcome::Unknown { .. }),
+            "observe on a started record answers unknown over the corrupt proof"
+        );
+        let outcome = runner.stop(&record2, "inc-dead");
+        assert!(
+            matches!(outcome, StopOutcome::Unknown { .. }),
+            "stop on a started record answers unknown over the corrupt proof"
+        );
+        assert!(
+            runner.state.stop_proof(&record2.request_id).is_err(),
+            "the corrupt proof is never overwritten by prove_stopped"
+        );
+        assert!(credential2.is_file(), "stop releases nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

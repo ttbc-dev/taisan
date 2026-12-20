@@ -1838,7 +1838,12 @@ pub(crate) fn reset_cursor(
     let Some(prior) = prior else {
         return Ok(());
     };
-    if prior.consecutive_faults == 0 {
+    // Both counters gate the no-op: `next_attempt` carries the
+    // pending probe's spent count in its sub-second residue, and the
+    // defer leaves `consecutive_faults` untouched — a residue
+    // surviving a productive reset would spend the next window's
+    // probes before they ran.
+    if prior.consecutive_faults == 0 && prior.next_attempt_unix_ms == 0 {
         return Ok(());
     }
     store.transact(|tx| {

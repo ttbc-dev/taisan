@@ -1,26 +1,27 @@
 # Per-change security review — issue #758 (dead-incarnation executor-binding settlement)
 
-- **Reviewed head**: `900c2b6a4d8fd44811832033695922b5f4b1a6c2`,
-  which carries every code disposition through round 12. The
-  round-13 code disposition (the window-paced bound re-probes a
-  dead-incarnation pending request buys before its incarnation
-  fence, in `remote_reconcile.rs` plus its regression tests) was
-  uncommitted at this pin and lands in the commit carrying this
-  record's own updates — auditors should read it as committed
-  alongside this file's text. Only the post-round-12 code changes,
-  this record file's own text, and any review-round findings after
-  that head sit outside the pin. **Process note**: because each
-  round's code lands in the same commit as this record's own
-  update, the pin re-points at the commit carrying each round's
-  dispositions as soon as that hash exists — the pin is re-set on
-  every round that adds code, never left trailing.
+- **Reviewed head**: `4089219115200155cb498c2ac420d02cb0338683`,
+  which carries every code disposition through round 13. The
+  round-14 code disposition (the reset-cursor residue clear, the
+  fail-closed observe/stop sealed-proof reads, and the boot-time
+  settlement sweep, in `remote_reconcile.rs`, `runner.rs`,
+  `service.rs` plus their regression tests) was uncommitted at this
+  pin and lands in the commit carrying this record's own updates —
+  auditors should read it as committed alongside this file's text.
+  Only the post-round-13 code changes, this record file's own text,
+  and any review-round findings after that head sit outside the
+  pin. **Process note**: because each round's code lands in the
+  same commit as this record's own update, the pin re-points at the
+  commit carrying each round's dispositions as soon as that hash
+  exists — the pin is re-set on every round that adds code, never
+  left trailing.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus thirteen independent
+  `docs/security/audit-checklist.md`, plus fourteen independent
   shadow-review rounds (verdicts `fff483d98c06`, `109f237338eb`,
   `aa3786d4aca6`, `80bebe9b3ae5`, `6ef344588b93`, `676f74dac41e`,
   `554384c77754`, `35449f0eb858`, `b2ac7bc19cc3`, `474bf3d13a17`,
-  `3d2324acff97`, `61016ed5ade2`, `ea305cc2e279`) — every finding's
-  disposition is recorded below.
+  `3d2324acff97`, `61016ed5ade2`, `ea305cc2e279`, `58944fbca703`) —
+  every finding's disposition is recorded below.
 - **Scope**: `crates/workloop-executor/src/{runner,service,state}.rs`,
   `crates/workloop-executor/tests/contract.rs`,
   `crates/workloop-exec/src/{supervisor,remote_reconcile}.rs`,
@@ -265,6 +266,28 @@ requests whose recorded binding can never dispatch again.
   the one-probe-then-fence pending tests updated to assert the
   bounded budget). A live Invocation keeps the immediate fence —
   an unresolved writer's custody question is never deferred.
+- **Verdict `58944fbca703` — `reset_cursor`'s no-op fast path
+  checked only `consecutive_faults == 0`, so a cursor still
+  carrying the defer's spent ordinal in `next_attempt`'s residue
+  survived a productive reset and could shorten the next probe
+  window; `observe`/`stop` read the sealed `stop_proof` via
+  `if let Ok(Some)`, so a `Corrupt` error fell through to the
+  prove paths and could write fresh evidence over the unreadable
+  record; the settlement sweep ran on `handle()` and the serve
+  ticker but not at boot, behind contract §8's "on boot"**
+  (`remote_reconcile.rs`, `runner.rs`, `service.rs`). **Resolved** —
+  the fast path now requires both counters clean
+  (`consecutive_faults == 0 && next_attempt_unix_ms == 0`), so the
+  every-non-defer-writer-produces-whole-ms invariant holds there too
+  (test `a_productive_reset_clears_the_probe_residue`); `observe`
+  and `stop` match the sealed read and fail closed on `Err` as an
+  `unknown` naming the unreadable proof — no prove pass, no grant
+  release — the same line the sweep runs (test
+  `observe_and_stop_fail_closed_on_a_corrupt_sealed_proof`); and
+  `boot`/`boot_with_port` run `enforce_deadlines` during
+  construction — replay-safe by design — so dead-incarnation
+  residue settles before the first command rather than at it (test
+  `the_sweep_settles_dead_incarnation_residue_at_boot`).
 
 ## Accepted residues
 

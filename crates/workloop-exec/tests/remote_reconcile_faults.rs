@@ -3346,3 +3346,50 @@ fn a_consumed_requests_unreceipted_start_closes_through_the_stop_drive() {
         "the proved-empty residue settles once the proof is durable"
     );
 }
+
+/// A productive reset clears the probe window's spent count too:
+/// the defer leaves `consecutive_faults` untouched while the spent
+/// ordinal rides `next_attempt`'s residue, so a fault-only early
+/// return would carry the marks across the reset — the next window
+/// fencing one or more probes early (#758 review, verdict
+/// 58944fbca703).
+#[test]
+fn a_productive_reset_clears_the_probe_residue() {
+    let store = rig("reset-residue");
+    let seeded = seed_pending(&store, "reset-residue", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, None); // unreceipted — dispatch owns the replay
+    // A window two defers deep: the defer preserves the fault count,
+    // so `consecutive_faults` reads 0 with the spent ordinal still
+    // live in `next_attempt`'s residue.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: (NOW + 30) * 1000 - 2,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    let mut transport =
+        FakeTransport::new(INCARNATION, vec![Step::Answer(refused("limit_exceeded"))]);
+    // The slot lands — the gate opens and the transient answer sends
+    // the request back to the dispatch queue, a productive step.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        0,
+        "the productive reset clears the probe residue with the fault count"
+    );
+}

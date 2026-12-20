@@ -3245,6 +3245,50 @@ fn the_sweep_settles_a_dead_incarnations_unrecorded_start_and_frees_the_slot() {
     assert_eq!(receipt.result["status"], "started");
 }
 
+/// Contract §8: the settlement sweep runs *on boot* — dead-incarnation
+/// residue settles before the service answers any command, not only
+/// on the first `handle` or the serve ticker's next pass.
+#[test]
+fn the_sweep_settles_dead_incarnation_residue_at_boot() {
+    let dir = test_dir("sweep-at-boot");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    assert_ne!(service2.incarnation(), first_incarnation);
+    // No command has ever been issued to the new incarnation — the
+    // boot pass itself ran the sweep.
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("the boot-time sweep commits the swept proof");
+    assert_eq!(proof.manner, "swept");
+    assert_eq!(proof.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
 /// The spawn-to-visible half of the absence contract: a `live_unknown`
 /// record younger than the bounded window can still sit inside the
 /// fork-exec gap — argv and cwd not yet installed — so an empty
@@ -3357,8 +3401,14 @@ fn a_lost_stop_proof_write_holds_the_slot_until_the_prove_lands() {
     backdate_binding(&state, REQUEST_ID);
     backdate_sweep_observation(&state, REQUEST_ID);
 
-    let service2 = booted_service(&config, &port);
     let request_dir = state.request_path(REQUEST_ID);
+    // Only the proof commit fails — a directory at its path makes the
+    // atomic rename fail while every other record write still lands,
+    // isolating the proof write from the advance it must gate. Planted
+    // before the reboot: the boot-time sweep (contract §8) is the first
+    // pass and must fail closed on the unreadable path too.
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let service2 = booted_service(&config, &port);
     let observe = |op: &str| {
         let command = ExecutorCommandV1::new(
             dead_identity(&service2, &first_incarnation),
@@ -3370,10 +3420,6 @@ fn a_lost_stop_proof_write_holds_the_slot_until_the_prove_lands() {
         issue_command(&service2, &command).expect("receipt")
     };
 
-    // Only the proof commit fails — a directory at its path makes the
-    // atomic rename fail while every other record write still lands,
-    // isolating the proof write from the advance it must gate.
-    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
     let _ = observe("op-observe");
     assert!(
         state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
@@ -3425,8 +3471,11 @@ fn a_lost_exit_proof_write_keeps_the_record_started() {
     assert_eq!(receipt.result["status"], "started");
     port.exit_all(0);
 
-    let service2 = booted_service(&config, &port);
     let request_dir = state.request_path(REQUEST_ID);
+    // Planted before the reboot — the boot-time sweep's prove pass is
+    // the first commit attempt and must fail closed on it.
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let service2 = booted_service(&config, &port);
     let observe = |op: &str| {
         let command = ExecutorCommandV1::new(
             dead_identity(&service2, &first_incarnation),
@@ -3438,7 +3487,6 @@ fn a_lost_exit_proof_write_keeps_the_record_started() {
         issue_command(&service2, &command).expect("receipt")
     };
 
-    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
     let _ = observe("op-observe");
     assert!(
         state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
@@ -4010,6 +4058,11 @@ fn an_incomplete_custody_enumeration_keeps_the_slot() {
     backdate_binding(&state, REQUEST_ID);
     backdate_sweep_observation(&state, REQUEST_ID);
 
+    // Pass 1 is the boot-time sweep itself (contract §8): queue the
+    // signature-scan failure for it — the pass returns before the
+    // directory scan, whose queued failure survives to pass 2.
+    port.fail_next_process_scan("process table read unavailable");
+    port.fail_next_directory_scan("directory enumeration unavailable");
     let service2 = booted_service(&config, &port);
     let observe = |op: &str| {
         let command = ExecutorCommandV1::new(
@@ -4021,24 +4074,19 @@ fn an_incomplete_custody_enumeration_keeps_the_slot() {
         .expect("command");
         issue_command(&service2, &command).expect("receipt")
     };
-    // Pass 1: the signature enumeration fails — the directory scan
-    // is never reached, and its queued failure survives to pass 2.
-    port.fail_next_process_scan("process table read unavailable");
-    port.fail_next_directory_scan("directory enumeration unavailable");
-    let _ = observe("op-observe");
     assert!(
         state.stop_proof(REQUEST_ID).expect("proof").is_none(),
         "a signature scan that cannot complete never proves absence"
     );
     // Pass 2: signatures complete empty; the directory enumeration
     // fails — still no custody picture, still no proof.
-    let _ = observe("op-observe-2");
+    let _ = observe("op-observe");
     assert!(
         state.stop_proof(REQUEST_ID).expect("proof").is_none(),
         "a directory scan that cannot complete never proves absence"
     );
     // Pass 3: every enumeration completes empty — the sweep settles.
-    let receipt = observe("op-observe-3");
+    let receipt = observe("op-observe-2");
     assert_eq!(receipt.result["status"], "stopped");
     assert_eq!(receipt.result["proof"]["manner"], "swept");
 }

@@ -147,7 +147,7 @@ impl ExecutorService {
             config.max_clock_offset_ms,
         );
         let transfers = TransferStore::new(config.state_root.join("transfers"));
-        Ok(Self {
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -157,7 +157,13 @@ impl ExecutorService {
             runner,
             transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     /// Boot over an injected process-control port — the seam the
@@ -186,7 +192,7 @@ impl ExecutorService {
             config.max_clock_offset_ms,
         );
         let transfers = TransferStore::new(config.state_root.join("transfers"));
-        Ok(Self {
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -196,7 +202,13 @@ impl ExecutorService {
             runner,
             transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     fn now_seconds() -> i64 {
