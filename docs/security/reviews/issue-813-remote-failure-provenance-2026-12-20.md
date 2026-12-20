@@ -1,6 +1,6 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: `b07ee3b2` on `issue-813-agent` — the
+- **Reviewed head**: `028e787f` on `issue-813-agent` — the
   `origin/main...HEAD` diff as of 2026-12-20 (the record itself rides
   the immediately following commit).
 - **Reviewer**: implementer self-review against
@@ -33,7 +33,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1142-1155`) gates on
+  bodies.** `read_window` (`lane.rs:1195-1208`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -76,20 +76,26 @@ rather than re-dispatch — so the diff cannot widen any effect.
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1049-1071`) requires a 401/403 mention to sit after a
-  status-context keyword *and* between non-digit neighbors — a
-  millisecond timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line
-  number is not credential repair. `has_status_keyword`
-  (`lane.rs:1081-1094`) anchors the keywords at identifier boundaries
-  so "barcode"/"encoded"/"https"/"session_error" cannot satisfy the
-  context gate, while "statusCode"/"errorCode" spellings still match.
-  The context window backs onto a char boundary before slicing, so
-  arbitrary remote UTF-8 cannot fault the lane.
-- **The attempt scan is deterministic and bounded.** `read_dir` order
-  is OS-dependent, so `attempts_carry_auth` sorts attempt paths and
-  caps the walk at `MAX_ATTEMPT_DIRS`; non-directory and symlinked
-  entries are filtered by `DirEntry::file_type` (no link traversal)
-  *before* the cap so they cannot consume scan slots.
+  (`lane.rs:1079-1093`) requires a standalone 401/403 (alphanumeric
+  neighbors on either side disqualify timestamps, SHAs, counts) whose
+  *immediately preceding word* is a status keyword —
+  `preceding_status_word` (`lane.rs:1098-1132`) whole-word matches
+  `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
+  `http`/`error`/`unauthorized`/… so "error on line 401",
+  "barcode 401", "https 403", and "session_error" cannot satisfy the
+  gate, while "statusCode":401, "status_code: 401", "error_code=401",
+  "error: 401", and "HTTP 401" all match. "unauthorized" counts only
+  as a quoted type value or in the canonical `401 Unauthorized`
+  ordering (`unauthorized_near_code`, `lane.rs:1055-1070`). Matching
+  is byte-indexed along real occurrences with char-boundary-safe
+  slicing — arbitrary remote UTF-8 cannot fault the lane.
+- **The attempt scan is deterministic and O(cap)-bounded.**
+  `attempts_carry_auth` keeps the `MAX_ATTEMPT_DIRS`
+  lexicographically-smallest real directories in a bounded max-heap —
+  non-directory and symlinked entries are filtered by
+  `DirEntry::file_type` (no link traversal) before selection, memory
+  never grows with the remote entry count, and the chosen subset is
+  independent of `read_dir` order.
 - **Kind-vocabulary inference fails conservative, never
   non-retryable.** A provenance miss classifies
   `provider_unavailable` — a bounded retry we could have skipped,
@@ -204,6 +210,13 @@ rather than re-dispatch — so the diff cannot widen any effect.
   `MAX_ATTEMPT_DIRS` lexicographically-smallest real directories, so
   the walk uses O(cap) memory and still selects a deterministic
   subset.
+- **BUG — loose auth-marker matching over evidence prose** (bot
+  review round 5): a status keyword anywhere in the 24-byte window
+  satisfied the context gate ("error on line 401"), and bare
+  "unauthorized" matched across the 512 KiB event stream.
+  **Resolved** — the code's *immediately preceding word* must now be
+  a status keyword (whole-word), and "unauthorized" counts only
+  quoted or in `401 Unauthorized` ordering.
 
 ## Accepted residuals
 

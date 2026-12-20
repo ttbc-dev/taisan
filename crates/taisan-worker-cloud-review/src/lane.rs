@@ -1016,14 +1016,16 @@ fn clip_field(s: &str) -> String {
 }
 
 /// Whether bounded remote prose names auth-class provenance — the
-/// provider's own error vocabulary, matched case-insensitively.
-/// Status codes count only in a status context (`status`/`code`/
-/// `http`/`error` within the preceding window) with non-digit
-/// neighbors — a bare "401" in a timestamp fraction, SHA, or line
-/// number is not the HTTP status. Bare "forbidden" is deliberately
-/// absent: it is ordinary refusal prose (branch protection, read-only
-/// policies), not credential repair — a 403 rides the status-context
-/// check instead.
+/// provider's own error vocabulary, matched case-insensitively. The
+/// strong markers are unambiguous credential vocabulary; "unauthorized"
+/// alone is ordinary prose (it appears in tool/diff evidence), so it
+/// counts only as a quoted type value or beside a standalone 401.
+/// Status codes count only when the *immediately preceding word* is a
+/// status keyword — a bare "401" in a timestamp fraction, SHA, or
+/// "error on line 401" is not the HTTP status. Bare "forbidden" is
+/// deliberately absent: it is ordinary refusal prose (branch
+/// protection, read-only policies), not credential repair — a 403
+/// rides the status-context check instead.
 fn text_has_auth_marker(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
@@ -1032,20 +1034,48 @@ fn text_has_auth_marker(text: &str) -> bool {
         "invalid credential",
         "invalid api key",
         "invalid_api_key",
-        "unauthorized",
+        "bad credentials",
+        "bad_credentials",
+        "invalid_token",
     ]
     .iter()
     .any(|m| lower.contains(m))
+        || lower.contains("\"unauthorized\"")
+        || lower.contains("'unauthorized'")
         || contains_status_code(&lower, "401")
         || contains_status_code(&lower, "403")
+        || unauthorized_near_code(&lower)
 }
 
-/// A status-code mention bounded by non-digits *and* preceded — within
-/// `STATUS_CTX_CHARS` — by a status-context keyword. Both conditions
-/// keep ordinary remote content (millisecond timestamps, SHAs, counts)
-/// from misclassifying a transient failure as credential repair.
-const STATUS_CTX_CHARS: usize = 24;
+/// "unauthorized" counts as auth provenance only in the canonical
+/// `401 Unauthorized` ordering: a standalone 401 immediately followed
+/// by a separator-only gap (≤10 chars, no word characters) and the
+/// word itself — "line 401 of the diff; unauthorized" is ordinary
+/// prose, never the reason phrase.
+fn unauthorized_near_code(text: &str) -> bool {
+    text.match_indices("401").any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + 3..].chars().next();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric())
+            || after.is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        let rest = &text[i + 3..];
+        let Some(g) = rest.find(|c: char| c.is_ascii_alphanumeric() || c == '_') else {
+            return false;
+        };
+        g <= 10 && rest[g..].starts_with("unauthorized")
+    })
+}
 
+/// A status-code mention whose *immediately preceding word* — the
+/// last `[A-Za-z0-9_]+` run before it, separated only by punctuation
+/// and whitespace — is a status keyword. Whole-word matching is what
+/// keeps "error on line 401", "barcode 401", "https 403", SHAs, and
+/// "session_error" from satisfying the context gate while
+/// "statusCode":401, "status_code: 401", "error_code=401",
+/// "error: 401", and "HTTP 401" all match.
 fn contains_status_code(text: &str, code: &str) -> bool {
     text.match_indices(code).any(|(i, _)| {
         // The code must stand alone: any alphanumeric neighbor — a
@@ -1058,37 +1088,47 @@ fn contains_status_code(text: &str, code: &str) -> bool {
         {
             return false;
         }
-        // The context window is a byte span — land on a char
-        // boundary (remote prose is arbitrary UTF-8) rather than
-        // slicing mid-codepoint.
-        let mut ctx_start = i.saturating_sub(STATUS_CTX_CHARS);
-        while !text.is_char_boundary(ctx_start) {
-            ctx_start += 1;
-        }
-        let ctx = &text[ctx_start..i];
-        has_status_keyword(ctx)
+        preceding_status_word(&text[..i])
     })
 }
 
-/// A status-context keyword standing on its own — the caller passes
-/// lowercased text, so "statuscode"/"errorcode" are listed explicitly
-/// to catch the common camelCase provider spellings. Keyword
-/// neighbors must not be alphanumeric (so "barcode", "encoded", and
-/// "https" do not count). Underscore counts as a word separator for
-/// "status"/"code"/"http" (so "status_code: 401" and "error_code=401"
-/// match) but never for "error" — otherwise "_error"-suffixed kind
-/// tokens like "session_error" would satisfy the context gate.
-fn has_status_keyword(ctx: &str) -> bool {
-    ["statuscode", "errorcode", "status", "code", "http", "error"]
-        .iter()
-        .any(|kw| {
-            ctx.match_indices(kw).any(|(j, _)| {
-                let touches = |c: char| c.is_ascii_alphanumeric() || (c == '_' && *kw == "error");
-                let before = ctx[..j].chars().next_back();
-                let after = ctx[j + kw.len()..].chars().next();
-                !before.is_some_and(touches) && !after.is_some_and(touches)
-            })
-        })
+/// The last identifier-like word before `prefix`'s end must be a
+/// status keyword — skipping only non-word separators between the
+/// word and the code.
+fn preceding_status_word(prefix: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut idx = prefix.len();
+    while idx > 0 {
+        let c = prefix[..idx].chars().next_back().unwrap();
+        if is_word(c) {
+            break;
+        }
+        idx -= c.len_utf8();
+    }
+    let mut start = idx;
+    while start > 0 {
+        let c = prefix[..start].chars().next_back().unwrap();
+        if !is_word(c) {
+            break;
+        }
+        start -= c.len_utf8();
+    }
+    matches!(
+        &prefix[start..idx],
+        "status"
+            | "statuscode"
+            | "status_code"
+            | "http_status"
+            | "httpstatus"
+            | "code"
+            | "errorcode"
+            | "error_code"
+            | "http"
+            | "error"
+            | "unauthorized"
+            | "response_code"
+            | "responsecode"
+    )
 }
 
 /// Whether any collected attempt event stream
@@ -2479,6 +2519,11 @@ mod tests {
                 json!({"result": "failed"}),
             ),
             (
+                json!({"outcome": "failed",
+                       "detail": "provider returned 401 Unauthorized after 2 attempts"}),
+                json!({"result": "failed"}),
+            ),
+            (
                 json!({"outcome": "completed"}),
                 json!({"result": "failed",
                        "failure": {"class": "auth", "retryable": true}}),
@@ -2569,10 +2614,18 @@ mod tests {
             ),
             // Words that merely *contain* a context keyword
             // (barcode→code, encoded→code, https→http, session_error→
-            // error) are not status context either.
+            // error) are not status context either — nor is a status
+            // keyword appearing anywhere in the preceding window
+            // ("error on line 401"), and unquoted "unauthorized" in
+            // ordinary evidence prose is not credential repair.
             (
                 json!({"outcome": "failed",
                        "detail": "request barcode 401 rejected; callback https 403 logged"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "tool error on line 401 of the diff; unauthorized access logged"}),
                 json!({"result": "failed"}),
             ),
         ] {
