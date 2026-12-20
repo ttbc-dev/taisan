@@ -27,20 +27,21 @@
 
 ## Invariants checked at the settling code
 
-- **A produced manifest is never committed again — and the committed
-  tree decides the slot's class.** The produced sweep
+- **A produced manifest is never committed again — and the pre-run
+  HEAD tree decides the slot's class.** The produced sweep
   (`finish_remote_produced`, mirrored by the fixture and contract
   workers) drops the slot from the index whenever it carries no
-  committed `ls-tree` entry at HEAD or its *committed* regular-file
-  entry is manifest-shaped
+  entry in the pre-run HEAD tree — captured before the runtime ran —
+  or its pre-run regular-file entry is manifest-shaped
   (`format_version: taisan.worker.artifact/1`, read via
   `git cat-file` under the same 8192-byte bound, size-checked before
-  the read, on a `ls-tree`-verified regular-file blob). A slot
-  committed at HEAD as anything else — non-manifest content or a
-  non-file entry — is repository
-  content and stays — the runtime-writable workspace file never
-  classifies the slot, so an untrusted runtime cannot launder
-  tracked content into the debris class: an overwrite rides the
+  the read, on a `ls-tree`-verified regular-file blob). A slot that
+  started as anything else — non-manifest content or a non-file
+  entry — is repository
+  content and stays — the runtime-writable workspace file, the
+  index, and post-run HEAD never classify the slot, so an untrusted
+  runtime cannot launder tracked content into the debris class by
+  staging or committing an overwrite: an overwrite rides the
   delta as its own `M` for the `Unfulfillable` collision verdict,
   and an honest `git rm` rides it as `D` real work
   (`wire_contract.rs` slot-shape and laundering tests).
@@ -138,6 +139,23 @@
   stays `D` real work. Pinned by fixture unit tests, a
   `wire_contract.rs` laundering test, and a driver test rewritten to
   the honest git-rm shape, in the commit carrying this record.
+- **Verdict `18a278fb2a86`, residual — post-run HEAD is still
+  runtime-movable: a runtime that *commits* its manifest-shaped
+  overwrite over tracked content turns the slot's HEAD entry into
+  debris, so a gate that re-reads HEAD rewrites the slot and the
+  sweep launders the overwrite into a silent `D` of tracked content
+  with the member-carried manifest resolving `Present`**
+  (`taisan-worker-claude`, `workloop-fixture-worker`,
+  `workloop-contract-worker`). **Resolved** — all three workers
+  classify the slot once from the HEAD tree *before* the runtime
+  runs and thread that classification through the write and strip
+  gates: the workspace file, the index, and post-run HEAD are all
+  runtime-controlled, and only the pre-run tree is the repository's
+  own word. A wire-contract regression
+  (`a_committed_runtime_overwrite_never_strips_tracked_content`)
+  pins the committed-overwrite attack (`M artifact.json`, never
+  `D`), and the fixture unit test pins the classification split, in
+  the commit carrying this record.
 - **Verdict `18a278fb2a86` — `workloop-contract-worker` was never
   updated for #788: under `TAISAN_REMOTE_INVOCATION` it still
   force-added `artifact.json` into the produced commit and its
