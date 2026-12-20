@@ -1,19 +1,25 @@
 # Per-change security review — issue #758 (dead-incarnation executor-binding settlement)
 
-- **Reviewed head**: `4bcec9b222ec72bec6a8fb6d1d4d11ff4b5ca534`, which
-  carries every code disposition through round 10. The round-11 code
-  dispositions (the `service.rs` start-fence `Err` fail-closed fixes
-  and their `contract.rs` regression test) were uncommitted at this
-  pin and land in the commit carrying this record's own update —
-  auditors should read them as committed alongside this file's text.
-  Only the round-11 code changes, this record file's own text, and
-  any review-round findings after that head sit outside the pin.
+- **Reviewed head**: `abe5c17e336b1f0a493c07b68934bc0c8e51102c`, which
+  carries every code disposition through round 11. The round-12 code
+  dispositions (the `runner.rs` recycled-group-owner check and the
+  `finalize_proof` bound-proof tail gate, plus their regression
+  tests) were uncommitted at this pin and land in the commit
+  carrying this record's own update — auditors should read them as
+  committed alongside this file's text. Only the round-12 code
+  changes, this record file's own text, and any review-round
+  findings after that head sit outside the pin. **Process note**:
+  because each round's code lands in the same commit as this
+  record's own update, the pin re-points at the commit carrying
+  each round's dispositions as soon as that hash exists — the pin
+  is re-set on every round that adds code, never left trailing.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus eleven independent
+  `docs/security/audit-checklist.md`, plus twelve independent
   shadow-review rounds (verdicts `fff483d98c06`, `109f237338eb`,
   `aa3786d4aca6`, `80bebe9b3ae5`, `6ef344588b93`, `676f74dac41e`,
   `554384c77754`, `35449f0eb858`, `b2ac7bc19cc3`, `474bf3d13a17`,
-  `3d2324acff97`) — every finding's disposition is recorded below.
+  `3d2324acff97`, `61016ed5ade2`) — every finding's disposition is
+  recorded below.
 - **Scope**: `crates/workloop-executor/src/{runner,service,state}.rs`,
   `crates/workloop-executor/tests/contract.rs`,
   `crates/workloop-exec/src/{supervisor,remote_reconcile}.rs`,
@@ -191,11 +197,38 @@ requests whose recorded binding can never dispatch again.
   The second finding — this record's pinned head predating the
   commit carrying the round-10 code — is resolved by re-pinning the
   record to `4bcec9b2`, the head that carries those dispositions;
-  the round-11 fix itself lands in the commit carrying this record's
-  update and is named explicitly in the pin clause above.
+  the round-11 fix itself landed in `abe5c17e`, the commit carrying
+  this record's round-11 update.
+- **Verdict `61016ed5ade2` — the settlement sweep's recorded-identity
+  arm enumerated a dead leader's process group without the recycled-
+  pgid owner check the supervisor applies, and `stop_escalation`'s
+  `signal_group` (a bare `killpg`) ran unconditionally: a foreign
+  group recycled onto the recorded pgid could be counted live and
+  then TERM/KILLed by the autonomous sweep; `finalize_proof`'s
+  release tail keyed on any readable proof, so an unbound durable
+  proof plus a failed binding write still released grants and
+  advanced the record while answering `unknown`** (`runner.rs`).
+  **Resolved** — the owner slot attributes the group: a verifiably
+  foreign owner skips the whole enumeration and suppresses
+  `signal_group`, while an absent owner (straggler-held group of
+  ours) keeps both, matching the supervisor's convention (tests
+  `a_recycled_group_owner_never_counts_or_signals_foreign_members`,
+  `an_unbound_proofs_failed_binding_leaves_the_record_provable`);
+  the finalize tail now keys on a committed *bound* proof per
+  contract §4. The third finding — this record's pin again
+  predating the round-11 commit — is resolved by re-pinning to
+  `abe5c17e`, with the round-12 code named in the pin clause above.
 
 ## Accepted residues
 
+- An ownerless group is attributed to the recorded launch: a
+  recycled group whose own foreign leader has also exited leaves
+  foreign members indistinguishable from our stragglers, so
+  `signal_group` can still reach them — the same documented
+  boundary the supervisor's group attribution carries
+  (`supervisor.rs` owner-slot comment: "an absent owner is a
+  straggler-held group of ours (or, at the documented harness
+  boundary, a recycled group whose own leader already exited)").
 - The `op_request_stop` committed arm can roll a `collected` record
   back to `stopped` (pre-existing `origin/main` shape, out of this
   diff's scope).

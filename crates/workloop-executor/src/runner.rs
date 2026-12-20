@@ -2873,21 +2873,33 @@ impl Runner {
         if let Some(pgid) = process.leader.pgid {
             match self.port.group_members(pgid) {
                 Ok(members) => {
-                    for member in members {
-                        if member.pid == process.leader.pid {
-                            continue;
-                        }
-                        match self.port.inspect(&member) {
-                            ProcessEvidence::Alive { identity } => {
-                                if !alive.iter().any(|a| a.pid == identity.pid) {
-                                    alive.push(identity);
-                                }
+                    // pgid == the leader's pid (spawn sets
+                    // process_group(0)), so the member at that slot
+                    // owns the group: a different start there means
+                    // the number was recycled — a group cannot be
+                    // recycled while a member lives, so a foreign
+                    // owner also proves no member of ours remains.
+                    // The whole enumeration is a foreign family the
+                    // custody read must not count in either
+                    // direction. An absent owner slot is a
+                    // straggler-held group of ours and stays ours.
+                    if !Self::group_owner_is_foreign(&members, &process.leader, pgid) {
+                        for member in members {
+                            if member.pid == process.leader.pid {
+                                continue;
                             }
-                            ProcessEvidence::Stopped { .. } => {}
-                            ProcessEvidence::Unknown { reason } => {
-                                return Err(format!(
-                                    "group member inspection inconclusive: {reason}"
-                                ));
+                            match self.port.inspect(&member) {
+                                ProcessEvidence::Alive { identity } => {
+                                    if !alive.iter().any(|a| a.pid == identity.pid) {
+                                        alive.push(identity);
+                                    }
+                                }
+                                ProcessEvidence::Stopped { .. } => {}
+                                ProcessEvidence::Unknown { reason } => {
+                                    return Err(format!(
+                                        "group member inspection inconclusive: {reason}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2898,6 +2910,34 @@ impl Runner {
             }
         }
         Ok(alive)
+    }
+
+    /// The owner slot attributes the recorded group: `pgid` is the
+    /// leader's pid, so a member there whose start differs from the
+    /// recorded leader's means the number was recycled by an
+    /// unrelated process — the group is not ours to inspect or
+    /// signal. An absent owner slot means only stragglers (or
+    /// nothing) still hold the group: it stays ours.
+    fn group_owner_is_foreign(
+        members: &[ProcessIdentity],
+        leader: &ProcessIdentity,
+        pgid: i32,
+    ) -> bool {
+        members
+            .iter()
+            .any(|m| m.pid == pgid && m.started_at != leader.started_at)
+    }
+
+    /// `signal_group` is a bare `killpg` — it carries no identity
+    /// verification — so the group is signaled only while no
+    /// verifiably-foreign process owns the owner slot. An absent or
+    /// recorded owner means the group is still ours (or nothing);
+    /// an inconclusive enumeration is fail-closed: no signal.
+    fn group_is_ours(&self, process: &ProcessRecord, pgid: i32) -> bool {
+        match self.port.group_members(pgid) {
+            Ok(members) => !Self::group_owner_is_foreign(&members, &process.leader, pgid),
+            Err(_) => false,
+        }
     }
 
     // -----------------------------------------------------------------
@@ -2995,7 +3035,12 @@ impl Runner {
         // TERM: group first so members that kept the pgid die
         // together, then each recorded identity that re-verifies —
         // escaped descendants (setsid) are covered individually.
-        if let Some(pgid) = process.leader.pgid {
+        // `signal_group` is a bare `killpg`: it runs only while no
+        // verifiably-foreign process owns the group — a recycled
+        // pgid must never carry our signal.
+        if let Some(pgid) = process.leader.pgid
+            && self.group_is_ours(process, pgid)
+        {
             let _ = self.port.signal_group(pgid, SIGTERM);
         }
         for identity in &process.descendants {
@@ -3026,7 +3071,9 @@ impl Runner {
             }
         }
         // Escalate.
-        if let Some(pgid) = process.leader.pgid {
+        if let Some(pgid) = process.leader.pgid
+            && self.group_is_ours(process, pgid)
+        {
             let _ = self.port.signal_group(pgid, SIGKILL);
         }
         for identity in &process.descendants {
@@ -3251,13 +3298,17 @@ impl Runner {
         // call's own write — also repairs a bound proof whose earlier
         // pass died inside the tail, and keeps every grant held when
         // the write could not land: never a release without the
-        // proof.
+        // proof. The tail keys on a *bound* durable proof — the
+        // `stopped` answer's commit point is a proof carrying a
+        // proving operation, so an unbound durable proof whose
+        // binding write just failed leaves the record provable and
+        // the grants held for the binding retry (contract §4).
         if self
             .state
             .stop_proof(&record.request_id)
             .ok()
             .flatten()
-            .is_some()
+            .is_some_and(|p| !p.proving_operation_id.is_empty())
         {
             self.release_credential(record);
             self.release_egress_proxy(record);
@@ -5040,6 +5091,133 @@ mod tests {
             "the corrupt intent is still untouched"
         );
         assert!(credential.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recycled_group_owner_never_counts_or_signals_foreign_members() {
+        // The settlement sweep's recorded-identity arm holds the
+        // same owner check the supervisor applies: a dead leader's
+        // pgid recycled by an unrelated process group means the
+        // whole enumeration is a foreign family — it must not count
+        // as surviving recorded identities, and `signal_group` (a
+        // bare `killpg`) must never run against it.
+        let dir = std::env::temp_dir().join(format!("runner-recycled-pgid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let port = Arc::new(workloop_exec::scripted::ScriptedProcessControl::new());
+        let runner = Runner::new(
+            port.clone(),
+            EndpointState::open(dir.join("state")).expect("state"),
+            workloop_core::worker::default_isolation_profile(),
+            vec!["fixture-worker".into()],
+            None,
+            u64::MAX,
+            0,
+            0,
+        );
+        let record = live_record(&runner.state, "req-recycled");
+        // The recorded writer: a leader plus a recorded descendant
+        // that left its group (setsid) — still ours, still alive.
+        let leader = port
+            .spawn(
+                &["fixture-worker".into()],
+                &dir,
+                &workloop_core::ports::WorkerEnv::default(),
+            )
+            .expect("leader");
+        let descendant = port.adopt_child(leader.pid);
+        let descendant_identity = ProcessIdentity {
+            pid: descendant,
+            started_at: format!("scripted-lstart-{descendant}"),
+            pgid: Some(descendant),
+        };
+        let process = ProcessRecord {
+            evidence_ref: "ev".into(),
+            identity_digest: "i".repeat(64),
+            leader: leader.clone(),
+            descendants: vec![descendant_identity],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: None,
+            // Expired — the deadline arm would fire if any recorded
+            // identity reads alive.
+            local_deadline_unix_ms: 1,
+        };
+        runner
+            .state
+            .put_process(&record.request_id, &process)
+            .expect("process");
+        // The leader exits; its pid is recycled as a foreign group
+        // leader that gains a foreign member — the recorded pgid now
+        // names a family that is not ours.
+        port.exit(leader.pid, 0);
+        port.recycle_as(leader.pid, "unrelated-daemon", &dir);
+        port.adopt_child_in_group(leader.pid, "unrelated-member");
+
+        runner.settle_dead_incarnation(&record);
+
+        assert!(
+            !port.signals().iter().any(|s| s.pgid.is_some()),
+            "a recycled foreign group is never signaled: {:?}",
+            port.signals()
+        );
+        assert!(
+            port.signals().iter().any(|s| s.pid == Some(descendant)),
+            "the recorded surviving descendant is still verified-signaled: {:?}",
+            port.signals()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unbound_proofs_failed_binding_leaves_the_record_provable() {
+        // Contract §4: a binding write that cannot land leaves the
+        // record provable — the release/advance tail keys on a
+        // committed AND operation-bound durable proof, so an unbound
+        // durable proof whose binding write just failed releases no
+        // grants and advances no record.
+        let dir =
+            std::env::temp_dir().join(format!("runner-finalize-unbound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runner = runner(&dir);
+        let record = live_record(&runner.state, "req-unbound");
+        let credential = runner.request_dir(&record).join("runtime-auth");
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        // A durable proof no operation produced — the sweep's
+        // unbound shape — committed before the binding attempt.
+        runner
+            .state
+            .put_stop_proof(&record.request_id, &unbound_proof(&record))
+            .expect("unbound durable proof");
+        // Fail only the proof write: the atomic write's tmp path as
+        // a directory makes put_stop_proof fail while the read and
+        // the rest of the request dir stay writable.
+        std::fs::create_dir(runner.request_dir(&record).join("stop_proof.tmp-partial"))
+            .expect("poisoned tmp path");
+
+        let _ = runner.finalize_proof(&record, unbound_proof(&record), "op-observe");
+
+        assert!(
+            !matches!(
+                runner.state.stop_proof(&record.request_id),
+                Ok(Some(ref p)) if !p.proving_operation_id.is_empty()
+            ),
+            "the durable proof stays unbound"
+        );
+        assert!(
+            credential.is_file(),
+            "no grant release over a failed binding write"
+        );
+        assert_eq!(
+            runner
+                .state
+                .request(&record.request_id)
+                .expect("record")
+                .expect("record")
+                .state,
+            "started",
+            "the record stays provable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
