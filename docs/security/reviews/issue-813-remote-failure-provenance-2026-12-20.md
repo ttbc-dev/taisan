@@ -1,7 +1,8 @@
 # Per-change security review — issue #813 (remote failure provenance on the cloud-review lane)
 
-- **Reviewed head**: pending commit on `issue-813-agent` — the
-  `origin/main...HEAD` diff as of 2026-12-20.
+- **Reviewed head**: `ba74b91b` on `issue-813-agent` — the
+  `origin/main...HEAD` diff as of 2026-12-20 (the record itself rides
+  the immediately following commit).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus the machine self-review
   round (verdict `CHANGES_REQUESTED`, 1 major / 2 minor) —
@@ -32,7 +33,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1078-1091`) gates on
+  bodies.** `read_window` (`lane.rs:1114-1127`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -53,11 +54,14 @@ rather than re-dispatch — so the diff cannot widen any effect.
   scan yields `false`, which can only keep the conservative
   `provider_unavailable` transient classification — a missing
   `attempts/` tree (when `collect` does not download it) reproduces
-  the pre-change behavior exactly.
+  the pre-change behavior exactly. The `attempts` root itself is
+  gated by `symlink_metadata` before `read_dir` — a symlinked root is
+  never followed out of the collected tree.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:990-995`), which maps ASCII control characters to spaces —
+  (`lane.rs:1005-1010`), which maps ASCII control characters to
+  spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
   (`workloop-exec/src/report_v2.rs:139-162`, bounded to
@@ -66,13 +70,13 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:960-967`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:971-978`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1030-1057`) requires a 401/403 mention to sit after a
+  (`lane.rs:1043-1070`) requires a 401/403 mention to sit after a
   status-context keyword (`status`/`code`/`http`/standalone `error`
   within 24 chars) *and* between non-digit neighbors — a millisecond
   timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line number is not
@@ -153,6 +157,15 @@ rather than re-dispatch — so the diff cannot widen any effect.
   transient failure as credential repair. **Resolved** — the bare
   `forbidden` marker is removed; a true 403 classifies via the
   status-context check (`status`/`code`/`http`/`error` + `403`).
+- **BUG — cross-document `retryable` masking** (bot review round 2):
+  `find_map` took the first `failure.retryable`, so a `true` on
+  `status_doc` hid a `false` on the verdict. **Resolved** — all
+  declarations are collected: any `false` parks `provider_refused`,
+  a `true` only overrides kind inference when no `false` exists.
+- **SECURITY — `attempts` root not symlink-gated** (bot review round
+  2): `read_dir` would follow a symlinked `attempts` directory out of
+  the results tree. **Resolved** — `symlink_metadata` gates the root
+  before listing, matching the per-level never-follow convention.
 
 ## Accepted residuals
 

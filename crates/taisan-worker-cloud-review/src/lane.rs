@@ -903,11 +903,18 @@ fn remote_failure(
     let mut seen = std::collections::HashSet::new();
     kinds.retain(|k| seen.insert(k.to_ascii_lowercase()));
 
-    let declared_retryable = [status_doc, verdict]
+    // `failure.retryable` may be declared on either document — an
+    // explicit `false` anywhere declares non-retryable (it must not be
+    // masked by an earlier `true`); a `true` anywhere keeps the
+    // transient class over our kind inference.
+    let declared: Vec<bool> = [status_doc, verdict]
         .iter()
         .filter_map(|doc| doc.get("failure"))
         .filter_map(|f| f.get("retryable"))
-        .find_map(|v| v.as_bool());
+        .filter_map(|v| v.as_bool())
+        .collect();
+    let declared_refused = declared.contains(&false);
+    let declared_retryable = declared.contains(&true);
     // Kind matching is case-insensitive like the prose markers —
     // remote declarations arrive in whatever casing the emitter used.
     let has_kind = |set: &[&str]| {
@@ -919,8 +926,7 @@ fn remote_failure(
         || text_has_auth_marker(status_detail)
         || text_has_auth_marker(verdict_note)
         || attempts_carry_auth(results_dir);
-    let non_retryable = declared_retryable == Some(false)
-        || (declared_retryable != Some(true) && has_kind(NONRETRYABLE_KINDS));
+    let non_retryable = declared_refused || (!declared_retryable && has_kind(NONRETRYABLE_KINDS));
 
     let provenance = failure_provenance(status_detail, verdict_note, &kinds);
     log.note(format!("{what} — remote provenance: {provenance}"));
@@ -1067,7 +1073,16 @@ fn contains_status_code(text: &str, code: &str) -> bool {
 /// `read_dir` order is OS-dependent, so the cap must not pick a
 /// different subset run to run.
 fn attempts_carry_auth(results_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(results_dir.join("attempts")) else {
+    // The `attempts` root itself is gated like every other level — a
+    // symlinked root is never followed out of the results tree.
+    let attempts_root = results_dir.join("attempts");
+    let Ok(root_type) = fs::symlink_metadata(&attempts_root).map(|m| m.file_type()) else {
+        return false;
+    };
+    if !root_type.is_dir() || root_type.is_symlink() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&attempts_root) else {
         return false;
     };
     let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
@@ -2459,6 +2474,21 @@ mod tests {
             );
         }
 
+        // A declared `false` anywhere is authoritative — an earlier
+        // `retryable: true` on the status document must not mask the
+        // verdict's non-retryable declaration.
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "failure": {"class": "session_error", "retryable": true}}),
+            &json!({"result": "failed",
+                    "failure": {"class": "hard_deadline", "retryable": false}}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!((err.status, err.reason), ("refused", "provider_refused"));
+
         // An explicit `retryable: true` keeps the transient class even
         // beside a contract-ish kind token — the remote's own
         // declaration outranks our kind inference.
@@ -2632,6 +2662,28 @@ mod tests {
                 ("unavailable", "provider_unavailable")
             );
             let _ = fs::remove_dir_all(&dir2);
+
+            // A symlinked `attempts` root is refused the same way —
+            // the scan never follows it out of the results tree.
+            let dir3 = tmpdir("remote-fail-symlink-root");
+            let results3 = dir3.join("results");
+            fs::create_dir_all(&results3).unwrap();
+            std::os::unix::fs::symlink(results.join("attempts"), results3.join("attempts"))
+                .unwrap();
+            let err = interpret_collected(
+                &cc,
+                &json!({"outcome": "failed",
+                        "detail": "judge retry budget exhausted (kinds: session_error)"}),
+                &json!({"result": "failed"}),
+                &results3,
+                &mut log,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("unavailable", "provider_unavailable")
+            );
+            let _ = fs::remove_dir_all(&dir3);
         }
         let _ = fs::remove_dir_all(&dir);
     }
