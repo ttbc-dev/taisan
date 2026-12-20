@@ -46,8 +46,10 @@ use crate::spawn_retry::spawn_with_retry;
 /// The window only has to outlast the fork-exec visibility gap between
 /// `spawn` returning `Unknown` and the child appearing in the process
 /// table; it is deliberately generous because a false absence is the
-/// one outcome that could admit a second writer.
-const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
+/// one outcome that could admit a second writer. The endpoint's
+/// dead-incarnation sweep mirrors the same bound before proving its
+/// `swept` absence (#758) — this constant is the single source.
+pub const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
 
 /// Consecutive incomplete absence scans an unidentified launch
 /// tolerates before the unprovable absence is surfaced to the

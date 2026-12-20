@@ -3113,6 +3113,25 @@ fn dead_identity(service: &ExecutorService, incarnation: &str) -> ExecutorIdenti
     }
 }
 
+/// Age a record's start-intent write past the spawn-to-visible window
+/// so the custody enumeration — not the visibility bound — is the gate
+/// the test exercises. The sweep anchors the window on the binding's
+/// own durable write time (start intent commits before spawn).
+fn backdate_binding(state: &EndpointState, request_id: &str) {
+    let path = state.request_path(request_id).join("binding.json");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("binding file")
+        .set_modified(
+            std::time::SystemTime::now()
+                - std::time::Duration::from_secs(
+                    (workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS + 60) as u64,
+                ),
+        )
+        .expect("backdate binding");
+}
+
 /// The incident shape: a recorded start whose spawn outcome never
 /// durably landed — `live_unknown`, no process record — on a
 /// incarnation that is now dead. The request's directory tree is the
@@ -3140,6 +3159,9 @@ fn the_sweep_settles_a_dead_incarnations_unrecorded_start_and_frees_the_slot() {
     // The spawn ran but its outcome was never recorded — and the
     // writer is gone before any incarnation can prove it.
     port.exit_all(0);
+    // Past the spawn-to-visible bound: the custody enumeration, not
+    // the visibility window, is the gate under test.
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     assert_ne!(service2.incarnation(), first_incarnation);
@@ -3205,6 +3227,69 @@ fn the_sweep_settles_a_dead_incarnations_unrecorded_start_and_frees_the_slot() {
     assert_eq!(receipt.result["status"], "started");
 }
 
+/// The spawn-to-visible half of the absence contract: a `live_unknown`
+/// record younger than the bounded window can still sit inside the
+/// fork-exec gap — argv and cwd not yet installed — so an empty
+/// enumeration at that age proves nothing. The sweep keeps the slot
+/// until the start-intent write outlives the bound; then the same
+/// empty enumeration settles.
+#[test]
+fn an_unrecorded_start_inside_the_visibility_window_keeps_the_slot() {
+    let dir = test_dir("sweep-visibility-window");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The dead spawn's writer — if any — is gone by the time the new
+    // incarnation scans; only the spawn's age is in question.
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    // Inside the window the empty table cannot prove the spawn never
+    // became visible — no proof, the slot stays held.
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a spawn inside the visibility window can never prove absent"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the start intent has outlived the bound, the same empty
+    // enumeration proves the absence and settles.
+    backdate_binding(&state, REQUEST_ID);
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(port.spawn_calls(), 1);
+}
+
 /// The slot holder the sweep must never touch: a live writer bound to
 /// the serving incarnation, recorded leader alive, inside its bound
 /// deadline. Re-running the sweep changes nothing — no proof, no
@@ -3264,6 +3349,7 @@ fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
     assert_eq!(receipt.result["status"], "unknown");
     // The writer the endpoint never recorded is still alive —
     // custody is uncertain, never absent.
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     // First pass: the signature enumeration cannot prove
@@ -3373,6 +3459,7 @@ fn an_unrecorded_survivor_outside_the_request_tree_keeps_the_slot() {
     // enumeration can no longer attribute it, but its argv still
     // carries the launch signature.
     port.set_cwd(port.spawned()[0].pid, &std::env::temp_dir());
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     let observe = ExecutorCommandV1::new(
@@ -3419,6 +3506,7 @@ fn an_incomplete_custody_enumeration_keeps_the_slot() {
     let receipt = start(&service, "op-start", deadline);
     assert_eq!(receipt.result["status"], "unknown");
     port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     let observe = |op: &str| {
@@ -3490,6 +3578,7 @@ fn a_contained_cwd_under_the_sandbox_root_keeps_the_slot() {
     let mut record = state.request(REQUEST_ID).expect("request").expect("record");
     record.state = "live_unknown".into();
     state.put_request(&record).expect("record");
+    backdate_binding(&state, REQUEST_ID);
     // A live process whose cwd spells the sandbox workspace — a
     // contained tree's namespace view the host-dir scan cannot see.
     let contained = port.adopt_child_with(9999, "worker-sidecar");
@@ -3757,6 +3846,7 @@ fn a_redelivered_start_on_a_swept_binding_replays_the_probe_answer() {
     op.receipt_body_b64 = None;
     op.receipt_digest = None;
     state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     // Sweep the binding first (any command triggers it).
@@ -4055,6 +4145,7 @@ fn a_verify_invocation_dispatches_after_the_sweep_reclaims_the_slot() {
     .expect("start");
     assert_eq!(receipt.result["status"], "unknown");
     port.exit_all(0);
+    backdate_binding(&state, VERIFY_ID);
 
     let service2 = booted_service(&ep_config, &port);
     // The dead-incarnation verify binding sweeps to `swept`.
@@ -4141,6 +4232,7 @@ fn the_sweep_is_idempotent_across_passes() {
     });
     let _ = start(&service, "op-start", deadline);
     port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
 
     let service2 = booted_service(&config, &port);
     let observe = |op: &str| {

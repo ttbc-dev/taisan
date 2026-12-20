@@ -29,6 +29,7 @@ use workloop_core::provenance::{
 };
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
+use workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS;
 use workloop_exec::{adapter, bounded, containment, isolation, self_effect};
 
 use crate::state::{
@@ -2640,6 +2641,28 @@ impl Runner {
     /// directory is the same documented residual the resolution
     /// carries.
     fn settle_dead_incarnation_unrecorded(&self, record: &RequestRecord) {
+        // Absence is provable only once the spawn has outlived the
+        // fork-exec visibility gap — the same bounded window the
+        // unresolved-launch resolution gates its own scans behind
+        // (`UNIDENTIFIED_LAUNCH_ABSENT_SECONDS`): a child forked just
+        // before the bound incarnation died still carries the
+        // service's argv and cwd until its exec, so every scan above
+        // reports empty while a real writer exists, and a stalled
+        // exec can stretch that gap across a crash-to-scan window.
+        // The anchor is the binding record's own write time: start
+        // intent commits before spawn (identity before effect) and
+        // no transition rewrites the record while it stays
+        // `live_unknown`/`started` without a process record, so the
+        // file's mtime bounds the spawn's age. An unreadable or
+        // unnormalizable age fails closed — re-read next pass.
+        let intent_age = std::fs::metadata(self.request_dir(record).join("binding.json"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| Self::now_seconds() - d.as_secs() as i64);
+        if intent_age.is_none_or(|age| age < UNIDENTIFIED_LAUNCH_ABSENT_SECONDS) {
+            return;
+        }
         for signature in self.unrecorded_launch_signatures(record) {
             match self.port.matching_processes(&signature) {
                 Ok(matches) if matches.is_empty() => {}

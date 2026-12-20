@@ -760,12 +760,17 @@ intent commits before spawn, so none ever ran, and the binding can never
 launch — its incarnation is dead and no new incarnation may adopt it); a
 recorded leader and identity set inspected gone is proven terminated; a
 `live_unknown`/`started` record with no process record is proven terminated
-only by a complete empty custody enumeration: no process matching any
-argv shape its launch could have exec'd (a writer that left its launch
-directory still carries the signature), no unexplained occupant of the
-request's directory tree, and no occupant under the sandbox workspace
-root when the endpoint profile carries a sandbox primitive (a contained
-worker's cwd spells `/workspace`, never the host dir). A live recorded
+only by a complete empty custody enumeration, and only after the record's
+start intent has outlived the bounded spawn-to-visible window — the same
+bound the coordinator's unresolved-launch resolution imposes — so a writer
+still inside the fork-exec gap (argv not yet installed, cwd still the
+service's) can never produce the empty table that reads as absence: no
+process matching any argv shape its launch could have exec'd (a writer
+that left its launch directory still carries the signature), no
+unexplained occupant of the request's directory tree, and no occupant
+under the sandbox workspace root when the endpoint profile carries a
+sandbox primitive (a contained worker's cwd spells `/workspace`, never
+the host dir). A live recorded
 leader keeps the slot until its recorded deadline enforces, and an
 occupant, a signature match, an inconclusive inspection, or an incomplete
 enumeration stays fail-closed — the sweep never releases on pid-absence,
