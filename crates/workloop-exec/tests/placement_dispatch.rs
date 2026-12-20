@@ -1352,6 +1352,68 @@ fn seed_request_start_verdict(
         .unwrap();
 }
 
+/// The bound terminal receipt reconcile's dead-binding probe adopts
+/// (#758): an `observe` answer `stopped` whose proof names the
+/// recorded incarnation and the settlement manner (`swept`/`exit` —
+/// the writer may have run).
+fn seed_terminal_observe(
+    store: &SqliteStore,
+    request_id: &str,
+    bound_incarnation: &str,
+    manner: &str,
+) {
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: "inst-fixture".into(),
+            endpoint_id: "edge-1".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: bound_incarnation.into(),
+            request_id: request_id.to_string(),
+            invocation_id: format!("inv-{request_id}"),
+            request_digest: "f".repeat(64),
+        },
+        format!("{request_id}:observe:1"),
+        OperationKind::Observe,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let receipt = ExecutorReceiptV1::new(
+        ExecutorIdentity {
+            installation_id: observe.installation_id.clone(),
+            endpoint_id: observe.endpoint_id.clone(),
+            endpoint_identity_digest: observe.endpoint_identity_digest.clone(),
+            bound_incarnation_id: observe.bound_incarnation_id.clone(),
+            request_id: observe.request_id.clone(),
+            invocation_id: observe.invocation_id.clone(),
+            request_digest: observe.request_digest.clone(),
+        },
+        bound_incarnation,
+        observe.operation_id.clone(),
+        observe.operation_kind,
+        observe.payload_digest.clone(),
+        observe.command_digest.clone(),
+        serde_json::json!({
+            "status": "stopped",
+            "sequence": 1,
+            "proof": {"incarnation_id": bound_incarnation, "manner": manner},
+        }),
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&observe).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: request_id.to_string(),
+                operation_id: observe.operation_id.clone(),
+                receipt_body: receipt.to_canonical_bytes().unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// A binding whose bound request carries no placement and no recorded
 /// operations — the empty-reservation shape the orphaned-binding
 /// close settles.
@@ -1461,6 +1523,67 @@ fn a_pending_remote_request_with_a_never_started_verdict_is_consumed() {
     let refusals = dispatch_refusals(&store, &w);
     assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
     assert_eq!(refusals[0].0, "request.placement_unavailable");
+}
+
+/// The `swept`/`exit` half of the settled dead-incarnation verdict
+/// (#758): the resend seals `unknown:incarnation_mismatch` —
+/// possibly-ran — and reconcile's dead-binding probe adopts the
+/// bound `stopped` proof. The recorded binding can never dispatch
+/// the request again, so the consume pass records the placement
+/// refusal the adopted proof licenses — without it the request
+/// parks on the incarnation gate forever. The refusal's detail
+/// names the adopted manner — `swept` proves the writer gone,
+/// never that it never ran.
+#[test]
+fn a_pending_remote_request_with_an_adopted_terminal_proof_is_consumed() {
+    let root = tmp_root("verdict-swept");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, _e, rid) = admit(&store, "verdict-swept", &cfg);
+    seed_request_start_verdict(
+        &store,
+        &rid,
+        "inc-dead",
+        serde_json::json!({"status": "unknown", "reason": "incarnation_mismatch"}),
+    );
+    seed_terminal_observe(&store, &rid, "inc-dead", "swept");
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a settled binding never reaches the driver"
+    );
+    assert!(
+        !pending_ids(&store).contains(&rid),
+        "the request is consumed, not parked on the drift gate forever"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
+    assert_eq!(refusals[0].0, "request.placement_unavailable");
+    assert!(
+        refusals[0].1.contains("swept"),
+        "the detail names the adopted proof manner — possibly ran, never 'never ran'"
+    );
+    assert!(
+        refusals[0].1.contains("may have run"),
+        "the detail admits the writer possibly ran"
+    );
+    assert!(
+        !refusals[0].1.contains("never ran"),
+        "the detail never claims the never-started wording"
+    );
 }
 
 /// A pending remote-bound request whose binding reconcile fenced —
