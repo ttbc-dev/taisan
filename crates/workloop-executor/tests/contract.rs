@@ -1378,6 +1378,12 @@ fn the_sweep_does_not_signal_a_group_it_cannot_enumerate() {
         "an unreadable group enumeration must never authorize kill(-pgid): {:?}",
         fx.port.signals()
     );
+    assert!(
+        fx.port.signals().iter().any(|s| s.pid == Some(leader)),
+        "the recorded leader stays covered by signal_verified even while \
+         the group signal is refused: {:?}",
+        fx.port.signals()
+    );
     assert_eq!(
         fx.state
             .request(REQUEST_ID)
@@ -3054,8 +3060,10 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
 /// A `started` record bound to a dead incarnation must not hold the
 /// single execution slot past its sealed deadline: the sweep is the
 /// only removal path — every command to the orphaned record is refused
-/// `incarnation_mismatch`, so without enforcement the slot stays wedged
-/// until operator intervention (#758, production wedge behind #818).
+/// `request_identity_mismatch` at the request-identity gate (the
+/// bound-incarnation check rejects it before the runner's incarnation
+/// gate can run), so without enforcement the slot stays wedged until
+/// operator intervention (#758, production wedge behind #818).
 /// Before the deadline the conservative hold stands — the dead
 /// incarnation's writer may still be running inside its authorized
 /// interval.
@@ -3110,6 +3118,10 @@ fn a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry() {
     assert_ne!(service_b.incarnation(), incarnation_a);
     let receipt =
         issue(&service_b, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+    let receipt =
+        issue(&service_b, "op-stop", OperationKind::RequestStop, json!({})).expect("stop");
     assert_eq!(receipt.result["status"], "unknown");
     assert_eq!(receipt.result["reason"], "request_identity_mismatch");
 
