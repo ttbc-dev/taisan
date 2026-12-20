@@ -1884,7 +1884,7 @@ fn write_artifact_manifest(
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_tracked(workspace) && !tracked_manifest_debris(&path) {
+    if artifact_json_at_head(workspace) && !tracked_manifest_debris(workspace) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1967,20 +1967,24 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
     // The produced commit never carries the manifest slot. The slot
     // is dropped from the index when it is untracked at HEAD — the
     // shim's own manifest write or a runtime leftover, never
-    // repository content — or when the staged slot is manifest-
-    // shaped: predecessor debris, a runtime-committed manifest, or
-    // the re-staged bytes of a worker `git rm` (the removal stands —
-    // the produced tip carries `D artifact.json`). A slot tracked at
-    // HEAD whose produced content is anything else — a non-manifest
+    // repository content — or when the slot's *committed* bytes are
+    // manifest-shaped: predecessor debris, a runtime-committed
+    // manifest, or the re-staged bytes of a worker `git rm` (the
+    // removal stands — the produced tip carries `D artifact.json`).
+    // A slot committed at HEAD as anything else — a non-manifest
     // payload, a symlink, a directory — is repository content and
     // stays; the collection's `Unfulfillable` collision verdict
-    // applies unchanged. `.gitignore` decides repository content,
+    // applies unchanged. The committed tree decides, never the
+    // runtime-writable workspace file: letting the current bytes
+    // classify the slot would let an untrusted runtime launder
+    // tracked content into the debris class and stage a `D` of
+    // repository content. `.gitignore` decides repository content,
     // never evidence — an ignored slot is never staged, an
     // un-ignored one is dropped here either way.
     let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
-    let slot_at_head = run(&["cat-file", "-e", "HEAD:artifact.json"]);
+    let slot_at_head = artifact_json_at_head(workspace);
     if slot_staged
-        && (!slot_at_head || tracked_manifest_debris(&workspace.join("artifact.json")))
+        && (!slot_at_head || tracked_manifest_debris(workspace))
         && !run(&[
             "rm",
             "-qf",
@@ -2067,40 +2071,98 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
     }
 }
 
-/// Whether a tracked `artifact.json` is superseded shim evidence
+/// The mode of the committed `HEAD:artifact.json` tree entry, if the
+/// entry exists — the committed tree, not object resolution and not
+/// the index, says whether the slot is repository content. `ls-tree`
+/// answers for every entry type: a gitlink's recorded commit need
+/// not be fetched, where `cat-file -e` would misreport an unfetched
+/// submodule as "absent".
+fn artifact_json_entry_mode(workspace: &Path) -> Option<String> {
+    Command::new("git")
+        .args(["ls-tree", "HEAD", "--", "artifact.json"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().find_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mode = meta.split_whitespace().next()?;
+                (path == "artifact.json").then(|| mode.to_owned())
+            })
+        })
+}
+
+/// Whether `HEAD` carries an `artifact.json` entry at all —
+/// "tracked" for custody purposes means present in the committed
+/// tree: the committed entry is the repository content the runtime
+/// cannot rewrite. A merely staged (index-only) entry is runtime
+/// state the produced sweep can drop, never repository content — the
+/// pre-run sweep's `artifact_json_tracked` keeps the index notion
+/// because it runs before the runtime, where index and HEAD agree.
+fn artifact_json_at_head(workspace: &Path) -> bool {
+    artifact_json_entry_mode(workspace).is_some()
+}
+
+/// Whether the committed `artifact.json` is superseded shim evidence
 /// rather than repository content — only under remote custody, where
 /// a chain staged before the manifest moved to `out/artifact.json`
 /// (#788) may leave the *predecessor's* manifest in the tree as
-/// tracked bytes. The format test, not the bound identity, decides —
-/// a re-run of this invocation over its own committed manifest must
-/// rewrite too, and a manifest the runtime itself committed is
-/// overwritten with the shim's mechanical claims (the produced sweep
-/// then drops the slot from the index). Any other tracked bytes — a
-/// non-manifest payload, a symlink leaf, or a body beyond the probe
-/// bound — stay untouchable repository content: the refusal stands
-/// and the collection's `Unfulfillable` verdict applies unchanged. A
-/// local launch commits no manifest, so nothing there is debris.
-fn tracked_manifest_debris(path: &Path) -> bool {
+/// tracked bytes. The format test on the committed blob, not the
+/// bound identity, decides — a re-run of this invocation over its own
+/// committed manifest must rewrite too, and a manifest the runtime
+/// itself committed is overwritten with the shim's mechanical claims
+/// (the produced sweep then drops the slot from the index). The probe
+/// reads the HEAD blob, never the workspace file: the workspace bytes
+/// are runtime-writable, so letting them classify the slot would let
+/// an untrusted runtime launder tracked content into the debris
+/// class. Any other committed entry — a non-manifest payload, a
+/// symlink (whose blob body is link-target text), or a body beyond
+/// the probe bound — stays untouchable repository content: the
+/// refusal stands and the collection's `Unfulfillable` verdict
+/// applies unchanged. A local launch commits no manifest, so nothing
+/// there is debris.
+fn tracked_manifest_debris(workspace: &Path) -> bool {
     if !remote_invocation() {
         return false;
     }
-    let regular = fs::symlink_metadata(path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !regular {
-        return false;
-    }
-    // The canonical manifest is a few hundred bytes; a tracked file
+    let spec = "HEAD:artifact.json";
+    let cat = |args: &[&str]| -> Option<Vec<u8>> {
+        Command::new("git")
+            .args(args)
+            .arg(spec)
+            .current_dir(workspace)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    // The canonical manifest is a few hundred bytes; a committed blob
     // larger than the probe bound cannot be one — refuse it as
     // content without buffering it.
-    let Ok(bytes) = read_bounded(path, 8192) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
-        .as_deref()
-        == Some("taisan.worker.artifact/1")
+    let bounded = cat(&["cat-file", "-s"])
+        .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+        .is_some_and(|size| size <= 8192);
+    // Only a regular-file entry can be debris: a committed symlink
+    // (mode 120000) stores its link-target text as the blob body, and
+    // a target that happens to be manifest-shaped JSON is still
+    // repository content, never shim debris.
+    let regular_entry = artifact_json_entry_mode(workspace)
+        .is_some_and(|mode| mode == "100644" || mode == "100755");
+    bounded
+        && regular_entry
+        && cat(&["cat-file", "blob"])
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+            })
+            .as_deref()
+            == Some("taisan.worker.artifact/1")
 }
 
 /// Whether the workspace repository tracks `artifact.json` — staged

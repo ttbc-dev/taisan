@@ -199,8 +199,7 @@ fn write_artifact(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut f = std::fs::File::create(path).expect("create artifact");
-    f.write_all(body.as_bytes()).expect("write artifact");
+    write_no_follow(path, body.as_bytes()).expect("write artifact");
 }
 
 fn self_exe() -> String {
@@ -352,22 +351,20 @@ fn git_commit_produced(ws: &Path, remote: bool) {
     // manifest slot: the bound manifest rides the collection channel
     // (`out/artifact.json`), so a staged slot that is untracked at
     // HEAD — the fixture's own manifest write or a runtime leftover —
-    // or manifest-shaped — predecessor debris or the re-staged bytes
-    // of a `git rm` — is dropped from the index. A slot tracked at
-    // HEAD whose produced content is anything else is repository
-    // content and stays; the `Unfulfillable` collision verdict
-    // applies unchanged. `.gitignore` decides repository content,
-    // never evidence — a staged slot is dropped either way.
+    // or whose *committed* bytes are manifest-shaped — predecessor
+    // debris or the re-staged bytes of a `git rm` — is dropped from
+    // the index. A slot committed at HEAD as anything else is
+    // repository content and stays; the `Unfulfillable` collision
+    // verdict applies unchanged. The committed tree decides, never
+    // the runtime-writable workspace file: letting the current bytes
+    // classify the slot would let an untrusted runtime launder
+    // tracked content into the debris class. `.gitignore` decides
+    // repository content, never evidence — a staged slot is dropped
+    // either way.
     if remote {
         let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
-        let slot_at_head = Command::new("git")
-            .arg("-C")
-            .arg(ws)
-            .args(["cat-file", "-e", "HEAD:artifact.json"])
-            .output()
-            .is_ok_and(|o| o.status.success());
         if slot_staged
-            && (!slot_at_head || manifest_shaped(&ws.join("artifact.json")))
+            && (!head_tracks(ws, "artifact.json") || head_manifest_shaped(ws, "artifact.json"))
             && !run(&[
                 "rm",
                 "-qf",
@@ -479,14 +476,25 @@ fn run_request(args: &Args, ws: &Path) {
     // requires it. Locally the ordering is unchanged: the manifest
     // lands after the commit so a `git add -A` can never capture it
     // into the produced revision. The write honors the same gate the
-    // reference shim applies: a slot the repository already tracks as
+    // reference shim applies: a slot the committed tree holds as
     // anything but manifest-shaped debris is repository content and
     // is never rewritten — overwriting it would only let the strip
     // gate stage a `D` of tracked content; the preserved file keeps
-    // the `Unfulfillable` collision verdict.
+    // the `Unfulfillable` collision verdict. Remote custody binds the
+    // reserved `artifact.json` slot on the collection side — a
+    // different declared file could never satisfy the descriptor and
+    // would strand orchestrator evidence in the produced commit, so
+    // it is refused outright in the producing branch.
     if remote && behavior == "clean-exit" && !read_only {
+        if Path::new(&args.file) != Path::new("artifact.json") {
+            eprintln!(
+                "--file {}: remote custody binds the reserved artifact.json slot",
+                args.file
+            );
+            std::process::exit(2);
+        }
         let slot = ws.join(&args.file);
-        if !tracked_non_manifest(ws, &args.file, &slot) {
+        if !tracked_non_manifest(ws, &args.file) {
             write_artifact(&slot, &bound_manifest(&request));
         }
     }
@@ -653,54 +661,93 @@ fn remote_invocation() -> bool {
     std::env::var_os("TAISAN_REMOTE_INVOCATION").is_some()
 }
 
-/// Whether the path holds a manifest-shaped body — the bounded probe
-/// the reference shim's debris check performs: a regular file under
-/// the probe bound whose `format_version` names
-/// `taisan.worker.artifact/1`. The bound applies to the read itself —
-/// a workspace file is never buffered past it.
-fn manifest_shaped(path: &Path) -> bool {
-    let regular = std::fs::symlink_metadata(path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !regular {
-        return false;
-    }
-    let Ok(bytes) = read_bounded(path, 8192) else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
-        .as_deref()
-        == Some("taisan.worker.artifact/1")
-}
-
-/// Whether the workspace repository tracks `name` as repository
-/// content the manifest write must not touch — the reference shim's
-/// `artifact_json_tracked && !tracked_manifest_debris` gate. A
-/// tracked slot whose bytes are not manifest-shaped is preserved for
-/// the `Unfulfillable` collision verdict; tracked manifest debris is
-/// superseded shim evidence the write replaces, and an untracked
-/// path always takes the write.
-fn tracked_non_manifest(ws: &Path, name: &str, path: &Path) -> bool {
-    let tracked = Command::new("git")
+/// The mode of the committed `HEAD:name` tree entry, if the entry
+/// exists — the committed tree, not object resolution and not the
+/// index, says whether the slot is repository content. `ls-tree`
+/// answers for every entry type: a gitlink's recorded commit need
+/// not be fetched, where `cat-file -e` would misreport an unfetched
+/// submodule as "absent". The reported path is compared verbatim so
+/// a pathspec metacharacter in `name` cannot match a different entry.
+fn head_entry_mode(ws: &Path, name: &str) -> Option<String> {
+    Command::new("git")
         .arg("-C")
         .arg(ws)
-        .args(["ls-files", "--error-unmatch", "--", name])
+        .args(["ls-tree", "HEAD", "--", name])
         .output()
-        .is_ok_and(|o| o.status.success());
-    tracked && !manifest_shaped(path)
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().find_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mode = meta.split_whitespace().next()?;
+                (path == name).then(|| mode.to_owned())
+            })
+        })
 }
 
-/// Read `path` only when it fits `cap` bytes — the reference shim's
-/// `read_bounded`: a worker-writable file is never buffered past the
-/// probe bound.
-fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if meta.len() > cap {
-        return Err(format!("{} exceeds {cap} bytes", path.display()));
-    }
-    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+/// Whether `HEAD` carries `name` at all — "tracked" for custody
+/// purposes means present in the committed tree: the committed entry
+/// is the repository content the runtime cannot rewrite. A merely
+/// staged (index-only) entry is runtime state, never repository
+/// content.
+fn head_tracks(ws: &Path, name: &str) -> bool {
+    head_entry_mode(ws, name).is_some()
+}
+
+/// Whether the committed `HEAD:name` entry is a regular-file blob —
+/// the debris probe's type half. A committed symlink (mode `120000`)
+/// stores its link-target text as the blob body, which `cat-file
+/// blob` would return verbatim — a target that happens to be
+/// manifest-shaped JSON must never classify the symlink as debris.
+fn head_regular_blob(ws: &Path, name: &str) -> bool {
+    head_entry_mode(ws, name).is_some_and(|mode| mode == "100644" || mode == "100755")
+}
+
+/// Whether the committed `HEAD:name` blob is manifest-shaped — the
+/// debris probe's committed-tree half, applied to `git cat-file`
+/// output under the same 8192-byte bound the workspace probe used.
+/// The bound gates the read itself: a blob over the bound, an absent
+/// slot, or a non-regular entry (symlink, gitlink, tree) is never
+/// manifest-shaped.
+fn head_manifest_shaped(ws: &Path, name: &str) -> bool {
+    let spec = format!("HEAD:{name}");
+    let cat = |args: &[&str]| -> Option<Vec<u8>> {
+        Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    let bounded = cat(&["cat-file", "-s", &spec])
+        .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+        .is_some_and(|size| size <= 8192);
+    bounded
+        && head_regular_blob(ws, name)
+        && cat(&["cat-file", "blob", &spec])
+            .and_then(|bytes| {
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+            })
+            .as_deref()
+            == Some("taisan.worker.artifact/1")
+}
+
+/// Whether the workspace repository commits `name` as repository
+/// content the manifest write must not touch — the reference shim's
+/// `artifact_json_tracked && !tracked_manifest_debris` gate, probed
+/// against the committed tree: the workspace file is runtime-
+/// writable, so letting it classify the slot would let an untrusted
+/// runtime launder repository content into the debris class. A
+/// committed non-manifest blob is preserved for the `Unfulfillable`
+/// collision verdict; committed manifest debris is superseded shim
+/// evidence the write replaces, and anything absent at HEAD takes
+/// the write.
+fn tracked_non_manifest(ws: &Path, name: &str) -> bool {
+    head_tracks(ws, name) && !head_manifest_shaped(ws, name)
 }
 
 /// Replace `path` without ever following a link — the reference
@@ -959,21 +1006,73 @@ mod tests {
         dir
     }
 
-    /// The manifest-shape probe never buffers a workspace file past
+    /// The HEAD-blob shape probe never buffers a committed blob past
     /// the bound: an oversized slot is refused by size before any
-    /// read, and even manifest-shaped bytes too large to be a
-    /// manifest are not probed.
+    /// read, and a non-blob or absent entry is never manifest-shaped.
     #[test]
-    fn manifest_shaped_refuses_an_oversized_slot_without_reading_past_the_bound() {
-        let dir = temp_dir("manifest-oversize");
-        let path = dir.join("artifact.json");
+    fn head_manifest_shaped_refuses_oversized_and_non_blob_slots() {
+        let dir = temp_dir("head-manifest-shape");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        let slot = dir.join("artifact.json");
+
+        // Absent at HEAD — never shaped.
+        std::fs::write(&slot, b"seed\n").unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "seed"]);
+        git(&["rm", "-q", "artifact.json"]);
+        assert!(!head_manifest_shaped(&dir, "artifact.json"));
+
+        // A committed manifest-shaped blob is shaped.
+        std::fs::write(&slot, b"{\"format_version\":\"taisan.worker.artifact/1\"}").unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "commit a manifest"]);
+        assert!(head_manifest_shaped(&dir, "artifact.json"));
+
+        // Non-manifest committed bytes are not.
+        std::fs::write(&slot, b"real repository content\n").unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "commit content"]);
+        assert!(!head_manifest_shaped(&dir, "artifact.json"));
+
+        // An oversized committed blob is refused by size without
+        // being read — manifest-shaped bytes too large to be one.
         let oversized = format!(
             "{{\"format_version\":\"taisan.worker.artifact/1\",\"pad\":\"{}\"}}",
             "x".repeat(16384)
         );
-        std::fs::write(&path, &oversized).unwrap();
-        assert!(read_bounded(&path, 8192).is_err());
-        assert!(!manifest_shaped(&path));
+        std::fs::write(&slot, &oversized).unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "oversize the slot"]);
+        assert!(!head_manifest_shaped(&dir, "artifact.json"));
+
+        // A committed symlink is a blob whose body is the link target
+        // — never manifest-shaped.
+        std::fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink("target.json", &slot).unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "link the slot"]);
+        assert!(!head_manifest_shaped(&dir, "artifact.json"));
+
+        // Even a symlink whose link-target text is manifest-shaped
+        // JSON stays repository content: the mode check — not the
+        // blob body — decides.
+        std::fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink("{\"format_version\":\"taisan.worker.artifact/1\"}", &slot)
+            .unwrap();
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "link the slot to manifest text"]);
+        assert!(!head_manifest_shaped(&dir, "artifact.json"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -998,12 +1097,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The remote manifest write never rewrites a tracked slot that
-    /// holds repository content — the reference shim's
-    /// `artifact_json_tracked && !tracked_manifest_debris` gate:
-    /// tracked manifest-shaped debris is superseded, any other
-    /// tracked bytes are untouchable, and an untracked path always
-    /// takes the write.
+    /// The remote manifest write never rewrites a slot the committed
+    /// tree holds as repository content — the reference shim's
+    /// `artifact_json_tracked && !tracked_manifest_debris` gate,
+    /// probed at HEAD: committed manifest-shaped debris is
+    /// superseded, any other committed bytes are untouchable, and an
+    /// untracked path always takes the write. The runtime-writable
+    /// file never decides the class — a runtime overwrite cannot
+    /// launder tracked content into debris.
     #[test]
     fn tracked_non_manifest_gates_the_remote_manifest_write() {
         let dir = temp_dir("tracked-slot");
@@ -1023,16 +1124,24 @@ mod tests {
 
         // An untracked slot always takes the write.
         std::fs::write(&slot, b"{\"real\":true}").unwrap();
-        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
+        assert!(!tracked_non_manifest(&dir, "artifact.json"));
 
-        // Tracked repository content is refused.
+        // Committed repository content is refused.
         git(&["add", "artifact.json"]);
         git(&["commit", "-m", "track slot"]);
-        assert!(tracked_non_manifest(&dir, "artifact.json", &slot));
+        assert!(tracked_non_manifest(&dir, "artifact.json"));
 
-        // Tracked manifest-shaped debris is superseded — writable.
+        // A runtime overwrite cannot launder the slot into the
+        // debris class: manifest-shaped worktree bytes over committed
+        // non-manifest content stay repository content — refused.
         std::fs::write(&slot, b"{\"format_version\":\"taisan.worker.artifact/1\"}").unwrap();
-        assert!(!tracked_non_manifest(&dir, "artifact.json", &slot));
+        assert!(tracked_non_manifest(&dir, "artifact.json"));
+
+        // The same shape committed at HEAD is superseded debris —
+        // writable.
+        git(&["add", "artifact.json"]);
+        git(&["commit", "-m", "commit debris"]);
+        assert!(!tracked_non_manifest(&dir, "artifact.json"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

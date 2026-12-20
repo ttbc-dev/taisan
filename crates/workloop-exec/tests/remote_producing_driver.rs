@@ -995,7 +995,21 @@ fn endpoint_produce(
     work: &[(&str, &[u8])],
     outputs: &[(&str, &[u8])],
 ) -> EndpointProduct {
-    endpoint_produce_with(rig, tag, wire, work, outputs, false)
+    endpoint_produce_with(rig, tag, wire, work, &[], outputs, false)
+}
+
+/// The same produced shape with paths the runtime deleted — the
+/// honest `git rm` work: `add -A` stages the `D` and the produced
+/// commit carries the removal.
+fn endpoint_produce_removing(
+    rig: &Rig,
+    tag: &str,
+    wire: &WorkerRequestV2,
+    work: &[(&str, &[u8])],
+    deletions: &[&str],
+    outputs: &[(&str, &[u8])],
+) -> EndpointProduct {
+    endpoint_produce_with(rig, tag, wire, work, deletions, outputs, false)
 }
 
 /// The pre-#788 produced shape: every declared `output` lands in the
@@ -1009,7 +1023,7 @@ fn endpoint_produce_commit_carried(
     work: &[(&str, &[u8])],
     outputs: &[(&str, &[u8])],
 ) -> EndpointProduct {
-    endpoint_produce_with(rig, tag, wire, work, outputs, true)
+    endpoint_produce_with(rig, tag, wire, work, &[], outputs, true)
 }
 
 fn endpoint_produce_with(
@@ -1017,6 +1031,7 @@ fn endpoint_produce_with(
     tag: &str,
     wire: &WorkerRequestV2,
     work: &[(&str, &[u8])],
+    deletions: &[&str],
     outputs: &[(&str, &[u8])],
     commit_manifest: bool,
 ) -> EndpointProduct {
@@ -1056,6 +1071,9 @@ fn endpoint_produce_with(
         }
         std::fs::write(&target, bytes).unwrap();
     }
+    for path in deletions {
+        git(&ws, &["rm", "-q", "--", path]);
+    }
     let mut descriptors = Vec::with_capacity(outputs.len());
     for (path, bytes) in outputs {
         let target = ws.join(path);
@@ -1074,26 +1092,38 @@ fn endpoint_produce_with(
     if !commit_manifest {
         // The shim's strip rule: an untracked or manifest-shaped slot
         // never reaches the produced commit; tracked non-manifest
-        // repository content stays.
-        let slot = ws.join("artifact.json");
-        let slot_staged = Command::new("git")
-            .arg("-C")
-            .arg(&ws)
-            .args(["ls-files", "--error-unmatch", "--", "artifact.json"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        let slot_at_head = Command::new("git")
-            .arg("-C")
-            .arg(&ws)
-            .args(["cat-file", "-e", "HEAD:artifact.json"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        let manifest_shaped = std::fs::symlink_metadata(&slot)
-            .map(|m| m.is_file() && !m.file_type().is_symlink())
-            .unwrap_or(false)
-            && std::fs::read(&slot)
+        // repository content stays. The slot's class is decided by the
+        // committed HEAD blob — the runtime-writable workspace file
+        // never decides it.
+        let git_out = |args: &[&str]| -> Option<Vec<u8>> {
+            Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(args)
+                .output()
                 .ok()
-                .filter(|b| b.len() <= 8192)
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        };
+        let slot_staged =
+            git_out(&["ls-files", "--error-unmatch", "--", "artifact.json"]).is_some();
+        let head_entry_mode =
+            git_out(&["ls-tree", "HEAD", "--", "artifact.json"]).and_then(|out| {
+                String::from_utf8_lossy(&out).lines().find_map(|line| {
+                    let (meta, path) = line.split_once('\t')?;
+                    let mode = meta.split_whitespace().next()?;
+                    (path == "artifact.json").then(|| mode.to_owned())
+                })
+            });
+        let slot_at_head = head_entry_mode.is_some();
+        let head_regular_blob = head_entry_mode
+            .as_deref()
+            .is_some_and(|mode| mode == "100644" || mode == "100755");
+        let head_manifest_shaped = head_regular_blob
+            && git_out(&["cat-file", "-s", "HEAD:artifact.json"])
+                .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+                .is_some_and(|size| size <= 8192)
+            && git_out(&["cat-file", "blob", "HEAD:artifact.json"])
                 .and_then(|b| {
                     serde_json::from_slice::<serde_json::Value>(&b)
                         .ok()
@@ -1101,7 +1131,7 @@ fn endpoint_produce_with(
                 })
                 .as_deref()
                 == Some("taisan.worker.artifact/1");
-        if slot_staged && (!slot_at_head || manifest_shaped) {
+        if slot_staged && (!slot_at_head || head_manifest_shaped) {
             git(
                 &ws,
                 &[
@@ -2305,8 +2335,11 @@ fn a_remote_fix_producing_only_the_slot_drop_without_the_member_is_nothing_produ
 /// The slot-drop tolerance binds the *shape* of the deleted base
 /// blob: a tracked `artifact.json` holding repository content — not
 /// a manifest — makes its deletion real work, so the delta falls
-/// through to the per-artifact verdicts and the bound manifest the
-/// member carries resolves `Present`.
+/// through to the per-artifact verdicts. The worker's manifest write
+/// is refused over committed non-manifest content, so the run carries
+/// no `artifact` member and the required slot resolves `Missing` —
+/// the honest verdict for a produced tree that can never hold this
+/// invocation's bound manifest.
 #[test]
 fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
     let rig = rig("fix-drop-content-slot");
@@ -2323,11 +2356,10 @@ fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
 
-    // The produced commit deletes the tracked non-manifest slot —
-    // the sweep drops the staged manifest-shaped write over real
-    // content — while the bound manifest rides the member.
-    let manifest = bound_manifest(&wire);
-    let product = endpoint_produce(&rig, "fc1", &wire, &[], &[("artifact.json", &manifest)]);
+    // The runtime's `git rm` of the tracked non-manifest slot is real
+    // work: the manifest write is refused, nothing re-stages the slot,
+    // and `add -A` carries the `D` — no member rides the channel.
+    let product = endpoint_produce_removing(&rig, "fc1", &wire, &[], &["artifact.json"], &[]);
     let report = worker_report(
         &seeded.request_id,
         &invocation.id.0,
@@ -2342,7 +2374,6 @@ fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
             "col-1",
             &[
                 ("handoff.json", &product.handoff, "out/handoff.json"),
-                ("artifact.json", &manifest, "out/artifact.json"),
                 ("objects.bundle", &product.bundle, "git:bundle"),
                 ("report.json", &report, "out/report.json"),
             ],
@@ -2389,10 +2420,8 @@ fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
     );
     assert_eq!(
         artifact_facts(&rig.store, &seeded.execution_id),
-        vec![ArtifactFact::Present {
-            digest: sha256_hex("artifact-v1", &manifest),
-        }],
-        "the member-carried bound manifest resolves Present"
+        vec![ArtifactFact::Missing],
+        "the refused manifest write leaves the required slot Missing"
     );
 }
 

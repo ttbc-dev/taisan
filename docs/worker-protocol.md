@@ -264,12 +264,21 @@ a read-only grant sweeps no commit and writes no handoff manifest.
 
 A chain staged before the manifest moved to the collection channel
 may still hold a predecessor's bound manifest as tracked content.
-Under the remote marker the shim treats a tracked `artifact.json`
-whose bytes parse as `taisan.worker.artifact/1` as superseded shim
-evidence — the workspace write supersedes it and the produced sweep
-drops the slot from the index — while any other tracked bytes remain
-repository content it never rewrites (the local `Unfulfillable`
-collision applies unchanged). The coordinator holds the same line on
+Under the remote marker the shim treats an `artifact.json` whose
+*committed* regular-file entry parses as `taisan.worker.artifact/1`
+as superseded shim evidence — the workspace write supersedes it and
+the produced sweep drops the slot from the index — while any other
+committed entry remains repository content it never rewrites: a
+non-manifest payload, a body beyond the probe bound, or a non-file
+entry such as a symlink, whose blob body is link-target text and
+never manifest evidence (the local
+`Unfulfillable` collision applies unchanged). The slot's class is
+decided by the committed tree at HEAD, never the runtime-writable
+workspace file: letting the current bytes classify the slot would
+let an untrusted runtime launder tracked repository content into the
+debris class — an overwrite with manifest-shaped bytes stays staged
+as the runtime's own `M`, and an honest `git rm` rides the delta as
+`D` either way. The coordinator holds the same line on
 the collection side: when the channel carries the member, a produced
 commit that still holds any entry at the slot — manifest-shaped or
 repository content, file or not — is refused `Unfulfillable`, so a
