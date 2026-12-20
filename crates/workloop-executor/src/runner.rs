@@ -2414,7 +2414,7 @@ impl Runner {
     /// deadline binds the whole recorded identity set: a leader that
     /// already exited leaves surviving descendants on authorized
     /// time, and a fully-gone request earns its stop proof here.
-    pub fn enforce_deadlines(&self, current_incarnation: &str) {
+    pub fn enforce_deadlines(&self, _current_incarnation: &str) {
         let Ok(requests) = self.state.requests() else {
             return;
         };
@@ -2462,15 +2462,23 @@ impl Runner {
                 }
                 continue;
             }
-            if record.bound_incarnation_id != current_incarnation {
-                continue;
-            }
             if !record.is_live() {
                 continue;
             }
             let Ok(Some(process)) = self.state.process(&record.request_id) else {
                 continue;
             };
+            // Deadline enforcement is incarnation-independent: the
+            // local cutoff was sealed in endpoint time at launch, and
+            // a restart must not orphan enforcement for a worker the
+            // dead incarnation spawned — otherwise the orphaned
+            // `started`/`live_unknown` record holds the single
+            // execution slot forever (no later command can inspect a
+            // foreign-incarnation record, so the sweep is its only
+            // removal path). Past the sealed deadline the recorded
+            // identities are unauthorized runtime under any
+            // incarnation; `prove_stopped` advances the record and
+            // frees the slot.
             let _ = self.enforce_deadline(&record, &process);
         }
     }
