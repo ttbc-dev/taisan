@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `36` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `35`
+//! `PRAGMA user_version` is the format gate: `38` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `37`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -142,8 +142,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// least-recently-serviced ordering reads (#809) — the same shape
 /// `merge_check_services` gave the merge-detection and merge-scan
 /// queues.
+/// `38` adds `executions.stop_cause`, the typed cause recorded with a
+/// `fail` stop intent so writer-stop settlement names the reason —
+/// not the mechanism — as the terminal code (#816).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 37;
+pub(crate) const FORMAT_VERSION: i64 = 38;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -631,8 +634,9 @@ impl SqliteStore {
             // decision-log tables (v27 and v28 reshape tables in
             // place, v29 adds indexes, v30–v32 add columns, v33
             // reshapes a table in place, and v34 is a row-level
-            // cleanup — no table changes), and a v34–v35 file only
-            // v36's decision log. A
+            // cleanup — no table changes), and a v34–v37 file only
+            // v36's decision log (v37 and v38 each add a column, not a
+            // table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -1047,9 +1051,10 @@ impl SqliteStore {
                     })
                     .all(|t| present.contains(*t))
             } else {
-                // A v35 file lacks only v36's decision log — every
+                // A v35–v37 file lacks only v36's decision log — every
                 // earlier addition, including v35's pin-release table,
-                // must already be present.
+                // must already be present (v37 and v38 add columns, not
+                // tables).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| !V36_ADDED_TABLES.contains(t))
@@ -1074,7 +1079,9 @@ impl SqliteStore {
             // works.change_binding, works.provenance,
             // executions.resume_note, invocation_requests.resume_note,
             // work_usage.last_dispatch_unix_seconds,
-            // finding_occurrences.disposition, and the
+            // finding_occurrences.disposition,
+            // work_usage.source_refresh_services,
+            // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1310,6 +1317,23 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_source_refresh_services {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN source_refresh_services TEXT")
+                    .map_err(internal)?;
+            }
+            // v37 → v38: the typed cause recorded with a `fail` stop
+            // intent (#816), carried through writer-stop settlement to
+            // the terminal code. Rows written before the column existed
+            // decode to NULL — their settle keeps `stopped`, the
+            // unknown-provenance code, rather than inventing a cause.
+            let has_stop_cause: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='stop_cause')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_stop_cause {
+                tx.execute_batch("ALTER TABLE executions ADD COLUMN stop_cause TEXT")
                     .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
@@ -2415,6 +2439,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         paused_seconds_total: row.get::<_, i64>(22)? as u64,
         next_role: opt_untag(row.get::<_, Option<String>>(23)?)?,
         resume_note: row.get(24)?,
+        stop_cause: row.get(25)?,
     })
 }
 
@@ -2424,7 +2449,7 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
     uncertain_since_unix_seconds, paused_since_unix_seconds, \
-    paused_seconds_total, next_role, resume_note";
+    paused_seconds_total, next_role, resume_note, stop_cause";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -3109,8 +3134,8 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
          paused_since_unix_seconds, paused_seconds_total, next_role, \
-         resume_note) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+         resume_note, stop_cause) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             e.id.0,
             e.work_id.0,
@@ -3137,6 +3162,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
             e.resume_note,
+            e.stop_cause,
         ],
     )?;
     Ok(())
@@ -3155,8 +3181,8 @@ fn update_execution(
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
          paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24, \
-         resume_note=?25 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?26",
+         resume_note=?25, stop_cause=?26 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?27",
         params![
             e.id.0,
             e.work_id.0,
@@ -3183,6 +3209,7 @@ fn update_execution(
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
             e.resume_note,
+            e.stop_cause,
             tag(expected),
         ],
     )?;

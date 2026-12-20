@@ -1214,6 +1214,16 @@ pub struct Execution {
     /// For `stopping`/`uncertain`: what to do once the writer is proven
     /// stopped or prevented.
     pub desired_action: Option<DesiredAction>,
+    /// The typed cause recorded with a `fail` stop intent (#816): the
+    /// reason the stop was requested — `automatic_time_exhausted`,
+    /// `runtime_budget_exhausted` — carried through settlement so the
+    /// terminal code names the cause separately from the writer-stop
+    /// mechanism that proved it safe. Consumed when the intent settles.
+    /// `None` on rows written before the field existed and on intents
+    /// recorded without a named cause: their settle keeps the `stopped`
+    /// code rather than inventing a provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<String>,
     /// Failure/cancellation detail recorded at the terminal transition.
     pub terminal_code: Option<String>,
     /// Why a `paused` Execution stopped, and how it may continue.

@@ -1893,6 +1893,7 @@ pub(crate) fn new_execution(
         state: ExecutionState::Queued,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -3161,6 +3162,7 @@ fn decide_resume_override(
         next.state = ExecutionState::Waiting;
         next.waiting_reason = Some(WaitingReason::Reconciliation);
         next.desired_action = None;
+        next.stop_cause = None;
         next.pause_reason = None;
         next.repair_prerequisites = vec![];
         next.close_pause_span(now_unix_seconds);
@@ -8156,6 +8158,7 @@ fn assess_process(
                 let mut next = execution.clone();
                 next.state = ExecutionState::Running;
                 next.desired_action = None;
+                next.stop_cause = None;
                 next.uncertain_since_unix_seconds = None;
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
@@ -8275,10 +8278,17 @@ fn settle_after_writer_gone(
         }
         DesiredAction::Fail => {
             next.state = ExecutionState::Failed;
-            next.terminal_code = Some("stopped".into());
+            // The cause recorded with the stop intent is the terminal
+            // code; the writer-stop proof the detail names stays the
+            // mechanism, not the reason (#816). An intent recorded
+            // without a cause — a row predating the field, or a settle
+            // of a `stopping` record that never named one — keeps
+            // `stopped` rather than inventing a provenance.
+            let code = next.stop_cause.clone().unwrap_or_else(|| "stopped".into());
+            next.terminal_code = Some(code.clone());
             next.outcome = Some(Outcome {
                 state: ExecutionState::Failed,
-                code: Some("stopped".into()),
+                code: Some(code),
                 detail: Some("writer stop proven; recorded failure".into()),
                 evidence_refs: vec![],
                 recorded_seq: seq,
@@ -8308,6 +8318,7 @@ fn settle_after_writer_gone(
         }
     };
     next.desired_action = None;
+    next.stop_cause = None;
     next.uncertain_since_unix_seconds = None;
     if release_reservations {
         // A terminal commit retires the Work's unattempted intents in
@@ -13427,6 +13438,7 @@ fn sweep_one(
                 let mut next = execution.clone();
                 next.state = ExecutionState::Stopping;
                 next.desired_action = Some(DesiredAction::Fail);
+                next.stop_cause = Some(BudgetLimit::Runtime.terminal_code().to_string());
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: execution.state.clone(),
@@ -13520,6 +13532,7 @@ fn sweep_one(
                     let mut next = execution.clone();
                     next.state = ExecutionState::Stopping;
                     next.desired_action = Some(DesiredAction::Fail);
+                    next.stop_cause = Some("automatic_time_exhausted".into());
                     tx.apply(&Effect::UpdateExecution {
                         execution: next,
                         expected_state: execution.state.clone(),

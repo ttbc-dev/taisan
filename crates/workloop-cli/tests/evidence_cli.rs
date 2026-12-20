@@ -121,6 +121,7 @@ fn populate(db: &Path) {
         state: ExecutionState::Running,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
