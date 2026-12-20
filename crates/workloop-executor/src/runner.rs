@@ -185,6 +185,20 @@ pub enum StopOutcome {
     },
 }
 
+/// Whether the recorded process group still belongs to the launch —
+/// the owner-slot attribution `stop_escalation` requires before a
+/// group signal and `remaining_identities` requires before members
+/// count toward a proof.
+enum GroupAttribution {
+    /// Members of the recorded group (possibly none). `Ours` covers
+    /// both the live-owner case and a straggler-held group whose
+    /// leader already exited.
+    Ours(Vec<ProcessIdentity>),
+    /// The owner slot holds a different process: the group number
+    /// was recycled after ours emptied — every member is foreign.
+    Foreign,
+}
+
 pub enum CollectOutcome {
     Collected {
         collection_id: String,
@@ -2483,11 +2497,40 @@ impl Runner {
         }
     }
 
+    /// Members of the recorded group still attributable to this
+    /// launch. `pgid` is the leader's pid (`process_group(0)`), so the
+    /// member at `pid == pgid` is the owner slot: a live owner whose
+    /// start differs from the recorded leader's proves the number was
+    /// recycled after the leader died — and a group can never be
+    /// recycled while a member lives, so the whole enumeration is
+    /// then a foreign family, never ours to inspect or signal (the
+    /// exec side's `proof_identities` applies the same attribution).
+    /// An absent owner is a straggler-held group of ours. A failed
+    /// enumeration is an error, never an empty set.
+    fn group_attribution(&self, process: &ProcessRecord) -> Result<GroupAttribution, String> {
+        let Some(pgid) = process.leader.pgid else {
+            return Ok(GroupAttribution::Ours(Vec::new()));
+        };
+        let members = self
+            .port
+            .group_members(pgid)
+            .map_err(|detail| format!("process group enumeration failed: {detail}"))?;
+        let foreign = members
+            .iter()
+            .any(|m| m.pid == pgid && m.started_at != process.leader.started_at);
+        Ok(if foreign {
+            GroupAttribution::Foreign
+        } else {
+            GroupAttribution::Ours(members)
+        })
+    }
+
     /// Every identity the stop path must account for: the recorded
     /// descendant set plus every live member of the leader's group —
     /// orphans that kept the group stay covered. A failed group read
     /// is an error, never an empty proof set, and an inconclusive
-    /// liveness read is uncertainty, never a silent absence.
+    /// liveness read is uncertainty, never a silent absence. Members
+    /// of a recycled group are foreign: never counted, never ours.
     fn remaining_identities(
         &self,
         process: &ProcessRecord,
@@ -2502,30 +2545,21 @@ impl Runner {
                 }
             }
         }
-        if let Some(pgid) = process.leader.pgid {
-            match self.port.group_members(pgid) {
-                Ok(members) => {
-                    for member in members {
-                        if member.pid == process.leader.pid {
-                            continue;
-                        }
-                        match self.port.inspect(&member) {
-                            ProcessEvidence::Alive { identity } => {
-                                if !alive.iter().any(|a| a.pid == identity.pid) {
-                                    alive.push(identity);
-                                }
-                            }
-                            ProcessEvidence::Stopped { .. } => {}
-                            ProcessEvidence::Unknown { reason } => {
-                                return Err(format!(
-                                    "group member inspection inconclusive: {reason}"
-                                ));
-                            }
+        if let GroupAttribution::Ours(members) = self.group_attribution(process)? {
+            for member in members {
+                if member.pid == process.leader.pid {
+                    continue;
+                }
+                match self.port.inspect(&member) {
+                    ProcessEvidence::Alive { identity } => {
+                        if !alive.iter().any(|a| a.pid == identity.pid) {
+                            alive.push(identity);
                         }
                     }
-                }
-                Err(detail) => {
-                    return Err(format!("process group enumeration failed: {detail}"));
+                    ProcessEvidence::Stopped { .. } => {}
+                    ProcessEvidence::Unknown { reason } => {
+                        return Err(format!("group member inspection inconclusive: {reason}"));
+                    }
                 }
             }
         }
@@ -2621,8 +2655,20 @@ impl Runner {
     fn stop_escalation(&self, record: &RequestRecord, process: &ProcessRecord) -> StopOutcome {
         // TERM: group first so members that kept the pgid die
         // together, then each recorded identity that re-verifies —
-        // escaped descendants (setsid) are covered individually.
-        if let Some(pgid) = process.leader.pgid {
+        // escaped descendants (setsid) are covered individually. The
+        // group signal is delivered only while the group is
+        // attributable to this launch: a persisted record outlives
+        // the tree it names, and once the number is recycled
+        // `kill(-pgid)` would reach a foreign family — a stale record
+        // carried across a restart can sit arbitrarily old before the
+        // deadline sweep escalates it. An unreadable attribution also
+        // fails closed; `all_stopped` surfaces the same failed read.
+        if let Some(pgid) = process.leader.pgid
+            && matches!(
+                self.group_attribution(process),
+                Ok(GroupAttribution::Ours(_))
+            )
+        {
             let _ = self.port.signal_group(pgid, SIGTERM);
         }
         for identity in &process.descendants {
@@ -2652,8 +2698,13 @@ impl Runner {
                 }
             }
         }
-        // Escalate.
-        if let Some(pgid) = process.leader.pgid {
+        // Escalate — under the same attribution gate as TERM.
+        if let Some(pgid) = process.leader.pgid
+            && matches!(
+                self.group_attribution(process),
+                Ok(GroupAttribution::Ours(_))
+            )
+        {
             let _ = self.port.signal_group(pgid, SIGKILL);
         }
         for identity in &process.descendants {

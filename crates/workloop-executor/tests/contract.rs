@@ -1297,6 +1297,154 @@ fn a_dead_leader_still_enforces_the_deadline_on_surviving_descendants() {
     assert!(fx.port.signals().iter().any(|s| s.pgid == Some(leader)));
 }
 
+/// A recorded group id is ours only while its owner slot carries the
+/// recorded leader's start: once the tree is gone the number can be
+/// recycled by an unrelated process, and a record persisted across a
+/// restart is exactly the arbitrarily stale shape the deadline sweep
+/// escalates — an unverified `kill(-pgid)` would reach the foreign
+/// family. The owner slot attributes the group instead: no signal is
+/// delivered, yet the stale record still earns its stop proof and
+/// frees the execution slot.
+#[test]
+fn the_sweep_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // The recorded tree is gone and the leader's number was recycled
+    // by an unrelated process — now the group leader of a family the
+    // launch never spawned (`recycle_as` makes it its own pgid).
+    fx.port.exit_all(0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // The sweep escalates the stale record: the recycled group is
+    // attributed foreign, no signal reaches it, and the record still
+    // proves stopped and releases the execution slot.
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        fx.port
+            .signals()
+            .iter()
+            .all(|s| s.pid != Some(leader) && s.pgid != Some(leader)),
+        "a recycled process group is foreign — no signal may reach it: {:?}",
+        fx.port.signals()
+    );
+}
+
+/// A group enumeration that cannot be read cannot authorize the
+/// group signal: with the process table unreadable the sweep must
+/// not `kill(-pgid)` — the recorded leader is still covered by
+/// `signal_verified`, and the stop proof waits for a readable table
+/// (fail-closed on both counts). Once the table reads again the
+/// sweep converges and the record proves stopped.
+#[test]
+fn the_sweep_does_not_signal_a_group_it_cannot_enumerate() {
+    let fx = fixture("group-enumeration-fails");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    fx.port
+        .set_group_members_error(Some("process table unreadable".into()));
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "an unreadable group enumeration must never authorize kill(-pgid): {:?}",
+        fx.port.signals()
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no stop proof on an unreadable table — the sweep retries"
+    );
+
+    // Verified per-identity signals already killed the leader; once
+    // the enumeration reads again the sweep converges and the record
+    // proves stopped.
+    fx.port.set_group_members_error(None);
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+}
+
+/// The KILL phase gates the group signal on the same attribution as
+/// TERM: with the group recycled and a recorded descendant still
+/// running past the grace, escalation reaches only re-verified
+/// identities — the foreign family is never signalled, and the
+/// survivor keeps the record unproven.
+#[test]
+fn the_kill_phase_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group-kill");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // A post-snapshot descendant still runs (the stop-time snapshot
+    // merge records it) while the group id was recycled by a foreign
+    // leader: TERM and KILL may reach only the recorded identities.
+    let child = fx.port.adopt_child(leader);
+    fx.port.set_survives_signal(child, true);
+    fx.port.exit(leader, 0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stop_requested");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "the KILL phase must not signal a recycled group: {:?}",
+        fx.port.signals()
+    );
+    assert!(
+        fx.port.signals().iter().any(|s| s.pid == Some(child)),
+        "a recorded survivor is still covered per-identity"
+    );
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live recorded member defeats the stop proof"
+    );
+}
+
 #[test]
 fn expired_deadline_refuses_the_start() {
     let fx = fixture("deadline-past");
