@@ -8,8 +8,8 @@
   dispositions recorded below.
 - **Scope**: `crates/taisan-worker-cloud-review/src/lane.rs`
   (`interpret_collected` and the new `remote_failure` classification
-  helpers — `detail_kinds`, `note_kind`, `failure_provenance`,
-  `clip_field`, `text_has_auth_marker`, `contains_status_code`,
+  helpers — `detail_kinds`, `note_kind`, `kind_token`,
+  `failure_provenance`, `clip_field`, `text_has_auth_marker`, `contains_status_code`,
   `attempts_carry_auth`, `read_window`), and the outcome-mapping rows
   in `docs/cloud-review-shim.md`.
 - **Required tier**: `review-policy.md` "Review required", final item —
@@ -32,7 +32,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1031-1046`) gates on
+  bodies.** `read_window` (`lane.rs:1078-1091`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -57,12 +57,36 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:974-979`), which maps ASCII control characters to spaces —
+  (`lane.rs:990-995`), which maps ASCII control characters to spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
   (`workloop-exec/src/report_v2.rs:139-162`, bounded to
-  `DETAIL_TAIL_BYTES`). Kind tokens are character-filtered to
-  `[A-Za-z0-9_-]` before use.
+  `DETAIL_TAIL_BYTES`). The remote `outcome`/`result` strings inside
+  the `what` label pass the same clip (`remote_failure`'s first
+  line), so no remote string reaches the log unfiltered. Every kind
+  token — from `error_class`, `failure.class`/`failure.kind`, the
+  `(kinds: …)` list, and the note tail — passes `kind_token`
+  (`lane.rs:960-967`): the closed `[A-Za-z0-9_-]` grammar under a
+  64-char bound, so a control-bearing or unbounded member is dropped,
+  never classified or logged; the joined kinds list is clipped to the
+  same field bound and deduplicated case-insensitively.
+- **Status-code provenance cannot false-positive on ordinary remote
+  content — and cannot panic on it.** `contains_status_code`
+  (`lane.rs:1030-1057`) requires a 401/403 mention to sit after a
+  status-context keyword (`status`/`code`/`http`/standalone `error`
+  within 24 chars) *and* between non-digit neighbors — a millisecond
+  timestamp (`…01.401Z`), a SHA (`3f0a401b`), or a line number is not
+  credential repair. The context window backs onto a char boundary
+  before slicing, so arbitrary remote UTF-8 cannot fault the lane.
+- **The attempt scan is deterministic and bounded.** `read_dir` order
+  is OS-dependent, so `attempts_carry_auth` sorts attempt paths and
+  caps the walk at `MAX_ATTEMPT_DIRS` — the evidence subset the bound
+  selects does not vary run to run.
+- **Kind-vocabulary inference fails conservative, never
+  non-retryable.** A provenance miss classifies
+  `provider_unavailable` — a bounded retry we could have skipped,
+  never a skipped repair; and `auth_unavailable`/`provider_refused`
+  only ever park, never re-dispatch.
 - **No credential, secret, or request-derived data enters the
   classification or the report.** The scan matches only the provider's
   fixed error vocabulary (status codes 401/403, `authentication_error`,
@@ -97,6 +121,38 @@ rather than re-dispatch — so the diff cannot widen any effect.
   takes the same path. **Resolved** — the row now names
   `failed`/`cancelled` for the cloud outcome and `inconclusive`/`failed`
   for the verdict, matching the auth row's coverage.
+- **SECURITY — unfiltered kind tokens in provenance** (post-PR bot
+  review): `error_class`/`failure.class`/`failure.kind` values were
+  pushed into `failure_provenance` verbatim, so control-bearing or
+  unbounded remote members could reach `runtime.log`. **Resolved** —
+  every token passes `kind_token`'s closed grammar and bound before
+  joining a kind set or the provenance line.
+- **BUG — bare `401`/`403` substring matching** (post-PR bot review):
+  the status-code check only excluded digit neighbors, so timestamp
+  fractions, SHAs, and line numbers could park a transient failure as
+  credential repair. **Resolved** — `contains_status_code` now
+  additionally requires a status-context keyword
+  (`status`/`code`/`http`/standalone `error`) inside the preceding
+  24-char window.
+- **BLOCKER — char-boundary panic on remote UTF-8** (self-review
+  round 2): the 24-byte context window could start mid-codepoint and
+  panic the lane on multi-byte prose. **Resolved** — the window
+  advances onto a char boundary before slicing.
+- **BLOCKER — unsanitized `outcome`/`result` in `what`** (self-review
+  round 2): the remote status strings embedded in `remote_failure`'s
+  label bypassed `clip_field`, leaving a forge-log-lines path.
+  **Resolved** — `remote_failure` clips `what` on entry, so every
+  remote-derived string in the log line and failure detail is
+  flattened.
+- **MAJOR — non-deterministic attempt scan** (self-review round 2):
+  `read_dir` order made the `MAX_ATTEMPT_DIRS` cap select an
+  OS-dependent subset. **Resolved** — attempt paths are sorted before
+  the cap is applied.
+- **MINOR — bare `forbidden` marker too broad** (self-review round 3):
+  generic refusal prose ("forbidden by policy") could misclassify a
+  transient failure as credential repair. **Resolved** — the bare
+  `forbidden` marker is removed; a true 403 classifies via the
+  status-context check (`status`/`code`/`http`/`error` + `403`).
 
 ## Accepted residuals
 

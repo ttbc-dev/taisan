@@ -861,6 +861,10 @@ fn remote_failure(
     results_dir: &Path,
     log: &mut report::RuntimeLog,
 ) -> LaneFail {
+    // `what` embeds remote `outcome`/`result` strings — flatten it
+    // through the same provenance clip so control characters can
+    // never forge a log line or stretch the detail field.
+    let what = clip_field(what);
     let status_detail = status_doc
         .get("detail")
         .and_then(|v| v.as_str())
@@ -870,16 +874,22 @@ fn remote_failure(
     // Kind tokens the remote declares — `status.error_class`, the
     // `failure.class`/`failure.kind` member (shadow-schema name varies
     // across contract revisions), the `(kinds: …)` attempt list, and
-    // the kind `verdict.note` tails.
+    // the kind `verdict.note` tails. Every token passes the same
+    // grammar + bound before it reaches a kind set or the provenance
+    // line — remote-controlled text never enters the log unfiltered.
     let mut kinds: Vec<String> = Vec::new();
-    if let Some(k) = status_doc.get("error_class").and_then(|v| v.as_str()) {
-        kinds.push(k.to_string());
+    if let Some(k) = status_doc
+        .get("error_class")
+        .and_then(|v| v.as_str())
+        .and_then(kind_token)
+    {
+        kinds.push(k);
     }
     for doc in [status_doc, verdict] {
         if let Some(f) = doc.get("failure") {
             for key in ["class", "kind"] {
-                if let Some(k) = f.get(key).and_then(|v| v.as_str()) {
-                    kinds.push(k.to_string());
+                if let Some(k) = f.get(key).and_then(|v| v.as_str()).and_then(kind_token) {
+                    kinds.push(k);
                 }
             }
         }
@@ -888,6 +898,10 @@ fn remote_failure(
     if let Some(k) = note_kind(verdict_note) {
         kinds.push(k);
     }
+    // A kind the remote repeats across sources is one kind — the
+    // provenance line carries each once (case-insensitive).
+    let mut seen = std::collections::HashSet::new();
+    kinds.retain(|k| seen.insert(k.to_ascii_lowercase()));
 
     let declared_retryable = [status_doc, verdict]
         .iter()
@@ -929,8 +943,8 @@ fn detail_kinds(detail: &str, out: &mut Vec<String>) {
         for tok in rest[..end].split(|c: char| c == ',' || c.is_whitespace()) {
             let tok =
                 tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-            if !tok.is_empty() {
-                out.push(tok.to_string());
+            if let Some(t) = kind_token(tok) {
+                out.push(t);
             }
         }
         rest = &rest[end..];
@@ -941,13 +955,19 @@ fn detail_kinds(detail: &str, out: &mut Vec<String>) {
 /// "adapter outcome error: session_error". A free-form tail that does
 /// not look like a kind token contributes nothing.
 fn note_kind(note: &str) -> Option<String> {
-    let tail = note.rsplit(':').next()?.trim();
-    (tail.len() <= 64
-        && !tail.is_empty()
-        && tail
+    kind_token(note.rsplit(':').next()?.trim())
+}
+
+/// One declared kind token: the closed `[A-Za-z0-9_-]` grammar under a
+/// 64-char bound — anything else (whitespace, control characters,
+/// punctuation, unbounded text) is not a kind and is dropped.
+fn kind_token(token: &str) -> Option<String> {
+    (token.len() <= 64
+        && !token.is_empty()
+        && token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-    .then(|| tail.to_string())
+    .then(|| token.to_string())
 }
 
 /// The bounded provenance line the failure detail and runtime log
@@ -956,7 +976,7 @@ fn note_kind(note: &str) -> Option<String> {
 fn failure_provenance(status_detail: &str, verdict_note: &str, kinds: &[String]) -> String {
     let mut parts = Vec::new();
     if !kinds.is_empty() {
-        parts.push(format!("kinds: {}", kinds.join(",")));
+        parts.push(format!("kinds: {}", clip_field(&kinds.join(","))));
     }
     if !status_detail.is_empty() {
         parts.push(format!("status.detail: {}", clip_field(status_detail)));
@@ -983,9 +1003,14 @@ fn clip_field(s: &str) -> String {
 }
 
 /// Whether bounded remote prose names auth-class provenance — the
-/// provider's own error vocabulary, matched case-insensitively;
-/// status codes count only with non-digit neighbors so "14015" never
-/// reads as a 401.
+/// provider's own error vocabulary, matched case-insensitively.
+/// Status codes count only in a status context (`status`/`code`/
+/// `http`/`error` within the preceding window) with non-digit
+/// neighbors — a bare "401" in a timestamp fraction, SHA, or line
+/// number is not the HTTP status. Bare "forbidden" is deliberately
+/// absent: it is ordinary refusal prose (branch protection, read-only
+/// policies), not credential repair — a 403 rides the status-context
+/// check instead.
 fn text_has_auth_marker(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
@@ -995,7 +1020,6 @@ fn text_has_auth_marker(text: &str) -> bool {
         "invalid api key",
         "invalid_api_key",
         "unauthorized",
-        "forbidden",
     ]
     .iter()
     .any(|m| lower.contains(m))
@@ -1003,11 +1027,34 @@ fn text_has_auth_marker(text: &str) -> bool {
         || contains_status_code(&lower, "403")
 }
 
+/// A status-code mention bounded by non-digits *and* preceded — within
+/// `STATUS_CTX_CHARS` — by a status-context keyword. Both conditions
+/// keep ordinary remote content (millisecond timestamps, SHAs, counts)
+/// from misclassifying a transient failure as credential repair.
+const STATUS_CTX_CHARS: usize = 24;
+
 fn contains_status_code(text: &str, code: &str) -> bool {
     text.match_indices(code).any(|(i, _)| {
         let before = text[..i].chars().next_back();
         let after = text[i + code.len()..].chars().next();
-        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+        if before.is_some_and(|c| c.is_ascii_digit()) || after.is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        // The context window is a byte span — land on a char
+        // boundary (remote prose is arbitrary UTF-8) rather than
+        // slicing mid-codepoint.
+        let mut ctx_start = i.saturating_sub(STATUS_CTX_CHARS);
+        while !text.is_char_boundary(ctx_start) {
+            ctx_start += 1;
+        }
+        let ctx = &text[ctx_start..i];
+        // `_error`-suffixed kind tokens ("session_error") are not the
+        // status context — the keyword must stand on its own.
+        ctx.contains("status")
+            || ctx.contains("code")
+            || ctx.contains("http")
+            || ctx.contains(" error")
+            || ctx.starts_with("error")
     })
 }
 
@@ -1015,23 +1062,27 @@ fn contains_status_code(text: &str, code: &str) -> bool {
 /// (`attempts/<attempt>/events.jsonl`) retains auth-class provenance —
 /// the layer where a `401 authentication_error` survives when the
 /// upper layers flatten it to `session_error`. Absent or unreadable
-/// streams contribute no evidence — never a failure.
+/// streams contribute no evidence — never a failure. The scan walks
+/// at most `MAX_ATTEMPT_DIRS` attempt directories in sorted order —
+/// `read_dir` order is OS-dependent, so the cap must not pick a
+/// different subset run to run.
 fn attempts_carry_auth(results_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(results_dir.join("attempts")) else {
         return false;
     };
-    for entry in entries.flatten().take(MAX_ATTEMPT_DIRS) {
+    let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for path in dirs.into_iter().take(MAX_ATTEMPT_DIRS) {
         // Same never-follow convention as `copy_tree`'s per-level
         // check: a symlinked attempt directory is skipped, never
-        // descended (`DirEntry::file_type` does not traverse links).
-        if !entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        {
+        // descended.
+        let Ok(ft) = fs::symlink_metadata(&path).map(|m| m.file_type()) else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
-        let path = entry.path().join("events.jsonl");
-        let window = read_window(&path, MAX_ATTEMPT_EVENTS_BYTES);
+        let window = read_window(&path.join("events.jsonl"), MAX_ATTEMPT_EVENTS_BYTES);
         if text_has_auth_marker(&String::from_utf8_lossy(&window)) {
             return true;
         }
@@ -2424,6 +2475,77 @@ mod tests {
             (err.status, err.reason),
             ("unavailable", "provider_unavailable")
         );
+
+        // Ordinary remote content that merely *contains* the digits
+        // 401/403 — a millisecond timestamp, a SHA, a count — is not
+        // auth provenance: the code must sit in a status context.
+        for (status_doc, verdict) in [
+            (
+                json!({"outcome": "failed",
+                       "detail": "judge attempt ended 2026-12-19T22:40:01.401Z (kinds: session_error)"}),
+                json!({"result": "failed"}),
+            ),
+            (
+                json!({"outcome": "failed",
+                       "detail": "run 3f0a401b9c2d failed with kinds: session_error"}),
+                json!({"result": "failed"}),
+            ),
+        ] {
+            let err =
+                interpret_collected(&cc, &status_doc, &verdict, &results, &mut log).unwrap_err();
+            assert_eq!(
+                (err.status, err.reason),
+                ("unavailable", "provider_unavailable"),
+                "for {status_doc} + {verdict}"
+            );
+        }
+
+        // A status-context code still classifies auth — and a kind
+        // member carrying control characters or whitespace is not a
+        // kind at all: it is filtered out of both the classification
+        // sets and the provenance line, never logged verbatim.
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "error_class": "auth\nforged-line",
+                    "detail": "judge stopped: APIError statusCode 401"}),
+            &json!({"result": "failed"}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        assert!(!err.detail.contains("forged"), "{}", err.detail);
+
+        // Remote prose is arbitrary UTF-8: a status-code mention
+        // sliding off a multi-byte boundary must not panic, and a
+        // control character inside `outcome`/`result` is flattened —
+        // never a forged log line or unbounded detail.
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed",
+                    "detail": "三次再試行のあと status 401 で停止"}),
+            &json!({"result": "failed"}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        let err = interpret_collected(
+            &cc,
+            &json!({"outcome": "failed\nforged-log-line"}),
+            &json!({"result": "completed", "findings": []}),
+            &results,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(!err.detail.contains('\n'), "{}", err.detail);
 
         // Transient kinds stay transient: session/deadline classes buy
         // a fresh remote run under the bounded account.
