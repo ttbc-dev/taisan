@@ -538,6 +538,20 @@ impl ExecutorService {
             OperationKind::RequestStop => {
                 match self.state.stop_proof(&command.request_id).ok().flatten() {
                     Some(proof) => {
+                        // The replayed stop adopts a proof no
+                        // operation proved (the settlement sweep's
+                        // `swept`/`never_started` carry an empty
+                        // proving id): bind it the same way the
+                        // observe and request_stop dispatch paths
+                        // do, so a collect naming this operation's
+                        // receipt finds its authorization on the
+                        // proving operation. A torn-away record
+                        // still answers `stopped` — the proof is
+                        // the terminal evidence.
+                        let proof = match &record {
+                            Some(r) => self.runner.finalize_proof(r, proof, &command.operation_id),
+                            None => proof,
+                        };
                         let sequence = self.next_sequence(&command.request_id);
                         self.stopped_result_with_seq(&command.request_id, &proof, sequence)
                     }

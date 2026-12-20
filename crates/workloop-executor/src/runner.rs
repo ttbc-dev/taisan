@@ -3128,7 +3128,18 @@ impl Runner {
                 "incarnation_id": proof.incarnation_id,
             })),
         );
-        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        // The durable proof is the commit point for the terminal
+        // state: a request freed without it leaves a `stopped` record
+        // no settle arm ever retries — custody released, proof absent.
+        // On a lost write the provable state stands and the next pass
+        // (or a later stop/observe) re-runs the prove.
+        if self
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .is_err()
+        {
+            return proof;
+        }
         self.release_credential(record);
         // The verifier is proven gone: its declared-host grant ends
         // with it.
@@ -3200,7 +3211,18 @@ impl Runner {
                 "incarnation_id": proof.incarnation_id,
             })),
         );
-        let _ = self.state.put_stop_proof(&record.request_id, &proof);
+        // The durable proof is the commit point — the same rule
+        // `prove_stopped` runs: releases and the record advance are
+        // the proof's commit tail, so a lost proof write returns
+        // with the record still settle-eligible and the grants held
+        // for the retry.
+        if self
+            .state
+            .put_stop_proof(&record.request_id, &proof)
+            .is_err()
+        {
+            return proof;
+        }
         self.release_credential(record);
         // The verifier's declared-host grant ends with the proof —
         // the same release `prove_stopped` runs.

@@ -321,7 +321,16 @@ stop-proof receipt only when that set is gone. If `request_stop` first returns
 `stop_requested`, the coordinator later issues a new `observe` operation to
 obtain the final stop proof. Replaying the stop operation returns its original
 receipt and does not change its result. `collect` names the stop-proof receipt
-that authorizes output collection.
+that authorizes output collection; the authorizing receipt is the one recorded
+on the operation the proof names as its proving operation. The operation that
+first answers `stopped` for a proof no operation produced — the settlement
+sweep's `swept`/`never_started` carry no proving operation — binds itself as
+that operation when it answers, whether it answered through dispatch or
+through the replay of an operation whose receipt was lost. The durable proof
+is the commit point for the terminal record state: the record's advance to
+`stopped` and the release of its staged grants only follow the proof commit,
+so a lost proof write leaves the record in its provable state for the next
+pass rather than freeing the slot without terminal evidence.
 
 Cancellation remains a Core decision. Core records cancellation before it
 sends `request_stop`. If no start was authorized, Core refuses later starts

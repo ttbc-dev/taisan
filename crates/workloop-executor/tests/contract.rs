@@ -31,7 +31,7 @@ use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
-use workloop_executor::state::{EndpointState, StopProof};
+use workloop_executor::state::{EndpointState, OpRecord, StopProof};
 
 const INSTALLATION: &str = "inst-fixture";
 const ENDPOINT: &str = "ep-fixture";
@@ -3328,6 +3328,228 @@ fn an_unrecorded_start_inside_the_visibility_window_keeps_the_slot() {
     assert_eq!(receipt.result["status"], "stopped");
     assert_eq!(receipt.result["proof"]["manner"], "swept");
     assert_eq!(port.spawn_calls(), 1);
+}
+
+/// The durable proof is the commit point for the terminal state: a
+/// `put_stop_proof` write that cannot land must leave the record in
+/// its settle-eligible state with its staged grants held — never a
+/// `stopped` record with no proof behind it, a shape no settle arm
+/// ever retries and `op_collect` can never authorize. Once the write
+/// lands again the next pass proves and converges.
+#[test]
+fn a_lost_stop_proof_write_holds_the_slot_until_the_prove_lands() {
+    let dir = test_dir("sweep-lost-proof-write");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    let request_dir = state.request_path(REQUEST_ID);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+
+    // Only the proof commit fails — a directory at its path makes the
+    // atomic rename fail while every other record write still lands,
+    // isolating the proof write from the advance it must gate.
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown",
+        "the slot stays held while the terminal evidence is unwritten"
+    );
+
+    // The write lands again: the next pass re-runs the prove, the
+    // proof commits, and the record converges to its terminal state.
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The recorded-process half of the same commit-point contract: the
+/// `exit` proof's lost write keeps a `started` record — never
+/// `stopped` without the proof behind it.
+#[test]
+fn a_lost_exit_proof_write_keeps_the_record_started() {
+    let dir = test_dir("sweep-lost-exit-proof-write");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    let request_dir = state.request_path(REQUEST_ID);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the exit proof write could not land — none exists"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the record keeps its provable state until the proof commits"
+    );
+
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "exit");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// A proof no operation proved — the sweep's `swept` — must be bound
+/// to the first operation that adopts it through ANY path, including
+/// the unreceipted-op replay: resume answers `stopped` and binds the
+/// proof's `proving_operation_id` to the replayed operation, so a
+/// collect naming that operation's receipt authorizes instead of
+/// dying `collection_invalid` on an empty proving id.
+#[test]
+fn a_replayed_request_stop_binds_a_swept_proof_to_its_operation() {
+    let dir = test_dir("sweep-replayed-stop-adoption");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // The incident's durable gap: the RequestStop operation committed
+    // under the dead incarnation's binding but its receipt never
+    // landed — the replay re-runs admission, not the effect.
+    let stop_command = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let op = OpRecord {
+        operation_id: "op-stop".into(),
+        operation_kind: OperationKind::RequestStop.as_str().into(),
+        command_body_b64: workloop_executor::auth::base64_nopad_encode(
+            &stop_command.to_canonical_bytes().expect("canonical"),
+        ),
+        command_digest: stop_command.command_digest.clone(),
+        receipt_body_b64: None,
+        receipt_digest: None,
+    };
+    state.put_operation(REQUEST_ID, &op).expect("seed op");
+
+    // The replay itself runs the sweep first: the record settles to a
+    // `swept` proof, then resume answers `stopped` — and binds the
+    // proof to the operation whose receipt the coordinator carries.
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(
+        proof.proving_operation_id, "op-stop",
+        "the replayed stop adopts the unproven proof so its receipt can authorize collection"
+    );
+
+    // The receipt this replay stored authorizes the collection.
+    let request_dir = state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .expect("report");
+    let collect = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &collect).expect("receipt");
+    assert_eq!(receipt.result["status"], "collected");
 }
 
 /// The slot holder the sweep must never touch: a live writer bound to
