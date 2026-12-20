@@ -42,13 +42,14 @@ rather than re-dispatch — so the diff cannot widen any effect.
   its first bounded window rather than an error — correct for an
   evidence scan, which needs no complete body.
 - **The walk is bounded and cannot escape the results directory.**
-  `attempts_carry_auth` iterates at most `MAX_ATTEMPT_DIRS` (16)
-  entries of `results/attempts/` and reads only the fixed
-  `events.jsonl` name inside each — no remote-supplied path segment
-  is ever joined. Attempt *directories* are gated the same way
-  `copy_tree` gates each level (`file_type().is_dir() &&
-  !is_symlink()`), so a symlinked intermediate is skipped, never
-  descended.
+  `attempts_carry_auth` enumerates `results/attempts/` entries for
+  metadata only, retains just the `MAX_ATTEMPT_DIRS` (16)
+  lexicographically-smallest real directories in a bounded heap, and
+  reads only the fixed `events.jsonl` name inside each — no
+  remote-supplied path segment is ever joined. Attempt *directories*
+  are gated the same way `copy_tree` gates each level
+  (`file_type().is_dir() && !is_symlink()`), so a symlinked
+  intermediate is skipped, never descended.
 - **Absent or unreadable evidence fails open to the *prior* class,
   never to a more privileged one.** Every `Err`/absent path in the
   scan yields `false`, which can only keep the conservative
