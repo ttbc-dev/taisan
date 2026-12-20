@@ -5870,6 +5870,9 @@ fn pause_for_repair_continuation(
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
             next.desired_action = Some(DesiredAction::Pause);
+            // The pause supersedes any fail intent the uncertainty
+            // carried — its recorded cause goes with it.
+            next.stop_cause = None;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
             if let Some(role) = &continuation {

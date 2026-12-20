@@ -6584,6 +6584,73 @@ fn the_runtime_sweep_carries_its_cause_through_the_stop() {
     assert_eq!(e.state, ExecutionState::Failed);
     assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
 }
+/// #816: an unverifiable writer mid-stop moves the Execution to
+/// `uncertain` keeping the recorded intent — and its cause — so a
+/// later stop proof still settles on the recorded reason.
+#[test]
+fn an_uncertain_fail_stop_keeps_its_recorded_cause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("unc1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause follows the intent through uncertainty"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+}
 /// #816: the recorded cause is durable — a store restart between the
 /// stop intent and the writer-gone proof settles on the same recorded
 /// cause, not a re-derived or forgotten one.

@@ -157,6 +157,7 @@ Every supported writer entry point for a managed resource uses this ownership pa
 | `failed` | Valid `retry` naming that Execution | Create next Execution `queued` under the same Work; E1 remains historical. |
 | `ready`, `running`, or `waiting` | `cancel`; launch/stop or effect still possible | `stopping` with desired `cancel`, or `uncertain` with desired `cancel`; retain slot. |
 | `uncertain` with desired `continue` | `cancel` | Stay `uncertain` with desired `cancel`; retain slot and request stop of the correlated Invocation. |
+| `uncertain` | Unresolvable conflict (or another repair hold) recorded while a `fail` intent is in flight | Record desired `pause` — the superseded intent's recorded cause goes with it; retain slot until writer safety is proven, then settle `paused`. |
 | `stopping` with desired `pause`, `continue`, or none recorded | `cancel` while a repair stop is already in progress | Record desired `cancel` and retire the Work's `pending` host intents in the same commit — unattempted writes tombstone with the decision, never after the terminal record; retain slot and continue stopping to `cancelled`. |
 | `uncertain` or `stopping` with desired `fail` or `cancel` | `cancel` while a failure or cancel stop is already in progress | Accept an idempotent no-op; retain the recorded cause and continue stopping. |
 | `waiting` | `cancel`; no writer, launch, or external effect can still act | `cancelled` directly; release slot and the write-resource reservation. |
