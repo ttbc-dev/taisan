@@ -12,8 +12,9 @@
   helpers — `finish_cloud_review`, `terminal_failure`,
   `detail_kinds`, `note_kind`, `kind_token`, `failure_provenance`,
   `clip_field`, `text_has_auth_marker`, `contains_status_code`,
-  `attempts_carry_auth`, `event_auth_text`, `read_window`), and
-  the outcome-mapping rows in `docs/cloud-review-shim.md`.
+  `attempts_evidence`/`AttemptEvidence`, `event_evidence`/
+  `EventEvidence`, `read_window`), and the outcome-mapping rows in
+  `docs/cloud-review-shim.md`.
 - **Required tier**: `review-policy.md` "Review required", final item —
   the diff adds a new file-read path over a Worker-visible tree:
   `results_dir/attempts/*/events.jsonl` (collected cloud-review
@@ -34,7 +35,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 ## Claims checked at the settling code
 
 - **The events read refuses symlinks, special files, and unbounded
-  bodies.** `read_window` (`lane.rs:1298-1312`) gates on
+  bodies.** `read_window` (`lane.rs:1358-1372`) gates on
   `symlink_metadata` + `is_file()` before `File::open`, then reads at
   most `MAX_ATTEMPT_EVENTS_BYTES` (512 KiB) via `Read::take` — a
   planted symlink or FIFO contributes no evidence and is never
@@ -43,7 +44,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   its first bounded window rather than an error — correct for an
   evidence scan, which needs no complete body.
 - **The walk is bounded and cannot escape the results directory.**
-  `attempts_carry_auth` enumerates `results/attempts/` entries for
+  `attempts_evidence` enumerates `results/attempts/` entries for
   metadata only, retains just the `MAX_ATTEMPT_DIRS` (16)
   lexicographically-smallest real directories in a bounded heap, and
   reads only the fixed `events.jsonl` name inside each — no
@@ -62,7 +63,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
 - **Remote prose cannot forge log lines or smuggle unbounded
   content.** `failure_provenance` clips `status.detail`/`verdict.note`
   to `MAX_PROVENANCE_CHARS` (192) each through `clip_field`
-  (`lane.rs:1062-1068`), which maps ASCII control characters to
+  (`lane.rs:1068-1074`), which maps ASCII control characters to
   spaces —
   a remote cannot inject fake `runtime.log` lines into the durable
   `WorkerReport` diagnostic the log tail feeds
@@ -72,16 +73,16 @@ rather than re-dispatch — so the diff cannot widen any effect.
   line), so no remote string reaches the log unfiltered. Every kind
   token — from `error_class`, `failure.class`/`failure.kind`, the
   `(kinds: …)` list, and the note tail — passes `kind_token`
-  (`lane.rs:1028-1036`): the closed `[A-Za-z0-9_-]` grammar under a
+  (`lane.rs:1034-1042`): the closed `[A-Za-z0-9_-]` grammar under a
   64-char bound, so a control-bearing or unbounded member is dropped,
   never classified or logged; the joined kinds list is clipped to the
   same field bound and deduplicated case-insensitively.
 - **Status-code provenance cannot false-positive on ordinary remote
   content — and cannot panic on it.** `contains_status_code`
-  (`lane.rs:1110-1125`) requires a standalone 401/403 (alphanumeric
+  (`lane.rs:1116-1131`) requires a standalone 401/403 (alphanumeric
   neighbors on either side disqualify timestamps, SHAs, counts) whose
   *immediately preceding word* is a status keyword —
-  `preceding_status_word` (`lane.rs:1129-1163`) whole-word matches
+  `preceding_status_word` (`lane.rs:1135-1169`) whole-word matches
   `status`/`statuscode`/`status_code`/`code`/`errorcode`/`error_code`/
   `http`/`error`/`response_code`/`responsecode` so "error on line 401",
   "barcode 401", "https 403", and "session_error" cannot satisfy the
@@ -92,7 +93,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   either. Matching indexes only at `match_indices`/
   `chars` boundaries — arbitrary remote UTF-8 cannot fault the lane.
 - **The attempt scan is deterministic and O(cap)-bounded.**
-  `attempts_carry_auth` keeps the `MAX_ATTEMPT_DIRS`
+  `attempts_evidence` keeps the `MAX_ATTEMPT_DIRS`
   lexicographically-smallest real directories in a bounded max-heap —
   non-directory and symlinked entries are filtered by
   `DirEntry::file_type` (no link traversal) before selection, memory
@@ -100,7 +101,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   independent of `read_dir` order.
 - **Only error-typed event lines carry provenance from the events
   stream — and only their error-bearing members.** The scan gates
-  each line through `event_auth_text` (`lane.rs:1240-1291`): a line
+  each line through `event_evidence` (`lane.rs:1275-1352`): a line
   parses under the crate's duplicate-member rule
   (`parse_unique_members`, same as `read_json_bounded` — a
   duplicate-member line refuses rather than last-winning a
@@ -119,6 +120,14 @@ rather than re-dispatch — so the diff cannot widen any effect.
   (`"authentication_error"`, `"unauthorized"`, `status_code: 403`
   fixtures) — and malformed non-JSON lines contribute nothing, so
   reviewed code and stream noise cannot false-positive the scan.
+  Kind tokens an error-typed event *declares* — `error_class` and
+  `class`/`kind` inside `error`/`failure` objects — join
+  `remote_failure`'s kind set through `kind_token`'s closed grammar
+  and classify exactly like the same tokens on status.json/
+  verdict.json (auth → `auth_unavailable`, contract-class →
+  `provider_refused`): a bare `auth` in scan text is deliberately
+  not a prose marker, so the events layer needed the structured-
+  token path the documents already had (bot review round 9).
 - **Kind-vocabulary inference fails conservative, never
   non-retryable.** A provenance miss classifies
   `provider_unavailable` — a bounded retry we could have skipped,
@@ -259,7 +268,7 @@ rather than re-dispatch — so the diff cannot widen any effect.
   misclassification this change exists to remove. **Resolved** —
   the terminal path collects best-effort and classifies whatever
   evidence survived through the same `remote_failure`
-  (`terminal_failure`, `lane.rs:984-996`); a collect that exits
+  (`terminal_failure`, `lane.rs:990-1002`); a collect that exits
   non-zero still has its retained artifacts classified, and only
   absent or unusable evidence reports the same
   `provider_unavailable` as before.
@@ -271,15 +280,17 @@ rather than re-dispatch — so the diff cannot widen any effect.
   kind, so tool/read results embedding the code under review (which
   can carry this crate's own marker vocabulary) could park a
   transient failure for credential repair. **Resolved** — the scan
-  gates each line through `event_auth_text`; only error-typed JSON
-  events carry provenance, marker matching runs only over the
-  error-bearing members' text (pi review FIND-004: sibling payload
-  fields on an error event stay out of scope), and a `null` or
-  empty-string error member carries no evidence (pi review
-  FIND-002: a telemetry schema stamping `"error": null` on every
-  event cannot void the gate).
+  gates each line through `event_evidence` (then named
+  `event_auth_text`);
+  only error-typed JSON events carry provenance, marker matching
+  runs only over the error-bearing members' text (pi review
+  FIND-004: sibling payload fields on an error event stay out of
+  scope), and a `null` or empty-string error member carries no
+  evidence (pi review FIND-002: a telemetry schema stamping
+  `"error": null` on every event cannot void the gate).
 - **SECURITY — duplicate members last-win on events lines** (bot
-  review round 8): `event_auth_text` parsed each line with plain
+  review round 8): `event_auth_text` (now `event_evidence`) parsed
+  each line with plain
   `serde_json::from_str`, so duplicated `type`/`error` members
   could last-win a different gate or marker value — asymmetric
   against `read_json_bounded`'s `parse_unique_members` rule for the
@@ -307,6 +318,20 @@ rather than re-dispatch — so the diff cannot widen any effect.
   (content-bearing `error`/`error_class`/`failure` or error-valued
   `type`/`event`/`kind`/`status`/`level`) from the extraction set,
   and line refs are refreshed.
+- **BUG — declared kind tokens on events never reached the kind
+  set** (bot review round 9): the events layer only ran the prose
+  marker scan, so `{"type":"error","error_class":"auth"}` (and
+  nested `failure.class`/`failure.kind`/`error.class`/`error.kind`
+  spellings) contributed nothing — a declared auth kind on the
+  events layer classified transient instead of credential park,
+  asymmetric with the identical token on status.json/verdict.json.
+  **Resolved** — `event_evidence` returns declared kind tokens
+  (`error_class` + `class`/`kind` inside `error`/`failure`
+  objects) through `kind_token`'s grammar, deduplicated and capped
+  like `detail_kinds`, and `remote_failure` merges them into the
+  same kind set — `AUTH_KINDS` and `NONRETRYABLE_KINDS` both
+  match, so a contract-class declaration on the events layer parks
+  `provider_refused` identically.
 
 ## Accepted residuals
 
@@ -340,6 +365,14 @@ rather than re-dispatch — so the diff cannot widen any effect.
   a real one at this layer. Same conservative-toward-credential
   direction as the residual above; a typed emit-side schema closes
   it.
+- `failure.retryable` on the *events* layer is not consumed — only
+  kind tokens are extracted there. `retryable` is the remote's
+  authoritative declaration and lives on status.json/verdict.json;
+  an event member claiming `retryable:false` does not force
+  `provider_refused` (kind vocabulary is evidence, not an override).
+  A contract-class declaration on the events layer still parks via
+  `NONRETRYABLE_KINDS` — this residual only covers the literal
+  `retryable` member spelling.
 - An unquoted `401 Unauthorized` / `Unauthorized 401` reason line
   *without* a preceding status keyword ("provider returned 401
   Unauthorized") now classifies transient rather than credential

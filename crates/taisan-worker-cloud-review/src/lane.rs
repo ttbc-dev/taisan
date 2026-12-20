@@ -933,6 +933,12 @@ fn remote_failure(
     if let Some(k) = note_kind(verdict_note) {
         kinds.push(k);
     }
+    // Kind tokens declared on error-typed events join the same set —
+    // an `error_class:"auth"` in the attempt stream classifies like
+    // the same token on status.json (a bare "auth" token in scan
+    // text is deliberately not a prose marker).
+    let attempt_ev = attempts_evidence(results_dir);
+    kinds.extend(attempt_ev.kinds);
     // A kind the remote repeats across sources is one kind — the
     // provenance line carries each once (case-insensitive).
     let mut seen = std::collections::HashSet::new();
@@ -960,7 +966,7 @@ fn remote_failure(
     let auth = has_kind(AUTH_KINDS)
         || text_has_auth_marker(status_detail)
         || text_has_auth_marker(verdict_note)
-        || attempts_carry_auth(results_dir);
+        || attempt_ev.auth_marker;
     let non_retryable = declared_refused || (!declared_retryable && has_kind(NONRETRYABLE_KINDS));
 
     let provenance = failure_provenance(status_detail, verdict_note, &kinds);
@@ -1161,26 +1167,40 @@ fn preceding_status_word(prefix: &str) -> bool {
     )
 }
 
-/// Whether any collected attempt event stream
-/// (`attempts/<attempt>/events.jsonl`) retains auth-class provenance —
-/// the layer where a `401 authentication_error` survives when the
-/// upper layers flatten it to `session_error`. Absent or unreadable
-/// streams contribute no evidence — never a failure. The scan walks
-/// at most `MAX_ATTEMPT_DIRS` attempt directories in sorted order —
+/// Evidence the attempt-level event streams carry — kind tokens the
+/// remote *declares* on error-typed events (the events-layer mirror
+/// of the document-level `error_class`/`failure.class`/`failure.kind`
+/// extraction: `remote_failure`'s kind set treats them identically)
+/// plus whether any error-bearing member's text carries an auth
+/// marker.
+#[derive(Default)]
+struct AttemptEvidence {
+    auth_marker: bool,
+    kinds: Vec<String>,
+}
+
+/// What the collected attempt event streams
+/// (`attempts/<attempt>/events.jsonl`) retain as provenance — the
+/// layer where a `401 authentication_error` or a declared
+/// `error_class` survives when the upper layers flatten it to
+/// `session_error`. Absent or unreadable streams contribute no
+/// evidence — never a failure. The scan walks at most
+/// `MAX_ATTEMPT_DIRS` attempt directories in sorted order —
 /// `read_dir` order is OS-dependent, so the cap must not pick a
 /// different subset run to run.
-fn attempts_carry_auth(results_dir: &Path) -> bool {
+fn attempts_evidence(results_dir: &Path) -> AttemptEvidence {
+    let mut ev = AttemptEvidence::default();
     // The `attempts` root itself is gated like every other level — a
     // symlinked root is never followed out of the results tree.
     let attempts_root = results_dir.join("attempts");
     let Ok(root_type) = fs::symlink_metadata(&attempts_root).map(|m| m.file_type()) else {
-        return false;
+        return ev;
     };
     if !root_type.is_dir() || root_type.is_symlink() {
-        return false;
+        return ev;
     }
     let Ok(entries) = fs::read_dir(&attempts_root) else {
-        return false;
+        return ev;
     };
     // Keep only the MAX_ATTEMPT_DIRS lexicographically-smallest real
     // directories — a bounded max-heap over `DirEntry::file_type`
@@ -1208,36 +1228,51 @@ fn attempts_carry_auth(results_dir: &Path) -> bool {
         .map(|name| attempts_root.join(name))
         .collect();
     dirs.sort();
+    // Kind tokens dedupe case-insensitively and cap like detail_kinds
+    // — presence, not the full stream, is what classification needs.
+    let mut seen = std::collections::HashSet::new();
     for path in dirs {
         let window = read_window(&path.join("events.jsonl"), MAX_ATTEMPT_EVENTS_BYTES);
         let text = String::from_utf8_lossy(&window);
-        if text
-            .lines()
-            .any(|l| event_auth_text(l).is_some_and(|t| text_has_auth_marker(&t)))
-        {
-            return true;
+        for line in text.lines() {
+            let Some(line_ev) = event_evidence(line) else {
+                continue;
+            };
+            for kind in line_ev.kinds {
+                if ev.kinds.len() < MAX_KIND_TOKENS && seen.insert(kind.to_ascii_lowercase()) {
+                    ev.kinds.push(kind);
+                }
+            }
+            if line_ev.text.is_some_and(|t| text_has_auth_marker(&t)) {
+                ev.auth_marker = true;
+            }
         }
     }
-    false
+    ev
 }
 
-/// The provenance text one events.jsonl line can carry — `Some` only
-/// for an *error-typed* JSON event, and only the error-bearing
-/// members' content. The stream is the reviewer agent's telemetry:
-/// tool and read results embed the *reviewed source* as payload, and
-/// that source can carry this crate's own marker vocabulary verbatim
-/// ("authentication_error" in a fixture is code, not a credential
-/// failure) — so a marker in a non-error event, a sibling payload
-/// field of an error event, or a malformed non-JSON line is prose,
-/// never provenance. An `error`-family member that carries no
-/// content — null, false, zero, an empty string, or an empty
-/// array/object — does not make a line error-typed either: telemetry
-/// schemas that stamp `"error": false` on every event would
-/// otherwise void the gate. Each line parses under the crate's
-/// duplicate-member rule, same as `read_json_bounded`: a
-/// duplicate-member line refuses rather than last-winning a
-/// different gate or marker value.
-fn event_auth_text(line: &str) -> Option<String> {
+/// The provenance one events.jsonl line can carry — `Some` only for
+/// an *error-typed* JSON event, and then only the error-bearing
+/// members' content plus the kind tokens it declares. The stream is
+/// the reviewer agent's telemetry: tool and read results embed the
+/// *reviewed source* as payload, and that source can carry this
+/// crate's own marker vocabulary verbatim ("authentication_error" in
+/// a fixture is code, not a credential failure) — so a marker in a
+/// non-error event, a sibling payload field of an error event, or a
+/// malformed non-JSON line is prose, never provenance. An
+/// `error`-family member that carries no content — null, false,
+/// zero, an empty string, or an empty array/object — does not make a
+/// line error-typed either: telemetry schemas that stamp
+/// `"error": false` on every event would otherwise void the gate.
+/// Each line parses under the crate's duplicate-member rule, same as
+/// `read_json_bounded`: a duplicate-member line refuses rather than
+/// last-winning a different gate or marker value.
+struct EventEvidence {
+    text: Option<String>,
+    kinds: Vec<String>,
+}
+
+fn event_evidence(line: &str) -> Option<EventEvidence> {
     let v: Value = parse_unique_members(line.as_bytes()).ok()?;
     let obj = v.as_object()?;
     // An error-family member counts only when it carries content.
@@ -1287,7 +1322,32 @@ fn event_auth_text(line: &str) -> Option<String> {
             });
         }
     }
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    // Kind tokens the event declares — the events-layer mirror of the
+    // document-level `error_class`/`failure.class`/`failure.kind`
+    // extraction: a bare "auth" in scan text is deliberately not a
+    // prose marker, so the declared token rides the kind set instead.
+    // Every token passes `kind_token`'s closed grammar first.
+    let mut kinds = Vec::new();
+    if let Some(k) = obj
+        .get("error_class")
+        .and_then(|v| v.as_str())
+        .and_then(kind_token)
+    {
+        kinds.push(k);
+    }
+    for holder in ["error", "failure"] {
+        if let Some(m) = obj.get(holder).and_then(|v| v.as_object()) {
+            for key in ["class", "kind"] {
+                if let Some(k) = m.get(key).and_then(|v| v.as_str()).and_then(kind_token) {
+                    kinds.push(k);
+                }
+            }
+        }
+    }
+    Some(EventEvidence {
+        text: (!parts.is_empty()).then(|| parts.join("\n")),
+        kinds,
+    })
 }
 
 /// A bounded read *window* — unlike `read_bounded`, an over-cap file
@@ -3046,6 +3106,93 @@ mod tests {
         assert_eq!(
             (err.status, err.reason),
             ("unavailable", "auth_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #813 (verdict round 9): kind tokens *declared* on error-typed
+    /// events classify like the same tokens on status.json/verdict.json
+    /// — a bare "auth" in scan text is not a prose marker, so the
+    /// declared token must ride the kind set (auth AND non-retryable).
+    #[test]
+    fn terminal_failure_honors_event_declared_kinds() {
+        let mut log = report::RuntimeLog::new();
+        let events = |dir: &std::path::Path, body: &str| {
+            let results = dir.join("results");
+            let attempt = results.join("attempts").join("attempt-1");
+            fs::create_dir_all(&attempt).unwrap();
+            fs::write(attempt.join("events.jsonl"), body).unwrap();
+            results
+        };
+
+        // Top-level error_class — the shadow-schema auth declaration.
+        let dir = tmpdir("events-kind-auth");
+        let results = events(&dir, "{\"type\":\"error\",\"error_class\":\"auth\"}\n");
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Nested class/kind spellings inside the failure and error
+        // members classify the same way.
+        let dir = tmpdir("events-kind-nested");
+        let results = events(
+            &dir,
+            "{\"type\":\"error\",\"failure\":{\"class\":\"credential\"}}\n\
+             {\"type\":\"error\",\"error\":{\"kind\":\"unauthorized\"}}\n",
+        );
+        let err = terminal_failure(&results, "cancelled", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "auth_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // A declared contract-class kind parks as refused — the
+        // document-level non-retryable mapping holds on the events
+        // layer too.
+        let dir = tmpdir("events-kind-refused");
+        let results = events(
+            &dir,
+            "{\"type\":\"error\",\"error_class\":\"invalid_judge_output\"}\n",
+        );
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!((err.status, err.reason), ("refused", "provider_refused"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // A kind token on a non-error event is payload, never a
+        // declaration — the error gate still owns admission.
+        let dir = tmpdir("events-kind-gated");
+        let results = events(
+            &dir,
+            "{\"type\":\"tool_result\",\"output\":\"{\\\"error_class\\\":\\\"auth\\\"}\"}\n",
+        );
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // An explicit `retryable: true` suppresses kind inference
+        // over event-declared kinds exactly as it does over
+        // document-level ones (pi round-9 FIND-003 pin).
+        let dir = tmpdir("events-kind-retryable");
+        let results = events(
+            &dir,
+            "{\"type\":\"error\",\"error_class\":\"invalid_judge_output\"}\n",
+        );
+        fs::write(
+            results.join("status.json"),
+            r#"{"outcome":"failed","failure":{"retryable":true}}"#,
+        )
+        .unwrap();
+        let err = terminal_failure(&results, "failed", &mut log);
+        assert_eq!(
+            (err.status, err.reason),
+            ("unavailable", "provider_unavailable")
         );
         let _ = fs::remove_dir_all(&dir);
     }
