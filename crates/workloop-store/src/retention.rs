@@ -36,6 +36,12 @@ pub struct SweepParams {
     /// not authorize deleting them: a catalog row pointing at one of
     /// these is held, never reclaimed.
     pub protected: Vec<PathBuf>,
+    /// Per-category eligibility limits the sweep's plan-reconcile
+    /// phase re-evaluates open-plan entries under — the same object
+    /// the operator's `retention cleanup` path passes, supplied by
+    /// the caller so the store never substitutes its own defaults for
+    /// the limits a plan was created against.
+    pub settings: CategorySettings,
 }
 
 impl Default for SweepParams {
@@ -46,6 +52,7 @@ impl Default for SweepParams {
             max_bytes: 1 << 30,
             delete_error_limit: 3,
             protected: Vec::new(),
+            settings: CategorySettings::new(),
         }
     }
 }
@@ -70,6 +77,9 @@ pub struct HeldBody {
 
 /// The outcome of one sweep pass. `ran == false` with `defer_reason`
 /// set means the cadence gate held the pass; nothing was touched.
+/// `reclaimed`, `failed`, `held`, and `bytes_reclaimed` are pass
+/// totals — they include the open-plan phase's outcomes, not only the
+/// candidate phase's — while `plans` keeps the per-plan breakdown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub ran: bool,
@@ -81,6 +91,13 @@ pub struct SweepReport {
     /// Eligible bodies left untouched because a pass bound stopped the
     /// sweep; the next pass continues with them.
     pub eligible_remaining: usize,
+    /// Open reclaim plans this pass drove toward completion (AC2,
+    /// #330): `retention cleanup` and the timed sweep share the same
+    /// resumable execute path, so a plan that stalled mid-run resumes
+    /// here instead of waiting for an operator. Each execution's
+    /// `unavailable` list stays plan-scoped — it is bookkeeping about
+    /// an entry whose body was already gone, not a body the pass held.
+    pub plans: Vec<ReclaimExecution>,
 }
 
 impl SweepReport {
@@ -1013,15 +1030,12 @@ impl SqliteStore {
             });
         }
 
-        // Phase A: read cadence + candidates (no fs work under a lock).
-        let (last_sweep_at, candidates, pinned_eligible, erroring) = {
-            let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+        // Phase A: read the cadence marker (no fs work under a lock).
+        let last_sweep_at = {
+            let guard = self.conn.lock().map_err(|_| StoreError::Internal {
                 detail: "store lock poisoned".into(),
             })?;
-            let tx = guard
-                .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(internal)?;
-            let last: Option<String> = tx
+            let last: Option<String> = guard
                 .query_row(
                     "SELECT value FROM store_meta WHERE key='retention_last_sweep_at'",
                     [],
@@ -1029,7 +1043,100 @@ impl SqliteStore {
                 )
                 .optional()
                 .map_err(map_err)?;
-            let last_sweep_at = last.and_then(|s| s.parse::<i64>().ok());
+            last.and_then(|s| s.parse::<i64>().ok())
+        };
+
+        if let Some(last) = last_sweep_at
+            && now_unix_seconds.saturating_sub(last) < params.interval_seconds
+        {
+            return Ok(SweepReport::cadence_deferred());
+        }
+
+        let mut report = SweepReport {
+            ran: true,
+            ..SweepReport::default()
+        };
+        let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
+            detail: format!("retention root {}: {e}", root.display()),
+        })?;
+
+        // Phase B (AC2, #330): reconcile the open reclaim plan through
+        // the same resumable execute path `retention cleanup` uses,
+        // before the candidate sweep runs. A plan that stalled
+        // mid-run — the cleanup command crashed, or its entries waited
+        // on a pass bound — is picked up here and driven to completion
+        // instead of stranding its pending entries outside every
+        // revisitor. The plan claims the pass's declared bounds first:
+        // a pass whose candidates would saturate `max_bodies`/
+        // `max_bytes` still revisits the plan, so candidate pressure
+        // can never starve it; the candidate phase below spends only
+        // what the plan left. Entries resolve against the current
+        // catalogue: a pin or protected path records `held`, a body
+        // already reclaimed records `unavailable`, and the plan
+        // completes once every entry carries an outcome. Entries are
+        // re-evaluated under the caller's category settings — the same
+        // object the operator's plan path uses.
+        let mut attempted_bodies: usize = 0;
+        let mut pass_bytes: u64 = 0;
+        let budget = PlanExecuteBudget {
+            bounds: PlanBounds {
+                max_bodies: params.max_bodies,
+                max_bytes: params.max_bytes,
+            },
+            spent_bodies: 0,
+            spent_bytes: 0,
+        };
+        // Bodies the plan phase already reported this pass. They never
+        // re-enter the candidate phase: the pass decides each body
+        // once, so a plan-held or plan-failed body is neither
+        // re-reported nor re-attempted below.
+        let mut plan_reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(execution) = self.reclaim_plan_execute(
+            &params.settings,
+            &root_abs,
+            &params.protected,
+            params.delete_error_limit,
+            now_unix_seconds,
+            Some(&budget),
+        )? {
+            // Seed the candidate phase with the attempts the plan
+            // actually made — not outcome-list lengths: a transient
+            // over-bound hold consumed no slot, and counting it would
+            // let a permanently-pending entry starve every candidate
+            // under a tight body bound.
+            attempted_bodies = execution.attempted_bodies;
+            pass_bytes = execution.bytes_reclaimed;
+            // The report's totals describe the whole pass: the plan
+            // phase's outcomes roll up into the top-level lists, and
+            // `plans` keeps the per-plan breakdown. `unavailable`
+            // stays plan-scoped — it is bookkeeping about an entry
+            // whose body was already gone, not a body the pass held.
+            report.bytes_reclaimed += execution.bytes_reclaimed;
+            report.reclaimed.extend(execution.reclaimed.iter().cloned());
+            report.held.extend(execution.held.iter().cloned());
+            report.failed.extend(execution.failed.iter().cloned());
+            plan_reported = execution
+                .reclaimed
+                .iter()
+                .map(|r| r.body_id.clone())
+                .chain(execution.held.iter().map(|h| h.body_id.clone()))
+                .chain(execution.failed.iter().map(|h| h.body_id.clone()))
+                .chain(execution.unavailable.iter().map(|h| h.body_id.clone()))
+                .collect();
+            report.plans.push(execution);
+        }
+
+        // Phase C: read candidates over the post-plan catalogue (a
+        // body the plan just reclaimed never re-enters the pass as a
+        // stale candidate), then reclaim oldest-first until a pass
+        // bound stops it.
+        let (candidates, pinned_eligible, erroring) = {
+            let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
+                detail: "store lock poisoned".into(),
+            })?;
+            let tx = guard
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(internal)?;
             let mut candidates = Vec::new();
             for state in ["reclaiming", "present"] {
                 let mut stmt = tx
@@ -1089,49 +1196,42 @@ impl SqliteStore {
                 .map_err(map_err)?;
             drop(stmt);
             drop(tx);
-            (last_sweep_at, candidates, pinned, erroring)
-        };
-
-        if let Some(last) = last_sweep_at
-            && now_unix_seconds.saturating_sub(last) < params.interval_seconds
-        {
-            return Ok(SweepReport::cadence_deferred());
-        }
-
-        let mut report = SweepReport {
-            ran: true,
-            ..SweepReport::default()
+            (candidates, pinned, erroring)
         };
         for body_id in erroring {
+            if plan_reported.contains(&body_id) {
+                continue;
+            }
             report.held.push(HeldBody {
                 body_id,
                 reason: "delete_error_limit".into(),
             });
         }
         for body_id in pinned_eligible {
+            if plan_reported.contains(&body_id) {
+                continue;
+            }
             report.held.push(HeldBody {
                 body_id,
                 reason: "pinned".into(),
             });
         }
 
-        // Phase B: reclaim oldest-first until a pass bound stops it.
         // The body bound counts deletion attempts, not successes: a
         // failed delete has already paid the pass's cost, so it must
         // advance the bound instead of letting a pass walk the whole
         // candidate set when every attempt fails.
-        let mut attempted_bodies: usize = 0;
-        let root_abs = std::path::absolute(root).map_err(|e| StoreError::Internal {
-            detail: format!("retention root {}: {e}", root.display()),
-        })?;
         for (index, candidate) in candidates.iter().enumerate() {
+            if plan_reported.contains(&candidate.body_id) {
+                continue;
+            }
             if attempted_bodies >= params.max_bodies {
                 if candidate.state == "present" {
                     report.eligible_remaining += 1;
                 }
                 continue;
             }
-            if report.bytes_reclaimed.saturating_add(candidate.bytes) > params.max_bytes {
+            if pass_bytes.saturating_add(candidate.bytes) > params.max_bytes {
                 if candidate.bytes > params.max_bytes {
                     // A body larger than the whole pass bound can
                     // never fit any pass, so stopping here would
@@ -1252,6 +1352,7 @@ impl SqliteStore {
                         self.finish_reclaim(&candidate.body_id, &reason, now_unix_seconds)?;
                     if transitioned == 1 {
                         report.bytes_reclaimed += candidate.bytes;
+                        pass_bytes += candidate.bytes;
                         report.reclaimed.push(ReclaimedBody {
                             body_id: candidate.body_id.clone(),
                             bytes: candidate.bytes,
@@ -1277,7 +1378,7 @@ impl SqliteStore {
             }
         }
 
-        // Phase C: stamp the completed pass so the cadence gate counts
+        // Phase D: stamp the completed pass so the cadence gate counts
         // from completion, not from pass start.
         self.stamp_last_sweep(now_unix_seconds)?;
         Ok(report)
@@ -1680,6 +1781,26 @@ pub struct PlanBounds {
     pub max_bytes: u64,
 }
 
+/// The budget a bounded caller charges plan execution against (#330).
+/// `bounds` are the pass's absolute limits; `spent_*` is what the
+/// pass already consumed outside the plan. An entry larger than
+/// `bounds.max_bytes` can never fit a bounded pass: the pass reports
+/// it `held` transiently but leaves it pending — the entry's revisit
+/// is the operator's unbounded `retention cleanup` path, whose plan
+/// authorization may be wider than the sweep's bound. An entry that
+/// merely does not fit what this pass has left also stays pending.
+/// `None` runs unbounded — the explicit `retention cleanup` path,
+/// whose plan was already bounded at creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanExecuteBudget {
+    /// The pass's absolute limits.
+    pub bounds: PlanBounds,
+    /// Deletion attempts the pass already spent outside the plan.
+    pub spent_bodies: usize,
+    /// Bytes the pass already reclaimed outside the plan.
+    pub spent_bytes: u64,
+}
+
 /// One planned body with its execution outcome. `outcome` is `None`
 /// while the entry is pending; phase 2 fills it with one of
 /// `reclaimed`, `unavailable`, `held` or `delete_failed`.
@@ -1733,6 +1854,11 @@ pub struct ReclaimExecution {
     /// Entries whose outcome was already recorded when the resume began;
     /// their bodies were not touched again.
     pub already_recorded: usize,
+    /// Entries the pass actually attempted — each drove through the
+    /// bound gates into `execute_entry`. The caller charges this count
+    /// against its body bound; a transient over-bound hold records no
+    /// outcome and consumes no slot.
+    pub attempted_bodies: usize,
 }
 
 /// One category's storage-pressure accounting for `retention report`.
@@ -2279,6 +2405,7 @@ impl SqliteStore {
         protected: &[PathBuf],
         delete_error_limit: usize,
         now_unix_seconds: i64,
+        budget: Option<&PlanExecuteBudget>,
     ) -> Result<Option<ReclaimExecution>, StoreError> {
         if delete_error_limit == 0 {
             return Err(StoreError::Internal {
@@ -2292,6 +2419,7 @@ impl SqliteStore {
             plan_id: plan.plan_id.clone(),
             ..ReclaimExecution::default()
         };
+        let mut attempted_bodies: usize = 0;
         for entry in &plan.entries {
             if entry.outcome.is_some() {
                 execution.already_recorded += 1;
@@ -2330,6 +2458,42 @@ impl SqliteStore {
                     });
                 }
             }
+            // A bounded caller (the timed sweep) charges each pending
+            // entry against the pass's remaining budget — the same
+            // axes its own candidates use — so one pass never exceeds
+            // its declared bounds across both phases. Entries that do
+            // not fit stay pending; the plan is resumable.
+            if let Some(budget) = budget {
+                if budget.spent_bodies.saturating_add(attempted_bodies) >= budget.bounds.max_bodies
+                {
+                    break;
+                }
+                if entry.size_bytes > budget.bounds.max_bytes {
+                    // Larger than this caller's bound: no bounded pass
+                    // can ever fit it, but the plan's own authorization
+                    // may be wider — the operator's unbounded execute
+                    // path is this entry's revisit. A durable `held`
+                    // recorded here would wrongly retire the entry
+                    // under a bound the plan never accepted, so the
+                    // pass reports the hold transiently (the same way
+                    // the candidate phase reports an oversize body)
+                    // and leaves the entry pending.
+                    execution.held.push(HeldBody {
+                        body_id: entry.body_id.clone(),
+                        reason: "exceeds_max_bytes".into(),
+                    });
+                    continue;
+                }
+                if budget
+                    .spent_bytes
+                    .saturating_add(execution.bytes_reclaimed)
+                    .saturating_add(entry.size_bytes)
+                    > budget.bounds.max_bytes
+                {
+                    break;
+                }
+            }
+            attempted_bodies += 1;
             self.execute_entry(
                 &plan.plan_id,
                 &entry.body_id,
@@ -2341,6 +2505,7 @@ impl SqliteStore {
                 &mut execution,
             )?;
         }
+        execution.attempted_bodies = attempted_bodies;
         self.maybe_complete_plan(&plan.plan_id, now_unix_seconds, &mut execution)?;
         Ok(Some(execution))
     }
@@ -2497,7 +2662,7 @@ impl SqliteStore {
                 // second of two concurrent cleanup invocations):
                 // re-read instead of aborting the pass or recording a
                 // false hold.
-                Err(StoreError::ConstraintConflict { .. }) => match self.row_state(body_id)? {
+                Err(StoreError::ConstraintConflict { detail }) => match self.row_state(body_id)? {
                     Some(current) if current == "reclaiming" => {
                         self.delete_and_record_with_pin_recheck(
                             plan_id,
@@ -2509,6 +2674,26 @@ impl SqliteStore {
                             now_unix_seconds,
                             execution,
                         )?;
+                    }
+                    Some(current) if current == "present" => {
+                        // The mark was refused while the row stayed
+                        // `present` — the conflict names an
+                        // eligibility decision (an unresolvable
+                        // category limit), not a lost race. Record the
+                        // hold honestly instead of claiming the body
+                        // was reclaimed.
+                        let reason = format!("unresolvable_limits: {detail}");
+                        self.record_entry_outcome(
+                            plan_id,
+                            body_id,
+                            "held",
+                            &reason,
+                            now_unix_seconds,
+                        )?;
+                        execution.held.push(HeldBody {
+                            body_id: body_id.into(),
+                            reason,
+                        });
                     }
                     Some(_) => {
                         self.record_entry_outcome(
@@ -3091,6 +3276,33 @@ impl workloop_core::store::BodyCatalog for SqliteStore {
         path: &str,
     ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
         self.catalogue_entry_at(category, path)
+    }
+
+    fn body_entries(&self) -> Result<Vec<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT body_id, category, path, bytes, state, pinned \
+                 FROM body_catalog ORDER BY body_id",
+            )
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(map_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?;
+        Ok(rows)
     }
 
     fn register_body(&self, body: &workloop_core::store::NewCatalogBody) -> Result<(), StoreError> {

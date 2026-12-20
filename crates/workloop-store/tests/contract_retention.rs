@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use workloop_store::retention::{CatalogBody, SweepParams};
+use workloop_store::retention::{CatalogBody, CategorySettings, SweepParams};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -24,6 +24,7 @@ fn params() -> SweepParams {
         max_bytes: 1 << 30,
         delete_error_limit: 3,
         protected: Vec::new(),
+        settings: CategorySettings::new(),
     }
 }
 
@@ -858,5 +859,92 @@ fn a_pre_ledger_pin_survives_the_upgrade_and_beats_an_unrelated_clear() {
     let after = store.retention_sweep(&params(), &dir, NOW + 20).unwrap();
     assert_eq!(after.reclaimed.len(), 1);
     assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #330 AC8/INV-006: under pass-bound pressure the sweep never
+/// reclaims pinned bodies or protected paths — they stay `present`,
+/// reported held with their reason — while unpinned eligible bodies
+/// still reclaim and whatever the bound deferred resurfaces on the
+/// next pass.
+#[test]
+fn protected_records_survive_pressure_and_resurface() {
+    let dir = root("pressure-pins");
+    let store = SqliteStore::in_memory(1).unwrap();
+    // A catalog row pointing at the installation's protected file —
+    // deleting it would destroy the catalog the sweep reads.
+    let protected = dir.join("store.sqlite");
+    std::fs::write(&protected, b"db").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "protected-b".into(),
+            category: "cas".into(),
+            path: protected.to_string_lossy().into_owned(),
+            bytes: 4,
+            registered_unix_seconds: NOW - 120,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+    let pinned_path = register(&store, &dir, "pinned-b", NOW - 100, Some(NOW - 10), true, 4);
+    let free_path = register(&store, &dir, "free-b", NOW - 90, Some(NOW - 10), false, 4);
+    let later_path = register(&store, &dir, "later-b", NOW - 80, Some(NOW - 10), false, 4);
+
+    let mut p = params();
+    // One body's worth of delete budget per pass — every later
+    // candidate is a pressure decision.
+    p.max_bytes = 4;
+    p.protected = vec![protected.clone()];
+    let report = store.retention_sweep(&p, &dir, NOW).unwrap();
+    assert!(report.ran);
+    // The pin and the protected path survive: files stay, the rows
+    // keep `present`, and the holds are reported, never silent.
+    assert!(pinned_path.exists());
+    assert_eq!(store.body_state("pinned-b").unwrap().unwrap().0, "present");
+    assert!(protected.exists());
+    assert_eq!(
+        store.body_state("protected-b").unwrap().unwrap().0,
+        "present"
+    );
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "pinned-b" && h.reason == "pinned"),
+        "{:?}",
+        report.held
+    );
+    assert!(
+        report
+            .held
+            .iter()
+            .any(|h| h.body_id == "protected-b" && h.reason == "protected_path"),
+        "{:?}",
+        report.held
+    );
+    // The bound spent itself on the oldest reclaimable body; the
+    // deferral is reported, never silent.
+    assert!(!free_path.exists());
+    assert_eq!(store.body_state("free-b").unwrap().unwrap().0, "reclaimed");
+    assert_eq!(report.reclaimed.len(), 1);
+    assert_eq!(
+        report.eligible_remaining, 1,
+        "later-b waits for the next pass"
+    );
+
+    // The deferred work resurfaces on the next pass — and the pin and
+    // the protected path still hold under the same pressure.
+    let second = store.retention_sweep(&p, &dir, NOW + 20).unwrap();
+    assert!(second.ran);
+    assert_eq!(second.reclaimed.len(), 1);
+    assert!(!later_path.exists());
+    assert_eq!(store.body_state("later-b").unwrap().unwrap().0, "reclaimed");
+    assert!(pinned_path.exists());
+    assert_eq!(store.body_state("pinned-b").unwrap().unwrap().0, "present");
+    assert!(protected.exists());
+    assert_eq!(
+        store.body_state("protected-b").unwrap().unwrap().0,
+        "present"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

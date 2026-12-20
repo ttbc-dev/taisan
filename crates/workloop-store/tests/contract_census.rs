@@ -4,17 +4,30 @@
 
 use std::collections::BTreeSet;
 
+use workloop_core::arm::{ArmRequest, ArmSource, BindingProvenance, ChangeBinding, arm_review};
 use workloop_core::census::{
     AnomalyCensus, CensusBounds, FindingOwnership, JudgmentWaitItem, OrphanedFinding,
     SourceGateItem, anomaly_census,
 };
 use workloop_core::command::*;
+use workloop_core::coverage::{CoverageClass, ReviewCoverage};
 use workloop_core::domain::*;
+use workloop_core::executor::{
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields,
+    ExecutorCollection, ExecutorCollectionRecord, ExecutorCollectionState, ExecutorCommandV1,
+    ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReconcile, OperationKind,
+    VerificationRunRecord, collection_digest, item_content_digest,
+};
 use workloop_core::identity::*;
 use workloop_core::observation::*;
+use workloop_core::ports::ProcessEvidence;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
-use workloop_store::sqlite::SqliteStore;
+use workloop_core::worker::{WorkerRequestExport, WorkerRequestExportState};
+use workloop_store::retention::{
+    CategoryLimits, CategorySettings, PinState, PlanBounds, RetainedBody,
+};
+use workloop_store::sqlite::{RunLeaseOwner, SqliteStore};
 
 const NOW: i64 = 1_700_000_000;
 
@@ -1230,4 +1243,1044 @@ fn census_is_read_only() {
         .unwrap();
     assert_eq!(before, after, "census must not allocate sequence");
     assert_eq!(commands_before, commands_after, "census records nothing");
+}
+
+// --- #330: the reconciler census counts every record store ----------
+
+fn class_count<'a>(c: &'a AnomalyCensus, name: &str) -> &'a workloop_core::census::RecordClassItem {
+    c.record_classes
+        .items
+        .iter()
+        .find(|i| i.class == name)
+        .unwrap_or_else(|| panic!("record_classes lacks {name}: {:?}", c.record_classes))
+}
+
+fn executor_identity(request_id: &str) -> ExecutorIdentity {
+    ExecutorIdentity {
+        installation_id: "install-a".into(),
+        endpoint_id: "executor-a".into(),
+        endpoint_identity_digest: "a".repeat(64),
+        bound_incarnation_id: "boot-7f1c".into(),
+        request_id: request_id.into(),
+        invocation_id: format!("inv-{request_id}"),
+        request_digest: "b".repeat(64),
+    }
+}
+
+fn executor_binding(request_id: &str) -> ExecutorBinding {
+    ExecutorBinding::new(ExecutorBindingFields {
+        installation_id: "install-a".into(),
+        endpoint_id: "executor-a".into(),
+        endpoint_identity_digest: "a".repeat(64),
+        bound_incarnation_id: "boot-7f1c".into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "e".repeat(64),
+        launch_config_digest: "c".repeat(64),
+        request_id: request_id.into(),
+        invocation_id: format!("inv-{request_id}"),
+        request_digest: "b".repeat(64),
+        deadline_unix_ms: 1_800_000_000_000,
+        limits: ExecutorLimits {
+            max_input_bytes: 4 * 1024 * 1024,
+            max_output_bytes: 4 * 1024 * 1024,
+            max_item_count: 64,
+            operation_timeout_ms: 3_600_000,
+        },
+    })
+    .expect("binding seals")
+}
+
+/// INV-002: the reconciler census counts non-terminal records across
+/// every record store — the executor ledger, intake, retention, the
+/// run lease, exports, review arms — not only records attached to a
+/// Work. Every inventory class appears in the section, each seeded
+/// class reports its live count, and an unseeded class reports `0`.
+#[test]
+fn the_reconciler_census_counts_every_record_store() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let dir = std::env::temp_dir().join(format!("workloop-census-classes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // A gated Work (needs_check) plus a live execution, an unresolved
+    // invocation, and a pending dispatch request.
+    let (_w_gated, _e_gated) = submit_with_sources(
+        &store,
+        "gate",
+        vec![SourceSnapshot {
+            issue: IssueRef {
+                repository: repo(),
+                issue: IssueId::trusted("42"),
+                display_number: Some(42),
+            },
+            source_revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+    );
+    let (w, eid) = submit(&store, "w");
+    // A settled Execution carries the discharged stop-intent row
+    // below: a resolved invocation under it re-proves nothing once
+    // the Execution is terminal — the intent is bookkeeping only.
+    let (_w_settled, e_settled) = submit(&store, "w-settled");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e_settled)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let request_id = format!("{}:inv:0", eid.0);
+    let invocation_id = InvocationId("inv-pending".into());
+    store
+        .transact(|tx| {
+            // Sequence stamps for the durable rows below, allocated up
+            // front so no `alloc_seq` call nests inside `apply`.
+            let mut seqs = (0..11)
+                .map(|_| tx.alloc_seq().unwrap())
+                .collect::<Vec<_>>()
+                .into_iter();
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: invocation_id.clone(),
+                    request_id: format!("{}:inv:9", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Running,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: invocation_id.clone(),
+                    identities: vec![],
+                    recorded_seq: seqs.next().unwrap(),
+                },
+            })?;
+            // A resolved invocation's stop intent under a settled
+            // Execution: its proof obligation ended with the settle —
+            // discharged bookkeeping the class count skips.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-done".into()),
+                    request_id: format!("{}:inv:8", eid.0),
+                    execution_id: e_settled.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-done".into()),
+                    identities: vec![],
+                    recorded_seq: seqs.next().unwrap(),
+                },
+            })?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-pending".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PostComment {
+                        change: change(),
+                        expected_head: rev("head-1"),
+                        marker: "marker".into(),
+                        body: "held".into(),
+                    },
+                    payload_digest: "d".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: seqs.next().unwrap(),
+                },
+            })?;
+            tx.apply(&Effect::RecordOutboxHold {
+                action_id: "act-pending".into(),
+                work_id: w.clone(),
+                hold_kind: OutboxHoldKind::Deferred,
+                reason: "tick_deadline".into(),
+            })?;
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: eid.clone(),
+                reason: "capacity".into(),
+                diagnostic: "no free slot".into(),
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: "res-1".into(),
+                    resource: WriteResource::Workspace {
+                        workspace_id: "ws-1".into(),
+                    },
+                    holder: ReservationHolder::External {
+                        actor_id: "op".into(),
+                    },
+                    expires_at_unix_seconds: Some(NOW + 100),
+                },
+            })?;
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: eid.clone(),
+            })?;
+            tx.apply(&Effect::InsertIssueClaims {
+                work_id: w.clone(),
+                issues: vec![IssueRef {
+                    repository: repo(),
+                    issue: IssueId::trusted("7"),
+                    display_number: Some(7),
+                }],
+            })?;
+            tx.apply(&Effect::InsertRecoveryIntent {
+                intent: RecoveryIntent {
+                    intent_id: "ri-1".into(),
+                    work_id: w.clone(),
+                    execution_id: Some(eid.clone()),
+                    kind: "resume".into(),
+                    due_at_unix_seconds: NOW + 60,
+                    generation: 1,
+                    evidence_basis: "seq:1".into(),
+                    state: RecoveryIntentState::Pending,
+                    retirement_reason: None,
+                    retirement_generation: None,
+                    scheduled_seq: seqs.next().unwrap(),
+                },
+            })?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "art-1".into(),
+                    invocation_id: invocation_id.clone(),
+                    request_id: request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-1".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::ExportStarted,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seqs.next().unwrap(),
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: "adopt-1".into(),
+                    work_id: w.clone(),
+                    produced: "prod-1".into(),
+                    base: "base-1".into(),
+                    verification_placement: None,
+                    manifest_digest: "m".repeat(64),
+                    recorded_seq: seqs.next().unwrap(),
+                },
+            })?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: ChangeBinding {
+                    repository: repo(),
+                    change_request: "cr-1".into(),
+                    work_id: w.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seqs.next().unwrap(),
+                },
+                expected_seq: 0,
+            })?;
+            tx.write_review_coverage(&ReviewCoverage {
+                repository: repo(),
+                change: change(),
+                head: rev("cov-head"),
+                class: CoverageClass::NeverRun,
+                decision: "arm:arm-1".into(),
+                work_id: Some(w.clone()),
+                arm_id: Some("arm-1".into()),
+                observed_unix_seconds: NOW,
+                recorded_seq: seqs.next().unwrap(),
+            })?;
+            // The executor ledger: a bound request whose start
+            // operation carries no receipt yet, a collecting
+            // collection, a fenced reconcile cursor, a live
+            // verification run.
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding(&request_id),
+            })?;
+            let command = ExecutorCommandV1::new(
+                executor_identity(&request_id),
+                "op-start",
+                OperationKind::Start,
+                serde_json::json!({"prepared_id": "prep-1"}),
+            )
+            .expect("command seals");
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&command).expect("operation seals"),
+            })?;
+            let entries = vec![CollectionEntry {
+                item_id: "report.json".into(),
+                bytes: 6,
+                content_digest: item_content_digest(b"report"),
+                source: "worker".into(),
+            }];
+            let collection = ExecutorCollection::new(
+                ExecutorCollectionRecord {
+                    request_id: request_id.clone(),
+                    invocation_id: format!("inv-{request_id}"),
+                    collection_id: "col-1".into(),
+                    collection_digest: collection_digest(&entries).expect("digest seals"),
+                    stop_proof: "d".repeat(64),
+                    entries,
+                    artifact_ids: vec![],
+                    report_truncated: false,
+                    log_truncated: false,
+                },
+                ExecutorCollectionState::Collecting,
+                None,
+                seqs.next().unwrap(),
+            )
+            .expect("collection seals");
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection,
+                expected_seq: 0,
+            })?;
+            // A settled reconcile cursor is terminal bookkeeping —
+            // retained in the table, never counted among the
+            // retrying-or-fenced rows. Its request row is consumed so
+            // the pending-request count is undisturbed.
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: "req-settled".into(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: "req-settled".into(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding("req-settled"),
+            })?;
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: "req-settled".into(),
+                    consecutive_faults: 2,
+                    fenced_class: None,
+                    next_attempt_unix_ms: NOW * 1000,
+                    updated_seq: 0,
+                    settled: true,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: NOW * 1000 + 10_000,
+                    updated_seq: 0,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: VerificationRunRecord {
+                    verification_id: "verify/art-1".into(),
+                    artifact_id: "art-1".into(),
+                    endpoint_id: "executor-a".into(),
+                    bound_incarnation_id: "boot-7f1c".into(),
+                    endpoint_identity_digest: "a".repeat(64),
+                    protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                    capabilities_digest: "e".repeat(64),
+                    launch_config_digest: "c".repeat(64),
+                    request_digest: "b".repeat(64),
+                    deadline_unix_seconds: NOW + 600,
+                    phase: "bound".into(),
+                    stop_intent: false,
+                    collection_body: None,
+                    collection_digest: None,
+                    detail: None,
+                    updated_seq: 0,
+                },
+                expected_seq: 0,
+            })?;
+            // The worker-request export that never bound — tolerated
+            // residue the census must still count.
+            tx.apply(&Effect::InsertWorkerRequestExport {
+                export: WorkerRequestExport {
+                    invocation_id: invocation_id.clone(),
+                    request_id: request_id.clone(),
+                    profile_id: "fixture-worker-v0.1".into(),
+                    workspace_root: dir.to_string_lossy().into_owned(),
+                    digest: "f".repeat(64),
+                    state: WorkerRequestExportState::Exported,
+                    process_identity: None,
+                },
+            })?;
+            // The intake store: an open run holding a pending
+            // candidate — neither attached to a lane Work.
+            tx.apply(&Effect::InsertIntakeRun {
+                run: IntakeRun {
+                    run_id: "run-1".into(),
+                    trigger: IntakeTrigger::ScheduledInterval,
+                    selector_id: AdapterId::trusted("ref-selector"),
+                    selector_version: 1,
+                    policy_revision: 7,
+                    settings_revision: Some("set-3".into()),
+                    state: IntakeRunState::Open,
+                    detail_code: None,
+                    request_payload: br#"{"schema_version":1}"#.to_vec(),
+                    request_digest: "req-1".into(),
+                    owner_pid: 4242,
+                    owner_started_at: "Mon Jan  1 00:00:00 2024".into(),
+                    owner_nonce: format!("nonce-{}", eid.0),
+                    created_unix_seconds: NOW,
+                    finished_unix_seconds: None,
+                    recorded_seq: seqs.next().unwrap(),
+                },
+            })?;
+            tx.apply(&Effect::AdmitIntakeBatch {
+                run_id: "run-1".into(),
+                candidates: vec![IntakeCandidate {
+                    run_id: "run-1".into(),
+                    ordinal: 0,
+                    proposal_key: "pk-1".into(),
+                    replay_key: "proposal/ref-selector:pk-1".into(),
+                    payload: br#"{"schema_version":1}"#.to_vec(),
+                    payload_digest: "p-1".into(),
+                    status: IntakeCandidateStatus::Pending,
+                    status_reason: None,
+                    command_id: None,
+                    work_id: None,
+                    committed_seq: None,
+                    recorded_seq: seqs.next().unwrap(),
+                }],
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    // A pending review arm, recorded through the same entry point a
+    // webhook event takes.
+    arm_review(
+        &store,
+        &config(),
+        &ArmRequest {
+            change: change(),
+            event_head: rev("arm-head"),
+            source: ArmSource::Webhook,
+            author: Some("human-author".into()),
+            delivery: None,
+            emitted_at_unix_seconds: Some(NOW),
+            source_branch: None,
+            target_branch: Some("main".into()),
+            base: None,
+            target_revision: None,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The retention store: a live catalog body plus an open reclaim
+    // plan with a pending entry.
+    let body_path = dir.join("body-1");
+    std::fs::write(&body_path, vec![0u8; 8]).unwrap();
+    store
+        .register_retained_body(&RetainedBody {
+            body_id: "body-1".into(),
+            category: "cas".into(),
+            size_bytes: 8,
+            created_at: NOW - 10_000,
+            pin_state: PinState::None,
+            path: "body-1".into(),
+        })
+        .unwrap();
+    let mut settings = CategorySettings::new();
+    settings.insert("cas".into(), CategoryLimits::new(Some(100), None));
+    let plan = store
+        .reclaim_plan_create(
+            &settings,
+            &PlanBounds {
+                max_bodies: 256,
+                max_bytes: 1 << 30,
+            },
+            &dir,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(plan.status, "open");
+
+    // The run lease: a live holder.
+    let lease_owner = RunLeaseOwner {
+        pid: 4242,
+        started_at: "Mon Jan  1 00:00:00 2024".into(),
+        nonce: format!("nonce-{}", plan.plan_id),
+    };
+    store
+        .acquire_run_lease(
+            &lease_owner,
+            |id| ProcessEvidence::Alive {
+                identity: id.clone(),
+            },
+            NOW,
+        )
+        .expect("the lease acquires");
+
+    // An unjudged sealed round.
+    seal_review(&store, &w, "sha-classes", &["f-1"], Some(&eid), NOW);
+
+    let c = census(&store);
+    assert!(c.record_classes.applicable);
+    for item in &c.record_classes.items {
+        assert!(
+            item.error.is_none(),
+            "{} read failed: {:?}",
+            item.class,
+            item.error
+        );
+        assert!(item.count.is_some());
+    }
+    let counts: std::collections::BTreeMap<&str, usize> = c
+        .record_classes
+        .items
+        .iter()
+        .map(|i| (i.class.as_str(), i.count.unwrap()))
+        .collect();
+    for class in workloop_core::ownership::RECORD_CLASSES {
+        assert!(
+            counts.contains_key(class.name),
+            "inventory class {} missing from the census",
+            class.name
+        );
+    }
+    assert_eq!(counts["works_source_gate"], 1);
+    assert_eq!(counts["executions_nonterminal"], 2);
+    assert_eq!(counts["invocations_unresolved"], 1);
+    assert_eq!(counts["invocation_requests_pending"], 1);
+    assert_eq!(counts["resource_reservations_held"], 1);
+    assert_eq!(counts["capacity_slots_held"], 1);
+    assert_eq!(counts["outbox_holds"], 1);
+    assert_eq!(counts["host_action_intents"], 1);
+    assert_eq!(counts["stop_intents"], 1);
+    assert_eq!(counts["artifact_handoffs"], 1);
+    assert_eq!(counts["adopted_artifacts"], 1);
+    assert_eq!(counts["deferrals"], 1);
+    assert_eq!(counts["run_lease"], 1);
+    assert_eq!(counts["recovery_intents"], 1);
+    assert_eq!(counts["body_catalog"], 1);
+    assert_eq!(counts["worker_request_exports"], 1);
+    assert_eq!(counts["bound_requests"], 1);
+    assert_eq!(counts["executor_collections"], 1);
+    assert_eq!(counts["executor_reconcile_cursors"], 1);
+    assert_eq!(counts["verification_runs"], 1);
+    assert_eq!(
+        counts["reclaim_plans"], 2,
+        "one open plan plus its pending entry"
+    );
+    assert_eq!(counts["intake_runs"], 1);
+    assert_eq!(counts["intake_candidates"], 1);
+    assert_eq!(counts["review_arms"], 1);
+    assert_eq!(counts["review_coverage"], 1);
+    assert_eq!(
+        counts["issue_claims"], 2,
+        "the gated submit's declared-source claim plus the manual claim"
+    );
+    assert_eq!(counts["unjudged_rounds"], 1);
+
+    store.release_run_lease(&lease_owner).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// INV-005: a dispatch-pending request and a fenced reconcile cursor
+/// both count in the census — the pending request class and the
+/// fenced/retrying cursor class are visible, never silently parked.
+#[test]
+fn fenced_and_pending_requests_are_counted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit(&store, "pending");
+    let request_id = format!("{}:inv:0", eid.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.clone(),
+                    work_id: _w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding(&request_id),
+            })?;
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: request_id.clone(),
+                    consecutive_faults: 5,
+                    fenced_class: Some("unreachable".into()),
+                    next_attempt_unix_ms: NOW * 1000 + 10_000,
+                    updated_seq: 0,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "invocation_requests_pending").count,
+        Some(1)
+    );
+    let cursor = class_count(&c, "executor_reconcile_cursors");
+    assert_eq!(cursor.count, Some(1));
+    // The fenced cursor is a retrying row with its attention path —
+    // never silently parked outside every revisitor.
+    assert!(
+        cursor
+            .revisit
+            .contains(&workloop_core::ownership::Revisit::Attention)
+    );
+}
+
+/// A binding committed before any operation row — the insert lands
+/// separately ahead of dispatch — is stranded bound state the
+/// `bound_requests` class counts. A consumed request's binding is
+/// discharged bookkeeping and never counted.
+#[test]
+fn a_binding_without_operations_on_a_pending_request_is_counted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, eid) = submit(&store, "bind");
+    let stranded = format!("{}:inv:0", eid.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: stranded.clone(),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: executor_binding(&stranded),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "bound_requests").count,
+        Some(1),
+        "a pending request's unoperated binding is a non-terminal bound request"
+    );
+}
+
+/// INV-010: an `exported`-never-`bound` worker_request_export is
+/// tolerated residue — never a stop proof, never deleted — but the
+/// census counts it so the stranded record is visible.
+#[test]
+fn unbound_exports_are_counted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit(&store, "exp");
+    let (_w2, eid2) = submit(&store, "exp2");
+    store
+        .transact(|tx| {
+            for (n, eid, state) in [
+                ("exp-stranded", &eid, WorkerRequestExportState::Exported),
+                ("exp-bound", &eid2, WorkerRequestExportState::Bound),
+            ] {
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: Invocation {
+                        id: InvocationId(format!("inv-{n}")),
+                        request_id: format!("{}:{n}", eid.0),
+                        execution_id: eid.clone(),
+                        role: InvocationRole::Coding,
+                        state: InvocationState::Running,
+                        process_identity: None,
+                        required_artifacts: vec![],
+                        evidence_refs: vec![],
+                        descendants: vec![],
+                    },
+                })?;
+                tx.apply(&Effect::InsertWorkerRequestExport {
+                    export: WorkerRequestExport {
+                        invocation_id: InvocationId(format!("inv-{n}")),
+                        request_id: format!("{}:{n}", eid.0),
+                        profile_id: "fixture-worker-v0.1".into(),
+                        workspace_root: "/tmp/x".into(),
+                        digest: "f".repeat(64),
+                        state,
+                        process_identity: (state == WorkerRequestExportState::Bound)
+                            .then(|| "4242@boot".to_string()),
+                    },
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "worker_request_exports").count,
+        Some(1),
+        "only the stranded exported row counts"
+    );
+    // It is still there — counted, never reclaimed.
+    assert_eq!(
+        store
+            .transact(|tx| tx.worker_request_exports())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// INV-004 (round-2 finding): a Work whose review_rounds row is
+/// undecodable fails the whole `rounds_for_work` read, so the
+/// unjudged count cannot be proven — the class reports `error`
+/// instead of a numeric count that silently omits the unreadable
+/// Work. Other classes still count; per-class failure isolation is
+/// the census's contract.
+#[test]
+fn an_unreadable_round_table_surfaces_as_a_class_error() {
+    let unique = format!(
+        "taisan-census-unjudged-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit(&store, "ur");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // A round row whose `target` payload is not JSON: the typed
+        // read of the whole round table for this work fails.
+        conn.execute(
+            "INSERT INTO review_rounds (id, work_id, target, source, \
+             completeness, set_digest, generation, seq) VALUES \
+             ('round-bad', ?1, 'not-json', 'reviewer', 'complete', 'd', 1, 999997)",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "review_rounds"
+        )),
+        "the unreadable round table is reported: {c:?}"
+    );
+    let class = class_count(&c, "unjudged_rounds");
+    assert!(class.count.is_none(), "{class:?}");
+    assert!(
+        class.error.is_some(),
+        "the failed read reports as a class error, never a count: {class:?}"
+    );
+    // Other classes still report their counts — one class's read
+    // failure never masks the rest of the inventory.
+    assert!(class_count(&c, "works_source_gate").count.is_some());
+    assert!(class_count(&c, "review_arms").count.is_some());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Round-9 finding: the unjudged_rounds class counts over three
+/// tables — a failed read of `finding_occurrences` or
+/// `round_judgments` for a scanned round makes the count unprovable
+/// the same way an unreadable `review_rounds` table does, so the
+/// class reports error, never a numeric count.
+#[test]
+fn an_unreadable_occurrence_or_judgment_surfaces_as_a_class_error() {
+    let unique = format!(
+        "taisan-census-perround-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit(&store, "pr-occ");
+    let (work_id2, _eid2) = submit(&store, "pr-judg");
+    seal_round_raw(&store, &work_id, "obj-occ", "complete", &["k1"]);
+    seal_round_raw(&store, &work_id2, "obj-judg", "complete", &["k1"]);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // A BLOB in a TEXT-typed column defeats the typed read of the
+        // occurrence row — `occurrences` for this round fails.
+        conn.execute(
+            "UPDATE finding_occurrences SET source_key = x'00ff' \
+             WHERE round_id IN (SELECT id FROM review_rounds WHERE work_id = ?1)",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+        // A non-JSON `decisions` payload defeats the typed judgment
+        // read for this round.
+        let round_id2: String = conn
+            .query_row(
+                "SELECT id FROM review_rounds WHERE work_id = ?1",
+                rusqlite::params![work_id2.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO round_judgments (id, work_id, round_id, \
+             set_digest, decisions, actor_id, seq) VALUES \
+             ('judg-bad', ?1, ?2, 'd', 'not-json', 'actor', 999997)",
+            rusqlite::params![work_id2.0, round_id2],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "finding_occurrences"
+        )),
+        "the unreadable occurrence read is reported: {c:?}"
+    );
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::UnreadableRecord { record, .. } if record == "round_judgments"
+        )),
+        "the unreadable judgment read is reported: {c:?}"
+    );
+    let class = class_count(&c, "unjudged_rounds");
+    assert!(class.count.is_none(), "{class:?}");
+    assert!(
+        class.error.is_some(),
+        "a per-round read failure reports as a class error, never a count: {class:?}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// INV-002 (round-3 finding): `source_gate = unavailable` is a hold
+/// state — "a hold, not proof of unchanged content" per the
+/// SourceGate docs — so the works_source_gate record class counts it
+/// and the inventory shape names it (changed|needs_check|unavailable).
+#[test]
+fn an_unavailable_source_gate_counts() {
+    let unique = format!(
+        "taisan-census-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, _eid) = submit_with_sources(
+        &store,
+        "gate-unavailable",
+        vec![SourceSnapshot {
+            issue: IssueRef {
+                repository: repo(),
+                issue: IssueId::trusted("7"),
+                display_number: Some(7),
+            },
+            source_revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+    );
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE works SET source_gate='unavailable' WHERE id=?1",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "works_source_gate").count,
+        Some(1),
+        "the unavailable gate is a hold the class counts: {c:?}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// INV-002 (round-3 finding): every coverage class but `covered`
+/// names an uncovered head the §6 scan re-arms, retargets, or
+/// re-evaluates — failed/incomplete/declined rows are live position
+/// records, never terminal bookkeeping. The review_coverage record
+/// class counts all five non-covered classes.
+#[test]
+fn uncovered_coverage_rows_count() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    store
+        .transact(|tx| {
+            for (i, class) in [
+                CoverageClass::Covered,
+                CoverageClass::NeverRun,
+                CoverageClass::InFlight,
+                CoverageClass::Failed,
+                CoverageClass::Incomplete,
+                CoverageClass::Declined,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let recorded_seq = tx.alloc_seq().unwrap();
+                tx.write_review_coverage(&ReviewCoverage {
+                    repository: repo(),
+                    change: change(),
+                    head: rev(&format!("head-{i}")),
+                    class: *class,
+                    decision: "arm:arm-1".into(),
+                    work_id: None,
+                    arm_id: None,
+                    observed_unix_seconds: NOW,
+                    recorded_seq,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "review_coverage").count,
+        Some(5),
+        "every non-covered coverage row counts: {c:?}"
+    );
+}
+
+/// Round-6 finding: a resolved invocation's stop intent is still
+/// awaiting its proof while the bound Execution is non-terminal —
+/// the settle pass re-proves the recorded identities on resolved
+/// invocations, and an unproven one blocks that settle. Only a
+/// resolved invocation under a terminal Execution is discharged.
+#[test]
+fn a_resolved_invocations_intent_counts_until_the_execution_settles() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit(&store, "si-live");
+    let (_w2, e_dead) = submit(&store, "si-dead");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e_dead)?.unwrap();
+            e.state = ExecutionState::Cancelled;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let live_seq = tx.alloc_seq()?;
+            let dead_seq = tx.alloc_seq()?;
+            // A resolved invocation under the still-settling
+            // Execution — its intent is still awaiting proof.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-live".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-live".into()),
+                    identities: vec![],
+                    recorded_seq: live_seq,
+                },
+            })?;
+            // A resolved invocation under a terminal Execution —
+            // discharged bookkeeping, never counted.
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-settled".into()),
+                    request_id: format!("{}:inv:0", e_dead.0),
+                    execution_id: e_dead.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertStopIntent {
+                intent: StopIntent {
+                    invocation_id: InvocationId("inv-settled".into()),
+                    identities: vec![],
+                    recorded_seq: dead_seq,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    assert_eq!(
+        class_count(&c, "stop_intents").count,
+        Some(1),
+        "only the still-settling execution's intent counts: {c:?}"
+    );
 }
