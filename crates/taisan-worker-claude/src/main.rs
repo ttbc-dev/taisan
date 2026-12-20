@@ -1743,8 +1743,10 @@ fn write_report(
         },
     });
     // The manifest lands inside the workspace first: under remote
-    // custody the produced commit must carry it, so the manifest
-    // write precedes the commit the produced head is measured after.
+    // custody the produced head is measured after the sweep commit,
+    // so the manifest write precedes it (the sweep then drops the
+    // slot from the index — the manifest rides `out/artifact.json`,
+    // never the produced commit).
     write_artifact_manifest(
         request,
         workspace,
@@ -1753,8 +1755,7 @@ fn write_report(
         adapter,
     );
     if let Some(produced) = finish_remote_produced(request, workspace) {
-        // The remote produced commit carries the manifest itself —
-        // the report's head claim names the commit collection
+        // The report's head claim names the commit collection
         // actually promotes, so the claim check compares like-for-
         // like. The manifest's embedded `claimed_head` stays the
         // runtime's own head, the mechanical claim it recorded.
@@ -1828,8 +1829,8 @@ fn write_simple_report(
     }
     // The report claims nothing, but the manifest still records the
     // observed HEAD: the handoff file is mechanical evidence, not the
-    // runtime's word. Under remote custody the produced commit still
-    // carries the manifest — a failed run's collection is complete
+    // runtime's word. Under remote custody the manifest still rides
+    // `out/artifact.json` — a failed run's collection is complete
     // only with `handoff.json` beside it.
     write_artifact_manifest(
         request,
@@ -1862,14 +1863,16 @@ fn write_simple_report(
 /// runtime itself committed — and is never rewritten: the collision
 /// is a stderr diagnostic and the supervisor's evidence records the
 /// file it finds, never `Present` for this invocation. Remote custody
-/// is the one exception: the produced commit carries the manifest by
-/// contract, so a successor's checkout holds the *predecessor's*
-/// bound manifest as tracked bytes — shim evidence, not repository
+/// is the one exception where a tracked `artifact.json` can be
+/// overwritten: a chain staged before the manifest moved to
+/// `out/artifact.json` (#788) may leave the *predecessor's* bound
+/// manifest as tracked bytes — shim evidence, not repository
 /// content, which this invocation's own manifest supersedes in the
-/// new produced commit. Any other failed write is a stderr diagnostic
-/// too, not a shim failure: the supervisor's artifact evidence then
-/// records `missing` honestly, while `report.json` still carries the
-/// run's claims.
+/// workspace (the produced sweep then drops the slot from the
+/// index). Any other failed write is a stderr diagnostic too, not a
+/// shim failure: the supervisor's artifact evidence then records
+/// `missing` honestly, while `report.json` still carries the run's
+/// claims.
 fn write_artifact_manifest(
     request: &WorkerRequestV2,
     workspace: &Path,
@@ -1881,7 +1884,7 @@ fn write_artifact_manifest(
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_tracked(workspace) && !tracked_manifest_debris(&path) {
+    if artifact_json_at_head(workspace) && !tracked_manifest_debris(workspace) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1911,8 +1914,9 @@ fn write_artifact_manifest(
 /// and the local supervisor marks every contained launch the same
 /// way — the custody sandbox cannot run the declared checks, so they
 /// defer to the supervisor verification stage and the custody
-/// contract applies: declared outputs live in the produced commit
-/// and `out/handoff.json` names it
+/// contract applies: declared outputs live in the produced commit —
+/// except the reserved manifest slot, which rides
+/// `out/artifact.json` — and `out/handoff.json` names it
 /// (`docs/handoff-manifest-custody.md`). An uncontained local launch
 /// never sees the marker and keeps the workspace-manifest evidence
 /// path.
@@ -1925,12 +1929,15 @@ fn remote_invocation() -> bool {
 /// `HEAD` when nothing moved. `None` for a local launch, a read-only
 /// grant, or a workspace without a resolvable HEAD. Declared outputs
 /// must be committed in the exact produced commit — a dirty
-/// workspace is not produced evidence — so the commit sweeps the
-/// manifest and whatever the runtime left behind, the same shape the
-/// contract's reference worker produces. The author identity rides
-/// the invocation — the managed repo's config is never written. A
-/// git failure is a stderr diagnostic, never a shim failure: the
-/// collection then records the honest absence.
+/// workspace is not produced evidence — so the commit sweeps
+/// whatever the runtime left behind, the same shape the contract's
+/// reference worker produces. The one member never swept is the
+/// reserved manifest slot: the bound manifest rides the collection
+/// channel (`out/artifact.json`), so a produced commit destined for
+/// publication carries no orchestrator evidence (#788). The author
+/// identity rides the invocation — the managed repo's config is
+/// never written. A git failure is a stderr diagnostic, never a shim
+/// failure: the collection then records the honest absence.
 fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option<String> {
     if !remote_invocation() || request.workspace.read_only {
         return None;
@@ -1957,31 +1964,44 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
         eprintln!("handoff: git add failed — produced state may be incomplete");
         return git_rev_parse_head(workspace);
     }
-    // The produced commit must carry the declared manifest —
-    // `add -A` honors `.gitignore`, and a managed repository that
-    // ignores `artifact.json` would otherwise produce a commit the
-    // handoff's descriptor can never resolve. The slot is staged by
-    // force under the same regular-file gate the descriptor
-    // declaration applies, so commit and descriptor cover the same
-    // bytes; anything else (a symlink, a directory, an absent slot)
-    // is left to the plain sweep. `.gitignore` decides repository
-    // content, never evidence.
-    let manifest_regular = fs::symlink_metadata(workspace.join("artifact.json"))
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    // A failed force-add does not abort the commit: the runtime's
-    // staged work is still produced state, and the missing manifest
-    // then resolves `Missing` under the descriptor the handoff
-    // declares — a loud verdict, not a silent no-op.
-    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+    // The produced commit never carries the manifest slot. The slot
+    // is dropped from the index when it is untracked at HEAD — the
+    // shim's own manifest write or a runtime leftover, never
+    // repository content — or when the slot's *committed* bytes are
+    // manifest-shaped: predecessor debris, a runtime-committed
+    // manifest, or the re-staged bytes of a worker `git rm` (the
+    // removal stands — the produced tip carries `D artifact.json`).
+    // A slot committed at HEAD as anything else — a non-manifest
+    // payload, a symlink, a directory — is repository content and
+    // stays; the collection's `Unfulfillable` collision verdict
+    // applies unchanged. The committed tree decides, never the
+    // runtime-writable workspace file: letting the current bytes
+    // classify the slot would let an untrusted runtime launder
+    // tracked content into the debris class and stage a `D` of
+    // repository content. `.gitignore` decides repository content,
+    // never evidence — an ignored slot is never staged, an
+    // un-ignored one is dropped here either way.
+    let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
+    let slot_at_head = artifact_json_at_head(workspace);
+    if slot_staged
+        && (!slot_at_head || tracked_manifest_debris(workspace))
+        && !run(&[
+            "rm",
+            "-qf",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            "artifact.json",
+        ])
+    {
         eprintln!(
-            "handoff: git add of the manifest slot failed — produced state may be incomplete"
+            "handoff: git rm of the manifest slot failed — produced state may carry the slot"
         );
     }
     // `--quiet` exits 1 when the index differs from HEAD — only then
     // is there a produced commit to make.
     let staged = !run(&["diff", "--cached", "--quiet"]);
-    if staged && !run(&["commit", "-qm", "produced artifact manifest"]) {
+    if staged && !run(&["commit", "-qm", "produced workspace state"]) {
         eprintln!("handoff: git commit failed — produced state may be incomplete");
     }
     git_rev_parse_head(workspace)
@@ -1989,11 +2009,14 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
 
 /// `out/handoff.json`: the `taisan.remote.handoff/1` manifest the
 /// endpoint's collection requires for a producing role — the
-/// produced commit plus the descriptor set the produced tree carries.
-/// Remote and writable only; anything that cannot be observed writes
-/// no manifest and the collection records the honest absence, the
-/// same treatment the local supervisor gives a failed manifest
-/// write.
+/// produced commit plus the descriptor set the collection carries.
+/// The declared `artifact.json` slot itself rides the channel as
+/// `out/artifact.json`, never the produced commit (#788): the
+/// descriptor's bytes and digest bind the collected member, and the
+/// produced tree stays free of orchestrator evidence. Remote and
+/// writable only; anything that cannot be observed writes no
+/// manifest and the collection records the honest absence, the same
+/// treatment the local supervisor gives a failed manifest write.
 fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &Path) {
     if !remote_invocation() || request.workspace.read_only {
         return;
@@ -2009,11 +2032,20 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
         .unwrap_or(false);
     if regular {
         match fs::read(&manifest_path) {
-            Ok(bytes) => artifacts.push(HandoffArtifact {
-                path: "artifact.json".into(),
-                bytes: bytes.len() as u64,
-                claimed_sha256: sha256_hex("artifact-v1", &bytes),
-            }),
+            Ok(bytes) => {
+                artifacts.push(HandoffArtifact {
+                    path: "artifact.json".into(),
+                    bytes: bytes.len() as u64,
+                    claimed_sha256: sha256_hex("artifact-v1", &bytes),
+                });
+                // The descriptor bytes travel as their own whitelisted
+                // out member; the workspace file stays uncommitted
+                // evidence. A planted symlink at the out path is
+                // replaced, never followed.
+                if let Err(e) = write_no_follow(&out_dir.join("artifact.json"), &bytes) {
+                    eprintln!("artifact.json out member: {e}");
+                }
+            }
             Err(e) => eprintln!("handoff.json: artifact.json unreadable: {e}"),
         }
     }
@@ -2039,40 +2071,98 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
     }
 }
 
-/// Whether a tracked `artifact.json` is superseded shim evidence
+/// The mode of the committed `HEAD:artifact.json` tree entry, if the
+/// entry exists — the committed tree, not object resolution and not
+/// the index, says whether the slot is repository content. `ls-tree`
+/// answers for every entry type: a gitlink's recorded commit need
+/// not be fetched, where `cat-file -e` would misreport an unfetched
+/// submodule as "absent".
+fn artifact_json_entry_mode(workspace: &Path) -> Option<String> {
+    Command::new("git")
+        .args(["ls-tree", "HEAD", "--", "artifact.json"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().find_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mode = meta.split_whitespace().next()?;
+                (path == "artifact.json").then(|| mode.to_owned())
+            })
+        })
+}
+
+/// Whether `HEAD` carries an `artifact.json` entry at all —
+/// "tracked" for custody purposes means present in the committed
+/// tree: the committed entry is the repository content the runtime
+/// cannot rewrite. A merely staged (index-only) entry is runtime
+/// state the produced sweep can drop, never repository content — the
+/// pre-run sweep's `artifact_json_tracked` keeps the index notion
+/// because it runs before the runtime, where index and HEAD agree.
+fn artifact_json_at_head(workspace: &Path) -> bool {
+    artifact_json_entry_mode(workspace).is_some()
+}
+
+/// Whether the committed `artifact.json` is superseded shim evidence
 /// rather than repository content — only under remote custody, where
-/// the contract itself puts the produced commit's bound manifest in
-/// the tree. A remote successor's checkout then holds the
-/// *predecessor's* manifest as tracked bytes; the format test, not
-/// the bound identity, decides — a re-run of this invocation over its
-/// own committed manifest must rewrite too, and a manifest the
-/// runtime itself committed is overwritten with the shim's mechanical
-/// claims. Any other tracked bytes — a non-manifest payload, a
-/// symlink leaf, or a body beyond the probe bound — stay untouchable
-/// repository content: the refusal stands and the collection's
-/// `Unfulfillable` verdict applies unchanged. A local launch commits
-/// no manifest, so nothing there is debris.
-fn tracked_manifest_debris(path: &Path) -> bool {
+/// a chain staged before the manifest moved to `out/artifact.json`
+/// (#788) may leave the *predecessor's* manifest in the tree as
+/// tracked bytes. The format test on the committed blob, not the
+/// bound identity, decides — a re-run of this invocation over its own
+/// committed manifest must rewrite too, and a manifest the runtime
+/// itself committed is overwritten with the shim's mechanical claims
+/// (the produced sweep then drops the slot from the index). The probe
+/// reads the HEAD blob, never the workspace file: the workspace bytes
+/// are runtime-writable, so letting them classify the slot would let
+/// an untrusted runtime launder tracked content into the debris
+/// class. Any other committed entry — a non-manifest payload, a
+/// symlink (whose blob body is link-target text), or a body beyond
+/// the probe bound — stays untouchable repository content: the
+/// refusal stands and the collection's `Unfulfillable` verdict
+/// applies unchanged. A local launch commits no manifest, so nothing
+/// there is debris.
+fn tracked_manifest_debris(workspace: &Path) -> bool {
     if !remote_invocation() {
         return false;
     }
-    let regular = fs::symlink_metadata(path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !regular {
-        return false;
-    }
-    // The canonical manifest is a few hundred bytes; a tracked file
+    let spec = "HEAD:artifact.json";
+    let cat = |args: &[&str]| -> Option<Vec<u8>> {
+        Command::new("git")
+            .args(args)
+            .arg(spec)
+            .current_dir(workspace)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    // The canonical manifest is a few hundred bytes; a committed blob
     // larger than the probe bound cannot be one — refuse it as
     // content without buffering it.
-    let Ok(bytes) = read_bounded(path, 8192) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
-        .as_deref()
-        == Some("taisan.worker.artifact/1")
+    let bounded = cat(&["cat-file", "-s"])
+        .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+        .is_some_and(|size| size <= 8192);
+    // Only a regular-file entry can be debris: a committed symlink
+    // (mode 120000) stores its link-target text as the blob body, and
+    // a target that happens to be manifest-shaped JSON is still
+    // repository content, never shim debris.
+    let regular_entry = artifact_json_entry_mode(workspace)
+        .is_some_and(|mode| mode == "100644" || mode == "100755");
+    bounded
+        && regular_entry
+        && cat(&["cat-file", "blob"])
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+            })
+            .as_deref()
+            == Some("taisan.worker.artifact/1")
 }
 
 /// Whether the workspace repository tracks `artifact.json` — staged

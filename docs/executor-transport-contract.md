@@ -412,7 +412,15 @@ the request's declared workspace outputs. The coordinator verifies the
 manifest and objects in quarantine. The descriptor set must cover every
 `required_artifacts` entry. An omitted required output is `Missing`. The
 coordinator derives expected artifact digests from files in the exact verified
-produced commit. A Worker digest is a claim. A mismatch against the commit or
+produced commit — with one exception: the reserved `artifact.json`
+manifest slot is declared evidence that never enters the produced commit
+(#788); the Worker writes its bytes as the whitelisted out member
+`out/artifact.json`, the descriptor's `bytes` and `claimed_sha256` bind that
+collected member's body, and a produced commit that still carries a
+manifest-shaped slot alongside the member is refused `Unfulfillable`. A
+collection without the member resolves the slot from the produced-commit
+blob so a tree produced under the earlier contract still verifies. A Worker
+digest is a claim. A mismatch against the evidence or
 a request-pinned `expected_digest` is `Corrupt`. The coordinator rejects a
 foreign or stale identity, malformed or oversized manifest, unsafe path,
 missing object, or invalid closure. `required_artifacts` and
@@ -432,8 +440,10 @@ the entry count is capped by the Invocation's `max_item_count`. A path is a
 UTF-8 slash-separated relative path. The coordinator rejects an empty path,
 an absolute path, a backslash, NUL, an empty component, `.` or `..` component,
 a duplicate path, a symlink, or a path outside the exact required-artifact
-set. The descriptor's `bytes` must equal the size in the produced commit.
-The coordinator computes the content digest from that commit and compares it
+set. The descriptor's `bytes` must equal the evidence body size — the
+produced-commit blob, or for the reserved `artifact.json` slot the
+collected `artifact` member's body.
+The coordinator computes the content digest from that evidence and compares it
 with the Worker claim and any request-pinned expected digest.
 
 ```json
@@ -457,16 +467,21 @@ with the Worker claim and any request-pinned expected digest.
 The collection digest covers sorted entries with `item_id`, byte count,
 content digest, and source object identity. It uses the
 `taisan.executor.collection.v1\0` domain tag. It covers the report, log,
-`handoff.json`, object closure, and any supervisor-issued verification
+`handoff.json`, `checkpoint.json`, the `artifact.json` declared-evidence
+member, object closure, and any supervisor-issued verification
 evidence required by the request. It excludes transport frame boundaries and
 temporary staging paths.
 
 Remote out-directory contents have an explicit whitelist. `report.json`,
 `runtime.log`, and `checkpoint.json` keep their v0.3 meanings. Remote
 `handoff.json` is an additional transfer-metadata member. It is not a Worker
-report, required workspace artifact, or evidence of durable collection. The
+report, required workspace artifact, or evidence of durable collection.
+`artifact.json` is a declared-evidence member carrying the bound manifest
+bytes the `artifact.json` descriptor names — the produced commit never
+carries them (#788). The
 local v0.3 out-directory whitelist remains unchanged. Retention treats
-`handoff.json` as part of the remote Invocation out-directory unit.
+`handoff.json` and `artifact.json` as part of the remote Invocation
+out-directory unit.
 
 Remote verification evidence is a separate supervisor-authorized collection
 item, never a Worker claim. It binds `verification_id`, `artifact_id`, the
