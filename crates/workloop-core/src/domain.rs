@@ -551,6 +551,13 @@ pub enum MaterialProgressSignal {
 
 /// Durable Work-wide usage accounting. Survives restarts and successor
 /// Executions; never decremented by progress.
+///
+/// Consumed automatic seconds are never materialized on this record:
+/// the figure every ceiling gate reads is derived at read time from
+/// `first_dispatch_unix_seconds` and `human_wait_seconds_total`
+/// (`automatic_seconds_used` in `work`). The on-disk
+/// `work_usage.automatic_seconds_used` column is a retired slot kept
+/// for store-format compatibility; nothing reads or writes it (#817).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkUsage {
     pub work_id: WorkId,
@@ -561,8 +568,6 @@ pub struct WorkUsage {
     pub equivalent_failure_streak: u32,
     /// The normalized signature of the last counted failure.
     pub equivalent_signature: Option<String>,
-    /// Cumulative automatic seconds excluding human-decision waiting.
-    pub automatic_seconds_used: u64,
     /// The first dispatch across the whole Execution chain; anchors the
     /// automatic-time accounting.
     pub first_dispatch_unix_seconds: Option<i64>,
@@ -729,7 +734,6 @@ impl WorkUsage {
             transport_retries_used: 0,
             equivalent_failure_streak: 0,
             equivalent_signature: None,
-            automatic_seconds_used: 0,
             first_dispatch_unix_seconds: None,
             last_dispatch_unix_seconds: None,
             last_progress_unix_seconds: None,
