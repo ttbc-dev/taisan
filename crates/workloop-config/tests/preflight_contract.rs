@@ -1011,11 +1011,14 @@ fn probe_refresh_persists_observed_identity_evidence() {
 
 /// An observed identity that differs from the bound actor fails the
 /// probe stage with `credential.actor_mismatch` — the binding is never
-/// retargeted, and nothing is persisted.
+/// retargeted, no evidence is refreshed, and the stale readiness
+/// marker the failed run contradicted is cleared (observed fields
+/// stay as recorded).
 #[test]
 fn probe_identity_mismatch_fails_the_probe_stage_without_rebinding() {
     let setup = clean_setup("probe-mismatch", 1_763_000_000);
-    let before = std::fs::read(&setup.config).unwrap();
+    let before = std::fs::read_to_string(&setup.config).unwrap();
+    let before_profile = parse_profile(&before).unwrap();
     let mut probe = ScriptedProbe::matching();
     probe.logins.get_mut("publication").unwrap().login = "intruder".into();
     let report = {
@@ -1029,14 +1032,27 @@ fn probe_identity_mismatch_fails_the_probe_stage_without_rebinding() {
     let diagnostics = failed(&report, CheckStage::ProbeCapabilities);
     assert_eq!(diagnostics[0].code, "credential.actor_mismatch");
     assert_eq!(diagnostics[0].key, "identity_evidence.publication.login");
-    assert_eq!(
-        std::fs::read(&setup.config).unwrap(),
-        before,
-        "a failing probe persists no refreshed evidence"
-    );
+    let after = parse_profile(&std::fs::read_to_string(&setup.config).unwrap()).unwrap();
+    for role in ["publication", "review"] {
+        assert_eq!(
+            after.identity_evidence[role].probe_unix_seconds, None,
+            "the failed run clears the stale readiness marker for {role}"
+        );
+        assert_eq!(
+            after.identity_evidence[role].login, before_profile.identity_evidence[role].login,
+            "a failing probe never rewrites the observed login for {role}"
+        );
+        assert_eq!(
+            after.identity_evidence[role].observed_unix_seconds,
+            before_profile.identity_evidence[role].observed_unix_seconds,
+            "a failing probe persists no refreshed evidence for {role}"
+        );
+    }
+    let cleared = std::fs::read(&setup.config).unwrap();
 
     // A probe answering outside the pinned context fails closed too —
-    // stage-scoped, config untouched, no rebinding.
+    // stage-scoped, config untouched beyond the already-cleared
+    // marker, no rebinding.
     let mut probe = ScriptedProbe::matching();
     probe.logins.get_mut("review").unwrap().host_instance = "https://other.example".into();
     let report = {
@@ -1050,7 +1066,11 @@ fn probe_identity_mismatch_fails_the_probe_stage_without_rebinding() {
     let diagnostics = failed(&report, CheckStage::ProbeCapabilities);
     assert_eq!(diagnostics[0].code, "identity.context_mismatch");
     assert_eq!(diagnostics[0].key, "identity_evidence.review");
-    assert_eq!(std::fs::read(&setup.config).unwrap(), before);
+    assert_eq!(
+        std::fs::read(&setup.config).unwrap(),
+        cleared,
+        "a second failing probe over cleared evidence writes nothing"
+    );
     let _ = std::fs::remove_dir_all(&setup.dir);
 }
 
@@ -2281,6 +2301,252 @@ fn plain_check_requires_recorded_probe_evidence() {
         report.success,
         "recorded probe evidence satisfies readiness: {report:?}"
     );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict 2a63b1489ef1): a role the record keys with an
+/// explicitly empty capability list is a configured floor of nothing,
+/// not an absent entry — it diverges from a non-empty profile floor
+/// (`capability.floor_mismatch`, profile-only) instead of silently
+/// passing as "no configured floor". Agreement with an empty profile
+/// floor and an absent role key both stay non-divergences.
+#[test]
+fn a_keyed_empty_record_floor_diverges_from_a_non_empty_profile_floor() {
+    let setup = clean_setup("cap-floor-keyed-empty", 1_763_000_000);
+
+    // Keyed `review = []` against the profile's non-empty review
+    // floor: the profile's whole floor is profile-only excess.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert("review".to_string(), Vec::new());
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success, "a keyed empty floor must not pass stage 1");
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    let mismatch = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "capability.floor_mismatch")
+        .expect("the keyed empty floor is a divergence");
+    assert_eq!(mismatch.key, "capabilities.required.review");
+    assert!(
+        mismatch.message.contains("profile-only") && mismatch.message.contains("thread_resolve"),
+        "the profile's excess is named: {}",
+        mismatch.message
+    );
+    assert!(
+        probe.calls.is_empty(),
+        "a divergent floor never reaches the probe"
+    );
+
+    // A keyed empty floor matching an empty profile floor is agreement:
+    // both sides declare a floor of nothing.
+    let text = std::fs::read_to_string(&setup.config).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("discussion = ["))
+        .expect("the profile carries a discussion floor line")
+        .to_string();
+    assert!(
+        line.contains("comment_read"),
+        "the line is the discussion floor: {line}"
+    );
+    let emptied = text.replacen(&line, "discussion = []", 1);
+    std::fs::write(&setup.config, emptied).unwrap();
+    let profile = parse_profile(&std::fs::read_to_string(&setup.config).unwrap()).unwrap();
+    assert!(
+        profile.capabilities.required.discussion.is_empty(),
+        "the profile discussion floor is emptied for this case"
+    );
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert("discussion".to_string(), Vec::new());
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        check(&setup.config, &mut options)
+    };
+    assert_stage(&report, CheckStage::ConfigParse, StageStatus::Pass);
+    let parse = report
+        .stages
+        .iter()
+        .find(|entry| entry.stage == CheckStage::ConfigParse)
+        .expect("the parse stage is reported");
+    assert!(
+        !parse
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "capability.floor_mismatch"),
+        "an empty floor on both sides agrees: {:?}",
+        parse.diagnostics
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict 2a63b1489ef1): a failing `check --probe` clears
+/// any recorded `probe_unix_seconds` readiness marker, so stale
+/// evidence from an earlier passing probe never survives a probe run
+/// that just contradicted it — the next plain `check` refuses
+/// `identity.probe_evidence_absent`. Observed identity fields stay as
+/// recorded, and a config carrying no marker is left byte-identical.
+#[test]
+fn a_failing_probe_clears_a_stale_readiness_marker() {
+    // clean_setup ran a passing probe: both roles carry the marker.
+    let setup = clean_setup("probe-stale-clear", 1_763_000_000);
+    let before = std::fs::read_to_string(&setup.config).unwrap();
+    let profile = parse_profile(&before).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_763_000_000)
+    );
+
+    // A failing probe (denied capability) clears the marker on every
+    // role while keeping the observed identity fields.
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .denied
+        .insert(("publication".into(), "push_ref".into()));
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_900_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    assert_eq!(
+        failed(&report, CheckStage::ProbeCapabilities)[0].code,
+        "capability.denied"
+    );
+    let cleared = std::fs::read_to_string(&setup.config).unwrap();
+    let profile = parse_profile(&cleared).unwrap();
+    for role in ["publication", "review"] {
+        assert_eq!(
+            profile.identity_evidence[role].probe_unix_seconds, None,
+            "the stale marker is cleared for {role}"
+        );
+        assert_eq!(
+            profile.identity_evidence[role].observed_unix_seconds, 1_763_000_000,
+            "the observed fields stay as recorded for {role}"
+        );
+    }
+    assert_eq!(
+        profile.identity_evidence["publication"].login, PUBLISHER,
+        "the observed login is never rewritten by a failing probe"
+    );
+
+    // The next plain check refuses readiness on the cleared evidence.
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success, "no readiness on cleared evidence");
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_absent"
+                    && diagnostic.key == format!("identity_evidence.{role}")
+            }),
+            "the absent marker is named for {role}: {diagnostics:?}"
+        );
+    }
+
+    // A requested `--probe` with no wired backend is a failed probe too:
+    // re-seed a passing marker, then request an unavailable probe.
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_910_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "re-seeded marker: {report:?}");
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Unavailable;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let profile = parse_profile(&std::fs::read_to_string(&setup.config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds, None,
+        "an unavailable probe clears the stale marker too"
+    );
+
+    // A failing probe over a config carrying no marker leaves the file
+    // byte-identical: the clear is a no-op, never a rewrite.
+    let fresh = init_setup("probe-stale-nomarker", 1_763_000_000);
+    let before = std::fs::read(&fresh.config).unwrap();
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .denied
+        .insert(("publication".into(), "push_ref".into()));
+    let report = {
+        let mut options = CheckOptions::new(&fresh.state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&fresh.config, &mut options)
+    };
+    assert!(!report.success);
+    assert_eq!(
+        std::fs::read(&fresh.config).unwrap(),
+        before,
+        "a failed first probe writes nothing"
+    );
+    let _ = std::fs::remove_dir_all(&fresh.dir);
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict follow-up): the marker clear is scoped to a
+/// probe run that reaches the probe stage — an ordered fail-closed
+/// `--probe` run that fails an earlier stage never consults the
+/// adapter, so the recorded marker (a setup-time claim the launch
+/// gate revalidates per dispatch) stays. The failing stage still
+/// stops the plain `check` too, so readiness is never claimed through
+/// the stale marker.
+#[test]
+fn a_probe_run_failing_before_the_probe_stage_leaves_the_recorded_marker() {
+    let setup = clean_setup("probe-early-fail", 1_763_000_000);
+
+    // A missing credential slot fails stage 3 before the probe runs.
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_missing;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    assert_stage(&report, CheckStage::CredentialRefs, StageStatus::Fail);
+    assert_stage(&report, CheckStage::ProbeCapabilities, StageStatus::NotRun);
+    assert!(
+        probe.calls.is_empty(),
+        "a run failing before the probe stage never consults the adapter"
+    );
+    let profile = parse_profile(&std::fs::read_to_string(&setup.config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_763_000_000),
+        "the recorded marker stays when the probe never ran"
+    );
+
+    // The plain check fails the same earlier stage, so the standing
+    // marker never carries a readiness claim on its own.
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_missing;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    assert_stage(&report, CheckStage::CredentialRefs, StageStatus::Fail);
     let _ = std::fs::remove_dir_all(&setup.dir);
 }
 

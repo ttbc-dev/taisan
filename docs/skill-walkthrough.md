@@ -55,7 +55,7 @@ $ export TAISAN_TEST_TOKEN=walkthrough-credential-value
 ```
 
 ```text
-$ taisan init --endpoint https://github.com --repo acme/tool:publication --role publication:taisan-publisher:env:TAISAN_TEST_TOKEN --observe publication:taisan-publisher@https://github.com/acme/tool --egress crates.io
+$ taisan init --endpoint https://github.com --repo acme/tool:publication --role publication:matrix-publisher:env:TAISAN_TEST_TOKEN --observe publication:matrix-publisher@https://github.com/acme/tool --egress crates.io
 {
   "schema_version": "1",
   "status": "accepted",
@@ -169,9 +169,9 @@ prove the bound actor, so the identity read is `capability.unknown`
 and every capability the launch gate would ask reports per-axis
 diagnostics (`#837`: support and grant are independent — `mark_ready`
 surfaces `unsupported` on the support axis AND `unknown` on the grant
-axis rather than one collapsed verdict). A failed probe writes
-nothing — no `probe_unix_seconds` is recorded, so the next plain
-`check` still refuses readiness.
+axis rather than one collapsed verdict). A failed probe records no
+`probe_unix_seconds` — and clears any marker a previous passing probe
+recorded — so the next plain `check` still refuses readiness.
 
 ```text
 $ taisan check --probe

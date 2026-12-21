@@ -301,6 +301,50 @@ fn walkthrough_doc_check_every_step_section_carries_verbatim_captured_cli_output
     );
 }
 
+/// The walkthrough claims every step section carries verbatim captured
+/// output from a single verification run, so the command line that
+/// produced the setup transcripts and the transcripts themselves must
+/// name the same bound actor — a walkthrough whose `init` echo binds one
+/// actor while the captured `check`/`--probe` envelopes answer another
+/// is not a verbatim single-run transcript (shadow verdict
+/// 2a63b1489ef1: the init echo said `taisan-publisher` while the
+/// captured transcripts answered `matrix-publisher`).
+#[test]
+fn walkthrough_init_command_binds_the_actor_the_captured_transcripts_name() {
+    let doc = include_str!("../../../docs/skill-walkthrough.md");
+    let secs = sections(doc);
+    let (_, body) = secs
+        .iter()
+        .find(|(h, _)| h.to_ascii_lowercase().contains("setup"))
+        .expect("walkthrough has a setup section");
+    // The actor the captured diagnostic transcript names.
+    let named = {
+        let start = body
+            .find("bound role actor '")
+            .expect("the captured check transcript names the bound actor");
+        let rest = &body[start + "bound role actor '".len()..];
+        let end = rest.find('\'').expect("the named actor is quoted");
+        rest[..end].to_string()
+    };
+    assert!(!named.is_empty(), "the named actor is not empty");
+    let init_line = body
+        .lines()
+        .find(|line| line.starts_with("$ taisan init "))
+        .expect("the setup section carries the init command line");
+    assert!(
+        init_line.contains(&format!("publication:{named}:env:TAISAN_TEST_TOKEN")),
+        "the init command binds the transcript's actor '{named}': {init_line}"
+    );
+    assert!(
+        init_line.contains(&format!("publication:{named}@https://github.com/acme/tool")),
+        "the init command observes the transcript's actor '{named}': {init_line}"
+    );
+    assert!(
+        !init_line.contains("taisan-publisher"),
+        "the init command no longer binds a different actor than the transcripts"
+    );
+}
+
 /// The finding scenario, as a fixture: a recovery section whose
 /// fresh-key and `command-result` transcripts were deleted (leaving
 /// only the `run --once` transcript) or whose recovered `work_id` was

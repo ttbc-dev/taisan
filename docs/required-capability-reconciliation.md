@@ -131,7 +131,10 @@ is `capability.floor_mismatch` naming the role and each side's excess.
 Roles without a record floor entry do not compare: an absent record —
 or an absent `capabilities_required.<role>` — means no configured
 floor, the gate composes the structural floor only, and there is
-nothing to diverge from.
+nothing to diverge from. Presence of the role key is what decides the
+comparison, not emptiness: a role keyed with an explicitly empty list
+(`review = []`) declares a floor of nothing and diverges from any
+non-empty profile floor, rather than passing as an absent entry.
 
 ### D-3 — Stage-8 question set parity
 
@@ -163,9 +166,17 @@ per bound role at stage 2, reported `identity.probe_evidence_absent`
 ("init observed it once; a passing `check --probe` recorded it").
 Bootstrap is ordered: `--probe` exempts the marker check so the run
 that produces it can pass, then subsequent plain `check` reads the
-recorded evidence. A bound role whose adapter has no probe backend
+recorded evidence. A `check --probe` run that reaches the probe stage
+and fails clears any recorded marker (only the marker — observed
+fields stay), so stale evidence from an earlier passing probe never
+survives a probe run that just contradicted it and a later plain
+`check` still refuses readiness; a `--probe` run that fails an earlier
+stage never consults the adapter and leaves the recorded marker
+standing (readiness is a setup-time claim the launch gate revalidates
+per dispatch, D-7). A bound role whose adapter has no probe backend
 fails closed — readiness cannot be claimed for it, matching the
-stage-8 `capability.unknown` posture.
+stage-8 `capability.unknown` posture, and a requested `--probe` with no
+backend also clears a stale marker.
 
 ### D-6 — HC-OPT-04 (`inline_comment`) disposition: not required by the current review lifecycle
 

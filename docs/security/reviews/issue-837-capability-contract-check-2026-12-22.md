@@ -106,3 +106,53 @@
 the support/grant axis separation, records readiness evidence only on
 a passing probe, and introduces no new credential, mount, env, or
 file-write surface. All findings are resolved in the same change.
+
+## Follow-up round — shadow verdict 2a63b1489ef1 (e555606ca889)
+
+The PR-branch shadow review of the landed change reported four
+findings; dispositions and the fixes in this round:
+
+- **security — a failed `check --probe` left a stale `probe_unix_seconds`
+  marker** (preflight.rs). **Defect; fixed.** The refresh gate already
+  refused to stamp evidence on a failing run, but a marker recorded by
+  an *earlier* passing probe survived a later failing probe, so a plain
+  `check` afterwards still passed readiness on contradicted evidence.
+  Fix: a failing probe run (including a requested `--probe` with no
+  wired backend) now clears every recorded marker via
+  `clear_probe_readiness` — the same atomic, loader-validated rewrite
+  path the refresh uses, marker-only (observed identity fields stay),
+  no-op byte-identical when no marker exists, and a clear failure
+  surfaces as `identity.evidence_refresh` without turning the failed
+  run into a pass. Test
+  `a_failing_probe_clears_a_stale_readiness_marker` pins the clear, the
+  observed-field retention, the unavailable-backend clear, and the
+  byte-identical no-op.
+- **bug — a record floor entry keyed with an empty list bypassed
+  `capability.floor_mismatch`** (preflight.rs). **Defect; fixed.** The
+  comparison tested `record_names.is_empty()`, conflating a keyed
+  `review = []` floor-of-nothing with an absent entry, so it silently
+  diverged from a non-empty profile floor. Fix: presence of the role
+  key decides the comparison, not emptiness. Test
+  `a_keyed_empty_record_floor_diverges_from_a_non_empty_profile_floor`
+  pins the divergence, the both-sides-empty agreement, and that an
+  absent role key stays a non-divergence.
+- **docs — stage-8 text overclaimed probe parity**
+  (installation-config.md). **Defect; fixed.** The text claimed the
+  probe asks "the same union the launch gate asks" and "proves exactly
+  what dispatch will demand" for every bound role, contradicting the
+  design note's accepted F-7 asymmetry (`publication` has no
+  launch-side floor consumer). Fix: the text now states the union
+  matches the launch-gate composition for the lanes that have one and
+  names the F-7 asymmetry explicitly.
+- **docs — walkthrough init echo bound a different actor than the
+  captured transcripts** (skill-walkthrough.md). **Defect; fixed.** The
+  captured setup transcripts name `matrix-publisher`; the init command
+  echo bound `taisan-publisher`, breaking the verbatim single-run
+  claim. Fix: the command line now binds the captured run's actor, and
+  `walkthrough_init_command_binds_the_actor_the_captured_transcripts_name`
+  pins the consistency so a rewritten echo fails the doc check.
+
+No new credential, mount, env, or file-write surface is introduced by
+this round: `clear_probe_readiness` writes only the installation-owned
+config under the existing atomic publish path, and the new diagnostics
+name roles, capabilities, and config keys only.

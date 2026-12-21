@@ -519,7 +519,9 @@ fn profile_required<'a>(required: &'a RequiredCapabilities, role: &str) -> &'a [
 ///   contract than dispatch demands. Only roles the record actually
 ///   keys compare: an absent record — or a role without a record
 ///   floor entry — composes no configured floor, so there is nothing
-///   to diverge from.
+///   to diverge from. A role keyed with an explicitly empty list
+///   (`review = []`) *is* keyed — it declares a floor of nothing, and
+///   that diverges from any non-empty profile floor.
 fn stage_capability_requirements(
     profile: &Profile,
     record_required: Option<&BTreeMap<String, Vec<String>>>,
@@ -572,16 +574,14 @@ fn stage_capability_requirements(
         // versa) is a divergence; a role with no record floor entry
         // composes nothing beyond the structural floor — "absent
         // entries mean no configured floor" — so there is nothing to
-        // diverge from. The comparison resolves names to capabilities:
-        // vocabulary aliases (`mark_ready`/`ready`) name the same
-        // capability, so equivalent spellings are not a divergence.
-        let record_names: Vec<&str> = record_required
-            .and_then(|floor| floor.get(role_name))
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
-        if !record_names.is_empty() {
+        // diverge from. Presence of the role key is what decides the
+        // comparison, not emptiness: a keyed `review = []` is a
+        // configured floor of nothing, so it diverges from a non-empty
+        // profile floor rather than passing as an absent entry. The
+        // comparison resolves names to capabilities: vocabulary
+        // aliases (`mark_ready`/`ready`) name the same capability, so
+        // equivalent spellings are not a divergence.
+        if let Some(record_names) = record_required.and_then(|floor| floor.get(role_name)) {
             let profile_set: BTreeSet<HostCapability> =
                 profile_required(&profile.capabilities.required, role_name)
                     .iter()
@@ -796,8 +796,9 @@ fn stage_identity_tuples(profile: &Profile, probe_requested: bool) -> Vec<Diagno
         // records `probe_unix_seconds`; its absence means the
         // observed-identity evidence was never verified against the
         // live adapter. `check --probe` exempts the marker — this run
-        // is the one that produces it — and a failed probe leaves it
-        // absent so the next plain `check` still refuses.
+        // is the one that produces it — and a failed probe clears any
+        // recorded marker (`clear_probe_readiness`), so the next plain
+        // `check` still refuses.
         if !probe_requested && evidence.probe_unix_seconds.is_none() {
             diagnostics.push(Diagnostic::new(
                 "identity.probe_evidence_absent",
@@ -1784,7 +1785,9 @@ fn probe_question_set(
 /// — never a rebinding), then capability reads evaluated per required
 /// capability (`unsupported` / `denied` / `unknown` never pass), then,
 /// only after every read passed, the observed-identity evidence is
-/// refreshed in the config.
+/// refreshed in the config. A failed run never refreshes evidence; the
+/// caller clears any stale readiness marker so a later plain `check`
+/// still refuses.
 ///
 /// Coverage is the contract (#837): every bound role is probed and
 /// every required capability evaluated — a failure collects rather
@@ -1986,11 +1989,50 @@ fn stage_probe(
     diagnostics
 }
 
+/// Clear the recorded readiness marker after a failed `check --probe`
+/// (#837): `probe_unix_seconds` is the recorded fact that a probe run
+/// passed, so the moment a probe run fails that record is stale — a
+/// later plain `check` must not pass readiness on evidence the failed
+/// run has just contradicted. Only the marker is removed; the observed
+/// identity fields stay as recorded, a config carrying no marker is
+/// left byte-identical, and the rendered document is validated by the
+/// same loader the refresh uses before it is published atomically.
+fn clear_probe_readiness(config_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(config_path).map_err(|e| format!("config read: {e}"))?;
+    let mut document: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("config: {}", e.message().trim_end()))?;
+    let table = document
+        .as_table_mut()
+        .ok_or_else(|| "config: top level is not a table".to_string())?;
+    let mut changed = false;
+    if let Some(evidence) = table
+        .get_mut("identity_evidence")
+        .and_then(toml::Value::as_table_mut)
+    {
+        for entry in evidence.iter_mut().map(|(_, entry)| entry) {
+            if let Some(entry_table) = entry.as_table_mut()
+                && entry_table.remove("probe_unix_seconds").is_some()
+            {
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let rendered = toml::to_string(&document).map_err(|e| format!("config clear render: {e}"))?;
+    // Never publish a clear the loader would refuse.
+    parse_profile(&rendered).map_err(|e| format!("config clear validation: {e}"))?;
+    replace_atomically(config_path, &rendered)
+}
+
 /// Rewrite the observed-identity evidence for every bound role from a
 /// fully passing probe. Values are round-tripped through the same
 /// validator the loader uses; publication is an atomic replace under
 /// the config publish lock. Nothing changes when every entry already
 /// carries this observation — a no-op run leaves the file untouched.
+/// A failing run never reaches this function; its counterpart
+/// `clear_probe_readiness` removes a stale marker instead.
 fn refresh_identity_evidence(
     config_path: &Path,
     observed_by_role: &BTreeMap<String, ObservedIdentity>,
@@ -2200,7 +2242,7 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
     }
 
     let now = options.now_unix_seconds;
-    let diagnostics = match &mut options.probe {
+    let mut diagnostics = match &mut options.probe {
         // Plain check: the probe stage never runs and nothing remote happens.
         ProbeMode::Disabled => {
             report.stages.push(StageResult {
@@ -2214,7 +2256,8 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
             "capability.unknown",
             "probe",
             "--probe was requested but no adapter probe backend is wired for this installation — \
-             probe reads require the host adapter; nothing was probed and nothing was written",
+             probe reads require the host adapter; nothing was probed and no readiness evidence \
+             stands (a stale probe marker is cleared)",
         )],
         ProbeMode::Enabled(port) => stage_probe(
             &profile,
@@ -2226,6 +2269,18 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
         ),
     };
     let success = diagnostics.is_empty();
+    // A probe run that failed must not leave readiness evidence behind:
+    // a marker recorded by an earlier passing probe is stale the moment
+    // this run contradicts it, so clear it before reporting. The clear
+    // is a no-op on a config with no marker (a failed first probe writes
+    // nothing), and a clear failure is surfaced, never swallowed.
+    if !success && let Err(message) = clear_probe_readiness(config_path) {
+        diagnostics.push(Diagnostic::new(
+            "identity.evidence_refresh",
+            config_path.display().to_string(),
+            message,
+        ));
+    }
     advance(&mut report, CheckStage::ProbeCapabilities, diagnostics);
     finish(report, success)
 }
