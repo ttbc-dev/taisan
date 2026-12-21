@@ -3451,6 +3451,7 @@ fn paused_requeue_effects(
     // request; the non-Command callers pass the recorded note back so
     // a pending one is never silently dropped.
     next.resume_note = note.map(str::to_string);
+    let mut reacquired_claims: Vec<IssueRef> = Vec::new();
     // A pause recorded by a conflict escalation discharges through the
     // resumed lane itself: the recorded obligation rebuilds the bounded
     // request — the same payload `trigger_conflict_repair` writes on a
@@ -3462,6 +3463,20 @@ fn paused_requeue_effects(
     if let Some(request) = conflict_repair_obligation(tx, execution)? {
         next.next_role = Some(request.role());
         next.input.input = request.payload;
+        // The paused successor an escalation minted holds no source
+        // claims — a paused row owns none by rule — so the resumed
+        // lane re-acquires them here, the same take `retry` and the
+        // conflict successor mint perform: without them the repair
+        // would write while another Work owns the Issue. Rows the
+        // Work still holds (an active Execution paused in place
+        // keeps its claims) are skipped — claim inserts conflict on
+        // re-insert; a row a different Work owns fails closed.
+        for issue in tx.issue_refs(&work.id)? {
+            match tx.issue_claim(&issue)? {
+                Some(owner) if owner == work.id => {}
+                _ => reacquired_claims.push(issue),
+            }
+        }
     }
     // #787: recorded finding decisions that cover the current round
     // resolve to their judgment here, inside the consuming transaction —
@@ -3520,6 +3535,12 @@ fn paused_requeue_effects(
         work: next_work,
         expected: work.version,
     });
+    if !reacquired_claims.is_empty() {
+        effects.push(Effect::InsertIssueClaims {
+            work_id: work.id.clone(),
+            issues: reacquired_claims,
+        });
+    }
     effects.push(Effect::UpdateExecution {
         execution: next,
         expected_state: ExecutionState::Paused,
@@ -7010,7 +7031,9 @@ fn conflict_repair_budget_blocked(
 /// conflict repair admission — same shared predicate as
 /// `conflict_repair_budget_blocked`, returning the blocker
 /// description. A residue claim owned by a dead Execution is released
-/// in-transaction by `live_issue_claim` rather than blocking.
+/// in-transaction by `live_issue_claim` rather than blocking — the
+/// first live claim returns early, so residue behind it is only swept
+/// on the next evaluation.
 fn conflict_repair_claim_blocked(
     tx: &mut dyn TxView,
     work_id: &WorkId,

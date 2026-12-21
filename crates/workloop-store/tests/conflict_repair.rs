@@ -13,7 +13,7 @@ use workloop_core::domain::{
 use workloop_core::identity::{
     ActorRole, AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef,
     DiffTarget, HostActorId, HostActorRef, HostCapability, HostInstanceId, IssueId, IssueRef,
-    RepositoryId, RepositoryRef, RoleBinding, SourceSnapshot,
+    RepositoryId, RepositoryRef, RoleBinding, SourceGate, SourceSnapshot,
 };
 use workloop_core::mergeability::{
     ConflictDisposition, ConflictEpisode, ConflictEscalation, ConflictFixRequest,
@@ -157,6 +157,20 @@ fn cmd(key: &str, body: CommandBody) -> CommandRequest {
         idempotency_key: key.into(),
         body,
     }
+}
+
+/// A matching source read resolved the gate — the state the live
+/// flow reaches through `ObservationFact::Issue`, staged directly so
+/// the obligation tests stay on the resume path.
+fn satisfy_source_gate(store: &SqliteStore, work_id: &workloop_core::domain::WorkId) {
+    store
+        .transact(|tx| {
+            let mut work = tx.work(work_id)?.expect("work");
+            let expected = work.version;
+            work.source_gate = SourceGate::Matches;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
 }
 
 fn work_version(store: &SqliteStore, work_id: &workloop_core::domain::WorkId) -> u64 {
@@ -1797,7 +1811,25 @@ fn a_fix_bound_blocked_conflict_repairs_after_fix_budget_extension_and_resume() 
 fn a_paused_executions_conflict_obligation_repairs_on_resume() {
     let store = SqliteStore::in_memory(2).unwrap();
     let config = config();
-    let work_id = submit(&store, &config, "conflict-writer-obligation");
+    // The Work carries a source claim: an Execution paused in place
+    // keeps it, so the resumed lane must not try to re-insert the row
+    // it already holds — claim inserts conflict on re-insert.
+    let work_id = submit_with_sources(
+        &store,
+        &config,
+        "conflict-writer-obligation",
+        vec![SourceSnapshot {
+            issue: issue(7),
+            source_revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+    );
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        Some(work_id.clone()),
+        "the submitted Work owns its source claim"
+    );
+    satisfy_source_gate(&store, &work_id);
     // A writer in flight when the conflict lands: the escalation never
     // overwrites it — it pauses for the operator with the episode kept.
     store
@@ -1905,6 +1937,151 @@ fn a_paused_executions_conflict_obligation_repairs_on_resume() {
     assert_eq!(
         requests[0].payload["conflicting_paths"],
         serde_json::json!(["src/c.rs"])
+    );
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        Some(work_id.clone()),
+        "the claim the paused lane already held is retained, not re-inserted"
+    );
+}
+
+/// #834 review: a foreign live claim on a source Issue is the third
+/// admission blocker the obligation re-evaluates — resume refuses
+/// `ineligible` while it stands and re-acquires the claim once the
+/// owner releases it.
+#[test]
+fn a_foreign_claim_blocks_the_obligation_until_the_owner_releases() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let config = config();
+    let source = |number: u64| SourceSnapshot {
+        issue: issue(number),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let work_id = submit_with_sources(&store, &config, "conflict-foreign-claim", vec![source(7)]);
+    satisfy_source_gate(&store, &work_id);
+    finish(&store, &work_id);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseIssueClaims {
+                work_id: work_id.clone(),
+            })
+        })
+        .unwrap();
+    // A newer Work owns the source Issue when the conflict is
+    // observed: the foreign claim is the blocker that escalates the
+    // episode — the same predicate the resume re-evaluates.
+    let holder = submit_with_sources(&store, &config, "conflict-foreign-holder", vec![source(7)]);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        Some(holder.clone())
+    );
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: Some(rev("base-2")),
+        target_revision: Some(rev("base-2")),
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-foreign-1",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/a.rs"],
+        ),
+        NOW,
+    )
+    .unwrap();
+    let blocked = store
+        .transact(|tx| tx.executions_for_work(&work_id))
+        .unwrap()
+        .last()
+        .expect("escalation successor")
+        .clone();
+    assert_eq!(blocked.state, ExecutionState::Paused);
+    assert!(
+        blocked
+            .pause_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("owned by"),
+        "the escalation names the foreign owner: {:?}",
+        blocked.pause_reason
+    );
+
+    // While the holder's claim stands the resume refuses with the
+    // live owner named — arming the repair would write into the Issue
+    // another Work owns.
+    let d = handle_command(
+        &store,
+        &config,
+        &resume_cmd(
+            "resume-foreign-blocked",
+            &work_id,
+            work_version(&store, &work_id),
+            blocked.id.clone(),
+        ),
+        NOW + 1,
+    )
+    .unwrap();
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = &d
+    else {
+        panic!("a foreign claim refuses the resume: {d:?}");
+    };
+    assert_eq!(*reason, RejectionCode::Ineligible);
+    assert!(
+        evidence.iter().any(|e| e.contains("owned by")),
+        "the refusal names the live owner: {evidence:?}"
+    );
+    let still = store
+        .transact(|tx| tx.execution(&blocked.id))
+        .unwrap()
+        .expect("blocked successor");
+    assert_eq!(still.state, ExecutionState::Paused);
+
+    // The owner releases: the resumed obligation admits and takes the
+    // claim for the repair's lifetime.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseIssueClaims {
+                work_id: holder.clone(),
+            })
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config,
+        &resume_cmd(
+            "resume-foreign-clear",
+            &work_id,
+            work_version(&store, &work_id),
+            blocked.id.clone(),
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "resume accepted once the claim clears: {d:?}"
+    );
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        Some(work_id.clone()),
+        "the resumed repair re-acquires the claim"
+    );
+    let admitted = store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &config, &blocked.id, NOW + 3))
+        .unwrap();
+    assert!(admitted.is_some(), "the armed repair admits");
+    assert_eq!(
+        store.transact(|tx| tx.pending_requests()).unwrap().len(),
+        1,
+        "one bounded repair mints"
     );
 }
 
@@ -2015,5 +2192,159 @@ fn a_resume_reevaluates_against_the_pause_adjusted_automatic_consumption() {
         store.transact(|tx| tx.pending_requests()).unwrap().len(),
         1,
         "one bounded repair mints"
+    );
+}
+
+/// #834 review: the paused escalation successor holds no source claims
+/// by rule, so resuming its obligation re-acquires them — the same
+/// take `retry` and the conflict successor mint perform. Without it
+/// the repair would write while another Work owns the Issue.
+#[test]
+fn a_resumed_conflict_obligation_reacquires_the_source_claims() {
+    let store = SqliteStore::in_memory(3).unwrap();
+    let config = config();
+    let source = |number: u64| SourceSnapshot {
+        issue: issue(number),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let work_id = submit_with_sources(
+        &store,
+        &config,
+        "conflict-claim-obligation",
+        vec![source(7)],
+    );
+    satisfy_source_gate(&store, &work_id);
+    finish(&store, &work_id);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseIssueClaims {
+                work_id: work_id.clone(),
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.fix_invocations_used = config.policy.max_fix_invocations;
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            Ok(())
+        })
+        .unwrap();
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: Some(rev("base-2")),
+        target_revision: Some(rev("base-2")),
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-claim-1",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/a.rs"],
+        ),
+        NOW,
+    )
+    .unwrap();
+    let blocked = store
+        .transact(|tx| tx.executions_for_work(&work_id))
+        .unwrap()
+        .last()
+        .expect("escalation successor")
+        .clone();
+    assert_eq!(blocked.state, ExecutionState::Paused);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        None,
+        "the paused successor holds no claim"
+    );
+
+    // Widening the fix account and resuming arms the repair — and the
+    // Work owns its source Issue again for the repair's lifetime.
+    let d = handle_command(
+        &store,
+        &config,
+        &cmd(
+            "extend-fix-claim",
+            CommandBody::ExtendFixBudget {
+                work_id: work_id.clone(),
+                expected_work_version: work_version(&store, &work_id),
+                additional_invocations: 2,
+                rationale: "admit the recorded conflict repair".into(),
+            },
+        ),
+        NOW + 1,
+    )
+    .unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let d = handle_command(
+        &store,
+        &config,
+        &resume_cmd(
+            "resume-claim",
+            &work_id,
+            work_version(&store, &work_id),
+            blocked.id.clone(),
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(7))).unwrap(),
+        Some(work_id.clone()),
+        "the resumed repair owns the source claim"
+    );
+
+    // One owner per issue: a later Work claiming the same source is
+    // refused while the repair holds it.
+    let d = handle_command(
+        &store,
+        &config,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("conflict-tests".into()),
+            idempotency_key: "overlapping-submit".into(),
+            body: CommandBody::Submit {
+                intent: "overlapping work".into(),
+                sources: vec![source(7)],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Rejected { .. }),
+        "the armed repair's claim excludes overlapping Work: {d:?}"
+    );
+}
+
+#[test]
+fn an_episode_less_escalation_leaves_no_obligation_marker() {
+    // An unbindable escalation carries no episode, so it records no
+    // signature — nothing malformed can arm a repair for it.
+    let escalation = ConflictEscalation {
+        episode: None,
+        reason: "unbindable".into(),
+        paths: vec!["src/lib.rs".into()],
+    };
+    assert_eq!(escalation.obligation_signature(), None);
+    // A malformed or episode-less signature rebinds no request either.
+    assert_eq!(ConflictEscalation::obligation_request("not-json"), None);
+    assert_eq!(
+        ConflictEscalation::obligation_request(&serde_json::to_string(&escalation).unwrap()),
+        None
     );
 }
