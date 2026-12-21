@@ -325,6 +325,7 @@ fn a_foreign_ambient_credential_blocks_the_guarded_write() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, _eid) = submit(&store, "viewer-mismatch");
     let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
     gh.set_viewer("other-login");
     let mut adapter = Adapter::new(gh);
     let action_id = insert_intent(
@@ -361,6 +362,202 @@ fn a_foreign_ambient_credential_blocks_the_guarded_write() {
             actor: HostActorId::trusted("other-login"),
         }),
         "the receipt attests the verified login, not the claim"
+    );
+}
+
+/// `viewer()` answers for the transport's own configured host, never
+/// the intent's pinned host: a login proven on `ghe.example.com` must
+/// not stand in for the `test-host` bound actor even when the slug
+/// matches. The ambient binding arm blocks `credential.actor_mismatch`
+/// and — when no credential book is installed — the write gate refuses
+/// and the receipt attests the proven host, never the pinned one.
+#[test]
+fn a_viewer_login_proven_on_a_foreign_host_never_stands_in_for_the_bound_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+
+    // Ambient binding arm: the `default` slot's login is proven on
+    // the transport's configured host, which is not the host the
+    // intent binds — the gate refuses before any remote call.
+    let mut config = config();
+    config.host.actors[0].credential_ref = CredentialRef::trusted("default");
+    let d = handle_command(
+        &store,
+        &config,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "viewer-foreign-host".into(),
+            body: CommandBody::Submit {
+                intent: "do the thing".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { work_id, .. } = d else {
+        panic!("submit: {d:?}")
+    };
+    let work_id = work_id.unwrap();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("ghe.example.com");
+    gh.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(gh)
+        .with_credentials(Box::new(workloop_github::fixture::CredentialBook::new()));
+    let action_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w".into(),
+            produced: rev("head-1"),
+            expected_prior: None,
+        },
+    );
+    let report = adapter
+        .apply_outbox_bounded(&store, &config, &mut || NOW, None, None, 10)
+        .unwrap();
+    assert!(
+        report
+            .credential_blocked
+            .iter()
+            .any(|b| { b.action_id == action_id && b.code == "credential.actor_mismatch" }),
+        "a login proven on another host never binds: {report:?}"
+    );
+    assert!(
+        adapter.client().writes().is_empty(),
+        "no write executed under a foreign-host identity: {:?}",
+        adapter.client().writes()
+    );
+
+    // Write-gate arm: with no credential book, the same comparison
+    // runs before the guarded write — the intent holds
+    // `unknown{actor_mismatch}` and the receipt records the proven
+    // actor, host included.
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("ghe.example.com");
+    gh.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(gh);
+    let action_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/w2".into(),
+            produced: rev("head-2"),
+            expected_prior: None,
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert!(
+        adapter.client().writes().is_empty(),
+        "no write executed under a foreign-host identity: {:?}",
+        adapter.client().writes()
+    );
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "actor_mismatch".into()
+        }
+    );
+    let authenticated = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id)
+                .map(|i| i.authenticated_actor))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        authenticated,
+        Some(HostActorRef {
+            host: HostInstanceId::trusted("ghe.example.com"),
+            actor: HostActorId::trusted("pub-agent"),
+        }),
+        "the receipt attests the host the transport proved"
+    );
+}
+
+/// A named credential is provable only on the host it belongs to: a
+/// seat pinned to `test-host` presented to a transport serving
+/// `ghe.example.com` is not recognized — the same answer the real
+/// host's `api user` gives a foreign token. The bind fails closed
+/// (`credential.unresolvable`), no write runs, and the intent holds
+/// pending for repair.
+#[test]
+fn a_named_credential_proven_on_a_foreign_host_never_binds() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = config();
+    config.host.actors[0].credential_ref = CredentialRef::trusted("env:TAISAN_TEST_TOKEN");
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env("TAISAN_TEST_TOKEN", "tok-bound");
+    let mut adapter = Adapter::new(InMemoryGitHub::new()).with_credentials(Box::new(book));
+    adapter.client_mut().set_host_instance("ghe.example.com");
+    // The seat still names `test-host`: the token is a `test-host`
+    // credential, so this transport cannot attest it.
+    adapter
+        .client_mut()
+        .seat_credential("tok-bound", publisher());
+    let work_id = {
+        let d = handle_command(
+            &store,
+            &config,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "cred-foreign-host".into(),
+                body: CommandBody::Submit {
+                    intent: "do the thing".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        let CommandDecision::Accepted { work_id, .. } = d else {
+            panic!("submit: {d:?}")
+        };
+        work_id.unwrap()
+    };
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/foreign-host".into(),
+            produced: rev("head-1"),
+            expected_prior: None,
+        },
+    );
+    let report = adapter
+        .apply_outbox_bounded(&store, &config, &mut || NOW, None, None, 10)
+        .unwrap();
+    assert!(
+        report
+            .credential_blocked
+            .iter()
+            .any(|b| b.action_id == push_id && b.code == "credential.unresolvable"),
+        "a credential the served host does not recognize never binds: {report:?}"
+    );
+    assert!(
+        adapter.client().writes().is_empty(),
+        "no write executed under a foreign-host credential: {:?}",
+        adapter.client().writes()
+    );
+    assert!(
+        matches!(intent_status(&store, &push_id), HostActionStatus::Pending),
+        "a blocked intent stays pending for repair"
     );
 }
 
@@ -1823,6 +2020,7 @@ fn a_write_receipt_carries_the_proven_actor_not_the_configured_one() {
     // publisher: the write never executes, and the receipt
     // authenticates the foreign login — `actor_mismatch` records a
     // prevented effect, not a landed one.
+    adapter.client_mut().set_host_instance("test-host");
     adapter.client_mut().set_viewer("foreign-account");
     adapter.apply_outbox(&store, &config, NOW).unwrap();
     assert!(
@@ -3694,6 +3892,7 @@ fn a_pending_write_binds_the_declared_credential_before_writing() {
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env("TAISAN_TEST_TOKEN", "tok-bound");
     let mut adapter = Adapter::new(InMemoryGitHub::new()).with_credentials(Box::new(book));
+    adapter.client_mut().set_host_instance("test-host");
     adapter
         .client_mut()
         .seat_credential("tok-bound", publisher());
@@ -3716,6 +3915,7 @@ fn a_pending_write_binds_the_declared_credential_before_writing() {
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env("TAISAN_TEST_TOKEN", "tok-foreign");
     let mut adapter = Adapter::new(InMemoryGitHub::new()).with_credentials(Box::new(book));
+    adapter.client_mut().set_host_instance("test-host");
     adapter.client_mut().seat_credential(
         "tok-foreign",
         HostActorRef {

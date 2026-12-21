@@ -179,6 +179,14 @@ pub struct Installation {
     /// authorized for its bound actors.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The per-role capability floor — the runtime counterpart of the
+    /// profile's `[capabilities.required]` table (#321): launch-side
+    /// gates compose each role's list with the lane's structural
+    /// minimum, so a deployment can extend what a bound identity must
+    /// prove and never weaken what the lane's effects mechanically
+    /// need. Absent entries mean no configured floor.
+    #[serde(default)]
+    pub capabilities_required: std::collections::BTreeMap<String, Vec<String>>,
     /// Host actors bound per role; `publication` is required for any
     /// publishable Work.
     #[serde(default)]
@@ -999,6 +1007,7 @@ fn load_or_create_with(
             .into_iter()
             .collect(),
         host_credentials: std::collections::BTreeMap::new(),
+        capabilities_required: std::collections::BTreeMap::new(),
         required_checks: vec![],
         capacity: default_capacity(),
         worker_argv: vec![],
@@ -1124,6 +1133,31 @@ impl Installation {
             },
             external_id: self.actor_id.clone(),
         }
+    }
+
+    /// The configured capability floor for `role` — every name
+    /// validated against the closed host vocabulary at read, like
+    /// `capabilities`: a misspelled requirement fails closed here,
+    /// never silently drops out of the launch gate's question set.
+    pub fn capability_floor(
+        &self,
+        role: ActorRole,
+    ) -> Result<std::collections::BTreeSet<HostCapability>, String> {
+        let mut floor = std::collections::BTreeSet::new();
+        for name in self
+            .capabilities_required
+            .get(role.name())
+            .into_iter()
+            .flatten()
+        {
+            floor.insert(HostCapability::from_name(name).ok_or_else(|| {
+                format!(
+                    "installation capabilities_required.{}: unknown '{name}'",
+                    role.name()
+                )
+            })?);
+        }
+        Ok(floor)
     }
 
     /// The approved isolation profile the installation names, or the
@@ -1638,6 +1672,24 @@ impl Installation {
                 HostCapability::from_name(c)
                     .ok_or_else(|| format!("installation capabilities: unknown '{c}'"))?,
             );
+        }
+        // The per-role capability floor validates the whole map at
+        // this boundary — the launch gate composes a bound role's
+        // list with the lane's structural minimum, so a key outside
+        // the closed role vocabulary or a capability name it does not
+        // know fails the record's read under ANY role, bound or not.
+        // A misspelled floor is a configuration error here, never a
+        // silently dropped requirement a later launch would have
+        // needed.
+        for (role_name, names) in &self.capabilities_required {
+            ActorRole::from_name(role_name).ok_or_else(|| {
+                format!("installation capabilities_required: unknown role '{role_name}'")
+            })?;
+            for name in names {
+                HostCapability::from_name(name).ok_or_else(|| {
+                    format!("installation capabilities_required.{role_name}: unknown '{name}'")
+                })?;
+            }
         }
         // An installation file that pre-dates capability/actor
         // declarations deserializes to empty sets via serde defaults;
@@ -2637,6 +2689,103 @@ mod tests {
         assert_eq!(cfg.invariant_sets.len(), 1);
         assert_eq!(cfg.invariant_sets[0].id, "set-2");
         assert!(cfg.invariant_set_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The JSON record is the launch gate's floor carrier under the
+    /// two-file split (#321): `run` never loads the TOML profile, so
+    /// `capabilities_required` on the record is the runtime
+    /// counterpart of the profile's `[capabilities.required]` and
+    /// keeping them consistent is operator duty
+    /// (`docs/installation-config.md`, `docs/security/reviews/
+    /// issue-321-reviewer-identity-preflight-2026-12-16.md`). Pin the
+    /// composition the gate reads: a `capabilities_required.review`
+    /// list written in the file deserializes into the
+    /// `capability_floor(Review)` set `run` wires into the
+    /// supervisor — the floor engages when the record carries it,
+    /// and a floorless record composes nothing.
+    #[test]
+    fn a_record_carried_review_floor_reaches_capability_floor() {
+        let dir = temp_root("cap-floor");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "actor_id": "actor-floor",
+                "actor_kind": "automation",
+                "capabilities_required": {"review": ["mark_ready", "push_ref"]}
+            }"#,
+        )
+        .unwrap();
+        let installation = load_or_create(&path).unwrap();
+        let floor = installation.capability_floor(ActorRole::Review).unwrap();
+        assert_eq!(
+            floor,
+            [HostCapability::MarkReady, HostCapability::PushRef]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the record's review floor composes at the gate's read"
+        );
+        // A role the record does not name has no configured floor —
+        // absent means nothing extra is demanded, never a leaked
+        // cross-role requirement.
+        assert!(
+            installation
+                .capability_floor(ActorRole::Publication)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor name outside the closed host-capability vocabulary is
+    /// refused at the record's read — a misspelled requirement fails
+    /// closed here rather than silently dropping out of the launch
+    /// gate's question set.
+    #[test]
+    fn a_record_floor_with_an_unknown_capability_refuses_at_read() {
+        let (dir, mut installation) = installation("cap-floor-unknown");
+        installation.capabilities_required = [("review".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation
+            .capability_floor(ActorRole::Review)
+            .unwrap_err();
+        assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole `capabilities_required` map validates at the
+    /// record's read (#321): a key outside the closed role vocabulary
+    /// refuses `workloop_config()` — a misspelled role could never
+    /// compose at the launch gate, so it fails the load rather than
+    /// sitting silently in the record.
+    #[test]
+    fn a_record_floor_keyed_by_an_unknown_role_refuses_config_resolution() {
+        let (dir, mut installation) = installation("cap-floor-role");
+        installation.capabilities_required = [("reveiw".into(), vec!["push_ref".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required"), "{err}");
+        assert!(err.contains("reveiw"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-map validation covers roles the installation never
+    /// binds (#321): an unknown capability name under an unused role
+    /// is the same load failure — a floor that would never reach a
+    /// launch gate's question set still fails closed at the boundary.
+    #[test]
+    fn a_record_floor_under_an_unbound_role_still_validates() {
+        let (dir, mut installation) = installation("cap-floor-unused");
+        installation.capabilities_required = [("discussion".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required.discussion"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

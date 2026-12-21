@@ -242,9 +242,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // Ambient first — a credential a previous intent left bound
             // must not impersonate the ambient login.
             self.client.set_credential(None);
+            // `gh api user` answers for the transport's own configured
+            // host: the proven host is `configured_host_instance()`,
+            // never the intent's pinned spelling — a login proved on a
+            // different host compares unequal and fails closed instead
+            // of standing in as the bound actor for a foreign host.
             let proven = self.client.viewer().ok().flatten().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             });
@@ -636,7 +641,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             if let Some(error) = self.bind_intent_credential(store, &intent)? {
                 report.credential_blocked.push(CredentialBlock {
                     action_id,
-                    code: error.code(),
+                    code: error.blocked_code(intent.role),
                 });
                 continue;
             }
@@ -1554,9 +1559,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // ambient identity reports `unknown`, never a
                 // guessed grant.
                 self.client.set_credential(None);
+                // The proven host is the transport's configured
+                // instance — `viewer()` only ever answers for the host
+                // the transport serves; a repository pinned elsewhere
+                // fabricates nothing.
                 let proven = self.client.viewer().ok().flatten().and_then(|login| {
                     HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: host.clone(),
+                        host: self.client.configured_host_instance(),
                         actor,
                     })
                 });
@@ -3613,7 +3622,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // failure blocks the intent pending repair rather than
         // writing under the ambient login.
         if let Some(error) = self.bind_intent_credential(store, &intent)? {
-            return Ok(AttemptOutcome::CredentialBlocked(error.code()));
+            return Ok(AttemptOutcome::CredentialBlocked(
+                error.blocked_code(intent.role),
+            ));
         }
         // The write receipt is authenticated by the transport's proven
         // identity — `gh api user` — never the intent's configured
@@ -3628,7 +3639,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let authenticated_actor = viewer.as_ref().ok().and_then(|login| {
             login.as_ref().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             })
@@ -3691,7 +3702,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // unauthenticated exactly as before.
         let gate = match (&viewer, &authenticated_actor) {
             (Err(_), _) => Some("actor_unverifiable"),
-            (Ok(_), Some(actor)) if *actor != intent.actor => Some("actor_mismatch"),
+            (Ok(_), Some(actor)) if *actor != intent.actor => {
+                // A review-lane intent publishing under any identity
+                // but the bound reviewer actor records the #321
+                // `reviewer_actor_mismatch` class — the same class the
+                // durable ingest stamps on a foreign-identity receipt.
+                Some(
+                    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+                        "reviewer_actor_mismatch"
+                    } else {
+                        "actor_mismatch"
+                    },
+                )
+            }
             _ => None,
         };
         if let Some(reason) = gate {
@@ -4521,7 +4544,7 @@ fn attribute_change(
 /// The permission bit a capability's `authorization` reads: the
 /// write-class capabilities need `push`, the read-class need `pull` —
 /// the repository permission model's coarse split.
-fn capability_needs_write(capability: &HostCapability) -> bool {
+pub(crate) fn capability_needs_write(capability: &HostCapability) -> bool {
     matches!(
         capability,
         HostCapability::PushRef

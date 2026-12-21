@@ -4539,6 +4539,10 @@ mod tests {
         /// double models; `bot-pub` (the suite's bound publisher)
         /// by default.
         viewer: Option<String>,
+        /// The canonical host instance `configured_host_instance`
+        /// reports — github.com unless a test serves another
+        /// endpoint; `production_adapter` sets it to the bound host.
+        host_instance: Option<HostInstanceId>,
     }
 
     impl FakeGitHub {
@@ -4599,6 +4603,12 @@ mod tests {
     }
 
     impl GitHubApi for FakeGitHub {
+        fn configured_host_instance(&self) -> HostInstanceId {
+            self.host_instance
+                .clone()
+                .unwrap_or_else(|| HostInstanceId::trusted("github.com"))
+        }
+
         fn read_repository(
             &mut self,
             _repository: &RepositoryRef,
@@ -4942,8 +4952,13 @@ mod tests {
         }
     }
 
-    fn production_adapter(client: FakeGitHub) -> GitHubAdapter<FakeGitHub> {
-        GitHubAdapter::for_host(config().host.repository.host.clone(), client)
+    fn production_adapter(mut client: FakeGitHub) -> GitHubAdapter<FakeGitHub> {
+        // The transport serves the host the adapter is bound to —
+        // the same pairing `RunHost::from_config_with_transport`
+        // builds for the real `GhCliApi`.
+        let host = config().host.repository.host.clone();
+        client.host_instance = Some(host.clone());
+        GitHubAdapter::for_host(host, client)
     }
 
     fn run_production(
