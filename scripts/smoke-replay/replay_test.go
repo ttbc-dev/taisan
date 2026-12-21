@@ -212,7 +212,7 @@ func TestWorkBranchTokensAndServedReport(t *testing.T) {
 func TestWildcardBodyAndRequestEcho(t *testing.T) {
 	player := &replay{
 		entries: []interaction{{
-			Request:  recordedRequest{Method: "POST", Target: "/repos/example/smoke/issues/9/comments", Body: []byte(`{"*":true}`)},
+			Request:  recordedRequest{Method: "POST", Target: "/repos/example/smoke/issues/9/comments", Body: []byte("{\n  \"*\": true\n}")},
 			Response: recordedResponse{Status: 201, Body: []byte(`{"id":42,"body":"{request_body}"}`)},
 		}},
 	}

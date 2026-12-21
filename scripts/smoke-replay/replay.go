@@ -206,9 +206,6 @@ func (r *replay) match(w http.ResponseWriter, req *http.Request) (recordedRespon
 // (The sentinel is a JSON object, never a bare string: scenario.sh's
 // recording scan `json.loads` every string body.)
 func sameBody(actual, expected []byte) bool {
-	if bytes.Equal(bytes.TrimSpace(expected), []byte(`{"*":true}`)) {
-		return true
-	}
 	if len(actual) == 0 || len(expected) == 0 {
 		return len(actual) == len(expected)
 	}
@@ -224,8 +221,15 @@ func sameBody(actual, expected []byte) bool {
 		}
 		return value, true
 	}
-	actualJSON, okA := decode(actual)
 	expectedJSON, okE := decode(expected)
+	if okE {
+		if object, isMap := expectedJSON.(map[string]any); isMap && len(object) == 1 {
+			if sentinel, found := object["*"]; found && sentinel == true {
+				return true
+			}
+		}
+	}
+	actualJSON, okA := decode(actual)
 	if !okA || !okE {
 		return bytes.Equal(actual, expected)
 	}
