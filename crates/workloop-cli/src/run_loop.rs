@@ -1378,7 +1378,9 @@ pub fn run_pass<H: HostDriver>(
             // The deferred-arm bounded revisit rides this phase (D4):
             // `service_review_arms` is the no-event fallback that
             // releases or drops deferrals the assessment path did not
-            // already re-evaluate this pass.
+            // already re-evaluate this pass. The verdict-publication
+            // pass rides it too (#312): pending obligations re-mint
+            // their delivery vehicle under the next live Execution.
             let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
                 workloop_core::arm::service_review_arms(
                     pass.store,
@@ -1388,12 +1390,22 @@ pub fn run_pass<H: HostDriver>(
                     Some(deadline),
                     scope,
                 )
-                .map(|arms| (r, arms))
+                .and_then(|arms| {
+                    workloop_core::publication::service_review_publications(
+                        pass.store,
+                        pass.config,
+                        now,
+                        &mut *clock,
+                        Some(deadline),
+                        scope,
+                    )
+                    .map(|publications| (r, arms, publications))
+                })
             });
             push!(match result {
-                Ok((r, arms)) => {
+                Ok((r, arms, publications)) => {
                     let mut p = PhaseReport::completed(name);
-                    p.processed = r.examined + arms.scanned as usize;
+                    p.processed = r.examined + arms.scanned as usize + publications.scanned;
                     p.held = r
                         .conflicts
                         .iter()
@@ -1403,9 +1415,15 @@ pub fn run_pass<H: HostDriver>(
                                 .iter()
                                 .map(|id| format!("{id}:arm_eval_failed")),
                         )
+                        .chain(
+                            publications
+                                .failed_ids
+                                .iter()
+                                .map(|id| format!("{id}:publication_eval_failed")),
+                        )
                         .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{}) publications(scanned={} reissued={} delivered={} superseded={} exhausted={} failed={}{})",
                         r.stops_recorded,
                         r.terminal_failures,
                         r.completed,
@@ -1416,6 +1434,17 @@ pub fn run_pass<H: HostDriver>(
                         arms.skipped,
                         arms.failed_ids.len(),
                         if arms.deferred_scan {
+                            " cut=tick.deadline"
+                        } else {
+                            ""
+                        },
+                        publications.scanned,
+                        publications.reissued,
+                        publications.delivered,
+                        publications.superseded,
+                        publications.exhausted,
+                        publications.failed_ids.len(),
+                        if publications.deferred_scan {
                             " cut=tick.deadline"
                         } else {
                             ""

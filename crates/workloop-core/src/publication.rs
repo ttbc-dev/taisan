@@ -1,0 +1,703 @@
+//! The review-verdict publication ledger (#312,
+//! `docs/review-publication.md`): every terminal review verdict
+//! commits a durable publication obligation in the same transaction
+//! as the verdict itself — a sealed complete round's pass or findings
+//! ([`crate::work`]'s `seal_round`), or the review lane's terminal
+//! failure classes (`park_review_failure`,
+//! `collection_limit_exceeded`). The ledger row outlives the outbox
+//! intent that is its current delivery vehicle: `pending` until a
+//! matching applied receipt lands, `delivered` on that receipt, and
+//! `superseded` when a newer head's verdict — or a head move that
+//! makes the artifact un-postable under the intent's head guard —
+//! retires it. A failed vehicle never fails the run: the row stays
+//! `pending` and the bounded service pass re-mints a vehicle under
+//! the next live Execution.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
+use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, RepositoryRef};
+use crate::observation::{HostActionStatus, ObservationFact};
+use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
+use crate::work::WorkloopConfig;
+
+/// The verdict class an obligation publishes. The stored tag is the
+/// closed vocabulary; the artifact's rendered line adds the finding
+/// count (`pass (no findings)` / `findings: N` / `inconclusive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationVerdict {
+    Pass,
+    Findings,
+    Inconclusive,
+}
+
+impl PublicationVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Findings => "findings",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// The verdict spelling the artifact body carries (#312: the
+    /// artifact distinguishes `pass (no findings)`, `findings: N`,
+    /// and `inconclusive`).
+    pub fn rendered(&self, findings_count: u32) -> String {
+        match self {
+            Self::Pass => "pass (no findings)".to_string(),
+            Self::Findings => format!("findings: {findings_count}"),
+            Self::Inconclusive => "inconclusive".to_string(),
+        }
+    }
+}
+
+/// Delivery state of one obligation. `pending` is the only open
+/// state: a `delivered` artifact landed and a `superseded` row can
+/// never land — both terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationState {
+    Pending,
+    Delivered,
+    Superseded,
+}
+
+impl PublicationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// One durable publication obligation — one row per
+/// `(repository, change_request, head, verdict, findings_count)`,
+/// enforced by the `one_publication_per_verdict` unique index.
+/// `recorded_seq` doubles as the row's optimistic version, the same
+/// contract `review_arms` follows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewPublication {
+    pub publication_id: String,
+    pub work_id: WorkId,
+    pub repository: RepositoryRef,
+    pub change_request: String,
+    /// The full change ref the artifact targets.
+    pub change: ChangeRequestRef,
+    /// The head the verdict examined — the artifact's `expected_head`
+    /// guard and its stated subject.
+    pub head: CommitRevision,
+    pub verdict: PublicationVerdict,
+    pub findings_count: u32,
+    /// Run identity: the Execution whose verdict this publishes.
+    pub run_id: String,
+    /// The sealed round a pass/findings verdict came from.
+    pub round_id: Option<String>,
+    /// The idempotency marker the artifact carries — unique per
+    /// obligation, so the reconcile scan can only ever adopt this
+    /// row's own comment.
+    pub marker: String,
+    /// The exact artifact body the vehicle posts.
+    pub body: String,
+    /// The current delivery vehicle's action id; `None` between
+    /// vehicles.
+    pub action_id: Option<String>,
+    pub state: PublicationState,
+    /// Delivery vehicles minted for this obligation, counting the
+    /// commit-time mint — the bounded re-issue budget debits here.
+    pub attempts: u32,
+    /// The most recent vehicle's recorded failure, for the queryable
+    /// pending row.
+    pub last_failure: Option<String>,
+    pub recorded_seq: EventSequence,
+    pub delivered_seq: Option<EventSequence>,
+}
+
+/// One append-only publication-ledger decision row — the same shape
+/// `review_arm_decisions` carries (`decision`/`reason`/`seq`), without
+/// a producer axis: only the verdict commit and the service pass
+/// write here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationDecision {
+    pub publication_id: String,
+    pub seq: EventSequence,
+    /// `committed` | `vehicle_minted` | `vehicle_unavailable` |
+    /// `delivered` | `delivery_failed` | `superseded` | `reissued` |
+    /// `exhausted`
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+/// What one bounded publication-service pass decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PublicationServiceReport {
+    pub scanned: usize,
+    pub reissued: usize,
+    pub superseded: usize,
+    pub exhausted: usize,
+    pub delivered: usize,
+    pub failed_ids: Vec<String>,
+    /// The deadline cut the scan short — the unvisited tail waits for
+    /// the next pass.
+    pub deferred_scan: bool,
+}
+
+/// The artifact's dedup marker. Unique per obligation, so a retried
+/// vehicle's comment is recognized by the reconcile scan as this
+/// row's own — never a duplicate post and never a foreign comment.
+fn marker_for(publication_id: &str) -> String {
+    format!("wl-review-verdict-{publication_id}")
+}
+
+/// Deterministic obligation identity over the unique key: the same
+/// `(change, head, verdict, findings_count)` recommitted addresses the
+/// same row — the idempotency the acceptance criteria require. The
+/// count rides the key because it rides the artifact: `findings: 1`
+/// and `findings: 2` are different completion artifacts, never the
+/// same obligation.
+fn publication_id(
+    repository: &RepositoryRef,
+    change_request: &str,
+    head: &CommitRevision,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+) -> String {
+    format!(
+        "pub-{}",
+        &sha256_hex(
+            "pub-v1",
+            &canonical_json(&serde_json::json!({
+                "repository": repository,
+                "change_request": change_request,
+                "head": head,
+                "verdict": verdict.as_str(),
+                "findings_count": findings_count,
+            })),
+        )[..16]
+    )
+}
+
+/// The artifact body the vehicle posts: head SHA, verdict, and run
+/// identity per the acceptance criteria.
+fn artifact_body(publication: &ReviewPublication) -> String {
+    let mut body = format!(
+        "review verdict: {}\nhead: {}\nrun: {}\nwork: {}",
+        publication.verdict.rendered(publication.findings_count),
+        publication.head,
+        publication.run_id,
+        publication.work_id.0,
+    );
+    if let Some(round_id) = &publication.round_id {
+        body.push_str(&format!("\nround: {round_id}"));
+    }
+    body
+}
+
+fn record_decision(
+    tx: &mut dyn TxView,
+    publication_id: &str,
+    decision: &str,
+    reason: Option<String>,
+) -> Result<(), StoreError> {
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertPublicationDecision {
+        decision: PublicationDecision {
+            publication_id: publication_id.to_string(),
+            seq,
+            decision: decision.to_string(),
+            reason,
+        },
+    })
+}
+
+/// Write the publication row; `recorded_seq` doubles as the row's
+/// optimistic version — every write bumps it and the update commits
+/// only against the version the caller read (0 for a row believed
+/// absent).
+fn upsert_publication(
+    tx: &mut dyn TxView,
+    publication: &mut ReviewPublication,
+    expected_seq: EventSequence,
+) -> Result<(), StoreError> {
+    publication.recorded_seq = tx.alloc_seq()?;
+    tx.apply(&Effect::UpsertReviewPublication {
+        publication: publication.clone(),
+        expected_seq,
+    })
+}
+
+/// Mint the delivery vehicle — a `PostComment` intent under the
+/// publication role, head-guarded and carrying the obligation's
+/// marker. Returns the action id, or `None` when the capability
+/// report does not authorize `comment_create` or the binding names no
+/// publication actor — the row stays `pending` vehicle-less and the
+/// service pass re-offers it every pass.
+fn mint_vehicle(
+    tx: &mut dyn TxView,
+    work: &Work,
+    publication: &ReviewPublication,
+    execution: &Execution,
+) -> Result<Option<String>, StoreError> {
+    if work.binding.actor_for(ActorRole::Publication).is_none() {
+        return Ok(None);
+    }
+    crate::work::record_intent(
+        tx,
+        work,
+        ActorRole::Publication,
+        HostAction::PostComment {
+            change: publication.change.clone(),
+            expected_head: publication.head.clone(),
+            marker: publication.marker.clone(),
+            body: publication.body.clone(),
+        },
+        execution,
+    )
+}
+
+/// The newest Execution this Work carries when it can still own a
+/// write — live and granted `host_write`, the vehicle a minted intent
+/// drains under. A read-only Work (the review-arm-adopted kind)
+/// offers no vehicle: its obligation stays `pending`, queryable.
+fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execution>, StoreError> {
+    Ok(tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .filter(|e| e.state.is_live() && e.allowed_effects.host_write)
+        .max_by_key(|e| e.ordinal))
+}
+
+/// Commit the durable publication obligation for a terminal review
+/// verdict, in the same transaction that recorded the verdict. This
+/// is the seam every verdict-commit path shares so identical verdicts
+/// earn identical obligations:
+///
+/// - idempotent per `(change, head, verdict, findings_count)` — a
+///   recommitted identical verdict addresses the existing row and
+///   mints nothing;
+/// - the newest verdict supersedes every other still-pending
+///   obligation of the change — a moved head's artifact can never
+///   land (`head_moved`), and a changed verdict on the same head
+///   leaves the older rendering a lie (`verdict_changed`);
+/// - a verdict committed for a head the recorded `ChangeHead`
+///   evidence already moved past commits `superseded` itself — no
+///   doomed vehicle is minted and the current head's own pending
+///   obligation is never retired by a stale verdict;
+/// - the artifact's vehicle mints under the Work's live Execution
+///   when one exists; without one the row stays `pending` for the
+///   service pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_publication(
+    tx: &mut dyn TxView,
+    work: &Work,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    run_id: &str,
+    round_id: Option<&str>,
+    execution: Option<&Execution>,
+) -> Result<ReviewPublication, StoreError> {
+    let change_request = target.change.change_request.as_str().to_string();
+    let publication_id = publication_id(
+        &target.change.repository,
+        &change_request,
+        &target.head,
+        verdict,
+        findings_count,
+    );
+    let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
+    if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
+        // The identical verdict is already committed — the artifact's
+        // own idempotency: whatever its delivery state, this commit
+        // mints nothing and supersedes nothing.
+        return Ok(existing.clone());
+    }
+    let execution = match execution {
+        Some(execution) => Some(execution.clone()),
+        None => latest_live_execution(tx, work)?,
+    };
+    let run_id = if run_id.is_empty() {
+        execution
+            .as_ref()
+            .map(|e| e.id.0.clone())
+            .unwrap_or_else(|| work.id.0.clone())
+    } else {
+        run_id.to_string()
+    };
+    // Recorded head evidence newer than this verdict's head makes the
+    // artifact un-postable — the vehicle's `expected_head` guard
+    // refuses it — and marks this commit stale: a stale verdict may
+    // retire siblings stale under the same rule but never the observed
+    // head's own obligation.
+    let observed = observed_head(tx, &target.change)?;
+    let stale_head = observed.as_ref().is_some_and(|h| h != &target.head);
+    for stale in &siblings {
+        if stale.state != PublicationState::Pending || stale.publication_id == publication_id {
+            continue;
+        }
+        let reason = if stale_head {
+            if Some(&stale.head) == observed.as_ref() {
+                continue;
+            }
+            "head_moved"
+        } else if stale.head == target.head {
+            "verdict_changed"
+        } else {
+            "head_moved"
+        };
+        supersede(tx, stale, reason)?;
+    }
+    let mut publication = ReviewPublication {
+        publication_id: publication_id.clone(),
+        work_id: work.id.clone(),
+        repository: target.change.repository.clone(),
+        change_request,
+        change: target.change.clone(),
+        head: target.head.clone(),
+        verdict,
+        findings_count,
+        run_id,
+        round_id: round_id.map(str::to_string),
+        marker: marker_for(&publication_id),
+        body: String::new(),
+        action_id: None,
+        state: PublicationState::Pending,
+        attempts: 0,
+        last_failure: None,
+        recorded_seq: 0,
+        delivered_seq: None,
+    };
+    publication.body = artifact_body(&publication);
+    upsert_publication(tx, &mut publication, 0)?;
+    record_decision(tx, &publication_id, "committed", None)?;
+    if stale_head {
+        // The recorded head already moved past this verdict — the
+        // obligation is on the ledger but its artifact can never
+        // land; close it `superseded` rather than mint a doomed
+        // vehicle.
+        return supersede(tx, &publication, "head_moved");
+    }
+    let minted = match execution {
+        Some(execution) if execution.state.is_live() && execution.allowed_effects.host_write => {
+            mint_vehicle(tx, work, &publication, &execution)?
+        }
+        _ => None,
+    };
+    match minted {
+        Some(action_id) => {
+            let expected_seq = publication.recorded_seq;
+            publication.action_id = Some(action_id.clone());
+            publication.attempts = 1;
+            upsert_publication(tx, &mut publication, expected_seq)?;
+            record_decision(tx, &publication_id, "vehicle_minted", Some(action_id))?;
+        }
+        None => {
+            record_decision(
+                tx,
+                &publication_id,
+                "vehicle_unavailable",
+                Some("no live execution, publication actor, or comment_create grant".into()),
+            )?;
+        }
+    }
+    Ok(publication)
+}
+
+/// Mark one obligation `superseded` and retire its undelivered
+/// vehicle in the same transaction. Returns the row as written so the
+/// caller holds the current `recorded_seq`.
+fn supersede(
+    tx: &mut dyn TxView,
+    publication: &ReviewPublication,
+    reason: &str,
+) -> Result<ReviewPublication, StoreError> {
+    if let Some(action_id) = &publication.action_id {
+        tx.apply(&Effect::UpdateHostActionIntent {
+            action_id: action_id.clone(),
+            status: HostActionStatus::Retired {
+                reason: "superseded".into(),
+            },
+            authenticated_actor: None,
+            effects: vec![],
+        })?;
+    }
+    let mut next = publication.clone();
+    next.state = PublicationState::Superseded;
+    // `action_id` stays: it names the retired vehicle as the row's
+    // publication record, and a late `applied` receipt — the artifact
+    // posted before its head guard could refuse — still resolves this
+    // row to `delivered` through it.
+    upsert_publication(tx, &mut next, publication.recorded_seq)?;
+    record_decision(
+        tx,
+        &publication.publication_id,
+        "superseded",
+        Some(reason.to_string()),
+    )?;
+    Ok(next)
+}
+
+/// The receipt side of the ledger: called from `reconcile_intent`
+/// after an intent settles, it advances the obligation that named the
+/// intent as its vehicle. `applied` marks the row delivered; a
+/// terminal non-applied status records the failure and frees the row
+/// for the service pass's re-issue. `pending`/`unknown` receipts are
+/// not settlement — the vehicle is still in flight.
+pub(crate) fn note_publication_receipt(
+    tx: &mut dyn TxView,
+    action_id: &str,
+    status: &HostActionStatus,
+) -> Result<(), StoreError> {
+    let Some(publication) = tx.publication_for_action(action_id)? else {
+        return Ok(());
+    };
+    let (decision, reason) = match status {
+        HostActionStatus::Applied => ("delivered", None),
+        HostActionStatus::Failed { reason }
+        | HostActionStatus::Unsupported { reason }
+        | HostActionStatus::Retired { reason } => ("delivery_failed", Some(reason.clone())),
+        _ => return Ok(()),
+    };
+    if publication.state == PublicationState::Pending {
+        let mut next = publication.clone();
+        match status {
+            HostActionStatus::Applied => {
+                next.state = PublicationState::Delivered;
+                next.delivered_seq = Some(tx.alloc_seq()?);
+            }
+            _ => {
+                next.last_failure = reason.clone();
+                next.action_id = None;
+            }
+        }
+        upsert_publication(tx, &mut next, publication.recorded_seq)?;
+    } else if status == &HostActionStatus::Applied {
+        // The artifact landed before its obligation superseded — a
+        // late receipt on the retired vehicle. The row's truth is the
+        // posted comment: `delivered` records what actually happened
+        // and `superseded` stays in the decision log as why the
+        // obligation had already closed.
+        let mut next = publication.clone();
+        next.state = PublicationState::Delivered;
+        next.delivered_seq = Some(tx.alloc_seq()?);
+        upsert_publication(tx, &mut next, publication.recorded_seq)?;
+    }
+    record_decision(tx, &publication.publication_id, decision, reason)
+}
+
+/// The newest `ChangeHead` evidence recorded for a change, if any —
+/// the head staleness both the verdict commit and the service pass's
+/// supersede check key on.
+fn observed_head(
+    tx: &dyn ReadView,
+    target_change: &ChangeRequestRef,
+) -> Result<Option<CommitRevision>, StoreError> {
+    Ok(tx
+        .observations_for_change(target_change)?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| {
+            if let ObservationFact::ChangeHead { change, head } = &o.fact
+                && change == target_change
+            {
+                Some((o.observed_unix_seconds, index, head.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(t, i, _)| (*t, *i))
+        .map(|(_, _, head)| head))
+}
+
+/// One bounded pass over the pending-publication ledger — the
+/// retry-on-lane-event path the acceptance criteria require. Called
+/// from the run loop's timed sweep like `service_review_arms`; a
+/// scoped pass services only rows bound to the scoped Work. For each
+/// `pending` row whose vehicle is dead — settled non-applied, or
+/// never minted — the pass, in order:
+///
+/// 1. marks the row `superseded` when the change's recorded head has
+///    moved past the verdict's head (the head-guarded artifact can
+///    never land);
+/// 2. re-mints a vehicle under the Work's live Execution, bounded by
+///    `work.policy.max_review_publication_attempts`;
+/// 3. records `exhausted` once the bound is spent — the row stays
+///    `pending`, queryable, and the decision log carries the bound
+///    hit instead of a silent drop.
+pub fn service_review_publications(
+    store: &impl Store,
+    _config: &WorkloopConfig,
+    _now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline_unix_seconds: Option<i64>,
+    scope: Option<&WorkId>,
+) -> Result<PublicationServiceReport, StoreError> {
+    store.transact(|tx| {
+        let mut report = PublicationServiceReport::default();
+        for publication in tx.pending_publications()? {
+            if !scope.is_none_or(|w| &publication.work_id == w) {
+                continue;
+            }
+            // Same per-item deadline discipline the arm pass applies:
+            // a pass that started inside budget can still cross it
+            // mid-scan, and the unvisited tail waits for the next pass.
+            if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
+                report.deferred_scan = true;
+                break;
+            }
+            report.scanned += 1;
+            tx.begin_attempt()?;
+            match service_one(tx, &publication) {
+                Ok(outcome) => {
+                    tx.commit_attempt()?;
+                    match outcome {
+                        ServiceOutcome::Delivered => report.delivered += 1,
+                        ServiceOutcome::Superseded => report.superseded += 1,
+                        ServiceOutcome::Reissued => report.reissued += 1,
+                        ServiceOutcome::Exhausted => report.exhausted += 1,
+                        ServiceOutcome::Unchanged => {}
+                    }
+                }
+                Err(_) => {
+                    // One corrupt row cannot disable the pass: its
+                    // attempt rolls back alone and the row stays
+                    // pending for the next sweep.
+                    tx.revert_attempt()?;
+                    report.failed_ids.push(publication.publication_id.clone());
+                }
+            }
+        }
+        Ok(report)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceOutcome {
+    Unchanged,
+    Delivered,
+    Superseded,
+    Reissued,
+    Exhausted,
+}
+
+/// The per-row service decision, run inside the row's savepoint.
+fn service_one(
+    tx: &mut dyn TxView,
+    publication: &ReviewPublication,
+) -> Result<ServiceOutcome, StoreError> {
+    // An outstanding vehicle is still in flight — the receipt, not
+    // this pass, resolves it. A settled one the receipt hook never
+    // reached — the internal `retire_pending_intents` tombstone on
+    // terminal settle applies no HostActionResult — is folded in here:
+    // the failure is recorded once and the row freed for re-issue.
+    if let Some(action_id) = &publication.action_id {
+        let intent_status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        match intent_status {
+            Some(HostActionStatus::Pending | HostActionStatus::Unknown { .. }) => {
+                return Ok(ServiceOutcome::Unchanged);
+            }
+            Some(HostActionStatus::Applied) => {
+                // The receipt's ledger hook is the primary mark; an
+                // applied vehicle observed here repairs a pending row
+                // the hook never reached.
+                let mut next = publication.clone();
+                next.state = PublicationState::Delivered;
+                next.delivered_seq = Some(tx.alloc_seq()?);
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                record_decision(tx, &publication.publication_id, "delivered", None)?;
+                return Ok(ServiceOutcome::Delivered);
+            }
+            Some(
+                HostActionStatus::Failed { ref reason }
+                | HostActionStatus::Unsupported { ref reason }
+                | HostActionStatus::Retired { ref reason },
+            ) => {
+                let mut next = publication.clone();
+                next.last_failure = Some(reason.clone());
+                next.action_id = None;
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                record_decision(
+                    tx,
+                    &publication.publication_id,
+                    "delivery_failed",
+                    Some(reason.clone()),
+                )?;
+                return service_one(tx, &next);
+            }
+            None => {
+                // The vehicle row is gone entirely — the intent left no
+                // receipt this pass can name. Clear the pointer so the
+                // re-issue below mints fresh.
+                let mut next = publication.clone();
+                next.action_id = None;
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                return service_one(tx, &next);
+            }
+        }
+    }
+    let Some(work) = tx.work(&publication.work_id)? else {
+        // The owning Work is gone — nothing can carry the vehicle;
+        // the row stays pending as the queryable record.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    // A head the evidence shows already moved on can never take the
+    // artifact — the intent's `expected_head` guard refuses it.
+    if observed_head(tx, &publication.change)?.is_some_and(|h| h != publication.head) {
+        supersede(tx, publication, "head_moved")?;
+        return Ok(ServiceOutcome::Superseded);
+    }
+    if publication.attempts >= work.policy.max_review_publication_attempts {
+        let already = tx
+            .publication_decisions(&publication.publication_id)?
+            .iter()
+            .any(|d| d.decision == "exhausted");
+        if !already {
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "exhausted",
+                Some(format!(
+                    "max_review_publication_attempts ({}) spent",
+                    work.policy.max_review_publication_attempts
+                )),
+            )?;
+        }
+        return Ok(ServiceOutcome::Exhausted);
+    }
+    let Some(execution) = latest_live_execution(tx, &work)? else {
+        // No live Execution can own a write — the row stays pending
+        // for the next lane event to pick up.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    let mut next = publication.clone();
+    match mint_vehicle(tx, &work, &next, &execution)? {
+        Some(action_id) => {
+            next.action_id = Some(action_id);
+            next.attempts += 1;
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "reissued",
+                next.action_id.clone(),
+            )?;
+            Ok(ServiceOutcome::Reissued)
+        }
+        None => {
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "vehicle_unavailable",
+                Some("no publication actor or comment_create grant".into()),
+            )?;
+            Ok(ServiceOutcome::Unchanged)
+        }
+    }
+}

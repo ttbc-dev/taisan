@@ -7308,6 +7308,21 @@ fn reconcile_intent(
             | HostActionStatus::Unsupported { .. }
             | HostActionStatus::Retired { .. }
     ) {
+        // A receipt cannot resurrect a terminal intent — but the
+        // publication ledger still needs an authenticated `applied`
+        // fact it carries (#312): the artifact that posted before its
+        // vehicle retired resolves its obligation `delivered` while
+        // the intent record itself stays untouched.
+        if status == HostActionStatus::Applied
+            && authenticated_actor.as_ref() == Some(&intent.actor)
+            && effect_matches(&intent, &effects)
+        {
+            crate::publication::note_publication_receipt(
+                tx,
+                action_id,
+                &HostActionStatus::Applied,
+            )?;
+        }
         return Ok(());
     }
     // A receipt authenticated as a different actor than the binding
@@ -7343,10 +7358,14 @@ fn reconcile_intent(
     let applied = recorded == HostActionStatus::Applied;
     tx.apply(&Effect::UpdateHostActionIntent {
         action_id: action_id.to_string(),
-        status: recorded,
+        status: recorded.clone(),
         authenticated_actor,
         effects: effects.clone(),
     })?;
+    // The publication ledger's receipt hook (#312): a settled vehicle
+    // marks its obligation `delivered`, or records the failure and
+    // frees the row for the service pass's re-issue.
+    crate::publication::note_publication_receipt(tx, action_id, &recorded)?;
     // The open receipt committing is the moment the lane's durable
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
@@ -7960,7 +7979,35 @@ fn seal_round(
             disposition: o.disposition,
         })
         .collect();
+    // The sealed round's verdict commits its publication obligation in
+    // the same transaction (#312, docs/review-publication.md): `pass`
+    // on an empty set, `findings` otherwise — an artifact the run can
+    // never complete without at least recording, and whose delivery
+    // retries survive this Execution.
+    let publication_verdict = if occurrences.is_empty() {
+        crate::publication::PublicationVerdict::Pass
+    } else {
+        crate::publication::PublicationVerdict::Findings
+    };
+    let finding_count = occurrences.len() as u32;
+    let round_id = round.id.clone();
     tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
+    if let Some(work) = tx.work(work_id)? {
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            target,
+            publication_verdict,
+            finding_count,
+            obs.subject_execution_id
+                .as_ref()
+                .map(|id| id.0.clone())
+                .unwrap_or_default()
+                .as_str(),
+            Some(&round_id),
+            None,
+        )?;
+    }
     // Evidence for the CURRENT diff target changed: bump the Work
     // version so every precondition on the old evidence surface is
     // stale. A round sealed for a superseded or not-yet-current target
@@ -10969,7 +11016,7 @@ fn maybe_publish(
 /// the required capability; missing, denied, or unknown reports record
 /// nothing and the Execution keeps waiting. Returns the recorded
 /// intent's action id, or `None` when the capability gate refused.
-fn record_intent(
+pub(crate) fn record_intent(
     tx: &mut dyn TxView,
     work: &Work,
     role: ActorRole,
@@ -11679,14 +11726,30 @@ fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, St
 /// sends the resumed queue slot straight back into the review rather
 /// than re-producing — the same continuation the arm dispatch's
 /// `Paused` branch records.
+#[allow(clippy::too_many_arguments)]
 fn park_review_failure(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
+    work: &Work,
     execution: &Execution,
+    target: &DiffTarget,
     class: ReviewFailureClass,
     detail: &str,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    // #312: a review that can never produce a verdict is still a
+    // terminal review verdict — the `inconclusive` artifact's
+    // obligation commits in the same transaction as the park.
+    crate::publication::commit_publication(
+        tx,
+        work,
+        target,
+        crate::publication::PublicationVerdict::Inconclusive,
+        0,
+        &execution.id.0,
+        None,
+        Some(execution),
+    )?;
     let classification = match class {
         ReviewFailureClass::Transient => "review_transient_exhausted",
         ReviewFailureClass::Credential => "review_credential_denied",
@@ -11802,7 +11865,9 @@ fn settle_review_failure(
         park_review_failure(
             tx,
             config,
+            work,
             execution,
+            target,
             class,
             &format!(
                 "transient review failures exhausted recovery.unavailable_retries \
@@ -11811,7 +11876,16 @@ fn settle_review_failure(
             now_unix_seconds,
         )?;
     } else {
-        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+        park_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            target,
+            class,
+            &detail,
+            now_unix_seconds,
+        )?;
     }
     Ok(true)
 }
@@ -12440,6 +12514,20 @@ fn assess_completion(
         && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
+        // #312: the terminal collection refusal is an `inconclusive`
+        // verdict — its obligation commits before the defer check so
+        // the fresh vehicle itself holds the terminal settle until
+        // delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
@@ -12857,6 +12945,20 @@ fn assess_review_arm_discharge(
             &target,
         )?
     {
+        // #312: the arm vehicle's terminal collection refusal is an
+        // `inconclusive` verdict — its obligation commits before the
+        // defer check so the fresh vehicle itself holds the terminal
+        // settle until delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
