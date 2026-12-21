@@ -1828,6 +1828,53 @@ esac
     assert!(!permissions.push);
 }
 
+/// A transient per-domain read — 408, 429, or a rate-limited 403 —
+/// never reached a verdict, so it is never revocation evidence: the
+/// grant read answers `Unknown` and the capability axis reports
+/// unknown grants, never a dropped domain's definite deny (#455,
+/// shadow review on #838).
+#[test]
+fn a_transient_domain_read_answers_unknown_not_a_dropped_grant() {
+    for (name, stderr) in [
+        ("timeout", "gh: Request timeout (HTTP 408)"),
+        ("throttle", "gh: Too many requests (HTTP 429)"),
+        (
+            "rate-limit",
+            "gh: You have exceeded a secondary rate limit (HTTP 403)",
+        ),
+    ] {
+        let dir = tempdir(&format!("app-transient-{name}"));
+        let gh = stub_gh(
+            &dir,
+            "gh",
+            &format!(
+                r#"
+case "$2" in
+  repos/owner/repo) echo '{{"id":1,"full_name":"owner/repo"}}' ;;
+  repos/owner/repo/contents) echo '[]' ;;
+  repos/owner/repo/pulls) echo '{stderr}' >&2; exit 1 ;;
+  repos/owner/repo/issues) echo '[]' ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#
+            ),
+        );
+        let credential = file_credential(
+            &dir,
+            "app-token",
+            r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write","pull_requests":"write","issues":"read"}}"#,
+        );
+        let mut api = GhCliApi::with_gh(gh);
+        api.set_credential(Some(credential));
+
+        let err = api.read_permissions(&repository()).unwrap_err();
+        assert!(
+            matches!(err, ApiError::Unknown { .. }),
+            "{name}: a transient status is never revocation evidence, never a dropped domain: {err:?}"
+        );
+    }
+}
+
 /// A repository outside the installation's selection refuses the
 /// scope read — the grant question stays unproven.
 #[test]

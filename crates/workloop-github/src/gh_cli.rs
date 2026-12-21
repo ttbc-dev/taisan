@@ -875,7 +875,13 @@ impl GhCliApi {
     /// not survive to a capability answer. Domains without a cheap
     /// verifying read stand on the assertion alone: the mint observed
     /// them in the `access_tokens` response, and the provider's stdout
-    /// is the same trusted channel the token itself arrived on.
+    /// is the same trusted channel the token itself arrived on. The
+    /// live read is a read-level GET: it proves the domain is live (at
+    /// least Read) and refutes a revoked one, never the asserted
+    /// write/admin level — the host offers installation tokens no
+    /// side-effect-free write-level read, so a level above Read rests
+    /// on the mint's observation (shadow review on #838: recorded as
+    /// the envelope contract's trust decision, #836).
     fn read_installation_permissions(
         &self,
         repository: &RepositoryRef,
@@ -913,10 +919,22 @@ impl GhCliApi {
                 domains.insert(domain.clone(), *level);
                 continue;
             }
+            let detail = if output.stderr.is_empty() {
+                output.stdout.clone()
+            } else {
+                output.stderr.clone()
+            };
             match output.http_status {
                 // A definite refusal is revocation evidence — the
-                // domain drops out of the verified map.
-                Some(status) if (400..500).contains(&status) => {}
+                // domain drops out of the verified map. A transient
+                // status (408, 429, a rate-limited 403) never reached
+                // a verdict, so it is never revocation evidence: it
+                // propagates `Unknown` through `classify_err` like
+                // every other read and the capability axis answers
+                // unknown grants, never a silently dropped domain's
+                // definite deny (#455, shadow review on #838).
+                Some(status)
+                    if (400..500).contains(&status) && !transient_http_status(status, &detail) => {}
                 _ => return Err(self.classify_err(&endpoint, &output)),
             }
         }
