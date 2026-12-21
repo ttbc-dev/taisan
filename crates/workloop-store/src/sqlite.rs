@@ -1138,12 +1138,16 @@ impl SqliteStore {
                     .iter()
                     .filter(|t| !V39_ADDED_TABLES.contains(t) && !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 40 {
                 // A v39 file lacks only v40's signal ledger.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
+            } else {
+                // A v40+ file holds the full table set — the v41
+                // migration adds columns, not tables.
+                EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
                 return Err(StoreError::UnsupportedFormat {
@@ -1945,7 +1949,13 @@ impl SqliteStore {
                 // nothing nonterminal left, no open arm bound to the
                 // Work (bound_work_id), bound through the change's live
                 // row (change_bindings), or reachable through the Work's
-                // own adoption record (works.change_binding JSON).
+                // own adoption record (works.change_binding JSON). The
+                // adoption direction compares repository ids, not the
+                // whole RepositoryRef JSON — a pre-unification record
+                // may carry a raw host spelling that deserializes to
+                // the canonical ref the runtime side sees; a cross-host
+                // id collision errs toward holding the marker off, the
+                // conservative direction for the spend bound.
                 tx.execute(
                     "UPDATE work_usage \
                      SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
@@ -1969,7 +1979,8 @@ impl SqliteStore {
                          SELECT 1 FROM review_arms a \
                          JOIN works w ON w.id = work_usage.work_id \
                          WHERE a.state IN ('pending','deferred') \
-                         AND a.repository = json_extract(w.change_binding, '$.change.repository') \
+                         AND json_extract(a.repository, '$.repository') \
+                             = json_extract(w.change_binding, '$.change.repository.repository') \
                          AND a.change_request = json_extract(w.change_binding, '$.change.change_request'))",
                     [],
                 )
@@ -4267,17 +4278,19 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<Work>, StoreError> {
-        // The adoption record stores the change ref as nested JSON;
-        // the predicate mirrors the backfill's own `$.change` paths so
-        // both sides name the same rows.
+        // The predicate narrows on the host-insensitive repository id:
+        // the stored adoption record may carry a pre-unification host
+        // spelling that deserializes to the canonical ref, so the whole
+        // `$.change.repository` JSON text must not be compared — the
+        // caller confirms the exact (canonicalized) change equality.
         self.query_all(
             &format!(
                 "SELECT {WORK_COLS} FROM works \
-                      WHERE json_extract(change_binding, '$.change.repository') = ?1 \
+                      WHERE json_extract(change_binding, '$.change.repository.repository') = ?1 \
                         AND json_extract(change_binding, '$.change.change_request') = ?2 \
                       ORDER BY created_seq"
             ),
-            params![json(repository)?, change_request],
+            params![repository.repository.as_str(), change_request],
             work_from_row,
         )
     }

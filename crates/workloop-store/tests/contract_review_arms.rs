@@ -1296,6 +1296,111 @@ fn a_fresh_arm_closes_the_dead_works_execution_less_wait() {
     );
 }
 
+/// #831: an adoption record written before host-instance unification
+/// persists the raw endpoint spelling (`api.github.com`) — Serialize
+/// emits the stored fields verbatim while Deserialize canonicalizes
+/// the host. The linked-Work re-check narrows store-side on the
+/// repository id and confirms the exact change on the deserialized
+/// record, so the arm still closes the dead Work's wait.
+#[test]
+fn a_raw_spelling_adoption_record_still_links_the_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw"),
+        display_number: Some(7),
+    };
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&work)?.expect("work exists");
+            let expected = w.version;
+            w.change_binding = Some(Box::new(workloop_core::domain::ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: raw_repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-raw"),
+                    display_number: Some(7),
+                },
+                source_branch: "pr-branch".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(raw_repo.clone(), "h-1").unwrap(),
+                base: CommitRevision::new(raw_repo.clone(), "h-0").unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq: 1,
+            }));
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    // The arm records against the canonical spelling of the same
+    // change: the stored record's raw host canonicalizes on read, the
+    // link is seen, and the wait folds closed.
+    let head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &head), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling adoption record still links the arm — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
 /// #831: an arm skipped *before* binding resolution still holds
 /// `bound_work_id = None` — the death re-check must reach the linked
 /// Work through the change binding, not only through the bound slot.

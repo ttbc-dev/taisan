@@ -1148,7 +1148,10 @@ pub trait ReadView {
     /// the change — the `change_binding`-JSON direction of the
     /// arm↔Work linkage the execution-less wait re-checks on every arm
     /// open/death transition (#831). A `works()` scan would deserialize
-    /// every Work row on that hot path; the predicate runs store-side.
+    /// every Work row on that hot path; the predicate runs store-side
+    /// on the host-insensitive repository id (a stored record may
+    /// carry a pre-unification host spelling), so callers needing exact
+    /// linkage confirm the deserialized change equality themselves.
     fn works_bound_to_change(
         &self,
         repository: &crate::identity::RepositoryRef,

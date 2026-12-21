@@ -13103,6 +13103,148 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831 follow-up: the adoption-record direction of the backfill's
+/// open-arm check must compare repository ids, not the stored
+/// `RepositoryRef` JSON text — a `works.change_binding` persisted with
+/// a pre-unification host spelling (`api.github.com`) canonicalizes to
+/// the arm's repository on read, so the open arm still holds the
+/// machinery's continuation and the marker stays off.
+#[test]
+fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
+    let root = temp_root("upgrade-raw-host-binding");
+    let db = root.join("store.db");
+    let (dead_work, adopted_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (adopted_work, e_adopted) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-adopted"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-adopted-cancel",
+                    CommandBody::Cancel {
+                        work_id: adopted_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_adopted).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record as persisted before host-instance
+        // unification: the raw endpoint spelling serializes verbatim
+        // and canonicalizes to `github.com` only on read.
+        let raw_repo = RepositoryRef::new(
+            HostInstanceId::trusted("api.github.com"),
+            RepositoryId::trusted("adopted-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&adopted_work)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: raw_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-adopted"),
+                        display_number: Some(7),
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(raw_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(raw_repo.clone(), "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (dead_work, adopted_work)
+    };
+    // Reshape into a faithful v40 file: the marker columns absent, the
+    // open arm stored with the canonical repository spelling.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-spelling', \
+                     '{\"host\":\"github.com\",\"repository\":\"adopted-repo\"}', \
+                     'cr-adopted', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let adopted_usage = store
+            .transact(|tx| tx.work_usage(&adopted_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            adopted_usage.human_wait_open_since_unix_seconds, None,
+            "the raw-spelling adoption record still links the open arm \
+             — the wait stays the machinery's"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 41, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
 /// and `invocation_requests.resume_note` columns; opening it adds both
 /// inside the idempotent upgrade transaction, stamped rows survive and

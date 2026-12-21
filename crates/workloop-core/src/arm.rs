@@ -964,13 +964,21 @@ fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, 
     {
         ids.push(binding.work_id);
     }
-    // The adoption-record direction is filtered store-side — a full
-    // `works()` scan would deserialize every Work row on every arm
-    // transition (#831).
+    // The adoption-record direction is narrowed store-side on the
+    // host-insensitive repository id — a full `works()` scan would
+    // deserialize every Work row on every arm transition (#831). The
+    // stored binding can carry a pre-unification host spelling, so the
+    // exact linkage is confirmed on the deserialized (canonicalized)
+    // change ref.
     for work in
         tx.works_bound_to_change(&arm.change.repository, arm.change.change_request.as_str())?
     {
-        if !ids.contains(&work.id) {
+        if work
+            .change_binding
+            .as_ref()
+            .is_some_and(|b| b.change == arm.change)
+            && !ids.contains(&work.id)
+        {
             ids.push(work.id.clone());
         }
     }
