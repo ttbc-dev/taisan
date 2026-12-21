@@ -92,9 +92,13 @@ contract test covers each artifact type.
 - **Status artifacts** mint a head-guarded `UpsertComment` vehicle
   with the per-change marker `wl-review-status-<change-key>` — the
   upsert key that names the one status comment per PR. The apply path
-  reads `find_comment(marker)`: identical stored body → applied
-  no-op; different body → `update_comment` patch; absent →
-  `comment_on_pull`; listing failure → `unknown`. The reconcile read
+  reads `find_comment(marker, author = intent.actor)` — the marker is
+  public, so the match binds the posting actor: a foreign comment
+  carrying the same marker is never adopted and never patched, only
+  our own marker comment counts. Identical stored body → applied
+  no-op; different body → `update_comment` patch; absent (or only a
+  foreign marker comment) → `comment_on_pull`; listing failure →
+  `unknown`. The reconcile read
   settles a marker comment whose stored body differs from the
   recorded payload terminal `Failed` — the marker names the one
   shared status comment, so a different stored body means this

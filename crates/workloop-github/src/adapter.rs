@@ -3113,10 +3113,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     body,
                     ..
                 } => {
-                    if let Ok(found) =
-                        self.client
-                            .find_comment(&intent.repository, &change.change_request, marker)
-                    {
+                    if let Ok(found) = self.client.find_comment(
+                        &intent.repository,
+                        &change.change_request,
+                        marker,
+                        None,
+                    ) {
                         match found {
                             Some(comment)
                                 if Self::logical_comment_body(&comment.body, marker)
@@ -3171,10 +3173,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     body,
                     ..
                 } => {
-                    if let Ok(found) =
-                        self.client
-                            .find_comment(&intent.repository, &change.change_request, marker)
-                    {
+                    if let Ok(found) = self.client.find_comment(
+                        &intent.repository,
+                        &change.change_request,
+                        marker,
+                        Some(intent.actor.actor.as_str()),
+                    ) {
                         match found {
                             Some(comment)
                                 if Self::logical_comment_body(&comment.body, marker)
@@ -3529,10 +3533,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 body,
                 ..
             } => {
-                match self
-                    .client
-                    .find_comment(&intent.repository, &change.change_request, marker)
-                {
+                match self.client.find_comment(
+                    &intent.repository,
+                    &change.change_request,
+                    marker,
+                    None,
+                ) {
                     Err(_) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
@@ -3584,10 +3590,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 body,
                 ..
             } => {
-                match self
-                    .client
-                    .find_comment(&intent.repository, &change.change_request, marker)
-                {
+                match self.client.find_comment(
+                    &intent.repository,
+                    &change.change_request,
+                    marker,
+                    Some(intent.actor.actor.as_str()),
+                ) {
                     Err(_) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
@@ -4450,6 +4458,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     &intent.repository,
                     &change.change_request,
                     marker,
+                    Some(intent.actor.actor.as_str()),
                 ) {
                     Ok(None) => UpsertStep::Create,
                     Ok(Some(comment))

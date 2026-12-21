@@ -1137,6 +1137,15 @@ impl FixtureGithub {
         });
     }
 
+    /// Test control: the stored body of the identified comment — what
+    /// the remote still attributes after an upsert ran.
+    pub fn comment_body(&self, comment_id: &str) -> Option<&str> {
+        self.comments
+            .iter()
+            .find(|comment| comment.comment_id == comment_id)
+            .map(|comment| comment.body.as_str())
+    }
+
     /// Test control: register a change the remote attributes to
     /// `actor`, opened from `source_branch` onto `target_branch` —
     /// the remote record a reconcile read adopts when the create's
@@ -2090,6 +2099,7 @@ impl FixtureGithub {
                     .filter(|comment| {
                         comment.change_id == change.change_request.as_str()
                             && &comment.marker == marker
+                            && comment.actor == intent.actor
                     })
                     .collect();
                 match marked.as_slice() {
@@ -3751,6 +3761,7 @@ impl FixtureGithub {
                     let comment_id = match self.comments.iter_mut().find(|comment| {
                         comment.change_id == change.change_request.as_str()
                             && &comment.marker == marker
+                            && comment.actor == authenticated
                     }) {
                         Some(existing) => {
                             existing.body = body.clone();

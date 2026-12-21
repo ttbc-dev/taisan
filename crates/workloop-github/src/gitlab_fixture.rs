@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use workloop_core::identity::{
-    ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryRef,
+    ChangeRequestId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryRef,
 };
 use workloop_core::observation::{
     BranchState, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact, RefRelation,
@@ -54,10 +54,12 @@ struct Project {
 }
 
 /// A posted note — the remote comment whose body an upsert rewrites in
-/// place when its marker matches (#334).
+/// place when its marker matches and the posting actor is the intent's
+/// own (#334).
 #[derive(Debug)]
 struct Note {
     comment_id: String,
+    actor: HostActorRef,
     marker: String,
     body: String,
 }
@@ -503,6 +505,7 @@ impl GitlabFixture {
                             format!("note-{}-{}", change.change_request.as_str(), mr.next_note);
                         mr.notes.push(Note {
                             comment_id: note_id.clone(),
+                            actor: intent.actor.clone(),
                             marker: marker.clone(),
                             body: body.clone(),
                         });
@@ -562,7 +565,11 @@ impl GitlabFixture {
                             .ok_or_else(|| StoreError::Internal {
                                 detail: "comment on unknown merge request".into(),
                             })?;
-                        match mr.notes.iter_mut().find(|n| n.marker == *marker) {
+                        match mr
+                            .notes
+                            .iter_mut()
+                            .find(|n| n.marker == *marker && n.actor == intent.actor)
+                        {
                             Some(existing) => {
                                 existing.body = body.clone();
                                 existing.comment_id.clone()
@@ -576,6 +583,7 @@ impl GitlabFixture {
                                 );
                                 mr.notes.push(Note {
                                     comment_id: note_id.clone(),
+                                    actor: intent.actor.clone(),
                                     marker: marker.clone(),
                                     body: body.clone(),
                                 });

@@ -214,6 +214,7 @@ impl InMemoryGitHub {
         change_id: &str,
         marker: &str,
         body: &str,
+        author: &str,
     ) {
         self.comments.push((
             repository.to_string(),
@@ -221,6 +222,7 @@ impl InMemoryGitHub {
             RemoteComment {
                 comment_id: format!("c-seeded-{}", self.comments.len()),
                 body: body.to_string(),
+                author: author.to_string(),
                 marker: marker.to_string(),
             },
         ));
@@ -742,6 +744,13 @@ impl GitHubApi for InMemoryGitHub {
         let comment = RemoteComment {
             comment_id: format!("c-{}", self.next_comment),
             body: body.to_string(),
+            author: self
+                .active_credential
+                .as_ref()
+                .and_then(|credential| self.credential_seats.get(credential))
+                .map(|actor| actor.actor.as_str().to_string())
+                .or_else(|| self.viewer_login.clone())
+                .unwrap_or_default(),
             marker: marker.to_string(),
         };
         self.comments.push((
@@ -762,6 +771,7 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
@@ -773,6 +783,7 @@ impl GitHubApi for InMemoryGitHub {
                 repo == &repository.to_string()
                     && change == change_id.as_str()
                     && comment.marker == marker
+                    && author.is_none_or(|a| comment.author == a)
             })
             .map(|(_, _, comment)| comment.clone()))
     }

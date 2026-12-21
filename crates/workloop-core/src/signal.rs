@@ -480,7 +480,11 @@ pub(crate) fn commit_lifecycle(
 /// The run identity a settle artifact names for `(work, head)`: the
 /// review request id the arm recorded for this head when one exists —
 /// the same `<execution>:inv:<n>` the arm/launch signals carry — else
-/// the caller's fallback (the verdict's Execution id).
+/// the caller's fallback (the verdict's Execution id). A paused
+/// dispatch's arm records `armed_request_id: None` and the resume's
+/// `next_role = Review` continuation mints the Invocation without
+/// rewriting the arm: the run identity then resolves through the
+/// bound Execution's `Review`-role Invocation.
 pub(crate) fn signal_run_id(
     tx: &dyn ReadView,
     work: &Work,
@@ -492,11 +496,21 @@ pub(crate) fn signal_run_id(
         // The arm must bind the same change — a coincidentally shared
         // head SHA on a different change request must not inherit its
         // run identity.
-        if arm.change == *change
-            && arm.resolved_head.as_ref() == Some(head)
-            && let Some(request_id) = &arm.armed_request_id
-        {
-            return Ok(request_id.clone());
+        if arm.change != *change || arm.resolved_head.as_ref() != Some(head) {
+            continue;
+        }
+        match &arm.armed_request_id {
+            Some(request_id) => return Ok(request_id.clone()),
+            None => {
+                if let Some(execution_id) = &arm.armed_execution_id
+                    && let Some(invocation) = tx
+                        .invocations_for_execution(execution_id)?
+                        .into_iter()
+                        .rfind(|i| i.role == crate::domain::InvocationRole::Review)
+                {
+                    return Ok(invocation.request_id);
+                }
+            }
         }
     }
     if fallback.is_empty() {

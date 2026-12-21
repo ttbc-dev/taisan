@@ -8536,12 +8536,18 @@ fn emit_launch_signal(
     }
     // The arm that bound this review names the change and the resolved
     // head the signal publishes — the request id is the run identity
-    // all three lifecycle signals carry.
-    let Some(arm) = tx
-        .arms_for_work(&execution.work_id)?
-        .into_iter()
-        .find(|a| a.armed_request_id.as_deref() == Some(invocation.request_id.as_str()))
-    else {
+    // all three lifecycle signals carry. A paused dispatch records
+    // `Eval::Armed` with `request_id: None` and the resume's
+    // `next_role = Review` continuation mints the Invocation without
+    // rewriting the arm — correlate that arm by its bound Execution,
+    // but only while it is still armed: a deferred/dropped arm keeps
+    // `armed_execution_id` set and must not adopt a later mint.
+    let Some(arm) = tx.arms_for_work(&execution.work_id)?.into_iter().find(|a| {
+        a.armed_request_id.as_deref() == Some(invocation.request_id.as_str())
+            || (a.state == crate::arm::ArmState::Armed
+                && a.armed_request_id.is_none()
+                && a.armed_execution_id.as_ref() == Some(&execution.id))
+    }) else {
         return Ok(());
     };
     let (Some(head), Some(work)) = (arm.resolved_head, tx.work(&execution.work_id)?) else {

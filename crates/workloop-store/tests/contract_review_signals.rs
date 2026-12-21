@@ -672,6 +672,104 @@ fn a_running_review_invocation_commits_the_running_obligations() {
     assert!(decisions(&store, &armed_status.signal_id).contains(&"superseded".to_string()));
 }
 
+/// An arm dispatched while the bound Execution is paused records the
+/// continuation (`armed_execution_id`, `next_role = Review`) with no
+/// request id — the resume mints the Invocation under the arm's own
+/// correlation, so its `running` still resolves the minted request's
+/// run identity through the arm rather than falling back to the
+/// Execution id (#334, paused-arm launch correlation).
+#[test]
+fn a_paused_arm_launch_commits_the_running_obligations_on_resume() {
+    let store = store();
+    let cfg = config();
+    let (work, execution) = submit(&store, "sig-paused-arm");
+    grant_comment_write(&store);
+
+    // Arm while paused: dispatch records the continuation without a
+    // request id.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Paused,
+    );
+    bind_change(&store, &work);
+    arm_review(&store, &cfg, &request("head-1"), NOW).unwrap();
+    service_review_arms(&store, &cfg, NOW + DEBOUNCE as i64, &mut || NOW, None, None).unwrap();
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_work(&work)?
+                .into_iter()
+                .next()
+                .expect("the armed review"))
+        })
+        .unwrap();
+    assert_eq!(arm.armed_request_id, None);
+    assert_eq!(arm.armed_execution_id.as_ref(), Some(&execution));
+
+    // Resume requeues the paused Execution; the recorded
+    // `next_role = Review` mints the Invocation at admission.
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-paused-arm-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    // Admission minted the continuation request — `<eid>:inv:<n>` —
+    // under the arm-recorded `next_role = Review`.
+    let request_id = store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            let exec = tx.execution(&execution)?.unwrap();
+            Ok(format!("{}:inv:{}", exec.id.0, exec.invocations_used))
+        })
+        .unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-paused",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-paused".into()),
+            process_identity: "pid:9".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    // The launch signal correlates through the arm's bound Execution —
+    // its run identity is the minted request id, not the Execution id.
+    let rows = signals(&store, &work);
+    let running = signal_for(&rows, "running");
+    assert_eq!(running.head, rev("head-1"));
+    assert_eq!(running.run_id, request_id);
+    assert_identity_fields(running, &rev("head-1"), &request_id, &work);
+    let status = signal_for(&rows, "status:running");
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_identity_fields(status, &rev("head-1"), &request_id, &work);
+}
+
 #[test]
 fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     let store = store();

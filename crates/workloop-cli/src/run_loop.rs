@@ -4824,6 +4824,7 @@ mod tests {
                 comment_id: format!("c-{}", self.comment_seq),
                 marker: marker.to_string(),
                 body: body.to_string(),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
             };
             self.comments
                 .entry(format!("{repository}:{}", change_id.as_str()))
@@ -4840,6 +4841,7 @@ mod tests {
             repository: &RepositoryRef,
             change_id: &ChangeRequestId,
             marker: &str,
+            author: Option<&str>,
         ) -> Result<Option<RemoteComment>, ApiError> {
             let fault = self.take_fault("find_comment");
             if let Some(ArmedFault::Refuse(e)) | Some(ArmedFault::Lose(e)) = &fault {
@@ -4848,7 +4850,12 @@ mod tests {
             let found = self
                 .comments
                 .get(&format!("{repository}:{}", change_id.as_str()))
-                .and_then(|comments| comments.iter().find(|c| c.marker == marker).cloned());
+                .and_then(|comments| {
+                    comments
+                        .iter()
+                        .find(|c| c.marker == marker && author.is_none_or(|a| c.author == a))
+                        .cloned()
+                });
             Ok(found)
         }
 

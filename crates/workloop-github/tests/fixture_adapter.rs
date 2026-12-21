@@ -2363,6 +2363,53 @@ fn an_upsert_comment_reconcile_adopts_same_body_and_fails_on_divergence() {
     );
 }
 
+/// #334 — a foreign comment carrying the public marker is never ours:
+/// the upsert's find binds the posting actor, so it leaves the foreign
+/// comment untouched and posts its own rather than adopting or
+/// rewriting another actor's comment.
+#[test]
+fn an_upsert_comment_never_adopts_a_foreign_actors_marked_comment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "k-upsert-foreign");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "sha-x");
+    let marker = "wl-review-status-x";
+    gh.seed_comment(
+        &change(),
+        "c-foreign",
+        &HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("intruder"),
+        },
+        marker,
+        "attacker-controlled body",
+    );
+
+    let first = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: armed".into(),
+        },
+    );
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(intent_status(&store, &first), HostActionStatus::Applied);
+    assert_ne!(
+        posted_comment_id(&store, &first),
+        "c-foreign",
+        "the upsert posted its own comment, never adopted the foreign one"
+    );
+    assert_eq!(
+        gh.comment_body("c-foreign"),
+        Some("attacker-controlled body"),
+        "the foreign comment's body is untouched"
+    );
+}
+
 fn posted_comment_id(store: &SqliteStore, action_id: &str) -> String {
     store
         .transact(|tx| {
