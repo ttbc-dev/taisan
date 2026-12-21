@@ -7,6 +7,13 @@
 //! the new target revision. Repeated scans of the same pair are the same
 //! episode and must never mint a second trigger.
 //!
+//! A trigger that cannot be admitted — the Work-wide automatic-time
+//! or fix bound spent, or a foreign claim on a source Issue —
+//! escalates to human Attention with the episode recorded on the
+//! decision: the hold is "repair admission blocked", not "obligation
+//! dropped", and the operator's `resume` re-evaluates the recorded
+//! episode once the blocker clears.
+//!
 //! This module owns the identity and request shape; adapters observe
 //! mergeability and Core decides whether a trigger can be produced or
 //! must escalate to human Attention.
@@ -238,6 +245,29 @@ pub struct ConflictEscalation {
     pub reason: String,
     #[serde(default)]
     pub paths: Vec<String>,
+}
+
+impl ConflictEscalation {
+    /// The durable obligation marker a `conflict_unresolvable` decision
+    /// carries in its `signature`: `Some` only while the episode binds
+    /// a pair a formal re-evaluation can rebuild the bounded request
+    /// from. An unbindable escalation leaves no marker — nothing
+    /// recorded can arm a repair for it.
+    pub fn obligation_signature(&self) -> Option<String> {
+        self.episode
+            .is_some()
+            .then(|| serde_json::to_string(self).unwrap_or_default())
+    }
+
+    /// Rebuild a recorded obligation's bounded repair request from its
+    /// decision signature. The pair rides the signature itself —
+    /// eligibility needs no fresh observation and no moved revision.
+    /// A malformed or episode-less signature yields no request.
+    pub fn obligation_request(signature: &str) -> Option<ConflictFixRequest> {
+        let escalation: ConflictEscalation = serde_json::from_str(signature).ok()?;
+        let episode = escalation.episode?;
+        Some(ConflictFixRequest::new(episode, escalation.paths))
+    }
 }
 
 /// The complete decision for one observed mergeability state.
