@@ -308,6 +308,17 @@ pub trait GitHubApi {
         marker: &str,
     ) -> Result<Option<RemoteComment>, ApiError>;
 
+    /// Rewrite the stored body of the identified comment, preserving
+    /// `marker` in the stored form — the upserted status comment's
+    /// write (#334). Returns the host's stored read-back.
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError>;
+
     /// List the pull requests opened from `source_branch` — the
     /// reconciliation read for an `open_change_request` whose response
     /// was lost. `Some` binds the listing to the recorded source

@@ -1,0 +1,793 @@
+//! The review head-signal ledger (#334, `docs/review-signals.md`):
+//! every head-bound review lifecycle transition — arm, launch, settle
+//! — commits a durable signal obligation in the same transaction as
+//! the transition, so a running or armed review is visible on the PR
+//! itself. One upserted status comment per change request tracks the
+//! current-head state; accepted halt/judgment resolution Commands
+//! publish a comment carrying the decision and its evidence ref.
+//! The ledger row outlives the outbox intent that is its current
+//! delivery vehicle, the same contract `review_publications` (#312)
+//! carries: `pending` until a matching applied receipt lands,
+//! `delivered` on that receipt, `superseded` when a newer head's
+//! artifact — or, for status rows, a newer `(head, state)` — retires
+//! it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
+use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, RepositoryRef};
+use crate::observation::{HostActionStatus, ObservationFact};
+use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
+use crate::work::WorkloopConfig;
+
+/// The head-bound lifecycle transition a signal publishes. The stored
+/// `artifact` tag for a plain signal is exactly `as_str`; the status
+/// artifact for the same transition prefixes it `status:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalState {
+    Armed,
+    Running,
+    Settled,
+}
+
+impl SignalState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Armed => "armed",
+            Self::Running => "running",
+            Self::Settled => "settled",
+        }
+    }
+}
+
+/// Delivery state of one obligation — the same lifecycle
+/// `review_publications` carries: `pending` is the only open state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalStatus {
+    Pending,
+    Delivered,
+    Superseded,
+}
+
+impl SignalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// One durable signal obligation — one row per
+/// `(repository, change_request, head, artifact)`, enforced by the
+/// `one_signal_per_artifact` unique index. `recorded_seq` doubles as
+/// the row's optimistic version, the same contract `review_publications`
+/// and `review_arms` follow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSignal {
+    pub signal_id: String,
+    pub work_id: WorkId,
+    pub repository: RepositoryRef,
+    pub change_request: String,
+    /// The full change ref the artifact targets.
+    pub change: ChangeRequestRef,
+    /// The head the transition bound — the artifact's `expected_head`
+    /// guard and its stated subject.
+    pub head: CommitRevision,
+    /// The `(head, state)` idempotency tag: `armed` | `running` |
+    /// `settled` for lifecycle signals, `status:<state>` for the
+    /// upserted status artifact, `resolution:<kind>:<command_id>` for
+    /// a halt/judgment resolution comment.
+    pub artifact: String,
+    /// Run identity: the Invocation request id (`<execution>:inv:<n>`)
+    /// for lifecycle artifacts, the resolved Execution id for
+    /// resolutions.
+    pub run_id: String,
+    /// Secondary evidence the body renders — the sealed round id for
+    /// `settled`, the `decision:`/`evidence:` summary for
+    /// resolutions.
+    pub detail: Option<String>,
+    /// The idempotency marker the artifact carries. Signal and
+    /// resolution artifacts name a per-obligation marker; status
+    /// artifacts share the per-change `wl-review-status-<key>` marker
+    /// that names the one upserted comment.
+    pub marker: String,
+    /// The exact artifact body the vehicle writes.
+    pub body: String,
+    /// The current delivery vehicle's action id; `None` between
+    /// vehicles.
+    pub action_id: Option<String>,
+    pub state: SignalStatus,
+    /// Delivery vehicles minted for this obligation, counting the
+    /// commit-time mint — the bounded re-issue budget debits here.
+    pub attempts: u32,
+    /// The most recent vehicle's recorded failure, for the queryable
+    /// pending row.
+    pub last_failure: Option<String>,
+    pub recorded_seq: EventSequence,
+    pub delivered_seq: Option<EventSequence>,
+}
+
+/// One append-only signal-ledger decision row — the same shape
+/// `review_publication_decisions` carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalDecision {
+    pub signal_id: String,
+    pub seq: EventSequence,
+    /// `committed` | `vehicle_minted` | `vehicle_unavailable` |
+    /// `delivered` | `delivery_failed` | `superseded` | `reissued` |
+    /// `exhausted`
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+/// What one bounded signal-service pass decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SignalServiceReport {
+    pub scanned: usize,
+    pub reissued: usize,
+    pub superseded: usize,
+    pub exhausted: usize,
+    pub delivered: usize,
+    pub failed_ids: Vec<String>,
+    /// The deadline cut the scan short — the unvisited tail waits for
+    /// the next pass.
+    pub deferred_scan: bool,
+}
+
+/// The artifact's dedup marker. Signal and resolution artifacts get a
+/// unique marker per obligation — the reconcile scan can only ever
+/// adopt this row's own comment.
+fn marker_for(signal_id: &str, artifact: &str) -> String {
+    if artifact.starts_with("resolution:") {
+        format!("wl-review-resolution-{signal_id}")
+    } else {
+        format!("wl-review-signal-{signal_id}")
+    }
+}
+
+/// The marker the upserted status comment carries — stable per
+/// change, so every status artifact names the same remote comment.
+fn status_marker_for(repository: &RepositoryRef, change_request: &str) -> String {
+    format!(
+        "wl-review-status-{}",
+        &sha256_hex(
+            "wl-status-v1",
+            &canonical_json(&serde_json::json!({
+                "repository": repository,
+                "change_request": change_request,
+            })),
+        )[..16]
+    )
+}
+
+/// Whether the artifact tag names the upserted status comment — the
+/// kind whose vehicle is `UpsertComment` and whose pending rows
+/// supersede on a newer `(head, state)` commit.
+fn is_status_artifact(artifact: &str) -> bool {
+    artifact.starts_with("status:")
+}
+
+/// Deterministic obligation identity over the unique key: the same
+/// `(change, head, artifact)` recommitted addresses the same row —
+/// the per-(head, state) idempotency the acceptance criteria require.
+fn signal_id(
+    repository: &RepositoryRef,
+    change_request: &str,
+    head: &CommitRevision,
+    artifact: &str,
+) -> String {
+    format!(
+        "sig-{}",
+        &sha256_hex(
+            "sig-v1",
+            &canonical_json(&serde_json::json!({
+                "repository": repository,
+                "change_request": change_request,
+                "head": head,
+                "artifact": artifact,
+            })),
+        )[..16]
+    )
+}
+
+/// The artifact body the vehicle writes. Every artifact carries the
+/// head SHA, the run identity, and the Work id — the field presence
+/// the acceptance criteria require; resolutions add the decision and
+/// evidence lines inside `detail`.
+fn artifact_body(signal: &ReviewSignal) -> String {
+    let title = if is_status_artifact(&signal.artifact) {
+        format!("review status: {}", &signal.artifact["status:".len()..])
+    } else if let Some(resolution) = signal.artifact.strip_prefix("resolution:") {
+        let kind = resolution.split(':').next().unwrap_or(resolution);
+        format!("resolution: {kind}")
+    } else {
+        format!("review {}", signal.artifact)
+    };
+    let mut body = format!(
+        "{title} on head {}\nhead: {}\nrun: {}\nwork: {}",
+        signal.head, signal.head, signal.run_id, signal.work_id.0,
+    );
+    if let Some(detail) = &signal.detail {
+        body.push_str(&format!("\n{detail}"));
+    }
+    body
+}
+
+fn record_decision(
+    tx: &mut dyn TxView,
+    signal_id: &str,
+    decision: &str,
+    reason: Option<String>,
+) -> Result<(), StoreError> {
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertSignalDecision {
+        decision: SignalDecision {
+            signal_id: signal_id.to_string(),
+            seq,
+            decision: decision.to_string(),
+            reason,
+        },
+    })
+}
+
+/// Write the signal row; `recorded_seq` doubles as the row's
+/// optimistic version — every write bumps it and the update commits
+/// only against the version the caller read (0 for a row believed
+/// absent).
+fn upsert_signal(
+    tx: &mut dyn TxView,
+    signal: &mut ReviewSignal,
+    expected_seq: EventSequence,
+) -> Result<(), StoreError> {
+    signal.recorded_seq = tx.alloc_seq()?;
+    tx.apply(&Effect::UpsertReviewSignal {
+        signal: signal.clone(),
+        expected_seq,
+    })
+}
+
+/// Mint the delivery vehicle — `PostComment` for append-only
+/// artifacts, `UpsertComment` for the status artifact — under the
+/// publication role, head-guarded and carrying the obligation's
+/// marker. Returns the action id, or `None` when the capability
+/// report does not authorize `comment_create` or the binding names no
+/// publication actor — the row stays `pending` vehicle-less and the
+/// service pass re-offers it every pass.
+fn mint_vehicle(
+    tx: &mut dyn TxView,
+    work: &Work,
+    signal: &ReviewSignal,
+    execution: &Execution,
+) -> Result<Option<String>, StoreError> {
+    if work.binding.actor_for(ActorRole::Publication).is_none() {
+        return Ok(None);
+    }
+    let action = if is_status_artifact(&signal.artifact) {
+        HostAction::UpsertComment {
+            change: signal.change.clone(),
+            expected_head: signal.head.clone(),
+            marker: signal.marker.clone(),
+            body: signal.body.clone(),
+        }
+    } else {
+        HostAction::PostComment {
+            change: signal.change.clone(),
+            expected_head: signal.head.clone(),
+            marker: signal.marker.clone(),
+            body: signal.body.clone(),
+        }
+    };
+    crate::work::record_intent(tx, work, ActorRole::Publication, action, execution)
+}
+
+/// The newest Execution this Work carries when it can still own a
+/// write — live and granted `host_write`, the vehicle a minted intent
+/// drains under. A read-only Work (the review-arm-adopted kind)
+/// offers no vehicle: its obligation stays `pending`, queryable.
+fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execution>, StoreError> {
+    Ok(tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .filter(|e| e.state.is_live() && e.allowed_effects.host_write)
+        .max_by_key(|e| e.ordinal))
+}
+
+/// Commit the durable signal obligation for one `(change, head,
+/// artifact)` transition, in the same transaction that recorded the
+/// transition. This is the seam every emit point shares so identical
+/// states earn identical obligations:
+///
+/// - idempotent per `(change, head, artifact)` — a recommitted state
+///   addresses the existing row and mints nothing;
+/// - a pending sibling under a different head is `head_moved`-
+///   superseded — its head-guarded vehicle could never land;
+/// - a pending `status:` sibling under a different `(head, state)` is
+///   `state_moved`-superseded — the upserted comment reflects only
+///   the newest state. Lifecycle and resolution rows are historical:
+///   a newer state never retires them;
+/// - an artifact committed for a head the recorded `ChangeHead`
+///   evidence already moved past commits `superseded` itself — no
+///   doomed vehicle is minted;
+/// - the artifact's vehicle mints under the given (or the Work's
+///   newest live `host_write`) Execution when one exists; without one
+///   the row stays `pending` for the service pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_signal(
+    tx: &mut dyn TxView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    artifact: &str,
+    run_id: &str,
+    detail: Option<String>,
+    execution: Option<&Execution>,
+) -> Result<ReviewSignal, StoreError> {
+    let change_request = change.change_request.as_str().to_string();
+    let signal_id = signal_id(&change.repository, &change_request, head, artifact);
+    let siblings = tx.signals_for_change(&change.repository, &change_request)?;
+    if let Some(existing) = siblings.iter().find(|s| s.signal_id == signal_id) {
+        // The identical artifact is already committed — the
+        // obligation's own idempotency: whatever its delivery state,
+        // this commit mints nothing and supersedes nothing.
+        return Ok(existing.clone());
+    }
+    let execution = match execution {
+        Some(execution) => Some(execution.clone()),
+        None => latest_live_execution(tx, work)?,
+    };
+    let run_id = if run_id.is_empty() {
+        execution
+            .as_ref()
+            .map(|e| e.id.0.clone())
+            .unwrap_or_else(|| work.id.0.clone())
+    } else {
+        run_id.to_string()
+    };
+    // Recorded head evidence newer than this artifact's head makes it
+    // un-postable — the vehicle's `expected_head` guard refuses it —
+    // and marks this commit stale: a stale commit may retire siblings
+    // stale under the same rule but never the observed head's own
+    // obligation.
+    let observed = observed_head(tx, change)?;
+    let stale_head = observed.as_ref().is_some_and(|h| h != head);
+    for stale in &siblings {
+        if stale.state != SignalStatus::Pending || stale.signal_id == signal_id {
+            continue;
+        }
+        let reason = if stale_head {
+            if Some(&stale.head) == observed.as_ref() {
+                continue;
+            }
+            "head_moved"
+        } else if stale.head != *head {
+            "head_moved"
+        } else if is_status_artifact(artifact) && is_status_artifact(&stale.artifact) {
+            // Same-head status rows supersede on a newer state — the
+            // one upserted comment may only ever show the latest.
+            "state_moved"
+        } else {
+            // Lifecycle and resolution artifacts are historical: a
+            // newer state on the same head never retires them.
+            continue;
+        };
+        supersede(tx, stale, reason)?;
+    }
+    let mut signal = ReviewSignal {
+        signal_id: signal_id.clone(),
+        work_id: work.id.clone(),
+        repository: change.repository.clone(),
+        change_request,
+        change: change.clone(),
+        head: head.clone(),
+        artifact: artifact.to_string(),
+        run_id,
+        detail,
+        marker: if is_status_artifact(artifact) {
+            status_marker_for(&change.repository, change.change_request.as_str())
+        } else {
+            marker_for(&signal_id, artifact)
+        },
+        body: String::new(),
+        action_id: None,
+        state: SignalStatus::Pending,
+        attempts: 0,
+        last_failure: None,
+        recorded_seq: 0,
+        delivered_seq: None,
+    };
+    signal.body = artifact_body(&signal);
+    upsert_signal(tx, &mut signal, 0)?;
+    record_decision(tx, &signal_id, "committed", None)?;
+    if stale_head {
+        // The recorded head already moved past this artifact — the
+        // obligation is on the ledger but its artifact can never
+        // land; close it `superseded` rather than mint a doomed
+        // vehicle, and return the row as written.
+        return supersede(tx, &signal, "head_moved");
+    }
+    let minted = match execution {
+        Some(execution) if execution.state.is_live() && execution.allowed_effects.host_write => {
+            mint_vehicle(tx, work, &signal, &execution)?
+        }
+        _ => None,
+    };
+    match minted {
+        Some(action_id) => {
+            let expected_seq = signal.recorded_seq;
+            signal.action_id = Some(action_id.clone());
+            signal.attempts = 1;
+            upsert_signal(tx, &mut signal, expected_seq)?;
+            record_decision(tx, &signal_id, "vehicle_minted", Some(action_id))?;
+        }
+        None => {
+            record_decision(
+                tx,
+                &signal_id,
+                "vehicle_unavailable",
+                Some("no live execution, publication actor, or comment_create grant".into()),
+            )?;
+        }
+    }
+    Ok(signal)
+}
+
+/// Commit the paired lifecycle artifacts one transition owes — the
+/// append-only `armed`/`running`/`settled` signal comment plus the
+/// upserted `status:<state>` artifact for the same `(change, head)`.
+/// The two are one logical emission: a caller never commits one
+/// without the other.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_lifecycle(
+    tx: &mut dyn TxView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    state: SignalState,
+    run_id: &str,
+    detail: Option<String>,
+    execution: Option<&Execution>,
+) -> Result<(), StoreError> {
+    commit_signal(
+        tx,
+        work,
+        change,
+        head,
+        state.as_str(),
+        run_id,
+        detail.clone(),
+        execution,
+    )?;
+    commit_signal(
+        tx,
+        work,
+        change,
+        head,
+        &format!("status:{}", state.as_str()),
+        run_id,
+        detail,
+        execution,
+    )?;
+    Ok(())
+}
+
+/// The run identity a settle artifact names for `(work, head)`: the
+/// review request id the arm recorded for this head when one exists —
+/// the same `<execution>:inv:<n>` the arm/launch signals carry — else
+/// the caller's fallback (the verdict's Execution id).
+pub(crate) fn signal_run_id(
+    tx: &dyn ReadView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    fallback: &str,
+) -> Result<String, StoreError> {
+    for arm in tx.arms_for_work(&work.id)? {
+        // The arm must bind the same change — a coincidentally shared
+        // head SHA on a different change request must not inherit its
+        // run identity.
+        if arm.change == *change
+            && arm.resolved_head.as_ref() == Some(head)
+            && let Some(request_id) = &arm.armed_request_id
+        {
+            return Ok(request_id.clone());
+        }
+    }
+    if fallback.is_empty() {
+        Ok(work.id.0.clone())
+    } else {
+        Ok(fallback.to_string())
+    }
+}
+
+/// Mark one obligation `superseded` and retire its undelivered
+/// vehicle in the same transaction. Returns the row as written so the
+/// caller holds the current `recorded_seq`.
+fn supersede(
+    tx: &mut dyn TxView,
+    signal: &ReviewSignal,
+    reason: &str,
+) -> Result<ReviewSignal, StoreError> {
+    if let Some(action_id) = &signal.action_id {
+        tx.apply(&Effect::UpdateHostActionIntent {
+            action_id: action_id.clone(),
+            status: HostActionStatus::Retired {
+                reason: "superseded".into(),
+            },
+            authenticated_actor: None,
+            effects: vec![],
+        })?;
+    }
+    let mut next = signal.clone();
+    next.state = SignalStatus::Superseded;
+    // `action_id` stays: it names the retired vehicle as the row's
+    // publication record, and a late `applied` receipt still resolves
+    // this row to `delivered` through it.
+    upsert_signal(tx, &mut next, signal.recorded_seq)?;
+    record_decision(
+        tx,
+        &signal.signal_id,
+        "superseded",
+        Some(reason.to_string()),
+    )?;
+    Ok(next)
+}
+
+/// The receipt side of the ledger: called from `reconcile_intent`
+/// after an intent settles, it advances the obligation that named the
+/// intent as its vehicle — the same contract
+/// `note_publication_receipt` (#312) carries: `applied` marks the row
+/// delivered; a terminal non-applied status records the failure and
+/// frees the row for the service pass's re-issue; a late `applied`
+/// on an already-superseded row still resolves `delivered` — the
+/// posted comment is the ledger's truth.
+pub(crate) fn note_signal_receipt(
+    tx: &mut dyn TxView,
+    action_id: &str,
+    status: &HostActionStatus,
+) -> Result<(), StoreError> {
+    let Some(signal) = tx.signal_for_action(action_id)? else {
+        return Ok(());
+    };
+    let (decision, reason) = match status {
+        HostActionStatus::Applied => ("delivered", None),
+        HostActionStatus::Failed { reason }
+        | HostActionStatus::Unsupported { reason }
+        | HostActionStatus::Retired { reason } => ("delivery_failed", Some(reason.clone())),
+        _ => return Ok(()),
+    };
+    if signal.state == SignalStatus::Pending {
+        let mut next = signal.clone();
+        match status {
+            HostActionStatus::Applied => {
+                next.state = SignalStatus::Delivered;
+                next.delivered_seq = Some(tx.alloc_seq()?);
+            }
+            _ => {
+                next.last_failure = reason.clone();
+                next.action_id = None;
+            }
+        }
+        upsert_signal(tx, &mut next, signal.recorded_seq)?;
+    } else if status == &HostActionStatus::Applied {
+        // The artifact landed before its obligation superseded — a
+        // late receipt on the retired vehicle. `delivered` records
+        // what actually happened; `superseded` stays in the decision
+        // log as why the obligation had already closed.
+        let mut next = signal.clone();
+        next.state = SignalStatus::Delivered;
+        next.delivered_seq = Some(tx.alloc_seq()?);
+        upsert_signal(tx, &mut next, signal.recorded_seq)?;
+    }
+    record_decision(tx, &signal.signal_id, decision, reason)
+}
+
+/// The newest `ChangeHead` evidence recorded for a change, if any —
+/// the head staleness both the signal commit and the service pass's
+/// supersede check key on.
+fn observed_head(
+    tx: &dyn ReadView,
+    target_change: &ChangeRequestRef,
+) -> Result<Option<CommitRevision>, StoreError> {
+    Ok(tx
+        .observations_for_change(target_change)?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| {
+            if let ObservationFact::ChangeHead { change, head } = &o.fact
+                && change == target_change
+            {
+                Some((o.observed_unix_seconds, index, head.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(t, i, _)| (*t, *i))
+        .map(|(_, _, head)| head))
+}
+
+/// One bounded pass over the pending-signal ledger — the
+/// retry-on-lane-event path the acceptance criteria require. Called
+/// from the run loop's timed sweep after
+/// `service_review_publications`; a scoped pass services only rows
+/// bound to the scoped Work. For each `pending` row whose vehicle is
+/// dead — settled non-applied, or never minted — the pass, in order:
+///
+/// 1. marks the row `superseded` when the change's recorded head has
+///    moved past the artifact's head (the head-guarded vehicle can
+///    never land);
+/// 2. re-mints a vehicle under the Work's live Execution, bounded by
+///    `work.policy.max_review_publication_attempts`;
+/// 3. records `exhausted` once the bound is spent — the row stays
+///    `pending`, queryable, and the decision log carries the bound
+///    hit instead of a silent drop.
+pub fn service_review_signals(
+    store: &impl Store,
+    _config: &WorkloopConfig,
+    _now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline_unix_seconds: Option<i64>,
+    scope: Option<&WorkId>,
+) -> Result<SignalServiceReport, StoreError> {
+    store.transact(|tx| {
+        let mut report = SignalServiceReport::default();
+        for signal in tx.pending_signals()? {
+            if !scope.is_none_or(|w| &signal.work_id == w) {
+                continue;
+            }
+            // Same per-item deadline discipline the publication pass
+            // applies: a pass that started inside budget can still
+            // cross it mid-scan, and the unvisited tail waits for the
+            // next pass.
+            if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
+                report.deferred_scan = true;
+                break;
+            }
+            report.scanned += 1;
+            tx.begin_attempt()?;
+            match service_one(tx, &signal) {
+                Ok(outcome) => {
+                    tx.commit_attempt()?;
+                    match outcome {
+                        ServiceOutcome::Delivered => report.delivered += 1,
+                        ServiceOutcome::Superseded => report.superseded += 1,
+                        ServiceOutcome::Reissued => report.reissued += 1,
+                        ServiceOutcome::Exhausted => report.exhausted += 1,
+                        ServiceOutcome::Unchanged => {}
+                    }
+                }
+                Err(_) => {
+                    // One corrupt row cannot disable the pass: its
+                    // attempt rolls back alone and the row stays
+                    // pending for the next sweep.
+                    tx.revert_attempt()?;
+                    report.failed_ids.push(signal.signal_id.clone());
+                }
+            }
+        }
+        Ok(report)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceOutcome {
+    Unchanged,
+    Delivered,
+    Superseded,
+    Reissued,
+    Exhausted,
+}
+
+/// The per-row service decision, run inside the row's savepoint — the
+/// same shape `service_review_publications`' row pass applies.
+fn service_one(tx: &mut dyn TxView, signal: &ReviewSignal) -> Result<ServiceOutcome, StoreError> {
+    // An outstanding vehicle is still in flight — the receipt, not
+    // this pass, resolves it. A settled one the receipt hook never
+    // reached is folded in here: the failure is recorded once and the
+    // row freed for re-issue.
+    if let Some(action_id) = &signal.action_id {
+        let intent_status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        match intent_status {
+            Some(HostActionStatus::Pending | HostActionStatus::Unknown { .. }) => {
+                return Ok(ServiceOutcome::Unchanged);
+            }
+            Some(HostActionStatus::Applied) => {
+                // The receipt's ledger hook is the primary mark; an
+                // applied vehicle observed here repairs a pending row
+                // the hook never reached.
+                let mut next = signal.clone();
+                next.state = SignalStatus::Delivered;
+                next.delivered_seq = Some(tx.alloc_seq()?);
+                upsert_signal(tx, &mut next, signal.recorded_seq)?;
+                record_decision(tx, &signal.signal_id, "delivered", None)?;
+                return Ok(ServiceOutcome::Delivered);
+            }
+            Some(
+                HostActionStatus::Failed { ref reason }
+                | HostActionStatus::Unsupported { ref reason }
+                | HostActionStatus::Retired { ref reason },
+            ) => {
+                let mut next = signal.clone();
+                next.last_failure = Some(reason.clone());
+                next.action_id = None;
+                upsert_signal(tx, &mut next, signal.recorded_seq)?;
+                record_decision(
+                    tx,
+                    &signal.signal_id,
+                    "delivery_failed",
+                    Some(reason.clone()),
+                )?;
+                return service_one(tx, &next);
+            }
+            None => {
+                // The vehicle row is gone entirely — the intent left
+                // no receipt this pass can name. Clear the pointer so
+                // the re-issue below mints fresh.
+                let mut next = signal.clone();
+                next.action_id = None;
+                upsert_signal(tx, &mut next, signal.recorded_seq)?;
+                return service_one(tx, &next);
+            }
+        }
+    }
+    let Some(work) = tx.work(&signal.work_id)? else {
+        // The owning Work is gone — nothing can carry the vehicle;
+        // the row stays pending as the queryable record.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    // A head the evidence shows already moved on can never take the
+    // artifact — the intent's `expected_head` guard refuses it.
+    if observed_head(tx, &signal.change)?.is_some_and(|h| h != signal.head) {
+        supersede(tx, signal, "head_moved")?;
+        return Ok(ServiceOutcome::Superseded);
+    }
+    if signal.attempts >= work.policy.max_review_publication_attempts {
+        let already = tx
+            .signal_decisions(&signal.signal_id)?
+            .iter()
+            .any(|d| d.decision == "exhausted");
+        if !already {
+            record_decision(
+                tx,
+                &signal.signal_id,
+                "exhausted",
+                Some(format!(
+                    "max_review_publication_attempts ({}) spent",
+                    work.policy.max_review_publication_attempts
+                )),
+            )?;
+        }
+        return Ok(ServiceOutcome::Exhausted);
+    }
+    let Some(execution) = latest_live_execution(tx, &work)? else {
+        // No live Execution can own a write — the row stays pending
+        // for the next lane event to pick up.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    let mut next = signal.clone();
+    match mint_vehicle(tx, &work, &next, &execution)? {
+        Some(action_id) => {
+            next.action_id = Some(action_id);
+            next.attempts += 1;
+            upsert_signal(tx, &mut next, signal.recorded_seq)?;
+            record_decision(tx, &signal.signal_id, "reissued", next.action_id.clone())?;
+            Ok(ServiceOutcome::Reissued)
+        }
+        None => {
+            record_decision(
+                tx,
+                &signal.signal_id,
+                "vehicle_unavailable",
+                Some("no publication actor or comment_create grant".into()),
+            )?;
+            Ok(ServiceOutcome::Unchanged)
+        }
+    }
+}

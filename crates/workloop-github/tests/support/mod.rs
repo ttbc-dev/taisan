@@ -777,6 +777,36 @@ impl GitHubApi for InMemoryGitHub {
             .map(|(_, _, comment)| comment.clone()))
     }
 
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError> {
+        if let Some(err) = self.take_refusal("update_comment") {
+            return Err(err);
+        }
+        let Some((_, _, comment)) = self
+            .comments
+            .iter_mut()
+            .find(|(_, _, comment)| comment.comment_id == comment_id)
+        else {
+            return Err(ApiError::Refused {
+                reason: "comment not found".into(),
+            });
+        };
+        comment.body = body.to_string();
+        comment.marker = marker.to_string();
+        let updated = comment.clone();
+        self.writes
+            .push(format!("upsert_comment:{repository}:{comment_id}"));
+        if let Some(err) = self.take_lost("update_comment") {
+            return Err(err);
+        }
+        Ok(updated)
+    }
+
     fn list_open_pulls_on_base(
         &mut self,
         repository: &RepositoryRef,

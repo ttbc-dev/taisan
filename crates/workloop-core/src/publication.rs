@@ -373,6 +373,27 @@ pub(crate) fn commit_publication(
     publication.body = artifact_body(&publication);
     upsert_publication(tx, &mut publication, 0)?;
     record_decision(tx, &publication_id, "committed", None)?;
+    // #334 (docs/review-signals.md §2): the terminal verdict settling
+    // is itself a head-bound signal — the `settled` +
+    // `status:settled` obligations commit in the same transaction as
+    // the verdict's publication obligation. The signal's own
+    // staleness check mirrors this verdict's: a stale-head commit
+    // closes superseded rather than minting a doomed vehicle. Its run
+    // identity resolves from the request the arm recorded for this
+    // head — the `armed`/`running` signals' own identity — else the
+    // verdict's `run_id`, now held by the publication row.
+    let settle_run_id =
+        crate::signal::signal_run_id(tx, work, &target.change, &target.head, &publication.run_id)?;
+    crate::signal::commit_lifecycle(
+        tx,
+        work,
+        &target.change,
+        &target.head,
+        crate::signal::SignalState::Settled,
+        &settle_run_id,
+        round_id.map(|id| format!("round: {id}")),
+        execution.as_ref(),
+    )?;
     if stale_head {
         // The recorded head already moved past this verdict — the
         // obligation is on the ledger but its artifact can never
