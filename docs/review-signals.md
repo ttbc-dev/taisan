@@ -96,10 +96,15 @@ the comment-write class the host report already declares.
 
 ## 4. Supersede rules
 
-- `head_moved` — every artifact kind: recorded head evidence newer
-  than the row's head means the head-guarded vehicle can never land.
-  Applies at commit (newer-head siblings retire pending rows) and in
-  the service pass, the same as #312.
+- `head_moved` — every artifact kind: recorded head evidence proving
+  the row's head moved-past — a `ChangeHead` recorded it current and
+  a later one recorded a different head — means the head-guarded
+  vehicle can never land. Mere inequality is not staleness: an
+  artifact for a head newer than anything yet recorded is the
+  freshest claim, keeps `pending`, and lets the vehicle's
+  `expected_head` guard arbitrate at post time, the same as #312.
+  Applies at commit (moved-past siblings retire pending rows) and in
+  the service pass.
 - `state_moved` — status artifacts only: a newly committed status
   artifact supersedes pending status rows of the same change under
   an older `(head, state)` — the upserted comment must reflect only

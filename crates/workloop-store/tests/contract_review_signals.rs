@@ -415,6 +415,21 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
     );
 }
 
+/// Record a `ChangeHead` observation — the recorded-head evidence the
+/// supersede predicates key on. Staleness is evidenced, never inferred
+/// from inequality: a head is moved-past only once an earlier
+/// `ChangeHead` named it and a later one named a different head.
+fn observe_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev(head),
+        },
+    );
+}
+
 /// The adapter's applied receipt for an obligation's vehicle — the
 /// `CommentPosted` effect echoes the intent's change, marker, and body
 /// digest.
@@ -835,14 +850,17 @@ fn a_newer_head_artifact_supersedes_the_stale_pending_obligations() {
     let store = store();
     let (work, _) = submit(&store, "sig-moved");
     grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let rows = signals(&store, &work);
     let settled = signal_for(&rows, "settled").clone();
     let vehicle = settled.action_id.clone().unwrap();
 
-    // A newer head's artifacts commit: the pending `head-1`
-    // obligations retire `head_moved` — their head-guarded vehicles
-    // could never land — and the vehicles retire with them.
+    // The evidence shows the change moved head-1 → head-2; a newer
+    // head's artifacts commit: the pending `head-1` obligations retire
+    // `head_moved` — their head-guarded vehicles could never land —
+    // and the vehicles retire with them.
+    observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
 
     let rows = signals(&store, &work);
@@ -1118,4 +1136,188 @@ fn the_service_pass_supersedes_a_pending_row_past_a_moved_head() {
     let row = signal_for(&rows, &row.artifact);
     assert_eq!(row.state, SignalStatus::Superseded);
     assert!(decisions(&store, &row.signal_id).contains(&"superseded".to_string()));
+}
+
+#[test]
+fn a_retryable_pending_signal_holds_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "sig-settle");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // The seal commits the publication plus the `settled` and
+    // `status:settled` signal obligations. Deliver the publication
+    // and status vehicles so the freed `settled` row is the only
+    // outstanding write — the terminal settle must defer on it
+    // exactly as if the vehicle were still in flight
+    // (`settle_blocking_signals`).
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.marker,
+        &publication.body,
+    );
+    let status_row = signal_for(&signals(&store, &work), "status:settled").clone();
+    deliver(
+        &store,
+        &work,
+        status_row.action_id.as_deref().unwrap(),
+        &status_row.change,
+        &status_row.marker,
+        &status_row.body,
+    );
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    fail_delivery(&store, &work, settled.action_id.as_deref().unwrap(), "boom");
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-settle-resume-1",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            decision,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "the retryable signal obligation defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+
+    // The service pass re-mints under the still-live Execution; once
+    // the artifact is delivered the obligation no longer defers.
+    let report = service(&store, None);
+    assert_eq!(report.reissued, 1, "{report:?}");
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().expect("re-issued vehicle"),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-settle-resume-2",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a delivered signal obligation releases the settle: {decision:?}"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
+fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-ahead");
+    grant_comment_write(&store);
+
+    // A signal for a head newer than anything yet recorded — the
+    // newest recorded head is still head-1 when head-2's artifacts
+    // commit — is the freshest head claim, not a stale one: mere
+    // inequality must not mark it stale, and its vehicle's
+    // `expected_head` guard arbitrates at post time (#312's evidenced
+    // staleness, mirrored for signals).
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+        assert!(
+            row.action_id.is_some(),
+            "an artifact ahead of the evidence keeps its vehicle"
+        );
+    }
+
+    // The vehicles' head guard refusing is what an actual move looks
+    // like; once the pull read lands the head-2 `ChangeHead` the
+    // evidence proves head-1 moved-past and the pass closes the rows.
+    for row in rows.iter().filter(|r| r.head == rev("head-1")) {
+        fail_delivery(
+            &store,
+            &work,
+            row.action_id.as_deref().unwrap(),
+            "head moved",
+        );
+    }
+    observe_head(&store, &work, "head-2");
+    let report = service(&store, Some(&work));
+    assert_eq!(report.superseded, 2, "{report:?}");
+
+    let rows = signals(&store, &work);
+    for row in rows.iter().filter(|r| r.head == rev("head-1")) {
+        assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
+    }
+    for row in rows.iter().filter(|r| r.head == rev("head-2")) {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+    }
 }

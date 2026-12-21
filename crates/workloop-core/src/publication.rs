@@ -587,7 +587,7 @@ pub(crate) fn settle_blocking_publications(
 /// `pending` row and lets the vehicle's `expected_head` guard
 /// arbitrate the truth at post time; this is the supersede predicate
 /// both the verdict commit and the service pass share.
-fn head_moved_past(
+pub(crate) fn head_moved_past(
     tx: &dyn ReadView,
     target_change: &ChangeRequestRef,
     head: &CommitRevision,

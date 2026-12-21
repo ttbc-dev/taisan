@@ -8579,13 +8579,16 @@ fn settle_after_writer_gone(
     // so deferring on it stalls the outcome forever. The
     // `host_action_result` observation re-drives this settle once the
     // intent is resolved.
-    let publications_blocking = match tx.work(&execution.work_id)? {
-        Some(work) => !crate::publication::settle_blocking_publications(tx, &work)?.is_empty(),
+    let obligations_blocking = match tx.work(&execution.work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
         None => false,
     };
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
         && (!crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
-            || publications_blocking)
+            || obligations_blocking)
     {
         return Ok(());
     }
@@ -13771,12 +13774,15 @@ fn defer_while_outstanding(
     execution_id: &ExecutionId,
     deferring: &str,
 ) -> Result<bool, StoreError> {
-    let publications_blocking = match tx.work(work_id)? {
-        Some(work) => !crate::publication::settle_blocking_publications(tx, &work)?.is_empty(),
+    let obligations_blocking = match tx.work(work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
         None => false,
     };
     if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty()
-        && !publications_blocking
+        && !obligations_blocking
     {
         return Ok(false);
     }
