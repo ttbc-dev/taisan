@@ -85,10 +85,20 @@ the capability report's `CommentWrite` grant, and head-guarded by
 owns the mint when one exists; the fresh pending vehicle itself counts
 among `settlement_blocking_actions`, so a terminal settle that would
 retire it defers until delivery resolves
-(`defer_terminal_while_outstanding`). When no live Execution, no
-publication actor, or no grant exists at commit, the row commits
+(`defer_terminal_while_outstanding`). The freed row keeps the same
+hold: `settle_blocking_publications` counts a `pending` obligation
+whose vehicle died or was never minted as settlement-blocking exactly
+while a vehicle could still deliver — attempts unspent, the Work's
+latest Execution live and `host_write`-granted, a publication actor
+bound, `CommentWrite` usable — so the settle cannot retire the last
+Execution that could carry the re-issue. An unmintable or exhausted
+row cannot defer (there is no in-flight effect to wait for, the same
+rule a denied-grant pending intent follows). When no live Execution,
+no publication actor, or no grant exists at commit, the row commits
 `pending` vehicle-less — `vehicle_unavailable` in the decision log —
-and the service pass offers it every pass.
+and the service pass offers it every pass, appending the
+`vehicle_unavailable` decision only once per unbroken run so the
+append-only log does not grow with the tick rate.
 
 ## 4. Receipts, retry, supersede, exhaustion
 
@@ -96,7 +106,10 @@ and the service pass offers it every pass.
   receipt on an already-superseded row — the artifact posted before its
   head guard could refuse — still resolves `delivered`: the ledger's
   truth is the posted comment, and the `superseded` decision stays in
-  the log as why the obligation had already closed.
+  the log as why the obligation had already closed. A receipt against a
+  row already terminal under the same outcome is idempotent — a
+  duplicate `applied` re-entering through the terminal-intent branch
+  rewrites nothing and records no second decision.
 - `failed`/`unsupported`/`retired` → `delivery_failed`: the row stays
   `pending`, `last_failure` records the reason, `action_id` clears, and
   the service pass re-mints. `retire_pending_intents` on terminal

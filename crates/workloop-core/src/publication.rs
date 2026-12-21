@@ -16,7 +16,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
-use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, RepositoryRef};
+use crate::identity::{
+    ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
+};
 use crate::observation::{HostActionStatus, ObservationFact};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::WorkloopConfig;
@@ -454,38 +456,91 @@ pub(crate) fn note_publication_receipt(
     let Some(publication) = tx.publication_for_action(action_id)? else {
         return Ok(());
     };
-    let (decision, reason) = match status {
-        HostActionStatus::Applied => ("delivered", None),
+    let failure = match status {
+        HostActionStatus::Applied => None,
         HostActionStatus::Failed { reason }
         | HostActionStatus::Unsupported { reason }
-        | HostActionStatus::Retired { reason } => ("delivery_failed", Some(reason.clone())),
+        | HostActionStatus::Retired { reason } => Some(reason.clone()),
         _ => return Ok(()),
     };
-    if publication.state == PublicationState::Pending {
-        let mut next = publication.clone();
-        match status {
-            HostActionStatus::Applied => {
-                next.state = PublicationState::Delivered;
-                next.delivered_seq = Some(tx.alloc_seq()?);
-            }
-            _ => {
-                next.last_failure = reason.clone();
-                next.action_id = None;
-            }
+    let mut next = publication.clone();
+    match (publication.state, &failure) {
+        (PublicationState::Pending, None) => {
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
         }
-        upsert_publication(tx, &mut next, publication.recorded_seq)?;
-    } else if status == &HostActionStatus::Applied {
-        // The artifact landed before its obligation superseded — a
-        // late receipt on the retired vehicle. The row's truth is the
-        // posted comment: `delivered` records what actually happened
-        // and `superseded` stays in the decision log as why the
-        // obligation had already closed.
-        let mut next = publication.clone();
-        next.state = PublicationState::Delivered;
-        next.delivered_seq = Some(tx.alloc_seq()?);
-        upsert_publication(tx, &mut next, publication.recorded_seq)?;
+        (PublicationState::Pending, Some(reason)) => {
+            next.last_failure = Some(reason.clone());
+            next.action_id = None;
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "delivery_failed",
+                Some(reason.clone()),
+            )
+        }
+        (PublicationState::Superseded, None) => {
+            // The artifact landed before its obligation superseded — a
+            // late receipt on the retired vehicle. The row's truth is
+            // the posted comment: `delivered` records what actually
+            // happened and `superseded` stays in the decision log as
+            // why the obligation had already closed.
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
+        }
+        // A receipt against a row already terminal under the same
+        // outcome is idempotent — a duplicate `applied` re-enters here
+        // because the terminal-intent branch in `reconcile_intent`
+        // does not advance the intent status; rewriting `delivered_seq`
+        // would lie, and a failure receipt against a closed row carries
+        // no transition to record.
+        _ => Ok(()),
     }
-    record_decision(tx, &publication.publication_id, decision, reason)
+}
+
+/// Pending obligations that still hold a terminal settle — the
+/// ledger-side half of `settlement_blocking_actions`. A vehicle that
+/// settled non-applied frees its row for re-issue, but the freed row
+/// leaves no intent for the intent-side predicate to count: without
+/// this one the terminal settle retires the last Execution that could
+/// carry the re-issue and the obligation strands `pending` forever.
+/// An obligation defers exactly while a vehicle could still deliver —
+/// attempts unspent, the Work's latest Execution live and
+/// write-granted, a publication actor bound, `comment_write` reported
+/// usable. An unmintable or exhausted row cannot defer: there is no
+/// in-flight effect to wait for, the same rule a pending intent under
+/// a denied grant follows.
+pub(crate) fn settle_blocking_publications(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Vec<String>, StoreError> {
+    let mintable = tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .max_by_key(|e| e.ordinal)
+        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
+        && work.binding.actor_for(ActorRole::Publication).is_some()
+        && crate::work::capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::CommentWrite,
+        )?;
+    if !mintable {
+        return Ok(vec![]);
+    }
+    Ok(tx
+        .pending_publications()?
+        .into_iter()
+        .filter(|p| {
+            p.work_id == work.id && p.attempts < work.policy.max_review_publication_attempts
+        })
+        .map(|p| p.publication_id)
+        .collect())
 }
 
 /// The newest `ChangeHead` evidence recorded for a change, if any —
@@ -691,12 +746,22 @@ fn service_one(
             Ok(ServiceOutcome::Reissued)
         }
         None => {
-            record_decision(
-                tx,
-                &publication.publication_id,
-                "vehicle_unavailable",
-                Some("no publication actor or comment_create grant".into()),
-            )?;
+            // The pass re-offers a vehicle-less row every tick — a
+            // still-unavailable mint appends the decision only once
+            // per unbroken run of them, so the append-only ledger does
+            // not grow with the tick rate.
+            let already = tx
+                .publication_decisions(&publication.publication_id)?
+                .last()
+                .is_some_and(|d| d.decision == "vehicle_unavailable");
+            if !already {
+                record_decision(
+                    tx,
+                    &publication.publication_id,
+                    "vehicle_unavailable",
+                    Some("no publication actor or comment_create grant".into()),
+                )?;
+            }
             Ok(ServiceOutcome::Unchanged)
         }
     }

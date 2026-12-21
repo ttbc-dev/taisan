@@ -113,9 +113,13 @@ fn store() -> SqliteStore {
 /// A lane Work whose bound Execution starts `queued` — live and
 /// `host_write`-granted, so the commit-time mint finds a vehicle owner.
 fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+fn submit_with(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let decision = handle_command(
         store,
-        &config(),
+        config,
         &CommandRequest {
             actor: Actor {
                 kind: ActorKind::Human,
@@ -302,6 +306,20 @@ fn service(store: &SqliteStore, scope: Option<&WorkId>) -> usize {
     )
     .unwrap()
     .reissued
+}
+
+fn force_state(store: &SqliteStore, execution_id: &ExecutionId, to: ExecutionState) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = to;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
 }
 
 fn force_terminal(store: &SqliteStore, execution_id: &ExecutionId) {
@@ -838,4 +856,191 @@ fn a_terminal_execution_still_commits_the_obligation_the_pass_waits_on() {
         panic!("still pending")
     };
     assert_eq!(row.state, PublicationState::Pending);
+}
+
+#[test]
+fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-18");
+    grant_comment_write(&store);
+
+    // The retired-vehicle repair resolves the row `delivered`; the
+    // intent stays `Retired`, so a second identical `applied` receipt
+    // re-enters the ledger hook — it must not re-sequence the row or
+    // append a second `delivered` decision.
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let vehicle = stale.action_id.clone().unwrap();
+    seal_review(&store, &work, "head-2", &[]);
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+    let delivered = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(delivered.state, PublicationState::Delivered);
+    let delivered_seq = delivered.delivered_seq.unwrap();
+    let decisions_before = decisions(&store, &delivered.publication_id);
+
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Delivered);
+    assert_eq!(row.delivered_seq, Some(delivered_seq));
+    assert_eq!(decisions(&store, &row.publication_id), decisions_before);
+}
+
+#[test]
+fn a_still_unavailable_vehicle_appends_the_decision_once_per_unbroken_run() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-19");
+    // No capability report: `comment_write` is unconfirmed, so every
+    // mint attempt refuses — the pass would otherwise grow the
+    // append-only decision ledger with the tick rate.
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert!(row.action_id.is_none());
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+
+    assert_eq!(service(&store, None), 0);
+    assert_eq!(service(&store, None), 0);
+
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+}
+
+#[test]
+fn a_retryable_pending_obligation_holds_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "pub-20");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let vehicle = row.action_id.clone().unwrap();
+    fail_delivery(&store, &work, &vehicle, "boom");
+
+    // The freed row leaves no live intent to count, but the obligation
+    // itself still owes a write the Work's live Execution can carry:
+    // the terminal settle must defer until it resolves, exactly as if
+    // the vehicle were still outstanding.
+    force_state(&store, &execution, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let work_version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let resume = CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: "pub-20-resume-1".into(),
+        body: CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work.clone(),
+            expected_work_version: work_version,
+            execution_id: execution.clone(),
+        },
+    };
+    let decision = handle_command(&store, &cfg, &resume, NOW).unwrap();
+    assert!(
+        matches!(
+            decision,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "the retryable obligation defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+
+    // The service pass re-mints under the still-live Execution; once
+    // the artifact is delivered the obligation no longer defers.
+    assert_eq!(service(&store, None), 1);
+    let row = publications(&store, &work).remove(0);
+    let new_vehicle = row.action_id.clone().expect("re-issued vehicle");
+    deliver(
+        &store,
+        &work,
+        &new_vehicle,
+        &change(),
+        &rev("head-1"),
+        &row.marker,
+        &row.body,
+    );
+    let work_version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let resume = CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: "pub-20-resume-2".into(),
+        body: CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work.clone(),
+            expected_work_version: work_version,
+            execution_id: execution.clone(),
+        },
+    };
+    let decision = handle_command(&store, &cfg, &resume, NOW).unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a delivered obligation releases the settle: {decision:?}"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
 }
