@@ -77,11 +77,16 @@ fabricates identity and never rewrites an existing config. On a
 numeric repository id); `init` refuses any other form. `check` is
 the ordered offline preflight: exit 0 when every stage passes, exit 3
 at the first failing stage — including a profile carrying a non-slug
-github repository id. `check --probe` is opt-in and fails closed
-with `capability.unknown` (exit 3) while no probe backend is wired — a
-refusal, never a fabricated pass. Setup commands are not replayable
-mutations: their envelopes carry `command: null`, and they queue
-nothing.
+github repository id. A plain `check` also requires recorded probe
+evidence for every bound role: stage 2 fails
+`identity.probe_evidence_absent` until a passing `check --probe`
+records `probe_unix_seconds` in the profile's `identity_evidence`.
+`check --probe` is the opt-in live read: a bound `github` host gets a
+github probe backend (an installation binding no github host keeps the
+fail-closed `capability.unknown`), a passing run records the readiness
+evidence, and a failing probe clears any recorded marker — a refusal,
+never a fabricated pass. Setup commands are not replayable mutations:
+their envelopes carry `command: null`, and they queue nothing.
 
 ## Operations
 

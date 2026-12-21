@@ -161,8 +161,11 @@ integrations.
   `authorization` axis mirrors the read (issue #355, closed). A
   scoped `run --work` pass emits none — it must not drive Work
   outside its scope.
-- `check --probe` has no wired adapter probe backend; the stage fails
-  closed `capability.unknown` by design.
+- `check --probe` has no adapter probe backend for an installation
+  binding no github host; the stage fails closed `capability.unknown`
+  by design (a bound github host routes to the read-only github probe
+  backend; since #837 a passing probe records `probe_unix_seconds` per
+  bound role and a plain `check` requires that recorded evidence).
 - A conforming Worker beyond the in-repo reference:
   `taisan-worker-claude` is the validated conforming Worker (above);
   the agent runtime it drives and its credential are operator-supplied
