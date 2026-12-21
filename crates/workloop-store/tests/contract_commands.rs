@@ -12963,6 +12963,146 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831 follow-up: on stores upgrading from pre-v25/pre-v33 formats the
+/// `review_arms` and `change_bindings` rows ride the *_v21/*_v32 staging
+/// tables and land only in the copy-backs near the end of the upgrade
+/// transaction. The v41 backfill must run after them — before, its
+/// open-arm predicates see empty tables and anchor the marker on a dead
+/// Work whose open arm can still mint.
+#[test]
+fn a_staged_arm_and_binding_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-staged-arm-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-staged-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-staged-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (dead_work, armed_dead_work)
+    };
+    // Reshape: the binding rides the pre-v33 staging table and the open
+    // arm the v21 legacy shape — both copied back inside the upgrade,
+    // after the backfill's old position would have read them as absent.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"staged-repo\"}', \
+                     'cr-staged', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE change_bindings RENAME TO change_bindings_tmp; \
+             CREATE TABLE change_bindings ( \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 work_id TEXT NOT NULL REFERENCES works(id), \
+                 target_branch TEXT, \
+                 base TEXT, \
+                 target_revision TEXT, \
+                 provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')), \
+                 recorded_seq INTEGER NOT NULL, \
+                 PRIMARY KEY (repository, change_request)); \
+             INSERT INTO change_bindings \
+                 SELECT repository, change_request, work_id, target_branch, \
+                        base, target_revision, provenance, recorded_seq \
+                 FROM change_bindings_tmp; \
+             DROP TABLE change_bindings_tmp; \
+             CREATE TABLE review_arms_v21 ( \
+                 arm_id TEXT, host TEXT, repository TEXT, change_request TEXT, \
+                 event_head TEXT, resolved_head TEXT, source TEXT, author TEXT, \
+                 delivery TEXT, state TEXT, hold_reason TEXT, state_reason TEXT, \
+                 revisit_count INTEGER, revisit_due_unix_seconds INTEGER, \
+                 emitted_at INTEGER, last_event_unix_seconds INTEGER, \
+                 recorded_seq INTEGER, armed_seq INTEGER); \
+             INSERT INTO review_arms_v21 \
+             (arm_id, host, repository, change_request, event_head, \
+              resolved_head, source, state, revisit_count, emitted_at, \
+              last_event_unix_seconds, recorded_seq) \
+             VALUES ('arm-staged', 'test-host', 'staged-repo', 'cr-staged', \
+                     'h-1', 'h-1', 'reconciler', 'pending', 0, 1, 1, 1); \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3)
+            .expect("a store with staged arm/binding rows upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "the copied-back arm still holds the machinery's continuation"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 41, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
 /// and `invocation_requests.resume_note` columns; opening it adds both
 /// inside the idempotent upgrade transaction, stamped rows survive and
