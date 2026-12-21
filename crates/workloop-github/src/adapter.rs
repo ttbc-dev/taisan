@@ -4534,13 +4534,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         marker,
                         body,
                     )),
-                    // Already current: no write; the read-back the
-                    // receipt cites is the listing's own comment.
+                    // Already current: no write — `applied` records
+                    // host writes only; the read-back the receipt
+                    // cites is the listing's own comment.
                     UpsertStep::Current { comment_id } => {
-                        self.applied.push(format!(
-                            "upsert_comment:{}:{}",
-                            intent.repository, change.change_request
-                        ));
                         let body_digest = sha256_hex(
                             "comment-v1",
                             &canonical_json(&serde_json::json!({
