@@ -138,6 +138,7 @@ fn action_capability(action: &HostAction) -> HostCapability {
         HostAction::OpenChangeRequest { .. } => HostCapability::ChangeRequestCreate,
         HostAction::UpdateChangeRequest { .. } => HostCapability::ChangeRequestUpdate,
         HostAction::PostComment { .. } => HostCapability::CommentWrite,
+        HostAction::UpsertComment { .. } => HostCapability::CommentWrite,
         HostAction::PublishReviewFeedback { .. } => HostCapability::ReviewFeedback,
         HostAction::ReplyToThread { .. } => HostCapability::ThreadReply,
         HostAction::ResolveThread { .. } => HostCapability::ThreadResolve,
@@ -330,6 +331,15 @@ fn decide_attempts(
         match decide(tx, config, req, now_unix_seconds) {
             Ok((decision, effects)) => match apply_all(tx, &effects) {
                 Ok(()) => {
+                    // #334: an accepted halt/judgment resolution owes
+                    // its head-bound comment in the same commit — a
+                    // revert rolls the obligation back with the
+                    // decision, so a retried attempt emits under its
+                    // own command id.
+                    if let Err(e) = emit_resolution_signal(tx, req, &decision) {
+                        tx.revert_attempt()?;
+                        return Err(e);
+                    }
                     tx.commit_attempt()?;
                     return Ok(decision);
                 }
@@ -355,6 +365,210 @@ fn decide_attempts(
             }
         }
     }
+}
+
+/// #334 (`docs/review-signals.md` §2): an accepted halt/judgment
+/// resolution Command owes one head-bound resolution comment —
+/// `decision:` and `evidence:` lines plus the usual head/run/work
+/// identity — committed in the same transaction as the decision's own
+/// effects, inside the attempt's savepoint so a conflicted re-attempt
+/// emits under its own command id. Rejections and non-resolution
+/// Commands commit nothing; a resolution whose Work cannot name a
+/// change+head (no opened or bound change) records no obligation —
+/// there is no change request to publish on.
+fn emit_resolution_signal(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    decision: &CommandDecision,
+) -> Result<(), StoreError> {
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        return Ok(());
+    };
+    // (kind, work_id, target, run_id, decision, evidence) — one tuple
+    // per resolution kind; every other CommandBody mints nothing.
+    let resolved = match &req.body {
+        CommandBody::JudgeFindings {
+            work_id,
+            expected_head,
+            decisions,
+            ..
+        } => judgment_resolution(
+            tx,
+            work_id,
+            expected_head,
+            "judge_findings",
+            &format!("{} occurrence decisions", decisions.len()),
+        )?,
+        CommandBody::ReleaseJudgment {
+            work_id,
+            expected_head,
+            ..
+        } => judgment_resolution(
+            tx,
+            work_id,
+            expected_head,
+            "release_judgment",
+            "gate released",
+        )?,
+        CommandBody::Resume {
+            work_id,
+            execution_id,
+            ..
+        } => target_resolution(tx, work_id, "resume", &execution_id.0)?,
+        CommandBody::Retry {
+            work_id,
+            expected_execution_id,
+            ..
+        } => target_resolution(tx, work_id, "retry", &expected_execution_id.0)?,
+        CommandBody::ExtendBudget {
+            work_id,
+            additional_seconds,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "extend_budget",
+            &format!("+{additional_seconds} automatic seconds"),
+            &format!("work {}", work_id.0),
+        )?,
+        CommandBody::ExtendFixBudget {
+            work_id,
+            additional_invocations,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "extend_fix_budget",
+            &format!("+{additional_invocations} fix invocations"),
+            &format!("work {}", work_id.0),
+        )?,
+        CommandBody::Cancel {
+            work_id,
+            execution_id,
+            ..
+        } => {
+            let evidence = match execution_id {
+                Some(id) => format!("execution {}", id.0),
+                None => format!("work {}", work_id.0),
+            };
+            target_resolution_evidence(tx, work_id, "cancel", "cancelled", &evidence)?
+        }
+        CommandBody::Acknowledge {
+            work_id: Some(work_id),
+            attention_id,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "acknowledge",
+            "attention acknowledged",
+            &format!("attention {attention_id}"),
+        )?,
+        _ => None,
+    };
+    let Some((kind, work_id, target, run_id, decision_text, evidence_text)) = resolved else {
+        return Ok(());
+    };
+    let Some(work) = tx.work(&work_id)? else {
+        return Ok(());
+    };
+    crate::signal::commit_signal(
+        tx,
+        &work,
+        &target.change,
+        &target.head,
+        &format!("resolution:{kind}:{}", command_id.0),
+        &run_id,
+        Some(format!(
+            "decision: {decision_text}\nevidence: {evidence_text}\ncommand: {}",
+            command_id.0
+        )),
+        None,
+    )?;
+    Ok(())
+}
+
+/// What a resolution emit resolves to: the artifact kind, the Work
+/// the obligation lives under, the diff target the comment binds, the
+/// run identity, and the decision/evidence lines the body renders.
+type ResolutionEmit = (
+    &'static str,
+    WorkId,
+    crate::identity::DiffTarget,
+    String,
+    String,
+    String,
+);
+
+/// The judgment-resolutions' target and evidence: the sealed round
+/// the command judged or released (post-apply, the command's judgment
+/// is recorded on it), plus the round's own diff target — the head
+/// the resolution is bound to is the judged head, not whatever the
+/// current target moved to.
+fn judgment_resolution(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    expected_head: &crate::identity::CommitRevision,
+    kind: &'static str,
+    decision_text: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    let Ok((round, _)) = current_round_for(tx, work_id, expected_head)? else {
+        return Ok(None);
+    };
+    let evidence = match tx.judgment_for_round(&round.id)? {
+        Some(judgment) => format!("round {} judgment {}", round.id, judgment.id),
+        None => format!("round {}", round.id),
+    };
+    Ok(Some((
+        kind,
+        work_id.clone(),
+        round.target,
+        work_id.0.clone(),
+        decision_text.to_string(),
+        evidence,
+    )))
+}
+
+/// The halt resolutions' target: the Work's current change+head —
+/// the head the operator resolved against — with `execution` as both
+/// the run identity and the evidence ref.
+fn target_resolution(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    kind: &'static str,
+    execution_id: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    target_resolution_evidence(
+        tx,
+        work_id,
+        kind,
+        kind,
+        &format!("execution {execution_id}"),
+    )
+    .map(|resolved| resolved.map(|(k, w, t, _run, d, e)| (k, w, t, execution_id.to_string(), d, e)))
+}
+
+/// The shared halt-resolution shape: current target, caller-supplied
+/// decision text and evidence ref, the Work id as run identity when
+/// no execution names it.
+fn target_resolution_evidence(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    kind: &'static str,
+    decision_text: &str,
+    evidence: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        kind,
+        work_id.clone(),
+        target,
+        work_id.0.clone(),
+        decision_text.to_string(),
+        evidence.to_string(),
+    )))
 }
 
 fn observed(tx: &dyn ReadView, req: &CommandRequest) -> Result<ActionPreview, StoreError> {
@@ -6149,7 +6363,7 @@ fn pause_for_repair_continuation(
 
 /// The latest capability state a report recorded for (host, capability);
 /// `None` means no report exists — the capability is unconfirmed.
-fn capability_held(
+pub(crate) fn capability_held(
     tx: &dyn ReadView,
     host: &crate::identity::HostInstanceId,
     capability: &HostCapability,
@@ -7528,12 +7742,31 @@ fn reconcile_intent(
             | HostActionStatus::Unsupported { .. }
             | HostActionStatus::Retired { .. }
     ) {
+        // A receipt cannot resurrect a terminal intent — but the
+        // publication ledger still needs an authenticated `applied`
+        // fact it carries (#312): the artifact that posted before its
+        // vehicle retired resolves its obligation `delivered` while
+        // the intent record itself stays untouched.
+        if status == HostActionStatus::Applied
+            && authenticated_actor.as_ref() == Some(&intent.actor)
+            && effect_matches(&intent, &effects)
+        {
+            crate::publication::note_publication_receipt(
+                tx,
+                action_id,
+                &HostActionStatus::Applied,
+            )?;
+            crate::signal::note_signal_receipt(tx, action_id, &HostActionStatus::Applied)?;
+        }
         return Ok(());
     }
     // A receipt authenticated as a different actor than the binding
     // authorized is invalid evidence — whatever status it claims, it
     // settles nothing. The intent stays outstanding as
     // `unknown{actor_mismatch}`, never `applied` and never `failed`.
+    // The #321 review lane names the same violation
+    // `reviewer_actor_mismatch`: review effects publish only under the
+    // dedicated reviewer identity the binding records.
     if authenticated_actor
         .as_ref()
         .is_some_and(|a| a != &intent.actor)
@@ -7541,7 +7774,7 @@ fn reconcile_intent(
         return tx.apply(&Effect::UpdateHostActionIntent {
             action_id: action_id.to_string(),
             status: HostActionStatus::Unknown {
-                reason: "actor_mismatch".into(),
+                reason: reviewer_actor_mismatch_reason(&intent).into(),
             },
             authenticated_actor,
             effects,
@@ -7563,10 +7796,16 @@ fn reconcile_intent(
     let applied = recorded == HostActionStatus::Applied;
     tx.apply(&Effect::UpdateHostActionIntent {
         action_id: action_id.to_string(),
-        status: recorded,
+        status: recorded.clone(),
         authenticated_actor,
         effects: effects.clone(),
     })?;
+    // The publication ledger's receipt hook (#312): a settled vehicle
+    // marks its obligation `delivered`, or records the failure and
+    // frees the row for the service pass's re-issue. The signal
+    // ledger's hook (#334) advances by the same receipt.
+    crate::publication::note_publication_receipt(tx, action_id, &recorded)?;
+    crate::signal::note_signal_receipt(tx, action_id, &recorded)?;
     // The open receipt committing is the moment the lane's durable
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
@@ -7687,6 +7926,12 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 expected_head,
                 marker,
                 body,
+            }
+            | HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
             },
             NormalizedEffectFact::CommentPosted {
                 change: commented,
@@ -7778,6 +8023,21 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
 /// transport retry account or re-issue the intent.
 fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
+}
+
+/// The unknown-reason an actor-mismatched receipt records (#321):
+/// review-lane intents (the dedicated `review`/`discussion` identity
+/// bindings) publish only under that actor, so a foreign-identity
+/// receipt names `reviewer_actor_mismatch`; every other lane keeps
+/// the generic `actor_mismatch` class. Callers that recognize an
+/// already-recorded mismatch must compare against this — a bare
+/// `actor_mismatch` literal misses every review-lane intent.
+pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str {
+    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+        "reviewer_actor_mismatch"
+    } else {
+        "actor_mismatch"
+    }
 }
 
 /// Whether the intent's effect is an advisory review side-effect —
@@ -8180,7 +8440,35 @@ fn seal_round(
             disposition: o.disposition,
         })
         .collect();
+    // The sealed round's verdict commits its publication obligation in
+    // the same transaction (#312, docs/review-publication.md): `pass`
+    // on an empty set, `findings` otherwise — an artifact the run can
+    // never complete without at least recording, and whose delivery
+    // retries survive this Execution.
+    let publication_verdict = if occurrences.is_empty() {
+        crate::publication::PublicationVerdict::Pass
+    } else {
+        crate::publication::PublicationVerdict::Findings
+    };
+    let finding_count = occurrences.len() as u32;
+    let round_id = round.id.clone();
     tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
+    if let Some(work) = tx.work(work_id)? {
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            target,
+            publication_verdict,
+            finding_count,
+            obs.subject_execution_id
+                .as_ref()
+                .map(|id| id.0.clone())
+                .unwrap_or_default()
+                .as_str(),
+            Some(&round_id),
+            None,
+        )?;
+    }
     // Evidence for the CURRENT diff target changed: bump the Work
     // version so every precondition on the old evidence surface is
     // stale. A round sealed for a superseded or not-yet-current target
@@ -8370,9 +8658,15 @@ fn assess_process(
                 let mut next = execution.clone();
                 next.state = ExecutionState::Running;
                 tx.apply(&Effect::UpdateExecution {
-                    execution: next,
+                    execution: next.clone(),
                     expected_state: execution.state.clone(),
-                })
+                })?;
+                // #334: the review Invocation's launch is a head-bound
+                // signal — the obligation commits in the same
+                // transaction as the transition. A re-reported
+                // `Running` (uncertain recovery) finds the row
+                // already committed and mints nothing.
+                emit_launch_signal(tx, &next, invocation_id)
             }
             // A writer re-confirmed alive resolves `uncertain(continue)`.
             ExecutionState::Uncertain
@@ -8384,9 +8678,10 @@ fn assess_process(
                 next.stop_cause = None;
                 next.uncertain_since_unix_seconds = None;
                 tx.apply(&Effect::UpdateExecution {
-                    execution: next,
+                    execution: next.clone(),
                     expected_state: execution.state.clone(),
-                })
+                })?;
+                emit_launch_signal(tx, &next, invocation_id)
             }
             _ => Ok(()),
         },
@@ -8457,6 +8752,57 @@ fn assess_process(
     }
 }
 
+/// #334 (`docs/review-signals.md` §2): a `Running` report on the
+/// review-role Invocation commits the `running` + `status:running`
+/// obligations bound to the arm's resolved head — the same
+/// transaction as the vehicle's `ready`→`running` transition. A
+/// non-review Invocation, or one no armed arm names, mints nothing.
+fn emit_launch_signal(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    invocation_id: &InvocationId,
+) -> Result<(), StoreError> {
+    let Some(invocation) = tx
+        .invocations_for_execution(&execution.id)?
+        .into_iter()
+        .find(|i| i.id == *invocation_id)
+    else {
+        return Ok(());
+    };
+    if invocation.role != InvocationRole::Review {
+        return Ok(());
+    }
+    // The arm that bound this review names the change and the resolved
+    // head the signal publishes — the request id is the run identity
+    // all three lifecycle signals carry. A paused dispatch records
+    // `Eval::Armed` with `request_id: None` and the resume's
+    // `next_role = Review` continuation mints the Invocation without
+    // rewriting the arm — correlate that arm by its bound Execution,
+    // but only while it is still armed: a deferred/dropped arm keeps
+    // `armed_execution_id` set and must not adopt a later mint.
+    let Some(arm) = tx.arms_for_work(&execution.work_id)?.into_iter().find(|a| {
+        a.armed_request_id.as_deref() == Some(invocation.request_id.as_str())
+            || (a.state == crate::arm::ArmState::Armed
+                && a.armed_request_id.is_none()
+                && a.armed_execution_id.as_ref() == Some(&execution.id))
+    }) else {
+        return Ok(());
+    };
+    let (Some(head), Some(work)) = (arm.resolved_head, tx.work(&execution.work_id)?) else {
+        return Ok(());
+    };
+    crate::signal::commit_lifecycle(
+        tx,
+        &work,
+        &arm.change,
+        &head,
+        crate::signal::SignalState::Running,
+        &invocation.request_id,
+        None,
+        Some(execution),
+    )
+}
+
 /// The writer is gone: resolve `stopping`/`uncertain` to the recorded
 /// desired action — terminal states release slot and reservation, a
 /// recoverable pause releases only the slot.
@@ -8479,8 +8825,16 @@ fn settle_after_writer_gone(
     // so deferring on it stalls the outcome forever. The
     // `host_action_result` observation re-drives this settle once the
     // intent is resolved.
+    let obligations_blocking = match tx.work(&execution.work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
+        None => false,
+    };
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
-        && !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+        && (!crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+            || obligations_blocking)
     {
         return Ok(());
     }
@@ -11238,7 +11592,7 @@ fn maybe_publish(
 /// the required capability; missing, denied, or unknown reports record
 /// nothing and the Execution keeps waiting. Returns the recorded
 /// intent's action id, or `None` when the capability gate refused.
-fn record_intent(
+pub(crate) fn record_intent(
     tx: &mut dyn TxView,
     work: &Work,
     role: ActorRole,
@@ -11950,14 +12304,30 @@ fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, St
 /// sends the resumed queue slot straight back into the review rather
 /// than re-producing — the same continuation the arm dispatch's
 /// `Paused` branch records.
+#[allow(clippy::too_many_arguments)]
 fn park_review_failure(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
+    work: &Work,
     execution: &Execution,
+    target: &DiffTarget,
     class: ReviewFailureClass,
     detail: &str,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    // #312: a review that can never produce a verdict is still a
+    // terminal review verdict — the `inconclusive` artifact's
+    // obligation commits in the same transaction as the park.
+    crate::publication::commit_publication(
+        tx,
+        work,
+        target,
+        crate::publication::PublicationVerdict::Inconclusive,
+        0,
+        &execution.id.0,
+        None,
+        Some(execution),
+    )?;
     let classification = match class {
         ReviewFailureClass::Transient => "review_transient_exhausted",
         ReviewFailureClass::Credential => "review_credential_denied",
@@ -12073,7 +12443,9 @@ fn settle_review_failure(
         park_review_failure(
             tx,
             config,
+            work,
             execution,
+            target,
             class,
             &format!(
                 "transient review failures exhausted recovery.unavailable_retries \
@@ -12082,7 +12454,16 @@ fn settle_review_failure(
             now_unix_seconds,
         )?;
     } else {
-        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+        park_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            target,
+            class,
+            &detail,
+            now_unix_seconds,
+        )?;
     }
     Ok(true)
 }
@@ -12731,6 +13112,20 @@ fn assess_completion(
         && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
+        // #312: the terminal collection refusal is an `inconclusive`
+        // verdict — its obligation commits before the defer check so
+        // the fresh vehicle itself holds the terminal settle until
+        // delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
@@ -13158,6 +13553,20 @@ fn assess_review_arm_discharge(
             &target,
         )?
     {
+        // #312: the arm vehicle's terminal collection refusal is an
+        // `inconclusive` verdict — its obligation commits before the
+        // defer check so the fresh vehicle itself holds the terminal
+        // settle until delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
@@ -13710,7 +14119,16 @@ fn defer_while_outstanding(
     execution_id: &ExecutionId,
     deferring: &str,
 ) -> Result<bool, StoreError> {
-    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty() {
+    let obligations_blocking = match tx.work(work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
+        None => false,
+    };
+    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty()
+        && !obligations_blocking
+    {
         return Ok(false);
     }
     tx.apply(&Effect::RecordDeferral {

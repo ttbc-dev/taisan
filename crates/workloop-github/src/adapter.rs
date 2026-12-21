@@ -242,9 +242,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // Ambient first — a credential a previous intent left bound
             // must not impersonate the ambient login.
             self.client.set_credential(None);
+            // `gh api user` answers for the transport's own configured
+            // host: the proven host is `configured_host_instance()`,
+            // never the intent's pinned spelling — a login proved on a
+            // different host compares unequal and fails closed instead
+            // of standing in as the bound actor for a foreign host.
             let proven = self.client.viewer().ok().flatten().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             });
@@ -305,6 +310,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             HostAction::OpenChangeRequest { .. } => "change_request_create",
             HostAction::UpdateChangeRequest { .. } => "change_request_update",
             HostAction::PostComment { .. } => "comment_create",
+            HostAction::UpsertComment { .. } => "comment_create",
             HostAction::PublishReviewFeedback { .. } => "review_feedback",
             HostAction::ReplyToThread { .. } => "thread_reply",
             HostAction::ResolveThread { .. } => "thread_resolve",
@@ -636,7 +642,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             if let Some(error) = self.bind_intent_credential(store, &intent)? {
                 report.credential_blocked.push(CredentialBlock {
                     action_id,
-                    code: error.code(),
+                    code: error.blocked_code(intent.role),
                 });
                 continue;
             }
@@ -1554,9 +1560,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // ambient identity reports `unknown`, never a
                 // guessed grant.
                 self.client.set_credential(None);
+                // The proven host is the transport's configured
+                // instance — `viewer()` only ever answers for the host
+                // the transport serves; a repository pinned elsewhere
+                // fabricates nothing.
                 let proven = self.client.viewer().ok().flatten().and_then(|login| {
                     HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: host.clone(),
+                        host: self.client.configured_host_instance(),
                         actor,
                     })
                 });
@@ -3112,10 +3122,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     body,
                     ..
                 } => {
-                    if let Ok(found) =
-                        self.client
-                            .find_comment(&intent.repository, &change.change_request, marker)
-                    {
+                    if let Ok(found) = self.client.find_comment(
+                        &intent.repository,
+                        &change.change_request,
+                        marker,
+                        None,
+                    ) {
                         match found {
                             Some(comment)
                                 if Self::logical_comment_body(&comment.body, marker)
@@ -3161,6 +3173,74 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             // `unknown` and outstanding rather than
                             // adopting somebody else's comment.
                             Some(_) => {}
+                        }
+                    }
+                }
+                HostAction::UpsertComment {
+                    change,
+                    marker,
+                    body,
+                    ..
+                } => {
+                    if let Ok(found) = self.client.find_comment(
+                        &intent.repository,
+                        &change.change_request,
+                        marker,
+                        Some(intent.actor.actor.as_str()),
+                    ) {
+                        match found {
+                            Some(comment)
+                                if Self::logical_comment_body(&comment.body, marker)
+                                    == body.as_str() =>
+                            {
+                                let body_digest = sha256_hex(
+                                    "comment-v1",
+                                    &canonical_json(&serde_json::json!({
+                                        "body": Self::logical_comment_body(
+                                            &comment.body,
+                                            marker,
+                                        ),
+                                    })),
+                                );
+                                terminal = record(
+                                    self,
+                                    HostActionStatus::Applied,
+                                    vec![NormalizedEffectFact::CommentPosted {
+                                        change: change.clone(),
+                                        comment_id: comment.comment_id,
+                                        actor: intent.actor.clone(),
+                                        marker: marker.clone(),
+                                        body_digest,
+                                        target: None,
+                                    }],
+                                )?;
+                            }
+                            // The upserted marker names the one status
+                            // comment (#334): a different stored body
+                            // is an earlier artifact's text, not a
+                            // foreign post — our recorded write is
+                            // absent, so the intent settles `failed`
+                            // and the obligation's re-issue patches it.
+                            Some(_) => {
+                                terminal = record(
+                                    self,
+                                    HostActionStatus::Failed {
+                                        reason: "reconciled: the marker comment's stored body \
+                                                 differs from the recorded payload"
+                                            .into(),
+                                    },
+                                    vec![],
+                                )?;
+                            }
+                            None => {
+                                terminal = record(
+                                    self,
+                                    HostActionStatus::Failed {
+                                        reason: "reconciled: no comment with the marker".into(),
+                                    },
+                                    vec![],
+                                )?;
+                            }
                         }
                     }
                 }
@@ -3462,10 +3542,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 body,
                 ..
             } => {
-                match self
-                    .client
-                    .find_comment(&intent.repository, &change.change_request, marker)
-                {
+                match self.client.find_comment(
+                    &intent.repository,
+                    &change.change_request,
+                    marker,
+                    None,
+                ) {
                     Err(_) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
@@ -3508,6 +3590,58 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // write proceeds.
                     Ok(None) => Ok(RemoteEffect::Absent {
                         reason: "reconciled: no comment with the marker".into(),
+                    }),
+                }
+            }
+            HostAction::UpsertComment {
+                change,
+                marker,
+                body,
+                ..
+            } => {
+                match self.client.find_comment(
+                    &intent.repository,
+                    &change.change_request,
+                    marker,
+                    Some(intent.actor.actor.as_str()),
+                ) {
+                    Err(_) => Ok(RemoteEffect::Indeterminate {
+                        reason: "comment listing failed".into(),
+                    }),
+                    Ok(Some(comment))
+                        if Self::logical_comment_body(&comment.body, marker) == body.as_str() =>
+                    {
+                        let body_digest = sha256_hex(
+                            "comment-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": Self::logical_comment_body(
+                                    &comment.body,
+                                    marker,
+                                ),
+                            })),
+                        );
+                        Ok(RemoteEffect::Present {
+                            fact: Box::new(NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: comment.comment_id,
+                                actor: intent.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest,
+                                target: None,
+                            }),
+                        })
+                    }
+                    // A stored body differing from the recorded
+                    // payload is *not* foreign evidence under the
+                    // upserted marker — the marker names the one
+                    // status comment, which legitimately holds an
+                    // earlier artifact's text until this intent's
+                    // patch lands (#334). The recorded effect is
+                    // absent: `pending` proceeds to the guarded write
+                    // (which patches it), `unknown` settles `failed`
+                    // for re-issue.
+                    Ok(_) => Ok(RemoteEffect::Absent {
+                        reason: "the recorded marker's stored body differs from the payload".into(),
                     }),
                 }
             }
@@ -3613,7 +3747,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // failure blocks the intent pending repair rather than
         // writing under the ambient login.
         if let Some(error) = self.bind_intent_credential(store, &intent)? {
-            return Ok(AttemptOutcome::CredentialBlocked(error.code()));
+            return Ok(AttemptOutcome::CredentialBlocked(
+                error.blocked_code(intent.role),
+            ));
         }
         // The write receipt is authenticated by the transport's proven
         // identity — `gh api user` — never the intent's configured
@@ -3628,7 +3764,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let authenticated_actor = viewer.as_ref().ok().and_then(|login| {
             login.as_ref().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             })
@@ -3691,7 +3827,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // unauthenticated exactly as before.
         let gate = match (&viewer, &authenticated_actor) {
             (Err(_), _) => Some("actor_unverifiable"),
-            (Ok(_), Some(actor)) if *actor != intent.actor => Some("actor_mismatch"),
+            (Ok(_), Some(actor)) if *actor != intent.actor => {
+                // A review-lane intent publishing under any identity
+                // but the bound reviewer actor records the #321
+                // `reviewer_actor_mismatch` class — the same class the
+                // durable ingest stamps on a foreign-identity receipt.
+                Some(
+                    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+                        "reviewer_actor_mismatch"
+                    } else {
+                        "actor_mismatch"
+                    },
+                )
+            }
             _ => None,
         };
         if let Some(reason) = gate {
@@ -4257,6 +4405,230 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
+            HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
+            } => {
+                // Same immediate head re-read as `post_comment`: the
+                // upsert is bound to the exact head the obligation
+                // recorded.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != expected_head.object {
+                    // Abort before writing: failed receipt plus the
+                    // fresh head, and no automatic re-issue.
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let head =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                // The upsert key: the marker comment names the one
+                // status comment per change (#334) — absent → create;
+                // already carrying the recorded body → applied no-op;
+                // anything else → patch it in place.
+                enum UpsertStep {
+                    Create,
+                    Patch { comment_id: String },
+                    Current { comment_id: String },
+                }
+                let step = match self.client.find_comment(
+                    &intent.repository,
+                    &change.change_request,
+                    marker,
+                    Some(intent.actor.actor.as_str()),
+                ) {
+                    Ok(None) => UpsertStep::Create,
+                    Ok(Some(comment))
+                        if Self::logical_comment_body(&comment.body, marker) == body.as_str() =>
+                    {
+                        UpsertStep::Current {
+                            comment_id: comment.comment_id,
+                        }
+                    }
+                    Ok(Some(comment)) => UpsertStep::Patch {
+                        comment_id: comment.comment_id,
+                    },
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                };
+                let written = match step {
+                    UpsertStep::Create => Some(self.client.comment_on_pull(
+                        &intent.repository,
+                        &change.change_request,
+                        marker,
+                        body,
+                    )),
+                    UpsertStep::Patch { comment_id } => Some(self.client.update_comment(
+                        &intent.repository,
+                        &comment_id,
+                        marker,
+                        body,
+                    )),
+                    // Already current: no write; the read-back the
+                    // receipt cites is the listing's own comment.
+                    UpsertStep::Current { comment_id } => {
+                        self.applied.push(format!(
+                            "upsert_comment:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        let body_digest = sha256_hex(
+                            "comment-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": body,
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::CommentPosted {
+                                    change: change.clone(),
+                                    comment_id,
+                                    actor: intent.actor.clone(),
+                                    marker: marker.clone(),
+                                    body_digest,
+                                    target: None,
+                                }],
+                            )),
+                            now,
+                        )?;
+                        None
+                    }
+                };
+                let Some(written) = written else {
+                    return Ok(AttemptOutcome::Attempted);
+                };
+                match written {
+                    Ok(comment) => {
+                        self.applied.push(format!(
+                            "upsert_comment:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        let body_digest = sha256_hex(
+                            "comment-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": Self::logical_comment_body(
+                                    &comment.body,
+                                    marker,
+                                ),
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::CommentPosted {
+                                    change: change.clone(),
+                                    comment_id: comment.comment_id,
+                                    actor: intent.actor.clone(),
+                                    marker: marker.clone(),
+                                    body_digest,
+                                    target: None,
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
             // Gated by the declared-set check above; kept exhaustive
             // without a second, different claim about these
             // operations.
@@ -4474,6 +4846,7 @@ fn attribute_change(
                 &intent.action,
                 HostAction::UpdateChangeRequest { change: c, .. }
                     | HostAction::PostComment { change: c, .. }
+                    | HostAction::UpsertComment { change: c, .. }
                     | HostAction::PublishReviewFeedback { change: c, .. }
                     | HostAction::ReplyToThread { change: c, .. }
                     | HostAction::ResolveThread { change: c, .. }
@@ -4521,7 +4894,7 @@ fn attribute_change(
 /// The permission bit a capability's `authorization` reads: the
 /// write-class capabilities need `push`, the read-class need `pull` —
 /// the repository permission model's coarse split.
-fn capability_needs_write(capability: &HostCapability) -> bool {
+pub(crate) fn capability_needs_write(capability: &HostCapability) -> bool {
     matches!(
         capability,
         HostCapability::PushRef
@@ -4825,6 +5198,7 @@ fn attributed_change_pairs(
         match &intent.action {
             HostAction::UpdateChangeRequest { change, .. }
             | HostAction::PostComment { change, .. }
+            | HostAction::UpsertComment { change, .. }
             | HostAction::PublishReviewFeedback { change, .. }
             | HostAction::ReplyToThread { change, .. }
             | HostAction::ResolveThread { change, .. }

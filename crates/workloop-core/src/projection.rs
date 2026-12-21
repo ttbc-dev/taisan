@@ -132,7 +132,10 @@ pub struct RequestView {
     /// dispatch-refusal fact names it, and `consumed` when the row was
     /// consumed with neither (a dispatch gate that can never launch it).
     pub liveness: String,
-    /// The closed `request.*` refusal code when refused.
+    /// The refusal code when refused: a `request.*` dispatch-refusal
+    /// code for request-integrity refusals, or the named lane class
+    /// for identity/permission refusals — e.g.
+    /// `reviewer_permission_unavailable` (#321).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +177,50 @@ pub struct WorkDetailView {
     pub outcome: Option<Outcome>,
     pub attention: Vec<AttentionView>,
     pub evidence: Vec<String>,
+    /// The Work's review-verdict publication obligations (#312,
+    /// `docs/review-publication.md`) — the queryable per-(head,
+    /// verdict) `pending`/`delivered`/`superseded` state.
+    #[serde(default)]
+    pub publications: Vec<PublicationView>,
+    /// The Work's review head-signal obligations (#334,
+    /// `docs/review-signals.md`) — the queryable per-(head, artifact)
+    /// `pending`/`delivered`/`superseded` state for the lifecycle
+    /// signals, the upserted status comment, and resolution comments.
+    #[serde(default)]
+    pub signals: Vec<SignalView>,
+}
+
+/// The queryable delivery state of one publication obligation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicationView {
+    pub publication_id: String,
+    pub change_request: String,
+    pub head: CommitRevision,
+    pub verdict: crate::publication::PublicationVerdict,
+    pub findings_count: u32,
+    pub run_id: String,
+    pub state: crate::publication::PublicationState,
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+    pub action_id: Option<String>,
+    pub marker: String,
+}
+
+/// The queryable delivery state of one signal obligation (#334).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalView {
+    pub signal_id: String,
+    pub change_request: String,
+    pub head: CommitRevision,
+    /// `armed` | `running` | `settled` | `status:<state>` |
+    /// `resolution:<kind>:<command_id>`.
+    pub artifact: String,
+    pub run_id: String,
+    pub state: crate::signal::SignalStatus,
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+    pub action_id: Option<String>,
+    pub marker: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -938,6 +985,41 @@ pub fn work_detail(
         }
     }
 
+    let publications = tx
+        .publications_for_work(&work.id)?
+        .into_iter()
+        .map(|p| PublicationView {
+            publication_id: p.publication_id,
+            change_request: p.change_request,
+            head: p.head,
+            verdict: p.verdict,
+            findings_count: p.findings_count,
+            run_id: p.run_id,
+            state: p.state,
+            attempts: p.attempts,
+            last_failure: p.last_failure,
+            action_id: p.action_id,
+            marker: p.marker,
+        })
+        .collect();
+
+    let signals = tx
+        .signals_for_work(&work.id)?
+        .into_iter()
+        .map(|s| SignalView {
+            signal_id: s.signal_id,
+            change_request: s.change_request,
+            head: s.head,
+            artifact: s.artifact,
+            run_id: s.run_id,
+            state: s.state,
+            attempts: s.attempts,
+            last_failure: s.last_failure,
+            action_id: s.action_id,
+            marker: s.marker,
+        })
+        .collect();
+
     Ok(QueryResult::Found {
         value: WorkDetailView {
             work_id: work.id.clone(),
@@ -951,6 +1033,8 @@ pub fn work_detail(
             outcome,
             attention,
             evidence,
+            publications,
+            signals,
         },
         as_of: tx.last_seq()?,
         sources,

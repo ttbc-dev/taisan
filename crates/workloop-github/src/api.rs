@@ -19,7 +19,9 @@
 //!   blindly.
 
 use std::time::Instant;
-use workloop_core::identity::{ChangeRequestId, HostActorRef, IssueRef, RepositoryRef};
+use workloop_core::identity::{
+    ChangeRequestId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+};
 use workloop_core::mergeability::MergeabilityState;
 use workloop_core::observation::{CheckConclusion, IssueState};
 
@@ -187,6 +189,11 @@ pub struct RemoteReviewFinding {
 pub struct RemoteComment {
     pub comment_id: String,
     pub body: String,
+    /// The host-reported author login — the upsert's ownership check
+    /// binds the marker match to the intent's own actor (#334): any
+    /// PR participant can copy the public marker into a foreign
+    /// comment, but they cannot author as our credential.
+    pub author: String,
     /// The workloop marker tag the posting intent carried, echoed by
     /// the host so a lost response can be reconciled by marker.
     pub marker: String,
@@ -301,12 +308,28 @@ pub trait GitHubApi {
 
     /// Find a comment by its marker on one pull request — the
     /// reconciliation read for a comment whose response was lost.
+    /// `author: Some(..)` binds the match to the intent's own actor — a
+    /// foreign comment carrying the public marker is not ours to adopt
+    /// or patch (the upserted status comment's rule, #334); `None`
+    /// matches any author (the posted comment's marker scan).
     fn find_comment(
         &mut self,
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError>;
+
+    /// Rewrite the stored body of the identified comment, preserving
+    /// `marker` in the stored form — the upserted status comment's
+    /// write (#334). Returns the host's stored read-back.
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError>;
 
     /// List the pull requests opened from `source_branch` — the
     /// reconciliation read for an `open_change_request` whose response
@@ -452,10 +475,19 @@ pub trait GitHubApi {
         })
     }
 
+    /// The canonical host instance this transport answers for — the
+    /// transport's own configured identity, independent of whatever
+    /// host instance a caller pins a read to. A read whose pinned host
+    /// differs is a foreign context the transport must never confirm.
+    fn configured_host_instance(&self) -> HostInstanceId;
+
     /// The host-side login the transport's ambient credential acts
     /// as — `None` when the transport cannot prove an identity. A
     /// write receipt is only ever stamped with this proven identity,
-    /// never the intent's configured actor.
+    /// never the intent's configured actor. The login alone is never
+    /// the full actor: pair it with
+    /// [`configured_host_instance`](Self::configured_host_instance)
+    /// for the proven `HostActorRef`.
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         Ok(None)
     }

@@ -475,14 +475,16 @@ esac
 
     // Find: the envelope locates the stored comment after a lost
     // response.
-    let found = api.find_comment(&repo, &change, "workloop:m1").unwrap();
+    let found = api
+        .find_comment(&repo, &change, "workloop:m1", None)
+        .unwrap();
     let found = found.expect("the marked comment reconciles by marker");
     assert_eq!(found.comment_id, "41");
     assert!(found.body.contains("<!-- workloop:m1 -->"));
 
     // An absent marker finds nothing — never an adoption.
     assert!(
-        api.find_comment(&repo, &change, "workloop:other")
+        api.find_comment(&repo, &change, "workloop:other", None)
             .unwrap()
             .is_none()
     );

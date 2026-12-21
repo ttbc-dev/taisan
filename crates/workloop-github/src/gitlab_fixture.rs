@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use workloop_core::identity::{
-    ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryRef,
+    ChangeRequestId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryRef,
 };
 use workloop_core::observation::{
     BranchState, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact, RefRelation,
@@ -53,6 +53,17 @@ struct Project {
     merge_requests: BTreeMap<String, MergeRequest>,
 }
 
+/// A posted note — the remote comment whose body an upsert rewrites in
+/// place when its marker matches and the posting actor is the intent's
+/// own (#334).
+#[derive(Debug)]
+struct Note {
+    comment_id: String,
+    actor: HostActorRef,
+    marker: String,
+    body: String,
+}
+
 /// A merge request tracks its source branch; the reported head follows
 /// the branch rather than a snapshot taken at open time.
 #[derive(Debug)]
@@ -62,6 +73,9 @@ struct MergeRequest {
     source_branch: String,
     /// Per-MR note counter, a different comment-ID scheme again.
     next_note: u64,
+    /// The posted notes — an upsert's find-by-marker scans here and
+    /// rewrites the matching note's body in place.
+    notes: Vec<Note>,
 }
 
 /// A GitLab-shaped in-memory host bound to one host instance.
@@ -390,6 +404,7 @@ impl GitlabFixture {
                         iid,
                         source_branch: source_branch.clone(),
                         next_note: 0,
+                        notes: Vec::new(),
                     },
                 );
                 self.applied.push(format!(
@@ -486,10 +501,98 @@ impl GitlabFixture {
                                 detail: "comment on unknown merge request".into(),
                             })?;
                         mr.next_note += 1;
-                        format!("note-{}-{}", change.change_request.as_str(), mr.next_note)
+                        let note_id =
+                            format!("note-{}-{}", change.change_request.as_str(), mr.next_note);
+                        mr.notes.push(Note {
+                            comment_id: note_id.clone(),
+                            actor: intent.actor.clone(),
+                            marker: marker.clone(),
+                            body: body.clone(),
+                        });
+                        note_id
                     };
                     self.applied.push(format!(
                         "post_comment:{}:{}",
+                        intent.repository, change.change_request
+                    ));
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Applied,
+                            vec![NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: note_id,
+                                actor: intent.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest: workloop_core::domain::sha256_hex(
+                                    "comment-v1",
+                                    &workloop_core::domain::canonical_json(
+                                        &serde_json::json!({ "body": body }),
+                                    ),
+                                ),
+                                target: None,
+                            }],
+                        )),
+                        now,
+                    )?;
+                } else {
+                    failed(self, intent.action_id.clone(), "expected head moved")?;
+                }
+            }
+            HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
+            } => {
+                let actual = self.mr_head(&intent.repository, change.change_request.as_str());
+                if actual.as_deref() == Some(expected_head.object.as_str()) {
+                    // The upsert key (#334): the marker names the one
+                    // status note — absent → create; stale body →
+                    // rewrite in place under the same note id.
+                    let note_id = {
+                        let project = self
+                            .projects
+                            .get_mut(&intent.repository.to_string())
+                            .ok_or_else(|| StoreError::Internal {
+                                detail: "comment on unknown project".into(),
+                            })?;
+                        let mr = project
+                            .merge_requests
+                            .get_mut(change.change_request.as_str())
+                            .ok_or_else(|| StoreError::Internal {
+                                detail: "comment on unknown merge request".into(),
+                            })?;
+                        match mr
+                            .notes
+                            .iter_mut()
+                            .find(|n| n.marker == *marker && n.actor == intent.actor)
+                        {
+                            Some(existing) => {
+                                existing.body = body.clone();
+                                existing.comment_id.clone()
+                            }
+                            None => {
+                                mr.next_note += 1;
+                                let note_id = format!(
+                                    "note-{}-{}",
+                                    change.change_request.as_str(),
+                                    mr.next_note
+                                );
+                                mr.notes.push(Note {
+                                    comment_id: note_id.clone(),
+                                    actor: intent.actor.clone(),
+                                    marker: marker.clone(),
+                                    body: body.clone(),
+                                });
+                                note_id
+                            }
+                        }
+                    };
+                    self.applied.push(format!(
+                        "upsert_comment:{}:{}",
                         intent.repository, change.change_request
                     ));
                     self.emit(

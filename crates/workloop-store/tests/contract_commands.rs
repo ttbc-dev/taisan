@@ -12309,7 +12309,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12374,7 +12374,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12426,7 +12426,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12519,7 +12519,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12617,7 +12617,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12726,7 +12726,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12786,20 +12786,20 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 39, "the upgrade lands on the current format");
+    assert_eq!(version, 41, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #831: a v38 store lacks the `work_usage.human_wait_open_since_unix_seconds`
+/// #831: a v40 store lacks the `work_usage.human_wait_open_since_unix_seconds`
 /// marker column; opening it adds the column and — forward-looking only —
 /// anchors the marker at the upgrade instant for every Work that is
 /// already mid-wait (no nonterminal Execution, no open arm able to mint
 /// one). A dead Work still holding an open arm keeps waiting on the
 /// machinery, not the operator: no marker. A live Work is untouched.
 #[test]
-fn a_v38_store_anchors_the_wait_marker_on_already_dead_works() {
-    let root = temp_root("upgrade-v38-wait-marker");
+fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
+    let root = temp_root("upgrade-v40-wait-marker");
     let db = root.join("store.db");
     let (dead_work, armed_dead_work, live_work) = {
         let store = SqliteStore::open(&db, 3).unwrap();
@@ -12857,13 +12857,13 @@ fn a_v38_store_anchors_the_wait_marker_on_already_dead_works() {
         drop(store);
         (dead_work, armed_dead_work, live_work)
     };
-    // Reshape into a faithful v38 file: the marker column absent, the
+    // Reshape into a faithful v40 file: the marker column absent, the
     // open arm bound to the second dead Work's change.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
-             PRAGMA user_version=38;",
+             PRAGMA user_version=40;",
         )
         .unwrap();
         conn.execute(
@@ -12888,7 +12888,7 @@ fn a_v38_store_anchors_the_wait_marker_on_already_dead_works() {
     // Reopen: the column lands and the backfill anchors only the Work
     // that has nothing left able to act.
     {
-        let store = SqliteStore::open(&db, 3).expect("a v38 store upgrades in place");
+        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
         let usage = store
             .transact(|tx| tx.work_usage(&dead_work))
             .unwrap()
@@ -12919,7 +12919,7 @@ fn a_v38_store_anchors_the_wait_marker_on_already_dead_works() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 39, "the upgrade lands on the current format");
+    assert_eq!(version, 41, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -13001,7 +13001,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -17502,7 +17502,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -17608,7 +17608,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",

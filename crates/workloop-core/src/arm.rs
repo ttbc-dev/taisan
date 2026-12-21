@@ -850,6 +850,32 @@ fn evaluate(
                 record_decision(tx, &arm.arm_id, arm.source, "released", None)?;
             }
             record_decision(tx, &arm.arm_id, arm.source, "armed", None)?;
+            // #334 (docs/review-signals.md): binding a vehicle to the
+            // resolved head is a head-bound signal — the `armed` and
+            // `status:armed` obligations commit in the same
+            // transaction as the arm. A re-armed arm (its own
+            // idempotency found it already armed) never reaches here
+            // twice; a recommitted one dedupes on the artifact key.
+            if let (Some(work_id), Some(head)) = (&arm.bound_work_id, &arm.resolved_head)
+                && let Some(work) = tx.work(work_id)?
+            {
+                let execution = arm
+                    .armed_execution_id
+                    .as_ref()
+                    .map(|id| tx.execution(id))
+                    .transpose()?
+                    .flatten();
+                crate::signal::commit_lifecycle(
+                    tx,
+                    &work,
+                    &arm.change,
+                    head,
+                    crate::signal::SignalState::Armed,
+                    arm.armed_request_id.as_deref().unwrap_or_default(),
+                    None,
+                    execution.as_ref(),
+                )?;
+            }
         }
         Eval::Deferred { hold, uncertain } => {
             // D4: a deferral past its revisit bound drops — binding
@@ -1389,6 +1415,7 @@ fn resolve_bound_work(
             HostAction::UpdateChangeRequest { change: c, .. }
             | HostAction::MarkReady { change: c, .. }
             | HostAction::PostComment { change: c, .. }
+            | HostAction::UpsertComment { change: c, .. }
             | HostAction::PublishReviewFeedback { change: c, .. }
             | HostAction::ReplyToThread { change: c, .. }
             | HostAction::ResolveThread { change: c, .. } => Some(c),

@@ -22,6 +22,9 @@ use workloop_core::executor::{
     ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, MAX_VERIFY_ATTEMPTS,
     VerificationRunRecord, collection_digest,
 };
+use workloop_core::executor::{
+    ExecutorCommandV1, ExecutorIdentity, ExecutorOperation, OperationKind,
+};
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
@@ -29,8 +32,11 @@ use workloop_core::observation::{
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
     ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
-use workloop_core::placement::PlacementTarget;
-use workloop_core::ports::ProcessControlPort;
+use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
+use workloop_core::ports::{
+    CapabilityGrant, CapabilityObservation, CapabilityRead, CapabilityStatus, CapabilitySupport,
+    IdentityRead, ObservedIdentity, ProbePort, ProcessControlPort,
+};
 use workloop_core::store::{
     BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntent, RecoveryIntentState, Store,
     StoreError, TxView,
@@ -494,12 +500,34 @@ fn insert_request(
     role: InvocationRole,
     payload: serde_json::Value,
 ) {
+    insert_request_placed(
+        store,
+        work_id,
+        execution_id,
+        request_id,
+        role,
+        payload,
+        None,
+    );
+}
+
+/// `insert_request` with an explicit placement binding — the shape a
+/// remote-stamped pending row carries.
+fn insert_request_placed(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    role: InvocationRole,
+    payload: serde_json::Value,
+    placement: Option<PlacementBinding>,
+) {
     store
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
                     resume_note: None,
-                    placement: None,
+                    placement,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),
@@ -2496,6 +2524,842 @@ fn a_review_whose_target_head_moved_past_the_produced_commit_is_head_stale() {
     assert_eq!(refusals[0].0, "request.head_stale");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// A scripted capability answer for the reviewer preflight (#321):
+/// the probe reports exactly the statuses the test seats and retains
+/// every `CapabilityRead` it was asked so the test can prove which
+/// binding the read pinned.
+struct SeatedProbe {
+    statuses: Vec<CapabilityStatus>,
+    reads: std::sync::Arc<std::sync::Mutex<Vec<CapabilityRead>>>,
+}
+
+impl ProbePort for SeatedProbe {
+    fn read_actor_identity(&mut self, _read: &IdentityRead) -> Result<ObservedIdentity, String> {
+        Err("the reviewer preflight performs no identity read".into())
+    }
+
+    fn read_capabilities(
+        &mut self,
+        read: &CapabilityRead,
+    ) -> Result<CapabilityObservation, String> {
+        self.reads.lock().unwrap().push(read.clone());
+        Ok(CapabilityObservation {
+            statuses: self.statuses.clone(),
+        })
+    }
+}
+
+/// The required reviewer capabilities the #321 gate asks about,
+/// each with the grant the test seats for it.
+fn probe_reporting(
+    report: &[(&str, CapabilityGrant)],
+) -> (
+    SeatedProbe,
+    std::sync::Arc<std::sync::Mutex<Vec<CapabilityRead>>>,
+) {
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    (
+        SeatedProbe {
+            statuses: report
+                .iter()
+                .map(|(name, grant)| CapabilityStatus {
+                    capability: name.to_string(),
+                    support: CapabilitySupport::Supported,
+                    grant: *grant,
+                })
+                .collect(),
+            reads: reads.clone(),
+        },
+        reads,
+    )
+}
+
+fn reviewer_binding() -> RoleBinding {
+    RoleBinding {
+        role: ActorRole::Review,
+        actor: HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("review-agent"),
+        },
+        credential_ref: CredentialRef::trusted("env:TAISAN_TEST_REVIEW_CRED"),
+    }
+}
+
+/// A dedicated reviewer identity bound under the `discussion` role —
+/// the review lane's other publish-side identity (#321): the
+/// preflight must prove it exactly as it proves the `review` one.
+fn discussion_binding() -> RoleBinding {
+    RoleBinding {
+        role: ActorRole::Discussion,
+        actor: HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("discussion-agent"),
+        },
+        credential_ref: CredentialRef::trusted("env:TAISAN_TEST_DISCUSSION_CRED"),
+    }
+}
+
+/// The endpoint descriptor a remote placement binding stamps.
+fn bound_endpoint() -> BoundEndpoint {
+    BoundEndpoint {
+        installation_id: "inst-fixture".into(),
+        endpoint_id: "edge-1".into(),
+        kind: "ssh".into(),
+        host: "edge-1.internal".into(),
+        port: 2222,
+        expected_identity_digest: "ab".repeat(32),
+        endpoint_credential_ref: "env:TAISAN_ENDPOINT_KEY".into(),
+        coordinator_credential_ref: "env:TAISAN_COORDINATOR_KEY".into(),
+        allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: ExecutorLimits::default(),
+    }
+}
+
+/// A Work carrying the dedicated reviewer identity the #321 preflight
+/// must prove, admitted with its Coding request already consumed so
+/// the consume pass reaches the Review request under test.
+fn review_pending(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
+    review_pending_with_actors(store, key, vec![reviewer_binding()])
+}
+
+/// `review_pending` with the caller choosing which dedicated
+/// identities the Work binds — a `discussion`-bound reviewer alone,
+/// or both review-lane roles on separate credential slots.
+fn review_pending_with_actors(
+    store: &SqliteStore,
+    key: &str,
+    actors: Vec<RoleBinding>,
+) -> (WorkId, ExecutionId, String) {
+    let mut cfg = config();
+    cfg.host.actors.extend(actors);
+    let (w, e, rid0) = admit_ex_cfg(store, key, vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    (w, e, rid1)
+}
+
+/// The #321 launch gate: a Review request never starts its Invocation
+/// while the dedicated reviewer identity's permission set is
+/// unproven — `reviewer_permission_unavailable` names the first
+/// unconfirmed permission, the refusal pauses for an operator
+/// decision, and the charged review round is refunded.
+#[test]
+fn a_review_launch_refuses_when_no_probe_can_prove_the_permission_set() {
+    let root = tmp_root("review-noprobe");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let (w, e, rid1) = review_pending(&store, "v2-revnoprobe");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "repository_read".to_string()
+        ),
+        "an unwired probe cannot prove any permission — the refusal names the first required capability"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(
+        exec.pause_reason.as_deref(),
+        Some("repair: dispatch refused reviewer_permission_unavailable: repository_read")
+    );
+    assert!(
+        exec.repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::OperatorDecision)),
+        "the refusal parks on an operator decision, not an automatic retry"
+    );
+    assert_eq!(
+        exec.review_rounds_used, 0,
+        "the refused attempt refunds the charged review round"
+    );
+}
+
+/// The Execution-state gate precedes the reviewer probe (#768): a
+/// pending Review request on a non-`Ready` Execution can never
+/// launch, so the preflight spends no live credential resolution or
+/// capability read on it, records no refusal, and the consume path
+/// retires the request exactly like every other role's.
+#[test]
+fn a_review_request_on_a_non_ready_execution_spends_no_probe() {
+    let root = tmp_root("review-notready");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[("repository_read", CapabilityGrant::Denied)]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, e, rid1) = review_pending(&store, "v2-revnotready");
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution exists");
+            let from = exec.state.clone();
+            exec.state = ExecutionState::Paused;
+            exec.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "a non-launchable Execution spends no capability read"
+    );
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "a non-`Ready` Execution earns no refusal record — `DispatchRefused` ingest only acts on `Ready`"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// A probe answering with a denied grant is the same refusal, naming
+/// the missing permission — the launch never reaches the publish
+/// path that would surface it downstream (#321).
+#[test]
+fn a_review_launch_refuses_naming_the_denied_reviewer_permission() {
+    let root = tmp_root("review-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, e, rid1) = review_pending(&store, "v2-revdenied");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    // The probe read pinned the Work's frozen reviewer binding — the
+    // same actor and credential slot the publish path resolves.
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "review");
+    assert_eq!(read[0].actor, "review-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_REVIEW_CRED")
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(exec.review_rounds_used, 0);
+}
+
+/// The passing case: every required capability proven supported and
+/// granted lets the launch through the #321 gate — the Review
+/// request materializes its request body and records its Invocation.
+#[test]
+fn a_permission_complete_reviewer_launches_the_review() {
+    let root = tmp_root("review-allowed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (probe, ..) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revallowed", vec![], vec![], vec![], &cfg);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        dispatch_refusals(&store, &w)
+            .iter()
+            .all(|(code, _)| code != "reviewer_permission_unavailable"),
+        "a proven reviewer permission set never refuses"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Review);
+    assert!(
+        invocation_for(&store, &rid1).is_some(),
+        "the Invocation exists — the launch passed the preflight"
+    );
+}
+
+/// The deployment's configured review floor composes with the lane's
+/// structural set (#321): a `capabilities_required.review` entry the
+/// structural six do not name reaches the probe's question set, and an
+/// unconfirmed grant on it refuses the launch naming that capability —
+/// a configured floor is never silently dropped.
+#[test]
+fn a_configured_review_floor_reaches_the_launch_gate() {
+    let root = tmp_root("review-floor");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+        ("mark_ready", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_review_capability_floor([HostCapability::MarkReady].into_iter().collect());
+    let (w, _e, rid1) = review_pending(&store, "v2-revfloor");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert!(
+        read[0].capabilities.iter().any(|c| c == "mark_ready"),
+        "the configured floor's capability reaches the question set: {:?}",
+        read[0].capabilities
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "mark_ready".to_string()
+        )],
+        "an unconfirmed configured-floor grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A reviewer identity bound under `discussion` is the same dedicated
+/// identity the publish path resolves (#321): the preflight questions
+/// its own actor and credential slot — never the `review` binding's —
+/// and an unconfirmed grant refuses the launch closed.
+#[test]
+fn a_review_launch_probes_a_discussion_bound_reviewer_identity() {
+    let root = tmp_root("review-discussion-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscd", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert_eq!(read[0].actor, "discussion-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED"),
+        "the read pins the discussion binding's own credential slot"
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )],
+        "a discussion-bound reviewer's denied grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A Work binding both review-lane roles proves each dedicated
+/// identity against its own binding — two reads, each pinned to its
+/// role's actor and credential slot — and only then launches (#321).
+#[test]
+fn a_review_launch_probes_every_bound_reviewer_identity() {
+    let root = tmp_root("review-both-roles");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, _rid1) = review_pending_with_actors(
+        &store,
+        "v2-revboth",
+        vec![reviewer_binding(), discussion_binding()],
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(
+        read.len(),
+        2,
+        "each bound reviewer identity is proven independently"
+    );
+    assert_eq!(read[0].role, "review");
+    assert_eq!(read[0].actor, "review-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_REVIEW_CRED")
+    );
+    assert_eq!(read[1].role, "discussion");
+    assert_eq!(read[1].actor, "discussion-agent");
+    assert_eq!(
+        read[1].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED")
+    );
+    drop(read);
+    assert!(
+        dispatch_refusals(&store, &w)
+            .iter()
+            .all(|(code, _)| code != "reviewer_permission_unavailable"),
+        "every bound identity proven — the gate passes"
+    );
+}
+
+/// The configured `capabilities_required.discussion` floor composes
+/// with the structural set for a discussion-bound binding (#321): the
+/// configured capability reaches that binding's question set and an
+/// unconfirmed grant refuses the launch.
+#[test]
+fn a_configured_discussion_floor_reaches_the_launch_gate() {
+    let root = tmp_root("review-disc-floor");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+        ("mark_ready", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_discussion_capability_floor([HostCapability::MarkReady].into_iter().collect());
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscfloor", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert!(
+        read[0].capabilities.iter().any(|c| c == "mark_ready"),
+        "the configured discussion floor reaches the question set: {:?}",
+        read[0].capabilities
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "mark_ready".to_string()
+        )],
+        "an unconfirmed configured-floor grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// The remote dispatch path runs the same #321 gate before it records
+/// anything: the credential that publishes review effects resolves
+/// coordinator-side no matter where the worker runs, so a remote-
+/// placed Review request with an unproven grant set refuses
+/// `reviewer_permission_unavailable` — no operation, no binding, no
+/// Invocation.
+#[test]
+fn a_remote_review_launch_refuses_naming_the_denied_reviewer_permission() {
+    let root = tmp_root("review-remote-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, ..) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revremoted", vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request_placed(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+        Some(PlacementBinding {
+            executor: "edge-1".into(),
+            target: PlacementTarget::Remote,
+            endpoint: Some(bound_endpoint()),
+            schema_version: 1,
+            config_digest: "0".repeat(64),
+        }),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )
+    );
+    // The refusal committed before the remote dispatch recorded
+    // anything: no operation, no binding, no Invocation.
+    store
+        .transact(|tx| {
+            assert!(tx.executor_binding(&rid1)?.is_none());
+            assert!(tx.executor_operations_for_request(&rid1)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(exec.review_rounds_used, 0);
+}
+
+/// The dispatch port a resumed request reaches: it records each call
+/// so the test can prove the pass drove all the way to the driver,
+/// then answers `IncarnationDrift` — the park a request whose recorded
+/// binding's incarnation is dead takes while reconcile decides (#756).
+struct DriftDispatch {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for DriftDispatch {
+    fn dispatch(
+        &self,
+        _store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        _request: &InvocationRequest,
+        _invocation_id: &InvocationId,
+        _body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::IncarnationDrift {
+                detail: "the recorded incarnation is dead".into(),
+            },
+        )
+    }
+
+    fn session(
+        &self,
+        _endpoint: &workloop_core::placement::BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "no session in this test".into(),
+            },
+        )
+    }
+}
+
+/// Regression (#768 review): the durable rows a crashed dispatch
+/// leaves — an executor binding and its recorded-but-unanswered
+/// `start` — mean the launch boundary is already crossed. Resuming
+/// that remote Review request must skip the reviewer permission
+/// preflight: the gate proved on the dispatch that recorded the
+/// start, the endpoint's writer is possibly-live, and a probe
+/// failure must never consume the request or pause its Execution
+/// while reconcile still owns the binding. The pass drives straight
+/// to the resume — no capability read, no refusal, the request
+/// stays pending for the reconcile drive.
+#[test]
+fn a_remote_review_request_past_its_recorded_start_spends_no_probe() {
+    let root = tmp_root("review-remote-resume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _produced) = git_source(&root);
+    // The probe would deny every permission the gate asks about — if
+    // the resume ran the preflight again the request would refuse
+    // `reviewer_permission_unavailable` and pause the Execution.
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Denied),
+        ("branch_read", CapabilityGrant::Denied),
+        ("review_feedback", CapabilityGrant::Denied),
+        ("thread_reply", CapabilityGrant::Denied),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let port = std::sync::Arc::new(DriftDispatch {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_remote_dispatch(port.clone());
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revresume", vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request_placed(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+        Some(PlacementBinding {
+            executor: "edge-1".into(),
+            target: PlacementTarget::Remote,
+            endpoint: Some(bound_endpoint()),
+            schema_version: 1,
+            config_digest: "0".repeat(64),
+        }),
+    );
+    // The rows the crashed first dispatch committed, in order: the
+    // immutable request body (durable before any remote operation
+    // exists), the endpoint binding, and its recorded-but-unanswered
+    // `start` — the commit-before-send split leaves a possibly-live
+    // writer no Invocation row can attest.
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: String::new(),
+        store_id: store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: w.0.clone(),
+        execution_id: e.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.clone(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: store
+                .transact(|tx| tx.spec(&w, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: workloop_core::worker_v2::DiffTarget {
+                change: "cr-1".into(),
+                base: base.clone(),
+                head: "f".repeat(40),
+                diff_digest: "d".repeat(64),
+                target_revision: None,
+            },
+            review_source: ReviewSourceRef {
+                source: "ghcr".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+                source_revision: "rev-1".into(),
+            },
+        },
+    };
+    wire.request_digest = wire.digest();
+    let body_digest = wire.digest();
+    let fields = ExecutorBindingFields {
+        installation_id: "inst-fixture".into(),
+        endpoint_id: "edge-1".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: "inc-1".into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: body_digest.clone(),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: ExecutorLimits::default(),
+    };
+    let start = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: fields.installation_id.clone(),
+            endpoint_id: fields.endpoint_id.clone(),
+            endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+            bound_incarnation_id: fields.bound_incarnation_id.clone(),
+            request_id: rid1.clone(),
+            invocation_id: fields.invocation_id.clone(),
+            request_digest: fields.request_digest.clone(),
+        },
+        format!("{rid1}:start:1"),
+        OperationKind::Start,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: rid1.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "the resume spends no capability read — the preflight already proved on the recorded dispatch"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "no refusal — a possibly-live writer is reconcile's, never this gate's: {refusals:?}"
+    );
+    assert_eq!(
+        port.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the resume drove to the dispatch port, which parked it for reconcile"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(
+        pending_ids(&store).contains(&rid1),
+        "the request stays pending — the drift park re-arms it for the reconcile drive"
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "the Execution is never paused on a recorded-start resume"
+    );
 }
 
 // The adopted (review-only) Work has no acknowledged handoff — its

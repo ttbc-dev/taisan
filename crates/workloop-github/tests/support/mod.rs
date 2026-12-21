@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use workloop_core::identity::{ChangeRequestId, HostActorRef, IssueRef, RepositoryRef};
+use workloop_core::identity::{
+    ChangeRequestId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+};
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
     ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
@@ -108,6 +110,9 @@ pub struct InMemoryGitHub {
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
     active_credential: Option<String>,
+    /// The canonical host instance `configured_host_instance`
+    /// reports — github.com unless a test serves another endpoint.
+    host_instance: Option<HostInstanceId>,
     /// `set_credential(None)` calls since construction — the ambient-
     /// identity reset an ambient read performs before listing.
     credential_resets: usize,
@@ -156,6 +161,12 @@ impl InMemoryGitHub {
     /// capability report's authorization axis reads.
     pub fn set_permissions(&mut self, push: bool, pull: bool) {
         self.permissions = RepositoryPermissions { push, pull };
+    }
+
+    /// Test control: the canonical host instance this remote serves —
+    /// a GitHub Enterprise endpoint instead of github.com.
+    pub fn set_host_instance(&mut self, canonical: &str) {
+        self.host_instance = Some(HostInstanceId::trusted(canonical));
     }
 
     /// The mutation history, in order — what the adapter's receipts
@@ -214,6 +225,7 @@ impl InMemoryGitHub {
         change_id: &str,
         marker: &str,
         body: &str,
+        author: &str,
     ) {
         self.comments.push((
             repository.to_string(),
@@ -221,6 +233,7 @@ impl InMemoryGitHub {
             RemoteComment {
                 comment_id: format!("c-seeded-{}", self.comments.len()),
                 body: body.to_string(),
+                author: author.to_string(),
                 marker: marker.to_string(),
             },
         ));
@@ -506,6 +519,12 @@ impl InMemoryGitHub {
 }
 
 impl GitHubApi for InMemoryGitHub {
+    fn configured_host_instance(&self) -> HostInstanceId {
+        self.host_instance
+            .clone()
+            .unwrap_or_else(|| HostInstanceId::trusted("github.com"))
+    }
+
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
         if let Some(err) = self.take_refusal("viewer") {
             return Err(err);
@@ -514,10 +533,19 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         if let Some(value) = &self.active_credential {
-            return Ok(self
-                .credential_seats
-                .get(value)
-                .map(|actor| actor.actor.as_str().to_string()));
+            return match self.credential_seats.get(value) {
+                // A credential is only provable on the host its seat
+                // names — the real transport's `api user` call hits
+                // the configured host, so a foreign-host seat is a
+                // denial here, not an identity.
+                Some(actor) if actor.host == self.configured_host_instance() => {
+                    Ok(Some(actor.actor.as_str().to_string()))
+                }
+                Some(_) => Err(ApiError::Refused {
+                    reason: "the host denies the credential".into(),
+                }),
+                None => Ok(None),
+            };
         }
         Ok(self.viewer_login.clone())
     }
@@ -537,12 +565,17 @@ impl GitHubApi for InMemoryGitHub {
         &mut self,
         credential: &ResolvedCredential,
     ) -> Result<HostActorRef, CredentialError> {
-        self.credential_seats
-            .get(credential.expose())
-            .cloned()
-            .ok_or_else(|| {
-                CredentialError::unresolvable("the host does not recognize the credential")
-            })
+        match self.credential_seats.get(credential.expose()) {
+            // The transport proves identity only on the host it
+            // serves: a seat pinned to another host models a token
+            // this host does not recognize — unresolvable, the same
+            // outcome `GhCliApi::authenticate` produces when the
+            // configured host's `api user` rejects the value.
+            Some(actor) if actor.host == self.configured_host_instance() => Ok(actor.clone()),
+            _ => Err(CredentialError::unresolvable(
+                "the host does not recognize the credential",
+            )),
+        }
     }
 
     fn read_repository(&mut self, repository: &RepositoryRef) -> Result<Option<String>, ApiError> {
@@ -742,6 +775,13 @@ impl GitHubApi for InMemoryGitHub {
         let comment = RemoteComment {
             comment_id: format!("c-{}", self.next_comment),
             body: body.to_string(),
+            author: self
+                .active_credential
+                .as_ref()
+                .and_then(|credential| self.credential_seats.get(credential))
+                .map(|actor| actor.actor.as_str().to_string())
+                .or_else(|| self.viewer_login.clone())
+                .unwrap_or_default(),
             marker: marker.to_string(),
         };
         self.comments.push((
@@ -762,6 +802,7 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
@@ -773,8 +814,39 @@ impl GitHubApi for InMemoryGitHub {
                 repo == &repository.to_string()
                     && change == change_id.as_str()
                     && comment.marker == marker
+                    && author.is_none_or(|a| comment.author == a)
             })
             .map(|(_, _, comment)| comment.clone()))
+    }
+
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError> {
+        if let Some(err) = self.take_refusal("update_comment") {
+            return Err(err);
+        }
+        let Some((_, _, comment)) = self
+            .comments
+            .iter_mut()
+            .find(|(_, _, comment)| comment.comment_id == comment_id)
+        else {
+            return Err(ApiError::Refused {
+                reason: "comment not found".into(),
+            });
+        };
+        comment.body = body.to_string();
+        comment.marker = marker.to_string();
+        let updated = comment.clone();
+        self.writes
+            .push(format!("upsert_comment:{repository}:{comment_id}"));
+        if let Some(err) = self.take_lost("update_comment") {
+            return Err(err);
+        }
+        Ok(updated)
     }
 
     fn list_open_pulls_on_base(
