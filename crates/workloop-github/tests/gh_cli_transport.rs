@@ -2290,7 +2290,7 @@ printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1
     assert_eq!(reply.author, "u1");
     let log = calls(&dir);
     assert!(
-        log.contains("-F thread=PRRT_1"),
+        log.contains("-f thread=PRRT_1"),
         "the mutation binds the thread id: {log}"
     );
     assert!(
@@ -2306,6 +2306,38 @@ printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1
         api.reply_on_thread(&repository(), "", "m", "b"),
         Err(ApiError::Refused { .. })
     ));
+}
+
+/// Request-supplied GraphQL strings ride as raw `-f` fields, never
+/// `-F`: `gh` treats an `@`-prefixed `-F` value as a filename and
+/// type-coerces numeric/boolean-looking strings, so a reply body
+/// beginning with `@` would read a host file into the mutation.
+#[test]
+fn graphql_string_variables_are_raw_fields_never_file_typed() {
+    let dir = tempdir("thread-reply-raw");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"@/etc/hosts\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}'
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.reply_on_thread(&repository(), "PRRT_1", "workloop:r1", "@/etc/hosts")
+        .unwrap();
+    let log = calls(&dir);
+    assert!(
+        log.contains("-f body=@/etc/hosts"),
+        "the body is a raw string field, never an @-file reference: {log}"
+    );
+    assert!(
+        !log.contains("-F "),
+        "no GraphQL variable may use the file/type-interpreting -F field: {log}"
+    );
+    assert!(
+        !log.contains("--field "),
+        "the long form of -F is equally file/type-interpreting: {log}"
+    );
 }
 
 #[test]
@@ -2335,11 +2367,11 @@ esac
     let mut api = GhCliApi::with_gh(&gh);
     let repo = repository();
     api.resolve_thread(&repo, "PRRT_1").unwrap();
-    assert!(calls(&dir).contains("-F id=PRRT_1"), "{}", calls(&dir));
+    assert!(calls(&dir).contains("-f id=PRRT_1"), "{}", calls(&dir));
     api.mark_pull_ready(&repo, &change_id()).unwrap();
     let log = calls(&dir);
     assert!(
-        log.contains("-F id=PR_node_1"),
+        log.contains("-f id=PR_node_1"),
         "the ready mutation binds the pull's node id, not a number: {log}"
     );
     // A definite mutation refusal classifies the same on either op.

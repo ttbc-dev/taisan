@@ -64,6 +64,7 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
 };
 
 use crate::api::{
@@ -199,6 +200,36 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         stored
             .strip_suffix(&format!("\n\n<!-- {marker} -->"))
             .unwrap_or(stored)
+    }
+
+    /// The host-reported login as the actor it names on this
+    /// transport's configured host. An empty or malformed login is
+    /// `None`: an effect whose producer the host does not attribute
+    /// cannot settle an intent.
+    fn observed_actor(&self, login: &str) -> Option<HostActorRef> {
+        HostActorId::new(login).ok().map(|actor| HostActorRef {
+            host: self.client.configured_host_instance(),
+            actor,
+        })
+    }
+
+    /// Whether the intent already records exactly this foreign-attributed
+    /// effect as its `<lane mismatch>` verdict. Reconcile receipts carry no
+    /// delivery identity, so re-ingesting the identical attribution on every
+    /// pass would append duplicate Observation rows; the fixture's reconcile
+    /// guards the same way.
+    fn already_recorded_mismatch(
+        intent: &HostActionIntent,
+        actor: &Option<HostActorRef>,
+        fact: &NormalizedEffectFact,
+    ) -> bool {
+        matches!(
+            &intent.status,
+            HostActionStatus::Unknown { reason }
+                if reason == reviewer_actor_mismatch_reason(intent)
+        ) && intent.authenticated_actor == *actor
+            && intent.effects.len() == 1
+            && intent.effects[0] == *fact
     }
 
     /// The adapter-boundary credential gate — the same binding the
@@ -665,24 +696,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 fact,
                 observed_unix_seconds: now,
             };
-            let receipt = |status: HostActionStatus, effects: Vec<NormalizedEffectFact>| {
+            let receipt = |authenticated_actor: Option<HostActorRef>,
+                           status: HostActionStatus,
+                           effects: Vec<NormalizedEffectFact>| {
                 ObservationFact::HostActionResult {
                     action_id: action_id.clone(),
-                    // The reconciliation read does not authenticate an
-                    // actor; `None` records exactly that.
-                    authenticated_actor: None,
+                    authenticated_actor,
                     status,
                     effects,
                 }
             };
             match self.observe_effect(store, &intent)? {
-                RemoteEffect::Present { fact } => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(receipt(HostActionStatus::Applied, vec![*fact])),
-                        now,
-                    )?;
+                RemoteEffect::Present { actor, fact } => {
+                    if !Self::already_recorded_mismatch(&intent, &actor, &fact) {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(receipt(actor, HostActionStatus::Applied, vec![*fact])),
+                            now,
+                        )?;
+                    }
                 }
                 RemoteEffect::Absent { reason } => {
                     // Absence settles only an intent that already
@@ -695,7 +728,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         self.ingest(
                             store,
                             config,
-                            obs(receipt(HostActionStatus::Failed { reason }, vec![])),
+                            obs(receipt(None, HostActionStatus::Failed { reason }, vec![])),
                             now,
                         )?;
                     }
@@ -711,7 +744,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         self.ingest(
                             store,
                             config,
-                            obs(receipt(HostActionStatus::Unknown { reason }, vec![])),
+                            obs(receipt(None, HostActionStatus::Unknown { reason }, vec![])),
                             now,
                         )?;
                     }
@@ -3111,7 +3144,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // the transport-bounded `retry` recovery intent —
                     // so the intent never stays `unknown` forever.
                     match self.observe_effect(store, &intent)? {
-                        RemoteEffect::Present { fact } => {
+                        RemoteEffect::Present { fact, .. } => {
                             terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
                         }
                         RemoteEffect::Absent { reason } => {
@@ -3300,8 +3333,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 | HostAction::ReplyToThread { .. }
                 | HostAction::ResolveThread { .. }
                 | HostAction::MarkReady { .. } => match self.observe_effect(store, &intent)? {
-                    RemoteEffect::Present { fact } => {
-                        terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
+                    RemoteEffect::Present { actor, fact } => {
+                        // The host-reported attribution authenticates
+                        // the receipt: a foreign-attributed effect is
+                        // recorded `unknown{<lane mismatch>}` by the
+                        // durable ingest path, never `applied`, and
+                        // stays outstanding — not a resolved intent.
+                        // An unchanged mismatch is not re-ingested.
+                        let attributed_to_intent =
+                            actor.as_ref().is_none_or(|a| a == &intent.actor);
+                        if !Self::already_recorded_mismatch(&intent, &actor, &fact) {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(ObservationFact::HostActionResult {
+                                    action_id: intent.action_id.clone(),
+                                    authenticated_actor: actor,
+                                    status: HostActionStatus::Applied,
+                                    effects: vec![*fact],
+                                }),
+                                now_unix_seconds,
+                            )?;
+                        }
+                        terminal = attributed_to_intent;
                     }
                     RemoteEffect::Absent { reason } => {
                         terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
@@ -3400,6 +3454,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 };
                 if head == produced.object {
                     return Ok(RemoteEffect::Present {
+                        actor: None,
                         fact: Box::new(NormalizedEffectFact::RefPublished {
                             repository: intent.repository.clone(),
                             branch: branch.clone(),
@@ -3417,6 +3472,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         let observed = CommitRevision::new(intent.repository.clone(), head)
                             .map_err(|detail| StoreError::Internal { detail })?;
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::RefPublished {
                                 repository: intent.repository.clone(),
                                 branch: branch.clone(),
@@ -3503,6 +3559,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             CommitRevision::new(intent.repository.clone(), pull.head_sha.clone())
                                 .map_err(|detail| StoreError::Internal { detail })?;
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::ChangeOpened {
                                 change,
                                 head,
@@ -3590,6 +3647,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     })),
                 );
                 Ok(RemoteEffect::Present {
+                    actor: None,
                     fact: Box::new(NormalizedEffectFact::MetadataUpdated {
                         change: change.clone(),
                         head: expected_head.clone(),
@@ -3635,6 +3693,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             })),
                         );
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::CommentPosted {
                                 change: change.clone(),
                                 comment_id: comment.comment_id,
@@ -3682,6 +3741,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             })),
                         );
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::CommentPosted {
                                 change: change.clone(),
                                 comment_id: comment.comment_id,
@@ -3729,6 +3789,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 .into(),
                         }),
                         [review] => {
+                            // Bind the host-reported author: an effect
+                            // the host attributes to somebody else (or
+                            // cannot attribute) must never settle this
+                            // intent — the receipt carries the observed
+                            // actor so the durable ingest records the
+                            // #321 `reviewer_actor_mismatch` class.
+                            let Some(actor) = self.observed_actor(&review.author) else {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the review's author is not attributable".into(),
+                                });
+                            };
                             let body_digest = sha256_hex(
                                 "review-v1",
                                 &canonical_json(&serde_json::json!({
@@ -3736,6 +3807,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 })),
                             );
                             Ok(RemoteEffect::Present {
+                                actor: Some(actor),
                                 fact: Box::new(NormalizedEffectFact::ReviewPublished {
                                     change: change.clone(),
                                     review_id: review.review_id.clone(),
@@ -3785,6 +3857,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         [reply]
                             if Self::logical_comment_body(&reply.body, marker) == body.as_str() =>
                         {
+                            // Bind the host-reported author: a reply the
+                            // host attributes to somebody else (or cannot
+                            // attribute) must never settle this intent —
+                            // the receipt carries the observed actor so
+                            // the durable ingest records the #321
+                            // `reviewer_actor_mismatch` class.
+                            let Some(actor) = self.observed_actor(&reply.author) else {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the reply's author is not attributable".into(),
+                                });
+                            };
                             let body_digest = sha256_hex(
                                 "reply-v1",
                                 &canonical_json(&serde_json::json!({
@@ -3795,6 +3878,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 })),
                             );
                             Ok(RemoteEffect::Present {
+                                actor: Some(actor),
                                 fact: Box::new(NormalizedEffectFact::ReplyPosted {
                                     change: change.clone(),
                                     thread_id: thread_id.clone(),
@@ -3837,6 +3921,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 RefRelation::Ancestor
                             };
                             Ok(RemoteEffect::Present {
+                                actor: None,
                                 fact: Box::new(NormalizedEffectFact::ThreadResolved {
                                     change: change.clone(),
                                     thread_id: thread_id.clone(),
@@ -3898,6 +3983,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 RefRelation::Ancestor
                             };
                             Ok(RemoteEffect::Present {
+                                actor: None,
                                 fact: Box::new(NormalizedEffectFact::ReadyObserved {
                                     change: change.clone(),
                                     head: expected_head.clone(),
@@ -4047,17 +4133,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // discover whether it happened. An indeterminate read keeps
         // the intent outstanding rather than authorizing a second
         // write; only a definitive absence proceeds to the guarded
-        // write below. The read never authenticates an actor, so the
-        // receipt carries `authenticated_actor: None` — the same
-        // record `reconcile_outstanding` writes.
+        // write below. A read that exposes the effect's actor (the
+        // review-lane author) authenticates the receipt with it: a
+        // foreign-attributed effect is recorded as an actor mismatch
+        // and never settles `applied`.
         match self.observe_effect(store, &intent)? {
-            RemoteEffect::Present { fact } => {
+            RemoteEffect::Present { actor, fact } => {
                 self.ingest(
                     store,
                     config,
                     obs(ObservationFact::HostActionResult {
                         action_id: intent.action_id.clone(),
-                        authenticated_actor: None,
+                        authenticated_actor: actor,
                         status: HostActionStatus::Applied,
                         effects: vec![*fact],
                     }),
@@ -5604,15 +5691,19 @@ fn review_fact_token(completeness: &Completeness, occurrences: &[OccurrenceInput
 
 /// What one read-only comparison of an intent's recorded effect
 /// against the remote establishes — the tri-state every reconcile
-/// verdict and every pre-write check reduces to. Unlike the
-/// fixture's counterpart, the production read never authenticates
-/// an actor: receipts built from it carry
-/// `authenticated_actor: None`, exactly like
-/// [`GitHubAdapter::reconcile_outstanding`].
+/// verdict and every pre-write check reduces to. `Present` carries
+/// the host-reported attribution when the remote exposes one (the
+/// review-lane author), so a receipt built from the read authenticates
+/// the observed actor and the durable ingest can record an actor
+/// mismatch instead of adopting a foreign effect.
 enum RemoteEffect {
     /// The remote shows the effect the intent recorded, with the
-    /// normalized fact a receipt reports.
-    Present { fact: Box<NormalizedEffectFact> },
+    /// normalized fact a receipt reports and the host-reported actor
+    /// when the remote exposes an attribution for the effect.
+    Present {
+        actor: Option<HostActorRef>,
+        fact: Box<NormalizedEffectFact>,
+    },
     /// The remote definitively shows the effect did not land;
     /// `reason` is the `failed` receipt text an `unknown` intent
     /// settles with. A `pending` intent treats absence as

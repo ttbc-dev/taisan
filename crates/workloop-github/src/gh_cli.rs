@@ -957,9 +957,13 @@ impl GhCliApi {
         })
     }
 
-    /// `gh api graphql` — one GraphQL operation with `-F` variables
-    /// (`gh` encodes each as a GraphQL variable, so values never need
-    /// hand-rolled query interpolation). Returns the parsed body; a
+    /// `gh api graphql` — one GraphQL operation with raw `-f` string
+    /// variables (`gh` encodes each as a GraphQL variable, so values
+    /// never need hand-rolled query interpolation). Every value is a
+    /// request-supplied string, so the raw field is mandatory: `-F`
+    /// interprets an `@`-prefixed value as a filename and coerces
+    /// numeric/boolean-looking strings, which would let a comment body
+    /// read a host file into the request. Returns the parsed body; a
     /// failure classifies through `classify_graphql_err`, which keeps
     /// the provenance `classify_err` alone would lose: a GraphQL
     /// `errors` response reached the host and was rejected — a
@@ -976,7 +980,7 @@ impl GhCliApi {
             format!("query={query}"),
         ];
         for (key, value) in variables {
-            args.push("-F".to_string());
+            args.push("-f".to_string());
             args.push(format!("{key}={value}"));
         }
         let output = self.run(&args, None)?;

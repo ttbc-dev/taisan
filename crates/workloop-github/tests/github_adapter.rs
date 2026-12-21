@@ -56,6 +56,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn reviewer() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("review-agent"),
+    }
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -213,6 +220,38 @@ fn insert_intent(store: &SqliteStore, work_id: &WorkId, action: HostAction) -> S
                     repository: repo(),
                     role: ActorRole::Publication,
                     actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            Ok(action_id)
+        })
+        .unwrap()
+}
+
+fn insert_intent_as(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    role: ActorRole,
+    actor: &HostActorRef,
+    action: HostAction,
+) -> String {
+    store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role,
+                    actor: actor.clone(),
                     action,
                     payload_digest: "test".into(),
                     status: HostActionStatus::Pending,
@@ -2757,7 +2796,10 @@ fn review_feedback_aborts_when_the_head_moved() {
 fn a_lost_review_response_reconciles_from_the_listing() {
     let store = SqliteStore::in_memory(1).unwrap();
     let config = config();
-    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(gh);
     let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "review-lost");
     let action_id = insert_intent(
         &store,
@@ -2965,7 +3007,10 @@ fn a_reply_on_an_unknown_thread_is_a_definite_refusal() {
 fn reply_reconcile_settles_from_the_stored_thread() {
     let store = SqliteStore::in_memory(1).unwrap();
     let config = config();
-    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(gh);
     let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "reply-rec");
     adapter
         .client_mut()
@@ -3028,6 +3073,354 @@ fn reply_reconcile_settles_from_the_stored_thread() {
             reason: "reconciled: no reply carries the recorded marker".into()
         },
         "the empty thread is a definite no-effect"
+    );
+}
+
+/// The review-lane read-back binds the host-reported author to the
+/// intent: a body+head-matching review attributed to another actor
+/// never settles the intent `applied` — the durable ingest records
+/// `reviewer_actor_mismatch`, leaves it outstanding, and no write is
+/// issued to adopt a foreign effect.
+#[test]
+fn foreign_authored_review_never_settles_a_review_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "review-author");
+
+    // A foreign actor posted a review with our body on our bound head.
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-foreign",
+        &head.object,
+        "foreign-actor",
+        "feedback",
+    );
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "feedback".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-attributed review never settles this intent applied"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the pre-write reconcile never issues a write to adopt a foreign review"
+    );
+
+    // The unknown-reconcile pass records the same mismatch and does
+    // not report the intent resolved.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 10)
+        .unwrap();
+    assert!(
+        !resolved.contains(&action_id),
+        "a foreign-attributed effect is not a resolved intent"
+    );
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        }
+    );
+
+    // The same login on the transport's configured host and the
+    // intent's bound actor settles applied: attribution is the check,
+    // not a blanket refusal.
+    let (work2, change2, head2) = push_and_open(&mut adapter, &store, &config, "review-own");
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change2.change_request.as_str(),
+        "rv-own",
+        &head2.object,
+        "review-agent",
+        "own feedback",
+    );
+    let own_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change2,
+            head: head2,
+            body: "own feedback".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 20).unwrap();
+    assert_eq!(
+        intent_status(&store, &own_id),
+        HostActionStatus::Applied,
+        "the intent's own actor settles the intent from the read"
+    );
+}
+
+/// The reply reconcile binds the host-reported reply author the same
+/// way: a marked reply posted by another actor records
+/// `reviewer_actor_mismatch` and never settles `applied`.
+#[test]
+fn foreign_authored_reply_never_settles_a_reply_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "reply-author");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    // A foreign actor posted the marked reply (its own identity).
+    adapter.client_mut().set_viewer("foreign-actor");
+    adapter
+        .client_mut()
+        .reply_on_thread(&repo(), "th-1", "reply-marker", "answered")
+        .unwrap();
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::ReplyToThread {
+            change,
+            thread_id: "th-1".into(),
+            marker: "reply-marker".into(),
+            body: "answered".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-attributed marked reply never settles this intent applied"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "no reply write is issued over the foreign-attributed one"
+    );
+}
+
+/// An unattributable host-reported author (empty or invalid identity)
+/// makes the effect Indeterminate: neither the pre-write reconcile nor
+/// the bounded reconcile settles the intent applied or writes.
+#[test]
+fn unattributable_review_author_is_indeterminate_not_present() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "review-unattr");
+    // The host reports an empty author for the matching review.
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-unattr",
+        &head.object,
+        "",
+        "feedback",
+    );
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "feedback".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Pending,
+        "an unattributable review author never settles the pending intent"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the indeterminate pre-write read never authorizes a write"
+    );
+
+    // The bounded reconcile (the driver's every-tick read) leaves an
+    // unknown intent outstanding rather than applying it.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 10, None, None, usize::MAX)
+        .unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "the review's author is not attributable".into()
+        },
+        "an unattributable author stays unknown, never applied"
+    );
+
+    // The reply path applies the same rule to a control-character author.
+    let (work2, change2, _head2) = push_and_open(&mut adapter, &store, &config, "reply-unattr");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change2.change_request.as_str(), "th-u");
+    adapter.client_mut().set_viewer("bad\nactor");
+    adapter
+        .client_mut()
+        .reply_on_thread(&repo(), "th-u", "reply-marker", "answered")
+        .unwrap();
+    let reply_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::ReplyToThread {
+            change: change2,
+            thread_id: "th-u".into(),
+            marker: "reply-marker".into(),
+            body: "answered".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW + 20).unwrap();
+    assert_eq!(
+        intent_status(&store, &reply_id),
+        HostActionStatus::Pending,
+        "an invalid reply author never settles the pending intent"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the indeterminate reply read never authorizes a write"
+    );
+}
+
+/// A persistently foreign-attributed effect is recorded once: repeated
+/// bounded/outstanding reconcile passes skip the identical mismatch
+/// instead of appending a duplicate receipt every tick.
+#[test]
+fn foreign_attributed_effect_reconcile_appends_no_duplicate_receipt() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "review-dup-rec");
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-foreign",
+        &head.object,
+        "foreign-actor",
+        "feedback",
+    );
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "feedback".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        }
+    );
+
+    // Reset to the pre-reconcile unknown shape and let the bounded pass
+    // record the mismatch once.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    let before = observations(&store, &work_id).len();
+    adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 10, None, None, usize::MAX)
+        .unwrap();
+    let after_first = observations(&store, &work_id).len();
+    assert_eq!(
+        after_first,
+        before + 1,
+        "the first bounded reconcile records the foreign attribution once"
+    );
+    adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 20, None, None, usize::MAX)
+        .unwrap();
+    assert_eq!(
+        observations(&store, &work_id).len(),
+        after_first,
+        "a repeated bounded reconcile appends no duplicate receipt"
+    );
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 30)
+        .unwrap();
+    assert!(!resolved.contains(&action_id));
+    assert_eq!(
+        observations(&store, &work_id).len(),
+        after_first,
+        "the outstanding reconcile appends no duplicate receipt either"
+    );
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        }
     );
 }
 
