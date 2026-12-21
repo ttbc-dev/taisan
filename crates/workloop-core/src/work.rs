@@ -8373,6 +8373,18 @@ fn assess_artifact(
             if execution.state == ExecutionState::Waiting
                 || execution.state == ExecutionState::Running =>
         {
+            // A settle already deferred on the outbox is decided,
+            // not recovering: re-parking it on `artifact_recovery`
+            // would hand the sweep's exhaustion bound a settle that
+            // must wait on the deferred terminal outcome to drain
+            // (#826).
+            if tx
+                .deferrals()?
+                .iter()
+                .any(|d| d.execution_id == execution.id && d.reason == "outbox_reconciliation")
+            {
+                return Ok(());
+            }
             let mut next = execution.clone();
             next.state = ExecutionState::Waiting;
             next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
@@ -13482,6 +13494,18 @@ fn sweep_one(
                     || execution
                         .recovery_deadline_unix_seconds
                         .is_some_and(|d| now_unix_seconds > d);
+                // An outbox-deferred settle is decided, not
+                // recovering — even if some later fact re-parked the
+                // wait on this lane, the deferred terminal outcome
+                // still owns the settle and the recovery bound must
+                // never outrun the outbox (#826).
+                if exhausted
+                    && tx.deferrals()?.iter().any(|d| {
+                        d.execution_id == execution.id && d.reason == "outbox_reconciliation"
+                    })
+                {
+                    return Ok(SweepOutcome::Unchanged);
+                }
                 if exhausted {
                     // The same report-pending rule the collision
                     // settle applies (#826): while a v2 producing

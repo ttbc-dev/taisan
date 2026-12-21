@@ -6680,51 +6680,61 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // evidence paths are uniform. A hit already in
                     // the root needs no copy (copying a file onto
                     // itself truncates it) — except while the root
-                    // bytes are a manifest bound to another producer:
-                    // that is supersede-able shim debris, never
-                    // repository content, so the run's own stored copy
-                    // replaces it rather than being shadowed by the
-                    // first hit forever (#826). The copy bound to this
-                    // invocation is preferred; absent one, the first
-                    // stored copy that is not itself foreign debris
-                    // still earns its promoted verdict — an opaque
-                    // payload reads `Unfulfillable` on a tracked slot
-                    // exactly like the absent-slot promotion. A stored
-                    // copy that is also foreign debris supersedes
-                    // nothing and is never promoted. A symlinked slot
-                    // is never written through — the fact evaluation
-                    // below reports it on its own. The walk covers
-                    // every component of the workspace-relative path,
-                    // not only the leaf: under a nested declared name
-                    // a symlinked ancestor resolves `dest` outside the
+                    // bytes are not this invocation's evidence: a
+                    // recoverable verdict — `Missing`, `Corrupt`, or
+                    // `ManifestDebris` — means the slot is
+                    // thinner-than-evidence the run's own stored copy
+                    // may still replace rather than being shadowed by
+                    // the first hit forever — an untracked opaque
+                    // payload included, which `artifact_fact` reports
+                    // `Missing` but a `Foreign`-only gate would leave
+                    // shadowing the bound copy to exhaustion (#826).
+                    // `Unfulfillable` marks tracked repository content
+                    // the shim never rewrites and `Present` already
+                    // *is* the invocation's evidence — neither is
+                    // written over. The copy bound to this invocation
+                    // is preferred; absent one, the first stored copy
+                    // that is not itself foreign debris still earns
+                    // its promoted verdict — an opaque payload reads
+                    // `Unfulfillable` on a tracked slot exactly like
+                    // the absent-slot promotion. A stored copy that
+                    // is also foreign debris supersedes nothing and
+                    // is never promoted. A symlinked slot is never
+                    // written through — the fact evaluation below
+                    // reports it on its own. The walk covers every
+                    // component of the workspace-relative path, not
+                    // only the leaf: under a nested declared name a
+                    // symlinked ancestor resolves `dest` outside the
                     // workspace just as a leaf link does.
                     let dest = workspace.join(name);
                     let promote_from = if dirs.first() == Some(&workspace) {
                         // The root already holds the file — copy
                         // nothing for ordinary invocations (copying a
                         // file onto itself truncates it). Only the
-                        // producing writer may supersede debris here.
-                        if producing_id.as_ref() == Some(&invocation.id) {
+                        // producing writer may supersede here, and
+                        // only while the slot's verdict is
+                        // recoverable.
+                        if producing_id.as_ref() == Some(&invocation.id)
+                            && matches!(
+                                artifact_fact(&workspace, required, invocation, v2_manifest),
+                                ArtifactFact::Missing
+                                    | ArtifactFact::Corrupt { .. }
+                                    | ArtifactFact::ManifestDebris { .. }
+                            )
+                        {
                             let binding_of = |dir: &PathBuf| {
                                 std::fs::read(dir.join(name))
                                     .map(|bytes| manifest_binding(&bytes, invocation))
                                     .unwrap_or(ManifestBinding::Foreign { producer: None })
                             };
-                            if matches!(binding_of(&workspace), ManifestBinding::Foreign { .. }) {
-                                dirs.iter()
-                                    .skip(1)
-                                    .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
-                                    .or_else(|| {
-                                        dirs.iter().skip(1).find(|dir| {
-                                            !matches!(
-                                                binding_of(dir),
-                                                ManifestBinding::Foreign { .. }
-                                            )
-                                        })
+                            dirs.iter()
+                                .skip(1)
+                                .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                                .or_else(|| {
+                                    dirs.iter().skip(1).find(|dir| {
+                                        !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
                                     })
-                            } else {
-                                None
-                            }
+                                })
                         } else {
                             None
                         }

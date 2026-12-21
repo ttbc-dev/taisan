@@ -16234,6 +16234,174 @@ fn a_deferred_report_failure_leaves_the_recovery_lane() {
     );
 }
 
+/// A settle deferred on the outbox is decided, not recovering (#826):
+/// a late artifact fact landing while the deferral stands must not
+/// re-park the Execution on `artifact_recovery` — the sweep's
+/// exhaustion bound would then hold a settle the deferred terminal
+/// outcome already owns.
+#[test]
+fn a_deferred_settle_is_never_re_parked_onto_the_recovery_lane() {
+    let root = tmp_root("deferred-settle-repark");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-deferred-settle-repark",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
+    let (_src, base, newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "inv-current/artifact.json".into(),
+                    invocation_id: inv_current.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(newer.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &inv_current,
+        ArtifactFact::Present {
+            digest: "ab".repeat(32),
+        },
+        NOW + 1,
+    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the publish chain recorded a push_ref intent");
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 2);
+    record_worker_report(
+        &store,
+        &e,
+        &inv_current,
+        &rid,
+        ReportClassification::Failure {
+            code: "invalid_request".into(),
+        },
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the deferred report settle waits on the outbox: {exec:?}"
+    );
+
+    // A late artifact fact landing while the deferral stands must not
+    // move the wait back onto the recovery lane.
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 3);
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "a deferred settle is decided, not recovering: {exec:?}"
+    );
+
+    // The reconciling receipt still lands the deferred request-level
+    // outcome.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(exec.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: pending.action_id.clone(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport lost".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Failed);
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the deferred report outcome survived the late fact: {exec:?}"
+    );
+}
+
+/// The sweep's own backstop for the same rule (#826): an Execution
+/// carrying an `outbox_reconciliation` deferral is never settled
+/// `artifact_recovery_exhausted`, however it came to sit on the
+/// recovery lane — the deferred terminal outcome owns the settle.
+#[test]
+fn an_outbox_deferred_execution_is_never_recovery_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, e, _rid) = admit(&store, "v2-deferred-sweep-guard", vec![]);
+    park_waiting(&store, &e);
+    let inv_current = InvocationId("inv-current".into());
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    assert_eq!(
+        execution(&store, &e).waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the missing artifact parked the lane"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: e.clone(),
+                reason: "outbox_reconciliation".into(),
+                diagnostic: "a terminal settle is holding on the outbox".into(),
+            })
+        })
+        .unwrap();
+
+    // Past every recovery deadline and attempt bound the deferred
+    // Execution is left alone — its settle waits on the outbox.
+    sweep(&store, &config(), NOW + 10_000_000).unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the deferred Execution outlives the recovery bound: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the sweep did not settle the deferred Execution: {exec:?}"
+    );
+}
+
 /// The bound keeps pricing a verdict that does not end the wait:
 /// manifest debris recorded under a superseded Invocation is stale
 /// evidence — the producing writer's own record carries no verdict,
@@ -16456,6 +16624,145 @@ fn a_superseded_writers_store_copy_never_rewrites_the_slot() {
                 )
             }),
         "the producing writer still reports the debris verdict"
+    );
+}
+
+/// The supersede rule is the slot's verdict, not the foreign binding
+/// (#826): an untracked opaque `artifact.json` — bytes that are not
+/// this invocation's evidence — reads `Missing` like the absent slot,
+/// so the producing writer's pass promotes its bound store copy over
+/// it rather than letting a non-manifest payload shadow the copy to
+/// exhaustion.
+#[test]
+fn an_untracked_opaque_slot_yields_to_the_producing_writers_bound_copy() {
+    let root = tmp_root("supersede-opaque-slot");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-opaque", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    // The root slot holds untracked non-manifest bytes — worker output
+    // debris, never repository content and never this invocation's
+    // evidence.
+    std::fs::write(ws.join("artifact.json"), "not a manifest\n").unwrap();
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        bound,
+        "the bound store copy superseded the non-evidence slot bytes"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: ArtifactFact::Present { .. },
+                        ..
+                    } if invocation_id.0 == "inv-current"
+                )
+            }),
+        "the promoted copy reports its own Present verdict"
+    );
+}
+
+/// The same gate's protected direction (#826): a *tracked* opaque
+/// `artifact.json` is repository content — class E `Unfulfillable` —
+/// so the producing writer's pass reports the refusal but never
+/// writes over it, bound store copy or not.
+#[test]
+fn a_tracked_opaque_slot_is_never_rewritten_by_recovery() {
+    let root = tmp_root("supersede-tracked-opaque");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-tracked", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("artifact.json"), "repository content\n").unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track opaque artifact.json"]);
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        "repository content\n",
+        "tracked repository content is never written over"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: ArtifactFact::Unfulfillable { .. },
+                        ..
+                    } if invocation_id.0 == "inv-current"
+                )
+            }),
+        "the class E refusal was still reported"
     );
 }
 
