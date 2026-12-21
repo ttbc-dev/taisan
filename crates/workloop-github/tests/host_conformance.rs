@@ -191,6 +191,13 @@ impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation) {
         self.ingest(store, config, observation, NOW).unwrap();
     }
+    fn seed_thread(&mut self, change: &ChangeRequestRef, thread_id: &str) {
+        self.client_mut().add_thread(
+            &change.repository,
+            change.change_request.as_str(),
+            thread_id,
+        );
+    }
     fn seed_issue(&mut self, issue: &IssueRef, source_revision: &str, content_digest: &str) {
         self.client_mut()
             .set_issue(issue, source_revision, content_digest, IssueState::Open);
@@ -1807,18 +1814,22 @@ fn gitlab_fixture_runs_the_same_suite_within_its_declared_set() {
 
 /// The real adapter runs the unchanged suite within its declared set:
 /// every baseline, head-bound, partial-receipt, snapshot, permission,
-/// scope, swap, admission, and issue-read row is covered; the optional
-/// discussion/ready rows are explicit-unsupported because the adapter
-/// does not declare them — never skipped or weakened.
+/// scope, swap, admission, and issue-read row is covered; so are the
+/// review-lane and ready rows now that `GhCliApi` implements the
+/// operations — only `approve`/`request_changes`/`inline_comment`,
+/// which name no `HostAction` vocabulary, stay explicit-unsupported.
 #[test]
 fn real_adapter_runs_the_same_suite_within_its_declared_set() {
     let mut adapter = GitHubAdapter::new(InMemoryGitHub::new());
     let results = run_suite(&mut adapter);
     for result in &results {
-        if result.row.starts_with("HC-OPT-") {
+        if result.row.starts_with("HC-OPT-01")
+            || result.row.starts_with("HC-OPT-03")
+            || result.row.starts_with("HC-OPT-04")
+        {
             assert!(
                 matches!(result.outcome, MatrixOutcome::Unsupported { .. }),
-                "undeclared row is explicit-unsupported: {result:?}"
+                "operationless row is explicit-unsupported: {result:?}"
             );
         } else {
             assert_eq!(

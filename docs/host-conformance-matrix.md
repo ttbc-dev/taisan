@@ -28,6 +28,11 @@ The suite parameterizes over two axes:
   repositories never collide, but they are separate codebases with
   their own remote semantics and write-history encodings (which the
   shared suite never pattern-matches).
+  The production `GitHubAdapter` is registered as `adapter-real`,
+  driven over the in-memory `GitHubApi` transport double: its rows
+  exercise the real adapter code — reconcile-before-write, guarded
+  writes, read-back receipts — with the transport still modeled, so
+  they are adapter-level evidence, never a live-GitHub claim.
   A row is covered for a fixture only by running the unchanged scenario
   against it.
 - **Declared capability set.** Each scenario lists the capabilities it
@@ -68,12 +73,12 @@ explicitly — never a silent skip and never an assumed success.
 | Row | Capability | Required semantics when declared | Result on registered fixtures |
 | --- | --- | --- | --- |
 | HC-OPT-01 | `approve` | Record an eligible actor's approval for the exact revision, with independent evidence; not a comment. | explicit unsupported — operation `approve_change` is absent from `HostAction`. |
-| HC-OPT-02 | `mark_ready` (`ready`) | Establish and observe non-draft state bound to an exact head; the applied receipt reports the ready state and head a fresh read observes. | covered on `FixtureGithub` (`ready_marking_applies_with_fresh_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-02 | `mark_ready` (`ready`) | Establish and observe non-draft state bound to an exact head; the applied receipt reports the ready state and head a fresh read observes. | covered on `FixtureGithub` and `adapter-real` (`ready_marking_applies_with_fresh_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
 | HC-OPT-03 | `request_changes` | Record the actor's host-native change-requesting decision with target revision and evidence; ordinary criticism is not an implementation. | explicit unsupported — operation `request_changes` is absent from `HostAction`. |
 | HC-OPT-04 | `inline_comment` | Post one comment at a validated position in the exact immutable diff snapshot; ambiguous positions are rejected, not moved. | explicit unsupported — operation `post_inline_comment` is absent from `HostAction`. |
-| HC-OPT-05 | `review_feedback` | Publish one head-bound review feedback record; not an approval or merge-policy decision. | covered on `FixtureGithub` (`review_feedback_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
-| HC-OPT-06 | `thread_reply` | Post one marked reply preserving the exact thread identity and action receipt. | covered on `FixtureGithub` (`thread_reply_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
-| HC-OPT-07 | `thread_resolve` | Resolve the identified thread bound to the head its findings were examined at, and observe the effect; a reply is not resolution. | covered on `FixtureGithub` (`thread_resolve_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-05 | `review_feedback` | Publish one head-bound review feedback record; not an approval or merge-policy decision. | covered on `FixtureGithub` and `adapter-real` (`review_feedback_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-06 | `thread_reply` | Post one marked reply preserving the exact thread identity and action receipt. | covered on `FixtureGithub` and `adapter-real` (`thread_reply_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-07 | `thread_resolve` | Resolve the identified thread bound to the head its findings were examined at, and observe the effect; a reply is not resolution. | covered on `FixtureGithub` and `adapter-real` (`thread_resolve_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
 
 ## Identity, snapshots, and binding
 

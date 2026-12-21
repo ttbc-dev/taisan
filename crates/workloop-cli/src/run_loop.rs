@@ -1837,7 +1837,8 @@ mod tests {
     use workloop_core::work::handle_command;
     use workloop_github::api::{
         ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment,
-        RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+        RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
+        RemoteThreadComment, RepositoryPermissions,
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -4557,6 +4558,12 @@ mod tests {
         deadlines: Vec<Option<std::time::Instant>>,
         /// `(repository, change id)` → posted comments, in order.
         comments: std::collections::HashMap<String, Vec<RemoteComment>>,
+        /// `thread id` → stored review thread.
+        threads: std::collections::HashMap<String, RemoteReviewThread>,
+        /// Reply identities for `reply_on_thread`.
+        reply_seq: u64,
+        /// Review identities for `publish_review`.
+        review_seq: u64,
         /// `child object` → `parent object` — the ancestry
         /// `contains_revision` walks.
         parents: std::collections::HashMap<String, String>,
@@ -4600,6 +4607,7 @@ mod tests {
                 body: String::new(),
                 state: PullState::Open,
                 merged: false,
+                draft: Some(true),
                 mergeable: None,
                 mergeable_state: String::new(),
                 base_sha: String::new(),
@@ -4768,6 +4776,7 @@ mod tests {
                 body: body.to_string(),
                 state: PullState::Open,
                 merged: false,
+                draft: Some(true),
                 mergeable: None,
                 mergeable_state: String::new(),
                 base_sha: String::new(),
@@ -4960,6 +4969,141 @@ mod tests {
                 .get(&format!("{repository}:{}", change_id.as_str()))
                 .cloned()
                 .unwrap_or(Ok(vec![]))
+        }
+
+        fn publish_review(
+            &mut self,
+            repository: &RepositoryRef,
+            change_id: &ChangeRequestId,
+            head: &str,
+            body: &str,
+        ) -> Result<RemoteReview, ApiError> {
+            let fault = self.take_fault("publish_review");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let key = format!("{repository}:{}", change_id.as_str());
+            match self.pulls.get(&key) {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.clone()),
+                None => {
+                    return Err(ApiError::Refused {
+                        reason: "pull not found".into(),
+                    });
+                }
+            }
+            self.review_seq += 1;
+            let review = RemoteReview {
+                review_id: format!("rv-{}", self.review_seq),
+                commit_sha: head.to_string(),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
+                body: body.to_string(),
+                changes_requested: false,
+            };
+            if let Ok(list) = self.reviews.entry(key).or_insert_with(|| Ok(vec![])) {
+                list.push(review.clone());
+            }
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(review)
+        }
+
+        fn read_thread(
+            &mut self,
+            _repository: &RepositoryRef,
+            thread_id: &str,
+        ) -> Result<Option<RemoteReviewThread>, ApiError> {
+            let fault = self.take_fault("read_thread");
+            if let Some(ArmedFault::Refuse(e)) | Some(ArmedFault::Lose(e)) = &fault {
+                return Err(e.clone());
+            }
+            Ok(self.threads.get(thread_id).cloned())
+        }
+
+        fn reply_on_thread(
+            &mut self,
+            repository: &RepositoryRef,
+            thread_id: &str,
+            marker: &str,
+            body: &str,
+        ) -> Result<RemoteThreadComment, ApiError> {
+            let _ = repository;
+            let fault = self.take_fault("reply_on_thread");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let Some(thread) = self.threads.get_mut(thread_id) else {
+                return Err(ApiError::Refused {
+                    reason: "unknown thread".into(),
+                });
+            };
+            self.reply_seq += 1;
+            let reply = RemoteThreadComment {
+                reply_id: format!("rp-{}", self.reply_seq),
+                body: format!("{body}\n\n<!-- {marker} -->"),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
+            };
+            thread.comments.push(reply.clone());
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(reply)
+        }
+
+        fn resolve_thread(
+            &mut self,
+            repository: &RepositoryRef,
+            thread_id: &str,
+        ) -> Result<(), ApiError> {
+            let _ = repository;
+            let fault = self.take_fault("resolve_thread");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let Some(thread) = self.threads.get_mut(thread_id) else {
+                return Err(ApiError::Refused {
+                    reason: "unknown thread".into(),
+                });
+            };
+            thread.resolved = true;
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(())
+        }
+
+        fn mark_pull_ready(
+            &mut self,
+            repository: &RepositoryRef,
+            change_id: &ChangeRequestId,
+        ) -> Result<(), ApiError> {
+            let fault = self.take_fault("mark_pull_ready");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let key = format!("{repository}:{}", change_id.as_str());
+            match self.pulls.get_mut(&key) {
+                Some(Ok(pull)) => pull.draft = Some(false),
+                Some(Err(e)) => return Err(e.clone()),
+                None => {
+                    return Err(ApiError::Refused {
+                        reason: "pull not found".into(),
+                    });
+                }
+            }
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(())
         }
 
         fn contains_revision(

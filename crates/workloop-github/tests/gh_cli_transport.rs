@@ -2069,5 +2069,335 @@ fn a_bare_installation_token_proves_identity_not_grants() {
             .any(|line| line.starts_with("api repos/")),
         "an unproven installation spends no repository read: {}",
         calls(&dir)
+
+    );
+}
+
+// ----------------------------------------------------------------------
+// Review-lane operations (#835)
+// ----------------------------------------------------------------------
+
+/// `publish_review` is a REST POST binding the examined revision: the
+/// body carries `commit_id` and `event: COMMENT`, never an approval
+/// or a change-request decision.
+#[test]
+fn publish_review_posts_a_commit_bound_comment_review() {
+    let dir = tempdir("publish-review");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$1 $2" in
+  "api graphql") echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+esac
+case "$2" in
+  repos/owner/repo/pulls/7/reviews) echo '{"id":501,"commit_id":"head-9","body":"feedback","user":{"login":"rev-bot"}}' ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let review = api
+        .publish_review(&repository(), &change_id(), "head-9", "feedback")
+        .unwrap();
+    assert_eq!(review.review_id, "501");
+    assert_eq!(review.commit_sha, "head-9");
+    assert_eq!(review.author, "rev-bot");
+    assert!(!review.changes_requested);
+    let body = stdin_json(&dir);
+    assert!(
+        body.contains("\"commit_id\":\"head-9\"")
+            && body.contains("\"event\":\"COMMENT\"")
+            && body.contains("\"body\":\"feedback\""),
+        "the POST binds the examined revision as a comment review: {body}"
+    );
+}
+
+#[test]
+fn publish_review_maps_the_write_failure_classes() {
+    let dir = tempdir("publish-review-errors");
+    fs::write(dir.join("mode.txt"), "422").unwrap();
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$1 $2" in
+  "api graphql") echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+esac
+mode=$(cat "MODE_FILE" 2>/dev/null || echo 422)
+case "$mode" in
+  422) echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1 ;;
+  lost) echo 'gh: connection reset by peer' >&2; exit 1 ;;
+esac
+"#,
+    );
+    let script = fs::read_to_string(&gh)
+        .unwrap()
+        .replace("MODE_FILE", &format!("{}", dir.join("mode.txt").display()));
+    fs::write(&gh, script).unwrap();
+    let mut api = GhCliApi::with_gh(&gh);
+    assert!(
+        matches!(
+            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            Err(ApiError::Refused { .. })
+        ),
+        "a 422 is a definite refusal"
+    );
+    fs::write(dir.join("mode.txt"), "lost").unwrap();
+    assert!(
+        matches!(
+            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a lost response is unknown — the review may have landed"
+    );
+}
+
+/// `read_thread` resolves the node to a review thread: the stored
+/// thread carries the owning pull's node id, the resolution bit, and
+/// the full comment list. A null node — or a node that is not a
+/// review thread — is a definite absence.
+#[test]
+fn read_thread_reads_the_thread_shape_and_absences() {
+    let dir = tempdir("read-thread");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if echo "$@" | grep -q 'id=th-live'; then
+  # printf, not echo: BSD echo would expand \n escapes into raw
+  # control characters and corrupt the JSON.
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"pullRequest":{"id":"PR_node_1"},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"C1","body":"first\n\n<!-- m -->","author":{"login":"u1"}}]}}}}'
+elif echo "$@" | grep -q 'id=th-absent'; then
+  echo '{"data":{"node":null}}'
+elif echo "$@" | grep -q 'id=th-other-kind'; then
+  echo '{"data":{"node":{"id":"PR_node_9","number":9}}}'
+elif echo "$@" | grep -q 'id=th-truncated'; then
+  echo '{"data":{"node":{"id":"PRRT_2","isResolved":true,"pullRequest":{"id":"PR_node_1"},"comments":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}'
+fi
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+
+    let thread = api
+        .read_thread(&repo, "th-live")
+        .unwrap()
+        .expect("the live thread reads back");
+    assert_eq!(thread.thread_id, "PRRT_1");
+    assert_eq!(thread.change_id, "PR_node_1");
+    assert!(!thread.resolved);
+    assert_eq!(thread.comments.len(), 1);
+    assert_eq!(thread.comments[0].reply_id, "C1");
+    assert_eq!(thread.comments[0].author, "u1");
+    assert!(thread.comments[0].body.contains("<!-- m -->"));
+
+    assert_eq!(
+        api.read_thread(&repo, "th-absent").unwrap(),
+        None,
+        "a null node is a definite absence"
+    );
+    assert_eq!(
+        api.read_thread(&repo, "th-other-kind").unwrap(),
+        None,
+        "a non-thread node is a definite absence, never our thread"
+    );
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-truncated"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a truncated comment page is indeterminate, never a partial prefix"
+    );
+}
+
+/// GraphQL error classification: a definite error `type` is a host
+/// verdict — `Refused`, whether it arrives as an `errors` body or a
+/// `gh: msg (TYPE)` stderr line; a transient type and a response-less
+/// failure stay `Unknown`.
+#[test]
+fn graphql_errors_classify_by_their_type_token() {
+    let dir = tempdir("graphql-errors");
+    fs::write(dir.join("mode.txt"), "not-found").unwrap();
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+mode=$(cat "MODE_FILE" 2>/dev/null || echo not-found)
+case "$mode" in
+  not-found) echo '{"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node"}]}' ; exit 1 ;;
+  forbidden-line) echo 'gh: Resource not accessible by integration (FORBIDDEN)' >&2; exit 1 ;;
+  internal) echo '{"errors":[{"type":"INTERNAL","message":"boom"}]}' ; exit 1 ;;
+  lost) echo 'gh: connection reset by peer' >&2; exit 1 ;;
+esac
+"#,
+    );
+    let script = fs::read_to_string(&gh)
+        .unwrap()
+        .replace("MODE_FILE", &format!("{}", dir.join("mode.txt").display()));
+    fs::write(&gh, script).unwrap();
+    let mut api = GhCliApi::with_gh(&gh);
+    let repo = repository();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Refused { .. })
+        ),
+        "NOT_FOUND is a definite verdict"
+    );
+    fs::write(dir.join("mode.txt"), "forbidden-line").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Refused { .. })
+        ),
+        "a definite type in the stderr rendering is still a verdict"
+    );
+    fs::write(dir.join("mode.txt"), "internal").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a transient type is unknown — the effect cannot be ruled out"
+    );
+    fs::write(dir.join("mode.txt"), "lost").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a lost response is unknown"
+    );
+}
+
+/// `reply_on_thread` wraps the body in the marker envelope and cites
+/// the remote-issued comment identity.
+#[test]
+fn reply_on_thread_posts_the_marker_envelope() {
+    let dir = tempdir("thread-reply");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"answered\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}'
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let reply = api
+        .reply_on_thread(&repository(), "PRRT_1", "workloop:r1", "answered")
+        .unwrap();
+    assert_eq!(reply.reply_id, "RC_1");
+    assert_eq!(reply.author, "u1");
+    let log = calls(&dir);
+    assert!(
+        log.contains("-F thread=PRRT_1"),
+        "the mutation binds the thread id: {log}"
+    );
+    assert!(
+        log.contains("<!-- workloop:r1 -->"),
+        "the posted body carries the marker envelope: {log}"
+    );
+    // An unsafe marker refuses before any subprocess.
+    assert!(matches!(
+        api.reply_on_thread(&repository(), "PRRT_1", "x-->", "b"),
+        Err(ApiError::Refused { .. })
+    ));
+    assert!(matches!(
+        api.reply_on_thread(&repository(), "", "m", "b"),
+        Err(ApiError::Refused { .. })
+    ));
+}
+
+#[test]
+fn resolve_and_ready_mutations_bind_their_node_ids() {
+    let dir = tempdir("resolve-ready");
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+mode=$(cat "MODE_FILE" 2>/dev/null || echo ok)
+case "$mode" in
+  ok)
+    if echo "$@" | grep -q 'resolveReviewThread'; then
+      echo '{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}'
+    elif echo "$@" | grep -q 'markPullRequestReadyForReview'; then
+      echo '{"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":"PR_node_1","isDraft":false}}}}'
+    fi ;;
+  scopes) echo '{"errors":[{"type":"INSUFFICIENT_SCOPES","message":"no scope"}]}' ; exit 1 ;;
+esac
+"#,
+    );
+    let script = fs::read_to_string(&gh)
+        .unwrap()
+        .replace("MODE_FILE", &format!("{}", dir.join("mode.txt").display()));
+    fs::write(&gh, script).unwrap();
+    let mut api = GhCliApi::with_gh(&gh);
+    let repo = repository();
+    api.resolve_thread(&repo, "PRRT_1").unwrap();
+    assert!(calls(&dir).contains("-F id=PRRT_1"), "{}", calls(&dir));
+    api.mark_pull_ready(&repo, &change_id()).unwrap();
+    let log = calls(&dir);
+    assert!(
+        log.contains("-F id=PR_node_1"),
+        "the ready mutation binds the pull's node id, not a number: {log}"
+    );
+    // A definite mutation refusal classifies the same on either op.
+    fs::write(dir.join("mode.txt"), "scopes").unwrap();
+    assert!(matches!(
+        api.resolve_thread(&repo, "PRRT_1"),
+        Err(ApiError::Refused { .. })
+    ));
+    assert!(matches!(
+        api.mark_pull_ready(&repo, &change_id()),
+        Err(ApiError::Refused { .. })
+    ));
+    // Unsafe identities refuse before any subprocess.
+    assert!(matches!(
+        api.resolve_thread(&repo, ""),
+        Err(ApiError::Refused { .. })
+    ));
+    assert!(matches!(
+        api.read_thread(&repo, ""),
+        Err(ApiError::Refused { .. })
+    ));
+}
+
+/// `remote_pull` parses the draft bit: a present `draft` reports the
+/// real bit; an absent field stays `None` — unreported, never a
+/// guessed draft.
+#[test]
+fn read_pull_reports_the_draft_bit_or_none() {
+    let dir = tempdir("pull-draft");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$1 $2" in
+  "api graphql")
+    if echo "$@" | grep -q 'id=PR_node_1'; then
+      echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+    elif echo "$@" | grep -q 'id=PR_node_2'; then
+      echo '{"data":{"node":{"number":8,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+    fi ;;
+esac
+case "$2" in
+  repos/owner/repo/pulls/7) echo '{"node_id":"PR_node_1","number":7,"state":"open","merged":false,"draft":true,"title":"t","body":"b","head":{"sha":"h9","ref":"feature/x"},"base":{"ref":"main"}}' ;;
+  repos/owner/repo/pulls/8) echo '{"node_id":"PR_node_2","number":8,"state":"open","merged":false,"title":"t","body":"b","head":{"sha":"h9","ref":"feature/x"},"base":{"ref":"main"}}' ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    let draft = api
+        .read_pull(&repo, &ChangeRequestId::trusted("PR_node_1"))
+        .unwrap();
+    assert_eq!(draft.draft, Some(true));
+    let unreported = api
+        .read_pull(&repo, &ChangeRequestId::trusted("PR_node_2"))
+        .unwrap();
+    assert_eq!(
+        unreported.draft, None,
+        "an unreported draft bit is None, never a guessed value"
     );
 }

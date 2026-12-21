@@ -299,6 +299,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             "checks_read",
             "review_findings_read",
             "issue_read",
+            "review_feedback",
+            "thread_reply",
+            "thread_resolve",
+            "mark_ready",
         ]
     }
 
@@ -3287,16 +3291,73 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         // and outstanding.
                     }
                 }
+                // The review-lane operations reconcile through the
+                // same read the pre-write check uses: presence settles
+                // `applied` with the observed fact, a definitive
+                // absence settles `failed`, and indeterminacy leaves
+                // the intent outstanding.
                 HostAction::PublishReviewFeedback { .. }
                 | HostAction::ReplyToThread { .. }
                 | HostAction::ResolveThread { .. }
-                | HostAction::MarkReady { .. } => {}
+                | HostAction::MarkReady { .. } => match self.observe_effect(store, &intent)? {
+                    RemoteEffect::Present { fact } => {
+                        terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
+                    }
+                    RemoteEffect::Absent { reason } => {
+                        terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
+                    }
+                    RemoteEffect::Indeterminate { .. } => {}
+                },
             }
             if terminal {
                 resolved.push(intent.action_id.clone());
             }
         }
         Ok(resolved)
+    }
+
+    /// The observed head of `change` and its relation to `bound` —
+    /// the shared read-back behind `thread_resolve`/`mark_ready`
+    /// receipts and their reconciliation. `Indeterminate` covers every
+    /// read that cannot establish `Equal`/`Ancestor`: an unreadable
+    /// pull, a failed ancestry check, or an observed head that does
+    /// not descend from the bound one.
+    fn observed_head_relation(
+        &mut self,
+        intent: &HostActionIntent,
+        change: &ChangeRequestRef,
+        bound: &CommitRevision,
+        not_on_ancestry: &str,
+    ) -> Result<HeadRelation, StoreError> {
+        let pull = match self
+            .client
+            .read_pull(&intent.repository, &change.change_request)
+        {
+            Ok(pull) => pull,
+            Err(_) => {
+                return Ok(HeadRelation::Indeterminate {
+                    reason: "the change head is not readable".into(),
+                });
+            }
+        };
+        if pull.head_sha == bound.object {
+            return Ok(HeadRelation::Equal(bound.clone()));
+        }
+        match self
+            .client
+            .contains_revision(&intent.repository, &bound.object, &pull.head_sha)
+        {
+            Ok(true) => Ok(HeadRelation::Ancestor(
+                CommitRevision::new(intent.repository.clone(), pull.head_sha)
+                    .map_err(|detail| StoreError::Internal { detail })?,
+            )),
+            Ok(false) => Ok(HeadRelation::Indeterminate {
+                reason: not_on_ancestry.to_string(),
+            }),
+            Err(_) => Ok(HeadRelation::Indeterminate {
+                reason: "ancestry read failed".into(),
+            }),
+        }
     }
 
     /// The read-only half of effect reconciliation and the pre-write
@@ -3645,14 +3706,215 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }),
                 }
             }
-            // Outside the declared capability set: never attempted,
-            // so there is no remote effect to observe.
-            HostAction::PublishReviewFeedback { .. }
-            | HostAction::ReplyToThread { .. }
-            | HostAction::ResolveThread { .. }
-            | HostAction::MarkReady { .. } => Ok(RemoteEffect::Indeterminate {
-                reason: "operation has no remote read-back".into(),
-            }),
+            HostAction::PublishReviewFeedback { change, head, body } => match self
+                .client
+                .reviews(&intent.repository, &change.change_request)
+            {
+                Err(_) => Ok(RemoteEffect::Indeterminate {
+                    reason: "review listing failed".into(),
+                }),
+                // A review is bound to the revision it was posted
+                // against: a body-identical review on another head is
+                // not this intent's effect — only a record the remote
+                // binds to the intent's own head can settle it.
+                Ok(reviews) => {
+                    let candidates: Vec<&RemoteReview> = reviews
+                        .iter()
+                        .filter(|review| review.body == *body && review.commit_sha == head.object)
+                        .collect();
+                    match candidates.as_slice() {
+                        [] => Ok(RemoteEffect::Absent {
+                            reason: "reconciled: no review carries the recorded body on the \
+                                     bound head"
+                                .into(),
+                        }),
+                        [review] => {
+                            let body_digest = sha256_hex(
+                                "review-v1",
+                                &canonical_json(&serde_json::json!({
+                                    "body": review.body,
+                                })),
+                            );
+                            Ok(RemoteEffect::Present {
+                                fact: Box::new(NormalizedEffectFact::ReviewPublished {
+                                    change: change.clone(),
+                                    review_id: review.review_id.clone(),
+                                    head: head.clone(),
+                                    body_digest,
+                                }),
+                            })
+                        }
+                        _ => Ok(RemoteEffect::Indeterminate {
+                            reason: "multiple reviews carry the recorded body on the bound head"
+                                .into(),
+                        }),
+                    }
+                }
+            },
+            HostAction::ReplyToThread {
+                change,
+                thread_id,
+                marker,
+                body,
+            } => match self.client.read_thread(&intent.repository, thread_id) {
+                Err(_) => Ok(RemoteEffect::Indeterminate {
+                    reason: "thread read failed".into(),
+                }),
+                // A missing thread — or one belonging to another
+                // change — is a definite absence: the recorded effect
+                // cannot live there.
+                Ok(None) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: no such thread".into(),
+                }),
+                Ok(Some(thread)) if thread.change_id != change.change_request.as_str() => {
+                    Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the thread does not belong to the change".into(),
+                    })
+                }
+                Ok(Some(thread)) => {
+                    let envelope = format!("<!-- {marker} -->");
+                    let marked: Vec<_> = thread
+                        .comments
+                        .iter()
+                        .filter(|comment| comment.body.contains(&envelope))
+                        .collect();
+                    match marked.as_slice() {
+                        [] => Ok(RemoteEffect::Absent {
+                            reason: "reconciled: no reply carries the recorded marker".into(),
+                        }),
+                        [reply]
+                            if Self::logical_comment_body(&reply.body, marker) == body.as_str() =>
+                        {
+                            let body_digest = sha256_hex(
+                                "reply-v1",
+                                &canonical_json(&serde_json::json!({
+                                    "body": Self::logical_comment_body(
+                                        &reply.body,
+                                        marker,
+                                    ),
+                                })),
+                            );
+                            Ok(RemoteEffect::Present {
+                                fact: Box::new(NormalizedEffectFact::ReplyPosted {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    marker: marker.clone(),
+                                    reply_id: reply.reply_id.clone(),
+                                    body_digest,
+                                }),
+                            })
+                        }
+                        [_] => Ok(RemoteEffect::Indeterminate {
+                            reason: "the recorded marker carries a different stored body".into(),
+                        }),
+                        _ => Ok(RemoteEffect::Indeterminate {
+                            reason: "multiple replies carry the recorded marker".into(),
+                        }),
+                    }
+                }
+            },
+            HostAction::ResolveThread {
+                change,
+                thread_id,
+                head,
+            } => match self.client.read_thread(&intent.repository, thread_id) {
+                Err(_) => Ok(RemoteEffect::Indeterminate {
+                    reason: "thread read failed".into(),
+                }),
+                Ok(Some(thread))
+                    if thread.change_id == change.change_request.as_str() && thread.resolved =>
+                {
+                    match self.observed_head_relation(
+                        intent,
+                        change,
+                        head,
+                        "thread resolved but the bound head is not on the observed ancestry",
+                    )? {
+                        HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
+                            let relation = if observed.object == head.object {
+                                RefRelation::Equal
+                            } else {
+                                RefRelation::Ancestor
+                            };
+                            Ok(RemoteEffect::Present {
+                                fact: Box::new(NormalizedEffectFact::ThreadResolved {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    target: DiffTarget {
+                                        change: change.clone(),
+                                        head: head.clone(),
+                                        base: None,
+                                        target_revision: None,
+                                    },
+                                    observed,
+                                    relation,
+                                }),
+                            })
+                        }
+                        HeadRelation::Indeterminate { reason } => {
+                            Ok(RemoteEffect::Indeterminate { reason })
+                        }
+                    }
+                }
+                Ok(Some(thread)) if thread.change_id != change.change_request.as_str() => {
+                    Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the thread does not belong to the change".into(),
+                    })
+                }
+                Ok(None) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: no such thread".into(),
+                }),
+                Ok(_) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: the thread is not resolved".into(),
+                }),
+            },
+            HostAction::MarkReady {
+                change,
+                expected_head,
+            } => match self
+                .client
+                .read_pull(&intent.repository, &change.change_request)
+            {
+                Err(_) => Ok(RemoteEffect::Indeterminate {
+                    reason: "change-request read failed".into(),
+                }),
+                // Non-draft is the effect itself: a fresh read showing
+                // it settles from the read — the contract's "already
+                // ready" postcondition, no second write needed.
+                Ok(pull) => match pull.draft {
+                    Some(true) => Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the change is still a draft".into(),
+                    }),
+                    Some(false) => match self.observed_head_relation(
+                        intent,
+                        change,
+                        expected_head,
+                        "ready but the bound head is not on the observed ancestry",
+                    )? {
+                        HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
+                            let relation = if observed.object == expected_head.object {
+                                RefRelation::Equal
+                            } else {
+                                RefRelation::Ancestor
+                            };
+                            Ok(RemoteEffect::Present {
+                                fact: Box::new(NormalizedEffectFact::ReadyObserved {
+                                    change: change.clone(),
+                                    head: expected_head.clone(),
+                                    observed,
+                                    relation,
+                                }),
+                            })
+                        }
+                        HeadRelation::Indeterminate { reason } => {
+                            Ok(RemoteEffect::Indeterminate { reason })
+                        }
+                    },
+                    None => Ok(RemoteEffect::Indeterminate {
+                        reason: "the transport cannot report the draft state".into(),
+                    }),
+                },
+            },
         }
     }
 
@@ -4626,13 +4888,633 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
-            // Gated by the declared-set check above; kept exhaustive
-            // without a second, different claim about these
-            // operations.
-            HostAction::PublishReviewFeedback { .. }
-            | HostAction::ReplyToThread { .. }
-            | HostAction::ResolveThread { .. }
-            | HostAction::MarkReady { .. } => {}
+            HostAction::PublishReviewFeedback { change, head, body } => {
+                // Same immediate head re-read as the comment write:
+                // the review binds the revision it was posted against,
+                // so a moved head aborts before the write lands on a
+                // different revision than the receipt attests.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self.client.publish_review(
+                    &intent.repository,
+                    &change.change_request,
+                    &head.object,
+                    body,
+                ) {
+                    Ok(review) if review.commit_sha != head.object => {
+                        // The host bound the review to a different
+                        // revision than the guarded head — the effect
+                        // cannot be claimed as this intent's.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the host bound the review to a different revision"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Ok(review) => {
+                        self.applied.push(format!(
+                            "publish_review_feedback:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        // The digest covers the stored body — the
+                        // read-back, never the attempted payload.
+                        let body_digest = sha256_hex(
+                            "review-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": review.body,
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ReviewPublished {
+                                    change: change.clone(),
+                                    review_id: review.review_id,
+                                    head: head.clone(),
+                                    body_digest,
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::ReplyToThread {
+                change,
+                thread_id,
+                marker,
+                body,
+            } => {
+                // The thread must exist and belong to the recorded
+                // change — replying on a foreign or absent thread is a
+                // definite refusal, never a misplaced write.
+                match self.client.read_thread(&intent.repository, thread_id) {
+                    Ok(Some(thread)) if thread.change_id == change.change_request.as_str() => {}
+                    Ok(_) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed {
+                                    reason: "unknown thread".into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self
+                    .client
+                    .reply_on_thread(&intent.repository, thread_id, marker, body)
+                {
+                    Ok(reply) => {
+                        self.applied
+                            .push(format!("thread_reply:{}:{}", intent.repository, thread_id));
+                        // The receipt cites the remote-issued reply
+                        // identity on the exact thread; the digest
+                        // covers the logical body the marker envelope
+                        // decorates.
+                        let body_digest = sha256_hex(
+                            "reply-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": Self::logical_comment_body(&reply.body, marker),
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ReplyPosted {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    marker: marker.clone(),
+                                    reply_id: reply.reply_id,
+                                    body_digest,
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::ResolveThread {
+                change,
+                thread_id,
+                head,
+            } => {
+                // Same belongs check as `thread_reply` — resolving a
+                // foreign or absent thread is a definite refusal.
+                match self.client.read_thread(&intent.repository, thread_id) {
+                    Ok(Some(thread)) if thread.change_id == change.change_request.as_str() => {}
+                    Ok(_) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed {
+                                    reason: "unknown thread".into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                }
+                // The resolution is bound to the head the thread's
+                // findings were examined at: a moved head aborts
+                // before the write.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self.client.resolve_thread(&intent.repository, thread_id) {
+                    Ok(()) => {
+                        // Read-back: the receipt reports the thread
+                        // state and head a fresh read observes — a
+                        // racing actor may move the change across the
+                        // write/read gap.
+                        let resolved = self
+                            .client
+                            .read_thread(&intent.repository, thread_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|thread| thread.resolved);
+                        let observed_head = self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                            .ok()
+                            .map(|pull| pull.head_sha);
+                        match (resolved, observed_head) {
+                            (true, Some(object)) => {
+                                self.applied.push(format!(
+                                    "resolve_thread:{}:{}",
+                                    intent.repository, thread_id
+                                ));
+                                let observed =
+                                    CommitRevision::new(intent.repository.clone(), object.clone())
+                                        .map_err(|detail| StoreError::Internal { detail })?;
+                                let relation = if object == head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    match self.client.contains_revision(
+                                        &intent.repository,
+                                        &head.object,
+                                        &object,
+                                    ) {
+                                        Ok(true) => RefRelation::Ancestor,
+                                        Ok(false) => RefRelation::Diverged,
+                                        Err(_) => {
+                                            self.ingest(
+                                                store,
+                                                config,
+                                                obs(result(
+                                                    intent.action_id,
+                                                    HostActionStatus::Unknown {
+                                                        reason: "ancestry read failed".into(),
+                                                    },
+                                                    vec![],
+                                                )),
+                                                now,
+                                            )?;
+                                            return Ok(AttemptOutcome::Attempted);
+                                        }
+                                    }
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Applied,
+                                        vec![NormalizedEffectFact::ThreadResolved {
+                                            change: change.clone(),
+                                            thread_id: thread_id.clone(),
+                                            target: DiffTarget {
+                                                change: change.clone(),
+                                                head: head.clone(),
+                                                base: None,
+                                                target_revision: None,
+                                            },
+                                            observed,
+                                            relation,
+                                        }],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // The write may have been undone by a
+                            // racing actor: the outcome cannot be
+                            // established — unknown, never a
+                            // fabricated resolve.
+                            _ => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: "thread not resolved at read-back".into(),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                        }
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::MarkReady {
+                change,
+                expected_head,
+            } => {
+                // The ready write is bound to the exact head the
+                // intent recorded — a moved head aborts before the
+                // write.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != expected_head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self
+                    .client
+                    .mark_pull_ready(&intent.repository, &change.change_request)
+                {
+                    Ok(()) => {
+                        // Read-back: the ready state and head a fresh
+                        // read observes — not the attempted values.
+                        let observed = self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                            .ok();
+                        match observed {
+                            Some(pull) if pull.draft == Some(false) => {
+                                self.applied.push(format!(
+                                    "mark_ready:{}:{}",
+                                    intent.repository, change.change_request
+                                ));
+                                let observed_revision = CommitRevision::new(
+                                    intent.repository.clone(),
+                                    pull.head_sha.clone(),
+                                )
+                                .map_err(|detail| StoreError::Internal { detail })?;
+                                let relation = if pull.head_sha == expected_head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    match self.client.contains_revision(
+                                        &intent.repository,
+                                        &expected_head.object,
+                                        &pull.head_sha,
+                                    ) {
+                                        Ok(true) => RefRelation::Ancestor,
+                                        Ok(false) => RefRelation::Diverged,
+                                        Err(_) => {
+                                            self.ingest(
+                                                store,
+                                                config,
+                                                obs(result(
+                                                    intent.action_id,
+                                                    HostActionStatus::Unknown {
+                                                        reason: "ancestry read failed".into(),
+                                                    },
+                                                    vec![],
+                                                )),
+                                                now,
+                                            )?;
+                                            return Ok(AttemptOutcome::Attempted);
+                                        }
+                                    }
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Applied,
+                                        vec![NormalizedEffectFact::ReadyObserved {
+                                            change: change.clone(),
+                                            head: expected_head.clone(),
+                                            observed: observed_revision,
+                                            relation,
+                                        }],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // The write may have been undone by a
+                            // racing actor, or the transport cannot
+                            // report the draft bit — unknown, never a
+                            // fabricated ready verdict.
+                            _ => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: "ready state not observed at read-back".into(),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                        }
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
         }
         Ok(AttemptOutcome::Attempted)
     }
@@ -4740,6 +5622,18 @@ enum RemoteEffect {
     /// The read establishes neither presence nor absence — the
     /// intent stays outstanding rather than authorizing a blind
     /// second write.
+    Indeterminate { reason: String },
+}
+
+/// The relation one observed change head carries to an intent's
+/// bound head — the fact-side answer `ThreadResolved` and
+/// `ReadyObserved` receipts report.
+enum HeadRelation {
+    /// The observed head is the bound head.
+    Equal(CommitRevision),
+    /// The observed head descends from the bound head.
+    Ancestor(CommitRevision),
+    /// The reads cannot establish a relation the receipt may report.
     Indeterminate { reason: String },
 }
 

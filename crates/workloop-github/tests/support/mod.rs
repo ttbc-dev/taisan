@@ -11,7 +11,8 @@ use workloop_core::identity::{
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
     ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment, RemoteIssue,
-    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment,
+    RepositoryPermissions,
 };
 use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -28,6 +29,7 @@ struct PullRecord {
     base_sha: String,
     state: PullState,
     merged: bool,
+    draft: bool,
     mergeable: Option<bool>,
     mergeable_state: String,
     conflicting_paths: Vec<String>,
@@ -47,6 +49,7 @@ impl PullRecord {
             // Merge is not an adapter write; tests may seed the
             // remote's merged state to exercise read-side detection.
             merged: self.merged,
+            draft: Some(self.draft),
             mergeable: self.mergeable,
             mergeable_state: self.mergeable_state.clone(),
             base_sha: self.base_sha.clone(),
@@ -80,6 +83,11 @@ pub struct InMemoryGitHub {
     checks: Vec<(String, RemoteCheckRun)>,
     /// `(repository, change id)` → reviews, oldest first.
     reviews: BTreeMap<(String, String), Vec<RemoteReview>>,
+    /// `thread id` → the stored review thread: identity, owning
+    /// change, resolution state, and its comments (marker envelope
+    /// included in `body`, as the wire stores it). Thread identities
+    /// are host-global, like pull node ids.
+    threads: BTreeMap<String, RemoteReviewThread>,
     /// `(repository, issue id)` → the issue's current read — scoped
     /// identity, so a shared display number elsewhere is a different
     /// issue.
@@ -124,6 +132,8 @@ pub struct InMemoryGitHub {
     /// the bounded loops must keep inside their per-pass budgets.
     pull_reads: usize,
     next_comment: u64,
+    next_review: u64,
+    next_reply: u64,
 }
 
 /// Current unix time in seconds — the asserted-expiry floor the
@@ -366,6 +376,37 @@ impl InMemoryGitHub {
                 producer: producer.to_string(),
             },
         ));
+    }
+
+    /// Test control: a review thread the remote already holds —
+    /// identity bound to the owning change. The conformance suite's
+    /// `seed_thread` reaches here.
+    pub fn add_thread(&mut self, _repository: &RepositoryRef, change_id: &str, thread_id: &str) {
+        self.threads.insert(
+            thread_id.to_string(),
+            RemoteReviewThread {
+                thread_id: thread_id.to_string(),
+                change_id: change_id.to_string(),
+                resolved: false,
+                comments: vec![],
+            },
+        );
+    }
+
+    /// Test control: the remote's draft bit for one pull — a PR
+    /// already marked ready reads `Some(false)`.
+    pub fn set_pull_draft(&mut self, repository: &RepositoryRef, change_id: &str, draft: bool) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.draft = draft;
+        }
+    }
+
+    /// The stored review thread, for assertions on post-effect state.
+    pub fn thread(&self, thread_id: &str) -> Option<RemoteReviewThread> {
+        self.threads.get(thread_id).cloned()
     }
 
     /// Test control: seed a review whose `commit_id` is the exact
@@ -781,6 +822,10 @@ impl GitHubApi for InMemoryGitHub {
                 .unwrap_or_default(),
             state: PullState::Open,
             merged: false,
+            // Opened pulls start as drafts, like
+            // `POST /pulls {draft: true}` — the `mark_ready` write
+            // path stays exercisable; `mark_pull_ready` flips it.
+            draft: true,
             mergeable: Some(true),
             mergeable_state: "clean".into(),
             conflicting_paths: vec![],
@@ -1022,6 +1067,143 @@ impl GitHubApi for InMemoryGitHub {
             .filter(|(repo, change, _)| *repo == repository && change == change_id.as_str())
             .map(|(_, _, finding)| finding.clone())
             .collect())
+    }
+
+    fn publish_review(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+        head: &str,
+        body: &str,
+    ) -> Result<RemoteReview, ApiError> {
+        if let Some(err) = self.take_refusal("publish_review") {
+            return Err(err);
+        }
+        let key = Self::pull_key(repository, change_id);
+        if !self.pulls.contains_key(&key) {
+            return Err(ApiError::Refused {
+                reason: "pull request not found".into(),
+            });
+        }
+        self.next_review += 1;
+        let author = self
+            .active_credential
+            .as_ref()
+            .and_then(|credential| self.credential_seats.get(credential))
+            .map(|actor| actor.actor.as_str().to_string())
+            .or_else(|| self.viewer_login.clone())
+            .unwrap_or_default();
+        let review = RemoteReview {
+            review_id: format!("rv-{}", self.next_review),
+            // The remote binds the review to the revision it was
+            // posted against — the `commit_id` the caller passed.
+            commit_sha: head.to_string(),
+            author,
+            body: body.to_string(),
+            changes_requested: false,
+        };
+        self.reviews.entry(key).or_default().push(review.clone());
+        self.writes
+            .push(format!("publish_review_feedback:{repository}:{change_id}"));
+        if let Some(err) = self.take_lost("publish_review") {
+            return Err(err);
+        }
+        Ok(review)
+    }
+
+    fn read_thread(
+        &mut self,
+        _repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteReviewThread>, ApiError> {
+        if let Some(err) = self.take_lost("read_thread") {
+            return Err(err);
+        }
+        Ok(self.threads.get(thread_id).cloned())
+    }
+
+    fn reply_on_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteThreadComment, ApiError> {
+        if let Some(err) = self.take_refusal("reply_on_thread") {
+            return Err(err);
+        }
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return Err(ApiError::Refused {
+                reason: "unknown thread".into(),
+            });
+        };
+        self.next_reply += 1;
+        let reply = RemoteThreadComment {
+            reply_id: format!("rp-{}", self.next_reply),
+            // The stored bytes carry the marker envelope — the same
+            // shape the wire keeps, so the adapter's marker scan
+            // reads what it would read live.
+            body: format!("{body}\n\n<!-- {marker} -->"),
+            author: self
+                .active_credential
+                .as_ref()
+                .and_then(|credential| self.credential_seats.get(credential))
+                .map(|actor| actor.actor.as_str().to_string())
+                .or_else(|| self.viewer_login.clone())
+                .unwrap_or_default(),
+        };
+        thread.comments.push(reply.clone());
+        self.writes
+            .push(format!("thread_reply:{repository}:{thread_id}"));
+        if let Some(err) = self.take_lost("reply_on_thread") {
+            return Err(err);
+        }
+        Ok(reply)
+    }
+
+    fn resolve_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        if let Some(err) = self.take_refusal("resolve_thread") {
+            return Err(err);
+        }
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return Err(ApiError::Refused {
+                reason: "unknown thread".into(),
+            });
+        };
+        thread.resolved = true;
+        self.writes
+            .push(format!("resolve_thread:{repository}:{thread_id}"));
+        if let Some(err) = self.take_lost("resolve_thread") {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn mark_pull_ready(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<(), ApiError> {
+        if let Some(err) = self.take_refusal("mark_pull_ready") {
+            return Err(err);
+        }
+        let key = Self::pull_key(repository, change_id);
+        let Some(pull) = self.pulls.get_mut(&key) else {
+            return Err(ApiError::Refused {
+                reason: "pull request not found".into(),
+            });
+        };
+        pull.draft = false;
+        self.writes
+            .push(format!("mark_ready:{repository}:{change_id}"));
+        if let Some(err) = self.take_lost("mark_pull_ready") {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn read_issue(&mut self, issue: &IssueRef) -> Result<RemoteIssue, ApiError> {
