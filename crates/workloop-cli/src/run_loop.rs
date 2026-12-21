@@ -5363,7 +5363,7 @@ mod tests {
             Some((
                 "head-9".into(),
                 Completeness::Unavailable {
-                    reason: "reviews read failed".into()
+                    reason: "reviews read failed: outage".into()
                 }
             )),
             "a review endpoint failure is unavailable evidence at the exact head"
@@ -5635,6 +5635,107 @@ mod tests {
     }
 
     #[test]
+    fn the_source_refresh_queue_rotates_its_deferred_tail() {
+        // #809: a pass window that admits fewer reads than the queue
+        // holds must not starve the same trailing sources forever —
+        // the queue orders least-recently-serviced on the durable
+        // per-source service cursor, and a consumed slot stamps the
+        // cursor even when the read lands unchanged.
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w1, _e1) = submit_with_sources(&store, "k-rot-1", vec![source(7, "r1", "d1")]);
+        let (w2, _e2) = submit_with_sources(&store, "k-rot-2", vec![source(8, "r2", "d2")]);
+        let (w3, _e3) = submit_with_sources(&store, "k-rot-3", vec![source(9, "r3", "d3")]);
+        let mut fake = FakeGitHub::new();
+        for (n, r, d) in [(7, "r1", "d1"), (8, "r2", "d2"), (9, "r3", "d3")] {
+            fake.issues.insert(
+                format!("issue-{n}"),
+                Ok(RemoteIssue {
+                    source_revision: r.into(),
+                    content_digest: d.into(),
+                    state: IssueState::Open,
+                    title: String::new(),
+                    body: String::new(),
+                }),
+            );
+        }
+        let mut adapter = production_adapter(fake);
+        let cfg = config();
+        let (k7, k8, k9) = (
+            issue(7).to_string(),
+            issue(8).to_string(),
+            issue(9).to_string(),
+        );
+        // One read slot per pass: `now` is the first clock call and
+        // each queued source's deadline check the next, so the second
+        // check lands exactly on the deadline and defers the rest.
+        let calls = std::cell::Cell::new(0i64);
+        let pass = |adapter: &mut GitHubAdapter<FakeGitHub>| {
+            calls.set(0);
+            adapter
+                .refresh_sources(
+                    &store,
+                    &cfg,
+                    &mut || {
+                        calls.set(calls.get() + 1);
+                        NOW + calls.get()
+                    },
+                    Some(NOW + 3),
+                    None,
+                )
+                .unwrap()
+        };
+        let first = pass(&mut adapter);
+        assert_eq!(
+            (first.ingested, first.deferred.clone()),
+            (1, vec![k8.clone(), k9.clone()]),
+            "the window admits the queue's first source: {first:?}"
+        );
+        let second = pass(&mut adapter);
+        assert_eq!(
+            (second.ingested, second.deferred.clone()),
+            (1, vec![k9.clone(), k7.clone()]),
+            "the serviced source leaves the head; the next never-serviced one leads: {second:?}"
+        );
+        let third = pass(&mut adapter);
+        assert_eq!(
+            (third.ingested, third.deferred.clone()),
+            (1, vec![k7.clone(), k8.clone()]),
+            "the last never-serviced source is reached: {third:?}"
+        );
+        for (work, key) in [(&w1, "r1"), (&w2, "r2"), (&w3, "r3")] {
+            assert_eq!(
+                issue_facts(&store, work).last().map(|(r, _, _)| r.as_str()),
+                Some(key),
+                "every source was read once its turn came"
+            );
+        }
+        let observed = store
+            .transact(|tx| tx.observations_for_work(&w1))
+            .unwrap()
+            .len();
+        let fourth = pass(&mut adapter);
+        assert_eq!(
+            (fourth.ingested, fourth.unchanged, fourth.deferred.clone()),
+            (0, 1, vec![k8.clone(), k9.clone()]),
+            "a deduped re-read still consumed and stamped its slot: {fourth:?}"
+        );
+        assert_eq!(
+            store
+                .transact(|tx| tx.observations_for_work(&w1))
+                .unwrap()
+                .len(),
+            observed,
+            "the service record stamps the usage cursor, never the observation log"
+        );
+        let fifth = pass(&mut adapter);
+        assert_eq!(
+            (fifth.unchanged, fifth.deferred.clone()),
+            (1, vec![k9.clone(), k7.clone()]),
+            "the rotation keeps moving through already-serviced sources: {fifth:?}"
+        );
+    }
+
+    #[test]
     fn out_of_order_head_history_never_rolls_the_current_head_back() {
         let store = SqliteStore::in_memory(2).unwrap();
         let (w, e) = submit(&store, "k-order");
@@ -5761,7 +5862,7 @@ mod tests {
         assert_eq!(
             review_facts(&store, &w).last().unwrap().1,
             Completeness::Unavailable {
-                reason: "reviews read failed".into()
+                reason: "reviews read failed: outage".into()
             },
             "the outage is the latest recorded review evidence"
         );
@@ -5795,7 +5896,7 @@ mod tests {
         assert_eq!(
             review_facts(&store, &w).last().unwrap().1,
             Completeness::Unavailable {
-                reason: "reviews read failed".into()
+                reason: "reviews read failed: outage".into()
             },
             "the second identical outage is recorded too"
         );
@@ -7477,15 +7578,23 @@ mod tests {
             "source branch observed: {branches:?}"
         );
 
-        // The seeded Review admitted under the ordinary counters.
+        // The refresh's review-state poll answered with an empty
+        // stream and an empty findings surface, sealing a `complete`
+        // round on the adopted head before dispatch — durable coverage
+        // the seeded `next_role = Review` must not re-mint (#773): the
+        // resolved Review suppresses against the sealed round, and the
+        // convergence's next mint is the pre-publication invariant
+        // check, charged under the ordinary counters.
         let exec = execution(&store, &execution_id);
         assert_eq!(exec.state, ExecutionState::Ready);
-        assert_eq!(exec.review_rounds_used, 1);
+        assert_eq!(
+            exec.review_rounds_used, 0,
+            "a covered head mints no redundant review"
+        );
         assert_eq!(exec.invocations_used, 1);
         let requests = store.transact(|tx| tx.pending_requests()).unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].role, InvocationRole::Review);
-        // The change already exists: publication never re-opens it.
+        assert_eq!(requests[0].role, InvocationRole::InvariantCheck);
         let intents = store.transact(|tx| tx.action_intents()).unwrap();
         assert!(
             !intents
@@ -7894,6 +8003,7 @@ mod tests {
                             position: None,
                             thread_id: None,
                             summary: Some("a finding".into()),
+                            disposition: None,
                         }],
                     })
                 })

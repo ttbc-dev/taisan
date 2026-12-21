@@ -14,10 +14,12 @@
     "holders": [
       {
         "execution_id": "e-1",
+        "hold": { "kind": "occupied" },
         "since": 1,
         "state": "waiting"
       }
     ],
+    "leaks": [],
     "limit": 1,
     "reservations": [
       {
@@ -49,6 +51,7 @@
         "resource_key": "[\"v1\",\"branch\",\"host-local\",\"local-repo\",\"work/w-1\"]"
       }
     ],
+    "unbacked": [],
     "used": 1
   },
   "reason": null,

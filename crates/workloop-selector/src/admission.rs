@@ -41,10 +41,24 @@ pub const SELECTOR_ORIGIN: &str = "selector";
 /// Work; capability coverage is Core's check at admission, not a
 /// translation concern.
 pub fn submit_command(proposal: &Proposal, actor: Actor) -> CommandRequest {
+    submit_command_with_replay_key(proposal, actor, replay_key(proposal))
+}
+
+/// `submit_command` under an explicit replay identity (#789): the
+/// intake coordinator's candidate row records the family's effective
+/// replay key — `replay_key(proposal)` until an operator release
+/// supersedes it with `<base>#r<N>` — and the submit must name
+/// exactly the recorded key so the decision lands under the same
+/// identity the row carries.
+pub fn submit_command_with_replay_key(
+    proposal: &Proposal,
+    actor: Actor,
+    replay_key: String,
+) -> CommandRequest {
     CommandRequest {
         actor,
         origin: Origin(SELECTOR_ORIGIN.into()),
-        idempotency_key: replay_key(proposal),
+        idempotency_key: replay_key,
         body: CommandBody::Submit {
             intent: proposal.task.intent.clone(),
             sources: proposal

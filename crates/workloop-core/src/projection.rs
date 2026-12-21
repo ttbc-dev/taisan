@@ -167,7 +167,9 @@ pub struct WorkDetailView {
     pub findings: Vec<FindingView>,
     /// The sealed round id those findings belong to.
     pub current_round_id: Option<String>,
-    /// Judgments already recorded on the latest round's occurrence ids.
+    /// Judgments already recorded on the latest round's occurrence ids,
+    /// each entry `occurrence_id:choice@actor` — the actor names who
+    /// recorded that occurrence's effective decision (#787).
     pub judged: Vec<String>,
     pub outcome: Option<Outcome>,
     pub attention: Vec<AttentionView>,
@@ -197,6 +199,31 @@ pub struct SlotHolder {
     pub execution_id: ExecutionId,
     pub state: ExecutionState,
     pub since: EventSequence,
+    /// How the hold reads under the accounting rule (#324).
+    pub hold: SlotHold,
+}
+
+/// How a held slot resolves under the accounting rule
+/// (`ExecutionState::holds_capacity`, #324) — the capacity surface's
+/// leak/attention classification. A status label never releases a
+/// slot, so the surface names what each retained hold is missing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotHold {
+    /// The hold stands on durable facts: a recorded live writer, a
+    /// `waiting` record whose writer is already resolved, or a pending
+    /// request still awaiting dispatch — the admission reservation
+    /// working as designed.
+    Occupied,
+    /// The hold is legal but stands on an unproven writer — the
+    /// terminal-blocked record (`stopping`/`uncertain`) or a consumed
+    /// admission keeps its slot until the named proof lands.
+    /// `missing_proof` names exactly what releases it.
+    RetainedPendingProof { missing_proof: String },
+    /// The accounting rule is violated: a state that provably holds
+    /// nothing still holds a row, or no Execution record backs the
+    /// hold. The slot has no live holder — a leak until repaired.
+    Leak { detail: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +235,20 @@ pub struct CapacityView {
     pub reservations: Vec<ResourceReservation>,
     /// Queued Executions deferred with their diagnostic.
     pub deferred: Vec<Deferral>,
+    /// The leak report (#324): Execution ids whose held slot has no
+    /// live holder under the accounting rule — the subset of `holders`
+    /// classified [`SlotHold::Leak`]. Retained-pending-proof holds are
+    /// surfaced on the holders themselves, never here: the writer
+    /// question is still open on them by design.
+    pub leaks: Vec<ExecutionId>,
+    /// The mirror-image anomaly (#324 review): nonterminal Executions in
+    /// a holding state that own no slot row — the residents the
+    /// accounting rule counts but the table cannot back. Only a
+    /// saturated pool at the moment of a correctness-mandatory
+    /// transition produces this; the resident re-claims on a later
+    /// holding-state update, so an entry here is transient — a
+    /// persistent one names a resident that never updates.
+    pub unbacked: Vec<ExecutionId>,
 }
 
 fn store_source() -> SourceStatus {
@@ -839,8 +880,22 @@ pub fn work_detail(
             });
         }
         if let Some(j) = tx.judgment_for_round(&round.id)? {
+            // #787: the append-only decision log names who recorded each
+            // occurrence's effective decision — the machine actor for an
+            // auto-disposition, the submitting operator otherwise. A
+            // judgment predating the log attributes to its own actor.
+            let recorded = tx.finding_decisions(&round.id)?;
+            let mut decider: std::collections::BTreeMap<&str, &str> =
+                std::collections::BTreeMap::new();
+            for d in &recorded {
+                decider.insert(d.occurrence_id.as_str(), d.actor_id.as_str());
+            }
             for d in &j.decisions {
-                judged.push(format!("{}:{:?}", d.occurrence_id, d.choice));
+                let actor = decider
+                    .get(d.occurrence_id.as_str())
+                    .copied()
+                    .unwrap_or(j.actor_id.as_str());
+                judged.push(format!("{}:{:?}@{}", d.occurrence_id, d.choice, actor));
             }
         }
         sources.push(SourceStatus {
@@ -1059,22 +1114,74 @@ pub fn attention_bounded(
 
 /// Every slot holder, held reservation (with external-claim expiry), and
 /// deferred Execution with its diagnostic — the stall explanation surface.
+/// Each hold is classified under the accounting rule (#324): `leaks`
+/// reports held slots with no live holder, and a terminal-blocked hold
+/// names the writer proof that would release it. `unbacked` reports the
+/// mirror image — a holding-state Execution with no slot row.
 pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreError> {
+    let pending = tx.pending_requests()?;
     let mut holders = Vec::new();
+    let mut leaks = Vec::new();
+    let mut holder_ids = std::collections::HashSet::new();
     for (execution_id, since) in tx.slot_holders()? {
-        let state = tx
-            .execution(&execution_id)?
-            .map(|e| e.state)
-            .unwrap_or(ExecutionState::Uncertain);
+        holder_ids.insert(execution_id.clone());
+        let execution = tx.execution(&execution_id)?;
+        let hold = match &execution {
+            None => SlotHold::Leak {
+                detail: "the slot holder names no execution record".into(),
+            },
+            Some(e) => match &e.state {
+                state if !state.holds_capacity() => SlotHold::Leak {
+                    detail: format!(
+                        "execution in {state:?} provably holds no slot — the \
+                         row the transition into it should have freed is still held"
+                    ),
+                },
+                ExecutionState::Stopping | ExecutionState::Uncertain => {
+                    SlotHold::RetainedPendingProof {
+                        missing_proof: "writer stop or fencing proof: a process-exit receipt, an \
+                             invalidated fencing token, or verified absence of the \
+                             recorded writer or effect owner"
+                            .into(),
+                    }
+                }
+                ExecutionState::Ready => {
+                    if pending.iter().any(|r| r.execution_id == execution_id) {
+                        SlotHold::Occupied
+                    } else {
+                        SlotHold::RetainedPendingProof {
+                            missing_proof:
+                                "the recorded request's start or never-started verdict — \
+                                 the request was consumed and no live-writer proof \
+                                 exists for it"
+                                    .into(),
+                        }
+                    }
+                }
+                _ => SlotHold::Occupied,
+            },
+        };
+        if matches!(hold, SlotHold::Leak { .. }) {
+            leaks.push(execution_id.clone());
+        }
         holders.push(SlotHolder {
             execution_id,
-            state,
+            state: execution
+                .map(|e| e.state)
+                .unwrap_or(ExecutionState::Uncertain),
             since,
+            hold,
         });
     }
     let limit = tx.slot_limit()?;
     let reservations = tx.reservations()?;
     let deferred = tx.deferrals()?;
+    let unbacked: Vec<ExecutionId> = tx
+        .nonterminal_executions()?
+        .into_iter()
+        .filter(|e| e.state.holds_capacity() && !holder_ids.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
     Ok(QueryResult::Found {
         value: CapacityView {
             used: holders.len(),
@@ -1082,6 +1189,8 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
             holders,
             reservations,
             deferred,
+            leaks,
+            unbacked,
         },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],

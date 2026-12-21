@@ -52,7 +52,7 @@ use workloop_core::identity::{
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
-    MergeabilityState, bound_conflict_paths,
+    MergeabilityState, bound_conflict_paths, bound_reason_text,
 };
 use workloop_core::observation::{
     BranchState, CapabilityEntry, CapabilityState, CheckConclusion, Completeness, DeliveryId,
@@ -977,7 +977,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let mut target_revision: Option<CommitRevision> = None;
         // The repository read gates every subject read: an unreachable
         // repository invents no facts and the next pass catches up.
-        if self.client.read_repository(&change.repository).is_err() {
+        if let Err(error) = self.client.read_repository(&change.repository) {
             return self.record_unavailable_review(
                 store,
                 config,
@@ -985,7 +985,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 work_id,
                 execution_id,
                 None,
-                "repository read failed",
+                &unavailable_reason("repository read failed", &error),
                 None,
                 &epoch,
                 true,
@@ -999,7 +999,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             Ok(pull) => pull,
             // Outage or unknown change: no facts invented, nothing
             // recorded — the next successful read catches up.
-            Err(_) => {
+            Err(error) => {
                 return self.record_unavailable_review(
                     store,
                     config,
@@ -1007,7 +1007,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work_id,
                     execution_id,
                     None,
-                    "change read failed",
+                    &unavailable_reason("change read failed", &error),
                     None,
                     &epoch,
                     true,
@@ -1099,7 +1099,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // carries the run's own SHA.
         let runs = match self.client.check_runs(&change.repository, &head.object) {
             Ok(runs) => runs,
-            Err(_) => {
+            Err(error) => {
                 return self.record_unavailable_review(
                     store,
                     config,
@@ -1107,7 +1107,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work_id,
                     execution_id,
                     Some(&head),
-                    "check runs read failed",
+                    &unavailable_reason("check runs read failed", &error),
                     target_revision.clone(),
                     &epoch,
                     true,
@@ -1178,7 +1178,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     now_unix_seconds,
                 )?;
             }
-            Err(_) => {
+            Err(error) => {
                 self.poll_ingest(
                     store,
                     config,
@@ -1195,7 +1195,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 actor: HostActorId::trusted("github.poll"),
                             },
                             completeness: Completeness::Unavailable {
-                                reason: "target branch read failed".into(),
+                                reason: unavailable_reason("target branch read failed", &error),
                             },
                         },
                         format!(
@@ -1219,7 +1219,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work_id,
                     execution_id,
                     Some(&head),
-                    "target branch read failed",
+                    &unavailable_reason("target branch read failed", &error),
                     known_target,
                     &epoch,
                     true,
@@ -1262,7 +1262,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         now_unix_seconds,
                     )?;
                 }
-                Err(_) => {
+                Err(error) => {
                     self.poll_ingest(
                         store,
                         config,
@@ -1279,7 +1279,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     actor: HostActorId::trusted("github.poll"),
                                 },
                                 completeness: Completeness::Unavailable {
-                                    reason: "source branch read failed".into(),
+                                    reason: unavailable_reason("source branch read failed", &error),
                                 },
                             },
                             format!(
@@ -1808,6 +1808,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     body: remote.body.clone(),
                 });
             }
+            // The consumed slot stamps the source's durable service
+            // cursor — including a deduped or unavailable read, which
+            // appends no `Issue` fact — so the deferred tail rotates
+            // least-recently-serviced instead of the same leading set
+            // winning every pass (#809). The fact is a service
+            // envelope only: ingest stamps the cursor and appends no
+            // observation row.
+            self.ingest(
+                store,
+                config,
+                Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    // The service record is a position, not history —
+                    // it carries no execution subject, same as the
+                    // `MergeCheck` envelope.
+                    subject_execution_id: None,
+                    fact: ObservationFact::SourceRefresh {
+                        issue: source.issue.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+                now,
+            )?;
             let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
             if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                 // The read itself still happened: the recorded gate
@@ -1843,7 +1867,25 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // above aborts the pass before this runs; the stale gate fails
         // closed (held, never released) and the next pass re-derives it.
         workloop_core::work::reassess_source_gates(store, &deduped, now)?;
+        // Liveness is read once per pass: only an active Execution
+        // owes its change a poll — the same scope `declared_sources`
+        // applies to issue reads — so a finished Work's pair is
+        // skipped before the deadline accounting: never polled,
+        // never a deferred subject, never a queue occupant the live
+        // reads wait behind (#794). Its merge evidence stays the
+        // merge-check worklist's maintenance, serviced deprioritized
+        // below every live candidate.
+        let live_executions: HashMap<WorkId, ExecutionId> = store.transact(|tx| {
+            Ok(tx
+                .nonterminal_executions()?
+                .into_iter()
+                .map(|execution| (execution.work_id, execution.id))
+                .collect())
+        })?;
         for (work_id, change) in attributed_change_pairs(store, scope)? {
+            let Some(execution_id) = live_executions.get(&work_id).cloned() else {
+                continue;
+            };
             let key = format!("{}:{change}", work_id.0);
             if let Some(d) = deadline
                 && clock() >= d
@@ -1856,15 +1898,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             {
                 continue;
             }
-            // Only an active Execution owes the change a poll — the
-            // same scope `declared_sources` applies to issue reads. A
-            // finished Work's change is history: re-reading it could
-            // only ingest late facts onto a terminal Execution.
-            let Some(execution_id) = store
-                .transact(|tx| Ok(tx.active_execution(&work_id)?.map(|execution| execution.id)))?
-            else {
-                continue;
-            };
             let before = self.poll_records;
             self.refresh_change_for_work(
                 store,
@@ -2021,6 +2054,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             change: ChangeRequestRef,
             members: Vec<MergeMember>,
         }
+        // Liveness is read once per pass: a candidate whose every
+        // bound Work is terminal is dead-Work maintenance — kept in
+        // the worklist (its change can still merge, and the recorded
+        // merge feeds live sibling rechecks) but sharing the per-pass
+        // bound with live-bound candidates only through the interleave
+        // below, where the live lane leads (#794).
+        let live: HashSet<WorkId> = store.transact(|tx| {
+            Ok(tx
+                .nonterminal_executions()?
+                .into_iter()
+                .map(|execution| execution.work_id)
+                .collect())
+        })?;
         let mut candidates: Vec<MergeCandidate> = Vec::new();
         let mut positions: HashMap<ChangeRequestRef, usize> = HashMap::new();
         for (work_id, change) in recorded_change_pairs(store, scope)? {
@@ -2060,7 +2106,33 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
             }
         }
+        // Neither liveness class may starve (#794): each class is
+        // ordered least-recently-serviced and the two queues are
+        // interleaved, live leading, so terminal works accumulating
+        // as never-serviced `i64::MIN` keys can never push a live
+        // merge check past the per-pass bound, and a live flood can
+        // never starve the dead-Work detections that feed sibling
+        // rechecks. Both classes advance every pass; once a class
+        // drains the other takes the whole bound.
         candidates.sort_by_key(|c| c.key);
+        let (live_candidates, dead_candidates): (Vec<MergeCandidate>, Vec<MergeCandidate>) =
+            candidates
+                .into_iter()
+                .partition(|c| c.members.iter().any(|m| live.contains(&m.work_id)));
+        let mut live_iter = live_candidates.into_iter();
+        let mut dead_iter = dead_candidates.into_iter();
+        let mut candidates: Vec<MergeCandidate> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    candidates.push(live);
+                    candidates.push(dead);
+                }
+                (Some(live), None) => candidates.push(live),
+                (None, Some(dead)) => candidates.push(dead),
+                (None, None) => break,
+            }
+        }
         let check_epoch = new_id("merge-check");
         for MergeCandidate {
             change, members, ..
@@ -2646,7 +2718,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             Ok(reviews) => reviews,
             // Outage or unknown change: no facts invented — the next
             // successful read catches up.
-            Err(_) => {
+            Err(error) => {
                 return self.record_unavailable_review(
                     store,
                     config,
@@ -2654,7 +2726,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     work_id,
                     execution_id,
                     poll_head,
-                    "reviews read failed",
+                    &unavailable_reason("reviews read failed", &error),
                     target_revision,
                     epoch,
                     dedup_by_content,
@@ -2674,23 +2746,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let head = match poll_head {
                 Some(head) => head.clone(),
                 None => {
-                    let Ok(pull) = self
+                    let pull = match self
                         .client
                         .read_pull(&change.repository, &change.change_request)
-                    else {
-                        return self.record_unavailable_review(
-                            store,
-                            config,
-                            change,
-                            work_id,
-                            execution_id,
-                            None,
-                            "change read failed",
-                            None,
-                            epoch,
-                            dedup_by_content,
-                            now_unix_seconds,
-                        );
+                    {
+                        Ok(pull) => pull,
+                        Err(error) => {
+                            return self.record_unavailable_review(
+                                store,
+                                config,
+                                change,
+                                work_id,
+                                execution_id,
+                                None,
+                                &unavailable_reason("change read failed", &error),
+                                None,
+                                epoch,
+                                dedup_by_content,
+                                now_unix_seconds,
+                            );
+                        }
                     };
                     target_revision = latest_recorded_target_revision(
                         store,
@@ -2707,12 +2782,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     Completeness::Complete,
                     review_occurrences(&reviews, findings, &head.object),
                 ),
-                Err(_) => (
+                Err(error) => (
                     // The stream arrived but the findings surface did
                     // not: recorded `unavailable` evidence that can
                     // satisfy nothing — never an empty clean round.
                     Completeness::Unavailable {
-                        reason: "review findings read failed".into(),
+                        reason: unavailable_reason("review findings read failed", error),
                     },
                     vec![],
                 ),
@@ -2772,13 +2847,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     Completeness::Complete,
                     review_occurrences(&reviews, findings, &review_head.object),
                 ),
-                Err(_) => (
+                Err(error) => (
                     // The reviews arrived but the findings surface did
                     // not: source availability is part of the fact, so
                     // this review is recorded `unavailable` evidence
                     // that can satisfy nothing.
                     Completeness::Unavailable {
-                        reason: "review findings read failed".into(),
+                        reason: unavailable_reason("review findings read failed", error),
                     },
                     vec![],
                 ),
@@ -4232,6 +4307,7 @@ fn review_occurrences(
             position: None,
             thread_id: None,
             summary: Some(finding.body.clone()),
+            disposition: None,
         })
         .chain(
             reviews
@@ -4247,6 +4323,7 @@ fn review_occurrences(
                     position: None,
                     thread_id: None,
                     summary: Some(review.body.clone()),
+                    disposition: None,
                 }),
         )
         .collect();
@@ -4348,6 +4425,25 @@ fn api_reason(error: &ApiError) -> &str {
     match error {
         ApiError::Refused { reason } | ApiError::Unknown { reason } => reason,
     }
+}
+
+/// The recorded `unavailable` reason: the endpoint label plus the
+/// failure the transport actually reported — a read deadline, a
+/// refused status, or a transport loss — never a bare label that
+/// drops the cause (#794). The text is bounded at construction with
+/// the same normalization the ingest boundary applies: the fact the
+/// adapter deduplicates against the stored row must carry the bytes
+/// the store retains, or a steady failure mints a row per pass. The
+/// detail is bounded before formatting so a maximally hostile capture
+/// costs one bounded allocation, not a full copy of the transport
+/// output — flattening is one-to-one on characters and the bound
+/// keeps only leading characters, so the produced bytes are identical
+/// to bounding the whole rendered string once.
+fn unavailable_reason(label: &str, error: &ApiError) -> String {
+    bound_reason_text(&format!(
+        "{label}: {}",
+        bound_reason_text(api_reason(error))
+    ))
 }
 
 /// The Work (and its latest Execution) a change request belongs to in

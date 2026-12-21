@@ -25,7 +25,9 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::placement::{BoundEndpoint, PlacementPolicy, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError, TxView};
-use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
+use workloop_core::work::{
+    HostTemplate, WorkloopConfig, admit_queued, dispatch_once, handle_command,
+};
 use workloop_core::worker_v2::WorkerRequestBody;
 use workloop_exec::bodies::BodyStore;
 use workloop_exec::remote_dispatch::{
@@ -183,7 +185,7 @@ fn git_source(root: &Path) -> (PathBuf, String, String) {
 /// — under `cfg`, returning the first request id the admission minted.
 /// The request's placement binding is the policy's stamp for the
 /// Coding role, recorded on the durable row at admission.
-fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, ExecutionId, String) {
+fn submit_queued(store: &SqliteStore, cfg: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let d = handle_command(
         store,
         cfg,
@@ -205,7 +207,7 @@ fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, Execu
         NOW,
     )
     .unwrap();
-    let (work_id, eid) = match d {
+    match d {
         CommandDecision::Accepted {
             work_id, effect, ..
         } => {
@@ -216,7 +218,11 @@ fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, Execu
             (work_id.unwrap(), eid)
         }
         other => panic!("submit rejected: {other:?}"),
-    };
+    }
+}
+
+fn admit(store: &SqliteStore, key: &str, cfg: &WorkloopConfig) -> (WorkId, ExecutionId, String) {
+    let (work_id, eid) = submit_queued(store, cfg, key);
     let admitted = store
         .transact(|tx| admit_queued(tx, cfg, &eid, NOW))
         .unwrap();
@@ -1214,10 +1220,67 @@ fn seed_peer_start(
         .unwrap();
 }
 
+/// Regression (#781 review): a corrupt executor binding for the bound
+/// endpoint cannot abort the dispatch scan — the slot probe fails
+/// closed to `remote_slot_busy`, deferring only this endpoint's queued
+/// items, and the scan keeps visiting what comes after them.
+#[test]
+fn a_corrupt_endpoint_binding_defers_without_aborting_the_dispatch_scan() {
+    let root = tmp_root("corrupt-binding");
+    let db = root.join("store.db");
+    let cfg = config(remote_coding_policy());
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (w1, e1) = submit_queued(&store, &cfg, "corrupt-a");
+    let (_w2, e2) = submit_queued(&store, &cfg, "corrupt-b");
+
+    // A valid request row first (FK), then corruption lands past the
+    // write gate the same way real corruption does: straight on the
+    // table — the digest no longer matches the body, `verifies()` fails
+    // on read.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    request_id: "corrupt-req".into(),
+                    work_id: w1.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                },
+            })
+        })
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO executor_bindings (request_id, binding_body, binding_digest) \
+             VALUES ('corrupt-req', X'7B7D', \
+             'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff')",
+            [],
+        )
+        .unwrap();
+
+    let admitted = store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW))
+        .expect("a corrupt binding defers its item, never aborts the scan");
+    assert!(admitted.is_empty(), "the busy answer admits nothing");
+    let deferrals = store.transact(|tx| tx.deferrals()).unwrap();
+    for e in [&e1, &e2] {
+        assert!(
+            deferrals
+                .iter()
+                .any(|d| d.execution_id == *e && d.reason == "remote_slot_busy"),
+            "the scan reached {e:?} — the corrupt row defers only its endpoint's items"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The durable rows a settled dead-incarnation pending start leaves
-/// on its own admitted request: the executor binding whose recorded
-/// incarnation is dead and the recorded `start` carrying the sealed
-/// `answer` — no request row, the admitted one already stands.
 fn seed_request_start_verdict(
     store: &SqliteStore,
     request_id: &str,
@@ -1282,6 +1345,68 @@ fn seed_request_start_verdict(
             tx.apply(&Effect::RecordExecutorReceipt {
                 request_id: request_id.to_string(),
                 operation_id: start.operation_id.clone(),
+                receipt_body: receipt.to_canonical_bytes().unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The bound terminal receipt reconcile's dead-binding probe adopts
+/// (#758): an `observe` answer `stopped` whose proof names the
+/// recorded incarnation and the settlement manner (`swept`/`exit` —
+/// the writer may have run).
+fn seed_terminal_observe(
+    store: &SqliteStore,
+    request_id: &str,
+    bound_incarnation: &str,
+    manner: &str,
+) {
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: "inst-fixture".into(),
+            endpoint_id: "edge-1".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: bound_incarnation.into(),
+            request_id: request_id.to_string(),
+            invocation_id: format!("inv-{request_id}"),
+            request_digest: "f".repeat(64),
+        },
+        format!("{request_id}:observe:1"),
+        OperationKind::Observe,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let receipt = ExecutorReceiptV1::new(
+        ExecutorIdentity {
+            installation_id: observe.installation_id.clone(),
+            endpoint_id: observe.endpoint_id.clone(),
+            endpoint_identity_digest: observe.endpoint_identity_digest.clone(),
+            bound_incarnation_id: observe.bound_incarnation_id.clone(),
+            request_id: observe.request_id.clone(),
+            invocation_id: observe.invocation_id.clone(),
+            request_digest: observe.request_digest.clone(),
+        },
+        bound_incarnation,
+        observe.operation_id.clone(),
+        observe.operation_kind,
+        observe.payload_digest.clone(),
+        observe.command_digest.clone(),
+        serde_json::json!({
+            "status": "stopped",
+            "sequence": 1,
+            "proof": {"incarnation_id": bound_incarnation, "manner": manner},
+        }),
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&observe).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: request_id.to_string(),
+                operation_id: observe.operation_id.clone(),
                 receipt_body: receipt.to_canonical_bytes().unwrap(),
             })?;
             Ok(())
@@ -1398,6 +1523,119 @@ fn a_pending_remote_request_with_a_never_started_verdict_is_consumed() {
     let refusals = dispatch_refusals(&store, &w);
     assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
     assert_eq!(refusals[0].0, "request.placement_unavailable");
+}
+
+/// The `swept`/`exit` half of the settled dead-incarnation verdict
+/// (#758): the resend seals `unknown:incarnation_mismatch` —
+/// possibly-ran — and reconcile's dead-binding probe adopts the
+/// bound `stopped` proof. The recorded binding can never dispatch
+/// the request again, so the consume pass records the placement
+/// refusal the adopted proof licenses — without it the request
+/// parks on the incarnation gate forever. The refusal's detail
+/// names the adopted manner — `swept` proves the writer gone,
+/// never that it never ran.
+#[test]
+fn a_pending_remote_request_with_an_adopted_terminal_proof_is_consumed() {
+    let root = tmp_root("verdict-swept");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, _e, rid) = admit(&store, "verdict-swept", &cfg);
+    seed_request_start_verdict(
+        &store,
+        &rid,
+        "inc-dead",
+        serde_json::json!({"status": "unknown", "reason": "incarnation_mismatch"}),
+    );
+    seed_terminal_observe(&store, &rid, "inc-dead", "swept");
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a settled binding never reaches the driver"
+    );
+    assert!(
+        !pending_ids(&store).contains(&rid),
+        "the request is consumed, not parked on the drift gate forever"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
+    assert_eq!(refusals[0].0, "request.placement_unavailable");
+    assert!(
+        refusals[0].1.contains("swept"),
+        "the detail names the adopted proof manner — possibly ran, never 'never ran'"
+    );
+    assert!(
+        refusals[0].1.contains("may have run"),
+        "the detail admits the writer possibly ran"
+    );
+    assert!(
+        !refusals[0].1.contains("never ran"),
+        "the detail never claims the never-started wording"
+    );
+}
+
+/// The same consume on a `never_started`-manner proof: the binding
+/// still consumes — any bound terminal proof spends the start slot —
+/// but the detail reports the never-started terminal class, never
+/// "may have run" over evidence the endpoint proved did not run.
+#[test]
+fn a_pending_remote_request_with_a_never_started_proof_reports_never_ran() {
+    let root = tmp_root("verdict-never-started");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _b, _n) = git_source(&root);
+    let cfg = config(remote_coding_policy());
+    let (w, _e, rid) = admit(&store, "verdict-never-started", &cfg);
+    seed_request_start_verdict(
+        &store,
+        &rid,
+        "inc-dead",
+        serde_json::json!({"status": "unknown", "reason": "incarnation_mismatch"}),
+    );
+    seed_terminal_observe(&store, &rid, "inc-dead", "never_started");
+
+    let port = std::sync::Arc::new(ScriptedRemoteDispatch {
+        calls: AtomicUsize::new(0),
+        last_body: Mutex::new(None),
+        outcome: Mutex::new(Scripted::Commit),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, cfg).with_remote_dispatch(port.clone());
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert_eq!(
+        port.calls.load(Ordering::SeqCst),
+        0,
+        "a settled binding never reaches the driver"
+    );
+    assert!(
+        !pending_ids(&store).contains(&rid),
+        "the request is consumed, not parked on the drift gate forever"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "the consumption lands the refusal fact");
+    assert_eq!(refusals[0].0, "request.placement_unavailable");
+    assert!(
+        refusals[0].1.contains("never_started") && refusals[0].1.contains("never ran"),
+        "a never-started proof reports the never-started terminal class"
+    );
+    assert!(
+        !refusals[0].1.contains("may have run"),
+        "never-started evidence is never reported possibly-ran"
+    );
 }
 
 /// A pending remote-bound request whose binding reconcile fenced —
@@ -1570,6 +1808,125 @@ fn a_drifting_pending_remote_request_parks_and_the_pass_continues() {
     assert!(
         dispatch_refusals(&store, &w1).is_empty(),
         "a parked request records no refusal"
+    );
+}
+
+/// #324: the endpoint pool is probed inside the admission transaction
+/// — the same ledger snapshot the global claim decides on. A
+/// remote-bound Execution queued behind a busy endpoint stays
+/// `queued`, records the `remote_slot_busy` deferral, and claims no
+/// global slot, so a saturated endpoint stalls only its own pool's
+/// work. Once the recorded writer settles, the same admission claims
+/// its slot and mints the request.
+#[test]
+fn a_busy_endpoint_defers_the_remote_admission_while_queued() {
+    let root = tmp_root("pool-defer");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let cfg = config(remote_coding_policy());
+    let (w1, e1, _rid1) = admit(&store, "pool-a", &cfg);
+    // The endpoint's single slot is occupied: a bound peer request
+    // whose recorded start is still unanswered — a possibly-live
+    // writer under `possibly_live`.
+    seed_peer_start(&store, &w1, &e1, "peer", None);
+
+    // A second remote-bound Execution submits but cannot admit: the
+    // endpoint probe defers it while `queued`, before any claim.
+    let (_w2, e2) = match handle_command(
+        &store,
+        &cfg,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "pool-b".into(),
+            body: CommandBody::Submit {
+                intent: "intent-pool-b".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+    {
+        CommandDecision::Accepted {
+            work_id, effect, ..
+        } => {
+            let eid = match effect {
+                CommandEffect::WorkCreated { execution_id } => execution_id,
+                other => panic!("unexpected effect {other:?}"),
+            };
+            (work_id.unwrap(), eid)
+        }
+        other => panic!("submit rejected: {other:?}"),
+    };
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &cfg, &e2, NOW))
+        .unwrap();
+    assert!(
+        admitted.is_none(),
+        "the busy endpoint defers the remote-bound admission"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e2))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Queued,
+        "the deferred Execution never left the queue"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e2 && d.reason == "remote_slot_busy"),
+        "the admission records the endpoint-pool deferral"
+    );
+    // The deferred admission claimed no global slot — a full endpoint
+    // pool stalls only its own work; other capacity stays claimable.
+    let holders = store.transact(|tx| tx.slot_holders()).unwrap();
+    assert_eq!(
+        holders.len(),
+        1,
+        "only the already-running Execution holds a slot: {holders:?}"
+    );
+    assert_eq!(holders[0].0, e1);
+
+    // Once the recorded writer's reconcile cursor settles — the
+    // durable record proving the writer question closed — the same
+    // admission claims its slot.
+    let peer_request = format!("{}:inv:peer", e1.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: peer_request,
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: 0,
+                    updated_seq: 1,
+                    settled: true,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let admitted = store
+        .transact(|tx| admit_queued(tx, &cfg, &e2, NOW))
+        .unwrap();
+    assert!(admitted.is_some(), "the freed endpoint admits the queue");
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        2,
+        "the admitted Execution claims the second slot"
     );
 }
 
@@ -2421,6 +2778,8 @@ fn an_invalid_placement_resolution_pauses_admission_for_repair() {
             origin: Origin("cli".into()),
             idempotency_key: "resume-bad-placement".into(),
             body: CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,

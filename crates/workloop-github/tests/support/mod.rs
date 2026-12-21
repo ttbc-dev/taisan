@@ -452,6 +452,18 @@ impl InMemoryGitHub {
         );
     }
 
+    /// Test control: like `lose_response` but the lost call reports a
+    /// caller-supplied reason — for failures whose transport detail
+    /// exceeds the recorded-text bound. One-shot.
+    pub fn lose_response_with(&mut self, operation: &str, reason: &str) {
+        self.lost.insert(
+            operation.to_string(),
+            ApiError::Unknown {
+                reason: reason.to_string(),
+            },
+        );
+    }
+
     /// Test control: the next call of `operation` fails `unknown`
     /// *before* its effect lands — the request died on the wire, never
     /// the landed write `lose_response` models. One-shot.

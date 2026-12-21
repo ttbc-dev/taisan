@@ -28,7 +28,7 @@ use workloop_core::identity::{
     RepositoryRef, SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
-use workloop_core::store::Store;
+use workloop_core::store::{Store, released_replay_key};
 use workloop_core::work::{WorkloopConfig, handle_command};
 use workloop_evidence_protocol::CommandKind;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
@@ -226,6 +226,18 @@ enum Commands {
         /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
         #[arg(long)]
         note: Option<String>,
+        /// The operator-override disposition (#772): discharge one
+        /// approved-set invariant id whose recorded violation paused
+        /// the lane, durably attributed on the recovery ledger.
+        /// Requires `--rationale`; semantic items only — `proof:`-bound
+        /// safety invariants cannot be overridden.
+        #[arg(long)]
+        override_invariant: Option<String>,
+        /// The human justification recorded verbatim with the
+        /// decision — required and bounded at 2048 UTF-8 bytes when
+        /// `--override-invariant` is given, refused otherwise.
+        #[arg(long)]
+        rationale: Option<String>,
     },
     /// Extend a Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
@@ -356,6 +368,45 @@ enum Commands {
     IntakeDetail {
         #[arg(long)]
         run: String,
+    },
+    /// Operator release of a parked or stalled intake run (#326):
+    /// reconciles its unresolved candidates against the command
+    /// ledger, closes the run `interrupted` with an `operator_release`
+    /// detail — or `completed` when every candidate reconciled, which
+    /// carries no detail code by the terminal field rule — and
+    /// releases the intake lease still naming the run's recorded
+    /// owner. Refused when the run is
+    /// unknown, already terminal, or owned by a provably-live
+    /// process — the explicit release path the recovery sweep cannot
+    /// take on unproven owner liveness.
+    IntakeRelease {
+        #[arg(long)]
+        run: String,
+    },
+    /// Operator release of an intake proposal pin (#789): supersedes
+    /// a `proposal/` replay identity whose recorded Work is terminal
+    /// so the next identical proposal mints fresh Work instead of
+    /// replaying the dead decision forever. The release is an
+    /// append-only record — the saved decision is never deleted —
+    /// that advances the family's effective replay key to
+    /// `<base>#r<N>`; the refusal classes name a pin that is unknown,
+    /// already superseded, or still backed by live work. Exactly one
+    /// of --replay-key, --work, or --list.
+    ReleaseProposal {
+        /// The exact replay identity `proposal/<sel>:<pk>` or its
+        /// current `<base>#r<N>` effective key.
+        #[arg(long)]
+        replay_key: Option<String>,
+        /// Resolve the pin from the Work its saved decision minted.
+        #[arg(long)]
+        work: Option<String>,
+        /// Report the decided proposal pins and their family state
+        /// instead of releasing — the pool-exhaustion view.
+        #[arg(long)]
+        list: bool,
+        /// Maximum pins --list returns.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     WorkDetail {
         #[arg(long)]
@@ -685,7 +736,10 @@ fn command_writes(command: &Commands) -> bool {
         | Commands::ClaimResources { .. }
         | Commands::ReleaseResources { .. }
         | Commands::Propose { .. }
-        | Commands::Intake => true,
+        | Commands::Intake
+        | Commands::IntakeRelease { .. } => true,
+        // --list is a read; a release mutates.
+        Commands::ReleaseProposal { list, .. } => !list,
         // Nested commands classify explicitly too: a new mutating
         // Retention variant must decide, not silently fall to the
         // read-only wait.
@@ -996,11 +1050,15 @@ fn run(cli: Cli) -> i32 {
             target,
             execution,
             note,
+            override_invariant,
+            rationale,
         } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
             note,
+            override_invariant,
+            rationale,
         })),
         Commands::ExtendBudget {
             target,
@@ -1256,7 +1314,7 @@ fn run(cli: Cli) -> i32 {
                 // the process boundary either.
                 let join_invocation = |driver: &mut Option<intake::IntakeDriver>| {
                     if let Some(driver) = driver.as_mut() {
-                        driver.finish();
+                        driver.finish(&store, now());
                     }
                 };
                 let payload = match serde_json::to_string(&report) {
@@ -1363,11 +1421,13 @@ fn run(cli: Cli) -> i32 {
                     }
                 }
             }
-            // No hidden child outlives the run: a still-running
-            // invocation is joined here, bounded by the configured
-            // adapter timeout.
+            // A still-running invocation waits out at most its
+            // declared bound here: a finished thread is joined, a
+            // past-bound one detaches rather than gating the exit
+            // path, and its durable leftovers reconcile on the next
+            // start's owner proof.
             if let Some(driver) = intake_driver.as_mut() {
-                driver.finish();
+                driver.finish(&store, now());
             }
             // A run that ends inside an open abort streak — a bounded
             // `--once`/`--ticks` run terminating mid-streak, or a
@@ -1463,12 +1523,53 @@ fn run(cli: Cli) -> i32 {
             let recorded_keys = |decided: &[serde_json::Value]| -> Vec<String> {
                 decided
                     .iter()
-                    .filter(|i| i["status"] != "capacity_deferred")
+                    // A recorded decision always carries its command
+                    // id; a transient refusal recorded nothing, so
+                    // its key is not a recorded decision and stays
+                    // out whatever status word the item used.
+                    .filter(|i| i["command_id"].is_string())
                     .filter_map(|i| i["replay_key"].as_str().map(str::to_string))
                     .collect()
             };
             for proposal in &set.proposals {
-                let req = workloop_selector::admission::submit_command(proposal, actor.clone());
+                // A released family's next proposal submits under its
+                // effective replay key (#789) — the same derivation
+                // the intake coordinator records on its candidate
+                // rows — so `propose` and `intake` never disagree
+                // about replay identity.
+                let base_key = workloop_selector::admission::replay_key(proposal);
+                let effective_key = match store.transact_deferred(|tx| {
+                    let origin = workloop_core::domain::Origin(
+                        workloop_selector::admission::SELECTOR_ORIGIN.into(),
+                    );
+                    Ok(released_replay_key(
+                        &base_key,
+                        tx.pin_releases(&origin, &actor, &base_key)?.len() as u64,
+                    ))
+                }) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        // Same bookkeeping failure surface as the
+                        // final sequence read: earlier proposals are
+                        // recorded; their replay keys ride the
+                        // envelope.
+                        let (mut env, code) = envelope::error_envelope(
+                            Some(identity()),
+                            envelope::ErrorClass::Store,
+                            &format!(
+                                "pin-release read failed ({e}); replay keys for recorded \
+                                 decisions are listed"
+                            ),
+                        );
+                        env.evidence_refs = envelope::bounded_evidence(recorded_keys(&items));
+                        return emit((env, code));
+                    }
+                };
+                let req = workloop_selector::admission::submit_command_with_replay_key(
+                    proposal,
+                    actor.clone(),
+                    effective_key,
+                );
                 let decision = match handle_command(&store, &config, &req, now()) {
                     Ok(d) => d,
                     Err(store_error) => {
@@ -1559,18 +1660,23 @@ fn run(cli: Cli) -> i32 {
                         "work_id": work_id.as_ref().map(|w| w.0.clone()),
                     }),
                     CommandDecision::Rejected {
-                        reason: RejectionCode::CapacityExhausted,
+                        reason,
                         evidence,
+                        transient: true,
                         ..
                     } => serde_json::json!({
-                        // Transient capacity refusal: deferrable, not a
+                        // Transient refusal: deferrable, not a
                         // recorded rejection — no command_id exists and
                         // the replay key resolves to nothing until a
                         // later proposal is decided fresh.
                         "key": proposal.key,
                         "replay_key": req.idempotency_key,
-                        "status": "capacity_deferred",
-                        "reason_code": serde_json::to_value(RejectionCode::CapacityExhausted).ok(),
+                        "status": (if *reason == RejectionCode::CapacityExhausted {
+                            "capacity_deferred"
+                        } else {
+                            "deferred"
+                        }),
+                        "reason_code": serde_json::to_value(reason).ok(),
                         "evidence": evidence,
                     }),
                     CommandDecision::Rejected {
@@ -1831,6 +1937,189 @@ fn run(cli: Cli) -> i32 {
                     envelope::ErrorClass::Store,
                     &e.to_string(),
                 )),
+            }
+        }
+        Commands::IntakeRelease { run } => {
+            // The operator release path for a wedged single-flight
+            // marker (#326): the run row itself is the durable record —
+            // `operator_release` detail on an `interrupted` close, none
+            // on a `completed` one (the store's terminal field rule) —
+            // so the verb reports through the query envelope like
+            // `intake` does.
+            let identity = || {
+                envelope::query_identity("intake_release", &actor, cli.idempotency_key.as_deref())
+            };
+            match workloop_intake::release_intake_run(&store, &actor, &run, now()) {
+                Ok(report) => {
+                    let as_of = store
+                        .transact_deferred(|tx| tx.last_seq())
+                        .unwrap_or_default();
+                    let (outcome, final_state) = match &report.outcome {
+                        workloop_intake::RecoveryOutcome::Recovered { final_state } => {
+                            ("released", Some(format!("{final_state:?}").to_lowercase()))
+                        }
+                        workloop_intake::RecoveryOutcome::Incomplete => ("incomplete", None),
+                        _ => ("none", None),
+                    };
+                    let value = serde_json::json!({
+                        "run_id": report.active_run,
+                        "outcome": outcome,
+                        "final_state": final_state,
+                        "candidates_reconciled": report.candidates_reconciled,
+                    });
+                    emit(envelope::query_envelope(
+                        &workloop_core::projection::QueryResult::Found {
+                            value,
+                            as_of,
+                            sources: vec![],
+                        },
+                        identity(),
+                        None,
+                    ))
+                }
+                Err(e) => {
+                    let code = match &e {
+                        workloop_intake::IntakeReleaseError::UnknownRun { .. } => "unknown_run",
+                        workloop_intake::IntakeReleaseError::NotActive { .. } => "run_not_active",
+                        workloop_intake::IntakeReleaseError::OwnerAlive { .. } => "owner_alive",
+                        workloop_intake::IntakeReleaseError::OwnerUnknown { .. } => "owner_unknown",
+                        workloop_intake::IntakeReleaseError::Store(_) => {
+                            return emit(envelope::error_envelope(
+                                Some(identity()),
+                                envelope::ErrorClass::Store,
+                                &e.to_string(),
+                            ));
+                        }
+                    };
+                    emit(envelope::rejected_envelope(
+                        Some(identity()),
+                        code,
+                        &e.to_string(),
+                    ))
+                }
+            }
+        }
+        Commands::ReleaseProposal {
+            replay_key,
+            work,
+            list,
+            limit,
+        } => {
+            // The operator pin release (#789): an append-only record
+            // supersedes the pin, so the verb reports through the
+            // query envelope like `intake-release` does. `--list` is
+            // the pool-exhaustion view the issue asks operators to
+            // have.
+            let identity = || {
+                envelope::query_identity("release_proposal", &actor, cli.idempotency_key.as_deref())
+            };
+            if list {
+                if replay_key.is_some() || work.is_some() {
+                    return usage(
+                        "release-proposal",
+                        "--list takes no pin target (drop --replay-key/--work)",
+                    );
+                }
+                let limit = limit.clamp(1, 4096) as u32;
+                return match workloop_intake::pin_release::proposal_pins(&store, &actor, limit) {
+                    Ok(pins) => {
+                        let as_of = store
+                            .transact_deferred(|tx| tx.last_seq())
+                            .unwrap_or_default();
+                        let items: Vec<serde_json::Value> = pins
+                            .iter()
+                            .map(|p| {
+                                serde_json::json!({
+                                    "replay_key": p.replay_key,
+                                    "base_key": p.base_key,
+                                    "decision": p.decision,
+                                    "work_id": p.work_id.as_ref().map(|w| w.0.clone()),
+                                    "work_live": p.work_live,
+                                    "effective_key": p.effective_key,
+                                    "superseded": p.replay_key != p.effective_key,
+                                })
+                            })
+                            .collect();
+                        let value = serde_json::json!({ "pins": items });
+                        emit(envelope::query_envelope(
+                            &workloop_core::projection::QueryResult::Found {
+                                value,
+                                as_of,
+                                sources: vec![],
+                            },
+                            identity(),
+                            None,
+                        ))
+                    }
+                    Err(e) => emit(envelope::error_envelope(
+                        Some(identity()),
+                        envelope::ErrorClass::Store,
+                        &e.to_string(),
+                    )),
+                };
+            }
+            let target = match (replay_key, work) {
+                (Some(key), None) => {
+                    workloop_intake::pin_release::PinTarget::ReplayKey(key.clone())
+                }
+                (None, Some(w)) => workloop_intake::pin_release::PinTarget::Work(WorkId(w.clone())),
+                _ => {
+                    return usage(
+                        "release-proposal",
+                        "exactly one of --replay-key or --work (or --list)",
+                    );
+                }
+            };
+            match workloop_intake::pin_release::release_proposal_pin(&store, &actor, target, now())
+            {
+                Ok(report) => {
+                    let as_of = store
+                        .transact_deferred(|tx| tx.last_seq())
+                        .unwrap_or_default();
+                    let r = &report.record;
+                    let value = serde_json::json!({
+                        "release_id": r.release_id,
+                        "base_key": r.base_key,
+                        "released_key": r.released_key,
+                        "generation": r.generation,
+                        "released_command_id": r.released_command_id.0,
+                        "released_work_id": r.released_work_id.as_ref().map(|w| w.0.clone()),
+                        "next_replay_key": report.next_replay_key,
+                        "outcome": "released",
+                    });
+                    emit(envelope::query_envelope(
+                        &workloop_core::projection::QueryResult::Found {
+                            value,
+                            as_of,
+                            sources: vec![],
+                        },
+                        identity(),
+                        None,
+                    ))
+                }
+                Err(e) => {
+                    use workloop_intake::pin_release::PinReleaseError as P;
+                    let code = match &e {
+                        P::NotAProposalPin { .. } => "not_a_proposal_pin",
+                        P::UnknownPin { .. } => "unknown_pin",
+                        P::AlreadyReleased { .. } => "already_released",
+                        P::WorkNotPinned { .. } => "work_not_pinned",
+                        P::WorkLive { .. } => "work_live",
+                        P::Conflict { .. } => "conflict",
+                        P::Store(_) => {
+                            return emit(envelope::error_envelope(
+                                Some(identity()),
+                                envelope::ErrorClass::Store,
+                                &e.to_string(),
+                            ));
+                        }
+                    };
+                    emit(envelope::rejected_envelope(
+                        Some(identity()),
+                        code,
+                        &e.to_string(),
+                    ))
+                }
             }
         }
         Commands::WorkDetail { work } => {

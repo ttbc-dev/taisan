@@ -121,6 +121,7 @@ fn populate(db: &Path) {
         state: ExecutionState::Running,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -235,6 +236,7 @@ fn populate(db: &Path) {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         },
         Effect::InsertRoundJudgment {
@@ -596,6 +598,10 @@ fn resume_help_documents_the_note_flag() {
     assert!(text.contains("--note"), "{text}");
     assert!(text.contains("one-shot"), "{text}");
     assert!(text.contains("2048"), "{text}");
+    // The override disposition's flags are documented the same way
+    // (#772): the operator can see the pairing rule from `--help`.
+    assert!(text.contains("--override-invariant"), "{text}");
+    assert!(text.contains("--rationale"), "{text}");
 }
 
 // --- sanitized/shared export profiles and leak regression ---------------

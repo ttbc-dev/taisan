@@ -496,6 +496,7 @@ fn seal_review(root: &Path, work_id: &str, head: &str, source_keys: &[&str]) {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 })
                 .collect(),
         },

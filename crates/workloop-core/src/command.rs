@@ -101,6 +101,19 @@ pub enum CommandBody {
         /// payload digest still verifies on replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The operator-override disposition (#772): names one
+        /// approved-set invariant id whose recorded violation on the
+        /// paused Execution the operator discharges. Only valid with
+        /// `rationale`; durable-bodies recorded before the member
+        /// existed parse `None` and reserialize identically.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        override_invariant: Option<String>,
+        /// The human justification an override lands verbatim on the
+        /// durable ledger — non-blank and at most
+        /// `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes, the same
+        /// bound every audit-class decision carries (#709/#769).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
     },
     /// Extend the Work's recorded `automatic_time_limit_seconds` — the
     /// recorded operator answer to an `automatic_time_exhausted` halt
@@ -329,6 +342,14 @@ pub enum CommandEffect {
         previous_invocations: u32,
         new_invocations: u32,
     },
+    /// A judged invariant violation was discharged by a recorded
+    /// operator override (#772): names the discharged item and any
+    /// standing violated items still uncovered — an empty remainder
+    /// means the lane was released back to publish evaluation.
+    InvariantOverridden {
+        invariant_id: String,
+        uncovered_remaining: Vec<String>,
+    },
 }
 
 /// The durable, auditable result of a Command — replayed for a duplicate key.
@@ -349,6 +370,14 @@ pub enum CommandDecision {
         current_version: Option<WorkVersion>,
         evidence: Vec<String>,
         committed_at: EventSequence,
+        /// A refusal of a re-checkable condition, not a decision about
+        /// facts (#326): the recorded marker it was based on may be
+        /// superseded later, so the rejection is never persisted for
+        /// replay — an identical resubmission re-decides against
+        /// then-current state. Defaults `false` for decisions stored
+        /// before the field existed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transient: bool,
     },
 }
 

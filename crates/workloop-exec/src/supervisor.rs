@@ -48,8 +48,10 @@ use crate::spawn_retry::spawn_with_retry;
 /// The window only has to outlast the fork-exec visibility gap between
 /// `spawn` returning `Unknown` and the child appearing in the process
 /// table; it is deliberately generous because a false absence is the
-/// one outcome that could admit a second writer.
-const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
+/// one outcome that could admit a second writer. The endpoint's
+/// dead-incarnation sweep mirrors the same bound before proving its
+/// `swept` absence (#758) — this constant is the single source.
+pub const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
 
 /// Consecutive incomplete absence scans an unidentified launch
 /// tolerates before the unprovable absence is surfaced to the
@@ -3929,6 +3931,65 @@ impl<P: ProcessControlPort> Supervisor<P> {
             );
         }
 
+        // The same terminal for a start the resend could not prove
+        // never-started: the endpoint's `unknown`/`started` verdict
+        // spent the one start slot the request admits, and the bound
+        // `stopped` proof reconcile's probe then adopted is durable
+        // evidence the writer is gone (#758). The recorded binding
+        // can never dispatch the request again — without this gate
+        // the drift park repeats forever on a settled binding. Only
+        // the adopted proof admits the consume: a sealed `unknown`
+        // verdict alone is still possibly-live, and a binding with
+        // no recorded start belongs to dispatch.
+        let has_recorded_start = recorded_ops
+            .iter()
+            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        let adopted_terminal = if has_recorded_start {
+            store
+                .transact(|tx| tx.executor_binding(&request.request_id))?
+                .and_then(|b| b.fields().ok())
+                .and_then(|f| {
+                    crate::remote_reconcile::terminal_receipt(
+                        &recorded_ops,
+                        &f.bound_incarnation_id,
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(terminal) = adopted_terminal {
+            // The detail names the adopted manner's terminal class:
+            // a `never_started` proof reports the start never ran,
+            // while `swept`/`exit`/`signaled` prove the writer gone
+            // without proving it never ran.
+            let manner = terminal
+                .result
+                .get("proof")
+                .and_then(|p| p.get("manner"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown");
+            let detail = if manner == "never_started" {
+                "the endpoint's bound `never_started` proof proves the recorded start \
+                 never ran — and the binding's recorded incarnation can never dispatch \
+                 it again"
+                    .to_string()
+            } else {
+                format!(
+                    "the endpoint's bound `{manner}` proof proves the writer gone \
+                     — the recorded start may have run — and the binding's recorded \
+                     incarnation can never dispatch it again"
+                )
+            };
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable { detail },
+                now_unix_seconds,
+            );
+        }
+
         // The reviewer permission preflight applies to remote launches
         // the same as local ones (#321): the reviewer credential that
         // publishes review effects resolves coordinator-side, so the
@@ -3991,9 +4052,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // stored transient answer as possibly-live would otherwise
         // wait on one another forever, and the wire's fresh verdict is
         // the only thing that clears the probe (#756 review).
-        let has_recorded_start = recorded_ops
-            .iter()
-            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
         if !has_recorded_start
             && crate::remote_reconcile::remote_slot_busy(
                 store,
@@ -5008,6 +5066,40 @@ impl<P: ProcessControlPort> Supervisor<P> {
             .is_some())
     }
 
+    /// Whether a remote-bound request's durable ops ledger still admits
+    /// a live writer — the same `possibly_live` vocabulary the
+    /// reconcile driver applies (`docs/executor-transport-contract.md`
+    /// §14). A binding or ops ledger that fails integrity is never
+    /// proof the writer is gone: unverifiable liveness fails closed per
+    /// request — matching the reconcile pass's `record_corrupt` fence —
+    /// so one corrupt row blocks only that request's settle instead of
+    /// aborting the stop sweep for every Execution in the pass.
+    fn remote_writer_possibly_live(
+        &self,
+        store: &impl Store,
+        request_id: &str,
+    ) -> Result<bool, ExecError> {
+        let binding = match store.transact(|tx| tx.executor_binding(request_id)) {
+            Ok(binding) => binding,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let Ok(fields) = binding.fields() else {
+            return Ok(true);
+        };
+        let ops = match store.transact(|tx| tx.executor_operations_for_request(request_id)) {
+            Ok(ops) => ops,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        Ok(crate::remote_reconcile::possibly_live(
+            &crate::remote_reconcile::writer_state(&ops, &fields.bound_incarnation_id),
+        ))
+    }
+
     fn mark_consumed(&self, store: &impl Store, request_id: &str) -> Result<(), ExecError> {
         store
             .transact(|tx| {
@@ -5357,6 +5449,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: None,
                     report: None,
                     log: None,
+                    violated_ids: vec![],
+                    inconclusive_ids: vec![],
                 }),
             };
             if let Some(fact) = fact {
@@ -6377,11 +6471,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 .iter()
                 .filter(|i| i.state.is_unresolved_writer())
             {
-                if self.remote_bound(store, &invocation.request_id)? {
-                    remote_unresolved = true;
-                    continue;
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Ok(false) => unresolved.push(invocation.clone()),
+                    // A binding that fails integrity is never proof the
+                    // writer is local — the request fails closed as
+                    // remote-bound for its Execution alone instead of
+                    // aborting the sweep.
+                    Err(e) if e.to_string().contains("integrity") => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
-                unresolved.push(invocation.clone());
             }
             // A resolved record is not stop proof on its own: an
             // unverified `Exited` report (e.g. a worker's own done claim)
@@ -6395,9 +6500,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     continue;
                 }
                 // A remote-bound writer's proof lives in the receipt
-                // store, not in local identities.
-                if self.remote_bound(store, &invocation.request_id)? {
-                    continue;
+                // store, not in local identities — and a binding that
+                // fails integrity can never be proven local, so it takes
+                // the same skip for its Execution alone.
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) if e.to_string().contains("integrity") => continue,
+                    Err(e) => return Err(e),
                 }
                 let intent = store.transact(|tx| tx.stop_intent(&invocation.id))?;
                 let unproven = match self.proof_identities(invocation, intent.as_ref()) {
@@ -6412,23 +6522,84 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
             if unresolved.is_empty() && !remote_unresolved {
+                // Request rows outlive tombstoning: a request the
+                // dispatch gate consumed without minting an Invocation
+                // is invisible to the invocation scans above, and a
+                // remote-bound one's recorded ops may still admit a
+                // live writer — an unresolved remote writer blocks the
+                // local settle the same way an unresolved remote-bound
+                // Invocation does. Requests an Invocation covers stay
+                // on those scans.
+                let requests = store.transact(|tx| tx.requests_for_execution(&execution.id))?;
+                // The durable 'dispatch finished' witness: the consume
+                // mark lands either in the dispatch's own commit
+                // (Invocation + consumed, after a `started` answer) or
+                // in the gate's tombstone. A request row still pending
+                // is not yet closed — a remote-bound one may already
+                // hold a committed binding (or a prepared op) its
+                // dispatch can still mint a start under, and settling
+                // here would release the Execution while a remote
+                // writer can still be launched under it
+                // (docs/executor-transport-contract.md §14).
+                let pending: HashSet<String> = store
+                    .transact(|tx| tx.pending_requests())?
+                    .into_iter()
+                    .map(|request| request.request_id)
+                    .collect();
+                let mut blocked = false;
+                for request in &requests {
+                    if invocations
+                        .iter()
+                        .any(|i| i.request_id == request.request_id)
+                    {
+                        continue;
+                    }
+                    if pending.contains(&request.request_id)
+                        || self.remote_writer_possibly_live(store, &request.request_id)?
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
                 // Every recorded writer is resolved and every recorded
                 // process is verified stopped (or none ever ran):
                 // reporting the exit fact lets `work` settle the
                 // stopping/uncertain Execution — without this it would
                 // wait forever for a process-exit observation that can
                 // never arrive.
-                if let Some(latest) = invocations.last()
-                    && let Some(request) = store.transact(|tx| tx.request(&latest.request_id))?
-                {
+                let settle_report = if let Some(latest) = invocations.last() {
+                    store
+                        .transact(|tx| tx.request(&latest.request_id))?
+                        .map(|request| {
+                            (request, latest.id.clone(), latest.process_identity.clone())
+                        })
+                } else {
+                    // No Invocation was ever minted: a request the
+                    // dispatch gate tombstoned without launching (a
+                    // consumed row with no writer) leaves nothing for
+                    // the loops above to resolve, so the settle is
+                    // exactly the wait-forever hole named above. The
+                    // request row survives without an Invocation and
+                    // names the fact's identity.
+                    requests.last().map(|request| {
+                        (
+                            request.clone(),
+                            InvocationId(request.request_id.clone()),
+                            None,
+                        )
+                    })
+                };
+                if let Some((request, invocation_id, identity)) = settle_report {
                     self.report_tagged(
                         store,
                         &request,
                         "stop-settle",
                         ObservationFact::ProcessState {
-                            invocation_id: latest.id.clone(),
-                            process_identity: latest
-                                .process_identity
+                            invocation_id,
+                            process_identity: identity
                                 .as_ref()
                                 .map(|i| format!("{}@{}", i.pid, i.started_at))
                                 .unwrap_or_default(),

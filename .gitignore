@@ -45,3 +45,4 @@ scripts/smoke-replay/out-*/
 # Generated review-packet artifact — regenerated locally by the review
 # tooling; tracking it makes the next --uncommitted packet self-referential.
 /.review-target.md
+.agent-brief-*.md

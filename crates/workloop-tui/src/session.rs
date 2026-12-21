@@ -311,6 +311,8 @@ impl<'a, S: Store> TuiSession<'a, S> {
                     .ok_or("no current execution to retry")?,
             },
             Action::Resume => CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 work_id,
                 expected_work_version,
                 execution_id: detail

@@ -2157,18 +2157,42 @@ fn a_coordinator_disconnect_resumes_on_a_fresh_session() {
 /// An endpoint reboot mid-run: the service's next boot mints a new
 /// incarnation; the reconcile fences the possibly-live writer
 /// `incarnation_changed` rather than releasing the reservation on an
-/// unproven identity.
+/// unproven identity. The writer must genuinely survive the reboot —
+/// `hang` keeps it resident — since the settlement sweep (#758)
+/// proves a dead recorded leader terminated instead of fencing.
 #[test]
 fn an_endpoint_reboot_fences_the_bound_incarnation() {
     for imp in WORKER_IMPLS {
         let id = imp.id;
         let (rig, mut ep, seeded, driver, _factory) =
-            fault_rig(&format!("reboot-{id}"), endpoint_worker_argv(imp));
+            fault_rig(&format!("reboot-{id}"), endpoint_hang_argv(imp));
         let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
         sup.consume_requests(&rig.store, now()).unwrap();
+        // Let the writer come up before the reboot so the binding is
+        // `started` with a live recorded leader.
+        for _ in 0..40 {
+            drive_remote(
+                &rig.store,
+                &config(),
+                driver.as_ref(),
+                &sweep_env(&rig),
+                None,
+                now(),
+            )
+            .unwrap();
+            let started = ops(&rig.store, &seeded.request_id)
+                .iter()
+                .any(|o| o.operation_kind == OperationKind::Start && o.receipt_body.is_some());
+            if started {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         ep.reboot();
         // Reconcile passes see the new incarnation's answers against
-        // the old binding: the fence is the contract's answer.
+        // the old binding: custody is live but uninspectable across
+        // the incarnation boundary, so the fence is the contract's
+        // answer.
         for _ in 0..8 {
             drive_remote(
                 &rig.store,
@@ -2195,6 +2219,55 @@ fn an_endpoint_reboot_fences_the_bound_incarnation() {
                 Some(ExecutorCollectionState::Acknowledged)
             ),
             "{id}: a fenced request was acknowledged"
+        );
+    }
+}
+
+/// The same reboot with custody provable: the writer already exited,
+/// so the endpoint's settlement sweep (#758) closes the
+/// dead-incarnation binding to a bound `stopped` proof — the
+/// reconcile's observe probe adopts it as terminal evidence and the
+/// run completes instead of fencing forever.
+#[test]
+fn an_endpoint_reboot_settles_a_proven_dead_writer() {
+    for imp in WORKER_IMPLS {
+        let id = imp.id;
+        let (rig, mut ep, seeded, driver, _factory) =
+            fault_rig(&format!("reboot-settle-{id}"), endpoint_worker_argv(imp));
+        let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+        sup.consume_requests(&rig.store, now()).unwrap();
+        for _ in 0..40 {
+            drive_remote(
+                &rig.store,
+                &config(),
+                driver.as_ref(),
+                &sweep_env(&rig),
+                None,
+                now(),
+            )
+            .unwrap();
+            let started = ops(&rig.store, &seeded.request_id)
+                .iter()
+                .any(|o| o.operation_kind == OperationKind::Start && o.receipt_body.is_some());
+            if started {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ep.reboot();
+        // The clean-exit writer is already gone: the sweep's custody
+        // inspection proves termination, and the bound proof — not an
+        // incarnation fence — is what the reconcile adopts.
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+        assert_eq!(
+            collection_state(&rig.store, &seeded.request_id),
+            Some(ExecutorCollectionState::Acknowledged),
+            "{id}: the proven-dead writer never settled"
+        );
+        assert_eq!(
+            fence_class(&rig.store, &seeded.request_id).as_deref(),
+            None,
+            "{id}: a proven-terminated binding fenced"
         );
     }
 }
@@ -2624,9 +2697,10 @@ fn a_produced_output_respects_the_sealed_output_bound() {
 /// the last byte-stable member admits everything before it and starves
 /// the next member at zero remaining; one byte under starves that
 /// member by one byte; and a bound with headroom admits the whole
-/// collection. `report.json`, `runtime.log`, and `handoff.json` are
-/// byte-stable across same-shape runs; `objects.bundle` drifts ±1
-/// because a fresh produced commit compresses differently — the exact
+/// collection. `report.json`, `runtime.log`, `handoff.json`, and the
+/// `artifact.json` manifest member are byte-stable across same-shape
+/// runs; `objects.bundle` drifts ±1 because a fresh produced commit
+/// compresses differently — the exact
 /// cutoffs are placed on the stable members only.
 #[test]
 fn the_output_bound_boundary_is_exact() {
@@ -2692,6 +2766,7 @@ fn the_output_bound_boundary_is_exact() {
                             "report.json",
                             "runtime.log",
                             "handoff.json",
+                            "artifact.json",
                             "objects.bundle"
                         ],
                         "producing member shape: {entries:?}"
@@ -2704,7 +2779,10 @@ fn the_output_bound_boundary_is_exact() {
                         .map(|e| e.bytes)
                         .expect("member present")
                 };
-                let stable = member("report.json") + member("runtime.log") + member("handoff.json");
+                let stable = member("report.json")
+                    + member("runtime.log")
+                    + member("handoff.json")
+                    + member("artifact.json");
                 let bound = bound_of(stable, member("objects.bundle"));
                 let (rig_b, seeded_b) = drive_run(tag, bound);
                 if seeded_b.request_id.len() == cal.request_id.len() {
@@ -2715,8 +2793,9 @@ fn the_output_bound_boundary_is_exact() {
         };
 
     // Bound == the stable members' exact extent: report + log +
-    // handoff admitted to the last byte, the bundle starves at zero
-    // remaining — the cutoff is exact regardless of bundle drift.
+    // handoff + the manifest member admitted to the last byte, the
+    // bundle starves at zero remaining — the cutoff is exact
+    // regardless of bundle drift.
     let (rig_edge, seeded_edge, _entries) = boundary("bound-edge-exact", &|stable, _bundle| stable);
     let row = collection_row(&rig_edge.store, &seeded_edge.request_id);
     assert_eq!(
@@ -2741,14 +2820,14 @@ fn the_output_bound_boundary_is_exact() {
     assert_eq!(
         (row.state, row.invalid_reason.as_deref()),
         (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
-        "one byte under the stable extent refuses at handoff"
+        "one byte under the stable extent refuses at the manifest member"
     );
     let marker = over_bound_marker(&ep, &seeded_under.request_id).expect("tombstone");
-    assert_eq!(marker["member"].as_str(), Some("handoff.json"));
+    assert_eq!(marker["member"].as_str(), Some("artifact.json"));
     assert_eq!(
         marker["member_bytes"].as_u64(),
         marker["remaining_bound_bytes"].as_u64().map(|r| r + 1),
-        "handoff starves by exactly one byte"
+        "the manifest member starves by exactly one byte"
     );
 
     // Bound with headroom over the whole collection: the run

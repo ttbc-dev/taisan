@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, handle_command, handle_observation,
 };
 use workloop_core::worker_v2::{
-    TaskBody, WorkerRequestV2, report_canonical_body, report_v2_digest,
+    ReportClassification, TaskBody, WorkerRequestV2, report_canonical_body, report_v2_digest,
 };
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{self, HandoffLayout};
@@ -980,15 +981,59 @@ fn bound_manifest(wire: &WorkerRequestV2) -> Vec<u8> {
 /// the request's pinned head (objects fetched from the source mirror
 /// and the artifact store, exactly as the endpoint's rebuild fetches
 /// them from `source.bundle`), the produced commit carrying the
-/// runtime's `work` files plus every declared `output` on the managed
-/// `work/<work_id>` branch, the full-branch object bundle, and the
-/// `RemoteHandoffV1` manifest the shim writes.
+/// runtime's `work` files on the managed `work/<work_id>` branch, the
+/// full-branch object bundle, and the `RemoteHandoffV1` manifest the
+/// shim writes. The `artifact.json` slot mirrors the reference shim's
+/// produced sweep (#788): it stays out of the produced commit when it
+/// was untracked or manifest-shaped — its bytes ride the collection's
+/// `artifact` member instead — while a tracked non-manifest slot is
+/// repository content and stays.
 fn endpoint_produce(
     rig: &Rig,
     tag: &str,
     wire: &WorkerRequestV2,
     work: &[(&str, &[u8])],
     outputs: &[(&str, &[u8])],
+) -> EndpointProduct {
+    endpoint_produce_with(rig, tag, wire, work, &[], outputs, false)
+}
+
+/// The same produced shape with paths the runtime deleted — the
+/// honest `git rm` work: `add -A` stages the `D` and the produced
+/// commit carries the removal.
+fn endpoint_produce_removing(
+    rig: &Rig,
+    tag: &str,
+    wire: &WorkerRequestV2,
+    work: &[(&str, &[u8])],
+    deletions: &[&str],
+    outputs: &[(&str, &[u8])],
+) -> EndpointProduct {
+    endpoint_produce_with(rig, tag, wire, work, deletions, outputs, false)
+}
+
+/// The pre-#788 produced shape: every declared `output` lands in the
+/// produced commit, including a manifest-shaped slot. Collections
+/// produced this way exercise the coordinator's commit-blob fallback —
+/// they carry no `artifact` member.
+fn endpoint_produce_commit_carried(
+    rig: &Rig,
+    tag: &str,
+    wire: &WorkerRequestV2,
+    work: &[(&str, &[u8])],
+    outputs: &[(&str, &[u8])],
+) -> EndpointProduct {
+    endpoint_produce_with(rig, tag, wire, work, &[], outputs, true)
+}
+
+fn endpoint_produce_with(
+    rig: &Rig,
+    tag: &str,
+    wire: &WorkerRequestV2,
+    work: &[(&str, &[u8])],
+    deletions: &[&str],
+    outputs: &[(&str, &[u8])],
+    commit_manifest: bool,
 ) -> EndpointProduct {
     let ws = rig.root.join(format!("endpoint-ws-{tag}"));
     std::fs::create_dir_all(&ws).unwrap();
@@ -1026,6 +1071,9 @@ fn endpoint_produce(
         }
         std::fs::write(&target, bytes).unwrap();
     }
+    for path in deletions {
+        git(&ws, &["rm", "-q", "--", path]);
+    }
     let mut descriptors = Vec::with_capacity(outputs.len());
     for (path, bytes) in outputs {
         let target = ws.join(path);
@@ -1041,7 +1089,73 @@ fn endpoint_produce(
     }
     descriptors.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     git(&ws, &["add", "-A"]);
-    git(&ws, &["commit", "-qm", "produced artifact manifest"]);
+    if !commit_manifest {
+        // The shim's strip rule: an untracked or manifest-shaped slot
+        // never reaches the produced commit; tracked non-manifest
+        // repository content stays. The slot's class is decided by the
+        // committed HEAD blob — the runtime-writable workspace file
+        // never decides it.
+        let git_out = |args: &[&str]| -> Option<Vec<u8>> {
+            Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+        };
+        let slot_staged =
+            git_out(&["ls-files", "--error-unmatch", "--", "artifact.json"]).is_some();
+        let head_entry_mode =
+            git_out(&["ls-tree", "HEAD", "--", "artifact.json"]).and_then(|out| {
+                String::from_utf8_lossy(&out).lines().find_map(|line| {
+                    let (meta, path) = line.split_once('\t')?;
+                    let mode = meta.split_whitespace().next()?;
+                    (path == "artifact.json").then(|| mode.to_owned())
+                })
+            });
+        let slot_at_head = head_entry_mode.is_some();
+        let head_regular_blob = head_entry_mode
+            .as_deref()
+            .is_some_and(|mode| mode == "100644" || mode == "100755");
+        let head_manifest_shaped = head_regular_blob
+            && git_out(&["cat-file", "-s", "HEAD:artifact.json"])
+                .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+                .is_some_and(|size| size <= 8192)
+            && git_out(&["cat-file", "blob", "HEAD:artifact.json"])
+                .and_then(|b| {
+                    serde_json::from_slice::<serde_json::Value>(&b)
+                        .ok()
+                        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+                })
+                .as_deref()
+                == Some("taisan.worker.artifact/1");
+        if slot_staged && (!slot_at_head || head_manifest_shaped) {
+            git(
+                &ws,
+                &[
+                    "rm",
+                    "-qf",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    "artifact.json",
+                ],
+            );
+        }
+    }
+    // The shim commits only when the index moved — a slot-only sweep
+    // leaves the produced head at the branch start.
+    let dirty = !Command::new("git")
+        .arg("-C")
+        .arg(&ws)
+        .args(["diff", "--cached", "--quiet"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if dirty {
+        git(&ws, &["commit", "-qm", "produced artifact manifest"]);
+    }
     let produced = git(&ws, &["rev-parse", "HEAD"]);
 
     // The full branch — never a thin `base..produced` bundle the
@@ -1187,7 +1301,6 @@ fn done_writer_with_handoff(
 /// InvariantCheck request's `source.bundle` carries as the
 /// `predecessor`/`artifact` head.
 fn predecessor_produced(rig: &Rig, artifact_id: &str, request_id: &str) -> String {
-    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
     // A real remote predecessor's produced commit carries its bound
     // manifest as tracked content — the shape the successor's
     // checkout actually receives, foreign to every later invocation.
@@ -1202,7 +1315,14 @@ fn predecessor_produced(rig: &Rig, artifact_id: &str, request_id: &str) -> Strin
         "claimed_checks": [],
     })
     .to_string();
-    std::fs::write(rig.source.join("artifact.json"), manifest).unwrap();
+    predecessor_produced_with_slot(rig, artifact_id, manifest.as_bytes())
+}
+
+/// The same predecessor whose `artifact.json` slot holds `slot`
+/// bytes instead of a manifest — repository content, not evidence.
+fn predecessor_produced_with_slot(rig: &Rig, artifact_id: &str, slot: &[u8]) -> String {
+    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
+    std::fs::write(rig.source.join("artifact.json"), slot).unwrap();
     git(&rig.source, &["add", "."]);
     git(&rig.source, &["commit", "-qm", "predecessor produced"]);
     let produced = git(&rig.source, &["rev-parse", "HEAD"]);
@@ -1285,8 +1405,17 @@ fn seed_remote_coding(rig: &Rig, tag: &str) -> Seeded {
 /// the artifact store) + a pending remote-bound Fix request repairing
 /// a merge conflict against that produced head.
 fn seed_remote_fix(rig: &Rig, tag: &str) -> (Seeded, String) {
+    seed_remote_fix_with_slot(rig, tag, None)
+}
+
+/// The same remote Fix seed whose predecessor's `artifact.json` slot
+/// carries `slot` bytes — tracked repository content, not a manifest.
+fn seed_remote_fix_with_slot(rig: &Rig, tag: &str, slot: Option<&[u8]>) -> (Seeded, String) {
     let (work_id, execution_id, coding_request_id) = admit(&rig.store, tag);
-    let produced = predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id);
+    let produced = match slot {
+        Some(bytes) => predecessor_produced_with_slot(rig, "inv-prev/artifact.json", bytes),
+        None => predecessor_produced(rig, "inv-prev/artifact.json", &coding_request_id),
+    };
     done_writer_with_handoff(
         &rig.store,
         &work_id,
@@ -1755,9 +1884,9 @@ fn a_remote_coding_run_collects_artifacts_and_emits_the_local_facts() {
     let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
     let wire = wire_request(&rig.store, &seeded.request_id);
 
-    // The endpoint-side run: the runtime's own work plus the bound
-    // artifact.json manifest committed inside the produced commit,
-    // the full-branch bundle, and the shim's handoff manifest.
+    // The endpoint-side run: the runtime's own work in the produced
+    // commit, the bound manifest riding the collection's `artifact`
+    // member, the full-branch bundle, and the shim's handoff manifest.
     let manifest = bound_manifest(&wire);
     let product = endpoint_produce(
         &rig,
@@ -1780,6 +1909,7 @@ fn a_remote_coding_run_collects_artifacts_and_emits_the_local_facts() {
             "col-1",
             &[
                 ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
                 ("objects.bundle", &product.bundle, "git:bundle"),
                 ("report.json", &report, "out/report.json"),
                 ("runtime.log", b"log tail\n", "out/runtime.log"),
@@ -1932,6 +2062,7 @@ fn a_remote_fix_run_collects_the_repaired_artifact() {
             "col-1",
             &[
                 ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
                 ("objects.bundle", &product.bundle, "git:bundle"),
                 ("report.json", &report, "out/report.json"),
                 ("runtime.log", b"log tail\n", "out/runtime.log"),
@@ -1991,7 +2122,9 @@ fn a_remote_fix_run_collects_the_repaired_artifact() {
 /// A remote Fix whose produced commit carries only the manifest
 /// supersede — the runtime repaired nothing — records the same
 /// `nothing_produced` verdict the local `produced == branch_start`
-/// check gives an empty run.
+/// check gives an empty run. The commit-carried slot is the pre-#788
+/// shape; the collection carries no `artifact` member, so the
+/// coordinator resolves the descriptor from the produced blob.
 #[test]
 fn a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced() {
     let rig = rig("fix-manifest-only");
@@ -2008,7 +2141,8 @@ fn a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced() {
     // the predecessor's tracked manifest — `M artifact.json`, no
     // runtime work.
     let manifest = bound_manifest(&wire);
-    let product = endpoint_produce(&rig, "fm1", &wire, &[], &[("artifact.json", &manifest)]);
+    let product =
+        endpoint_produce_commit_carried(&rig, "fm1", &wire, &[], &[("artifact.json", &manifest)]);
     let report = worker_report(
         &seeded.request_id,
         &invocation.id.0,
@@ -2055,12 +2189,251 @@ fn a_remote_fix_producing_only_the_manifest_supersede_is_nothing_produced() {
     assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
 }
 
+/// A remote Fix on a legacy chain whose produced sweep dropped the
+/// predecessor's tracked manifest — the produced delta is only
+/// `D artifact.json` — is the same mechanical no-op the manifest
+/// add/supersede records: `nothing_produced`, never a `Present`
+/// promotion for a run that produced no runtime work. The bound
+/// manifest rides the `artifact` member; the deleted base blob is
+/// manifest-shaped, so the drop is the sweep's supersede, not a
+/// worker change (#788).
+#[test]
+fn a_remote_fix_producing_only_the_slot_drop_is_nothing_produced() {
+    let rig = rig("fix-slot-drop-only");
+    let (seeded, predecessor) = seed_remote_fix(&rig, "remote-fix-slot-drop");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The endpoint produced only the sweep's slot-drop against the
+    // predecessor's tracked manifest-shaped slot.
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fd1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("artifact.json", &manifest, "out/artifact.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["diff", "--name-status", &predecessor, &product.produced]
+        ),
+        "D\tartifact.json",
+        "the produced delta is only the sweep's mechanical slot-drop"
+    );
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// The same slot-drop no-op under a collection produced without the
+/// `artifact` member — the pre-#788 shape — classifies identically:
+/// a deleted manifest-shaped base blob is the sweep's supersede with
+/// or without the channel member.
+#[test]
+fn a_remote_fix_producing_only_the_slot_drop_without_the_member_is_nothing_produced() {
+    let rig = rig("fix-slot-drop-no-member");
+    let (seeded, _predecessor) = seed_remote_fix(&rig, "remote-fix-slot-drop-nomem");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce(&rig, "fn1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![collected(
+        "col-1",
+        &[
+            ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("objects.bundle", &product.bundle, "git:bundle"),
+            ("report.json", &report, "out/report.json"),
+        ],
+    )]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(row.invalid_reason.as_deref(), Some("nothing_produced"));
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Invalid)
+    );
+    assert!(artifact_facts(&rig.store, &seeded.execution_id).is_empty());
+}
+
+/// The slot-drop tolerance binds the *shape* of the deleted base
+/// blob: a tracked `artifact.json` holding repository content — not
+/// a manifest — makes its deletion real work, so the delta falls
+/// through to the per-artifact verdicts. The worker's manifest write
+/// is refused over committed non-manifest content, so the run carries
+/// no `artifact` member and the required slot resolves `Missing` —
+/// the honest verdict for a produced tree that can never hold this
+/// invocation's bound manifest.
+#[test]
+fn a_remote_fix_deleting_tracked_non_manifest_slot_is_real_work() {
+    let rig = rig("fix-drop-content-slot");
+    let (seeded, predecessor) = seed_remote_fix_with_slot(
+        &rig,
+        "remote-fix-drop-content",
+        Some(b"tracked repository content, not a manifest\n"),
+    );
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The runtime's `git rm` of the tracked non-manifest slot is real
+    // work: the manifest write is refused, nothing re-stages the slot,
+    // and `add -A` carries the `D` — no member rides the channel.
+    let product = endpoint_produce_removing(&rig, "fc1", &wire, &[], &["artifact.json"], &[]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "fix",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        git(
+            &rig.handoff_repo,
+            &["diff", "--name-status", &predecessor, &product.produced]
+        ),
+        "D\tartifact.json",
+        "the produced delta is the deletion of tracked content"
+    );
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        None,
+        "a deleted non-manifest slot is real work, never nothing_produced"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Missing],
+        "the refused manifest write leaves the required slot Missing"
+    );
+}
+
 /// The manifest-only classification requires the produced blob to be
 /// *this* invocation's bound manifest: a runtime that overwrote the
 /// predecessor's tracked manifest with non-manifest bytes — and did
 /// nothing else — is real work, so the delta falls through to the
 /// per-artifact verdicts and the slot records the same
-/// `Unfulfillable` the local tracked-collision rule reports.
+/// `Unfulfillable` the local tracked-collision rule reports. The
+/// commit-carried slot is the pre-#788 shape; with no `artifact`
+/// member in the collection the coordinator resolves the descriptor
+/// from the produced blob.
 #[test]
 fn a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable() {
     let rig = rig("fix-nonmanifest-slot");
@@ -2074,7 +2447,8 @@ fn a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable() {
     let wire = wire_request(&rig.store, &seeded.request_id);
 
     let bogus = b"{\"format_version\":\"other/9\",\"staged\":true}";
-    let product = endpoint_produce(&rig, "fn1", &wire, &[], &[("artifact.json", bogus)]);
+    let product =
+        endpoint_produce_commit_carried(&rig, "fn1", &wire, &[], &[("artifact.json", bogus)]);
     let report = worker_report(
         &seeded.request_id,
         &invocation.id.0,
@@ -2132,6 +2506,450 @@ fn a_remote_fix_delta_of_only_a_non_manifest_slot_write_is_unfulfillable() {
         ),
         "the slot records Unfulfillable: {:?}",
         artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// When the collection carries the `artifact` member, a produced tree
+/// that still holds a manifest-shaped slot proves the producing worker
+/// violated the custody contract — a produced manifest is never
+/// committed again (#788). The slot records `Unfulfillable` however
+/// the member's bytes bind.
+#[test]
+fn a_produced_tree_carrying_a_manifest_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-plus-slot");
+    let seeded = seed_remote_coding(&rig, "remote-member-plus-slot");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit still carries the bound manifest — the
+    // legacy shape — while the collection also ships the out member.
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce_commit_carried(
+        &rig,
+        "mp1",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "a commit-carried manifest beside the member is Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// When the collection carries the `artifact` member, a produced tree
+/// holding an opaque blob at the reserved slot is tracked repository
+/// content colliding with the declared slot — the same structural
+/// `Unfulfillable` the local path reports. The member's bound manifest
+/// cannot excuse it: the Worker is untrusted, so a produced slot entry
+/// must never fall through to member evidence as `Present`.
+#[test]
+fn a_produced_tree_carrying_an_opaque_slot_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-plus-opaque-slot");
+    let seeded = seed_remote_coding(&rig, "remote-member-plus-opaque");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit carries opaque bytes at the slot — real
+    // repository content — while the handoff descriptor and the
+    // collected member bind this invocation's manifest.
+    let opaque = b"{\"repo\":\"real content\"}";
+    let product =
+        endpoint_produce_commit_carried(&rig, "os1", &wire, &[("artifact.json", opaque)], &[]);
+    let manifest = bound_manifest(&wire);
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: product.produced.clone(),
+        artifacts: vec![HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: manifest.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &manifest),
+        }],
+    };
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                (
+                    "handoff.json",
+                    &serde_json::to_vec(&handoff).unwrap(),
+                    "out/handoff.json",
+                ),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "a commit-carried opaque slot beside the member is Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// A non-blob entry at the reserved slot — here a directory — is the
+/// same collision: `blob_at` cannot see it, so the custody check must
+/// key on the entry's presence, not on blob shape. A tracked symlink
+/// is already a blob and lands in the opaque class above.
+#[test]
+fn a_produced_tree_carrying_a_slot_directory_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-plus-slot-dir");
+    let seeded = seed_remote_coding(&rig, "remote-member-plus-slotdir");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit carries a directory at the slot path —
+    // `artifact.json/inner.txt` materializes a tree entry — while the
+    // descriptor and member bind the manifest.
+    let product = endpoint_produce_commit_carried(
+        &rig,
+        "sd1",
+        &wire,
+        &[("artifact.json/inner.txt", b"nested\n")],
+        &[],
+    );
+    let manifest = bound_manifest(&wire);
+    let handoff = RemoteHandoffV1 {
+        format_version: REMOTE_HANDOFF_V1_FORMAT.into(),
+        request_id: wire.request_id.clone(),
+        invocation_id: wire.invocation_id.clone(),
+        repository: HandoffRepository {
+            host: wire.repository.host.clone(),
+            repository: wire.repository.repository.clone(),
+        },
+        base_commit: wire.base.object.clone(),
+        produced_commit: product.produced.clone(),
+        artifacts: vec![HandoffArtifact {
+            path: "artifact.json".into(),
+            bytes: manifest.len() as u64,
+            claimed_sha256: sha256_hex("artifact-v1", &manifest),
+        }],
+    };
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                (
+                    "handoff.json",
+                    &serde_json::to_vec(&handoff).unwrap(),
+                    "out/handoff.json",
+                ),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "a commit-carried slot directory beside the member is Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// The `nothing_produced` no-op tolerance is the legacy shape only:
+/// when the collection already carries the `artifact` member, a
+/// produced delta of nothing but the bound manifest is the custody
+/// violation itself — the slot records `Unfulfillable`, never the
+/// `nothing_produced` refusal a member-less collection keeps.
+#[test]
+fn a_manifest_only_delta_alongside_the_member_is_unfulfillable() {
+    let rig = rig("member-manifest-only");
+    let seeded = seed_remote_coding(&rig, "remote-member-manifest-only");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    // The produced commit's only delta is the bound manifest — the
+    // worker violated custody and did nothing else.
+    let manifest = bound_manifest(&wire);
+    let product =
+        endpoint_produce_commit_carried(&rig, "mo1", &wire, &[], &[("artifact.json", &manifest)]);
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    let row = collection_row(&rig.store, &seeded.request_id);
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        None,
+        "a manifest-only delta beside the member is the violation, never nothing_produced"
+    );
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert!(
+        matches!(
+            artifact_facts(&rig.store, &seeded.execution_id).as_slice(),
+            [ArtifactFact::Unfulfillable { .. }]
+        ),
+        "the slot records Unfulfillable: {:?}",
+        artifact_facts(&rig.store, &seeded.execution_id)
+    );
+}
+
+/// A collection produced by a pre-#788 worker — no `artifact` member
+/// and the manifest still carried in the produced commit — resolves
+/// the descriptor from the produced blob under the previous rules:
+/// the bound manifest records `Present` exactly as before.
+#[test]
+fn a_legacy_commit_carried_manifest_still_resolves_from_the_produced_blob() {
+    let rig = rig("legacy-carried");
+    let seeded = seed_remote_coding(&rig, "remote-legacy-carried");
+    let (driver, factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+
+    let manifest = bound_manifest(&wire);
+    let product = endpoint_produce_commit_carried(
+        &rig,
+        "lg1",
+        &wire,
+        &[("src/change.txt", b"changed\n")],
+        &[("artifact.json", &manifest)],
+    );
+    let report = worker_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "coding",
+        "success",
+        "completed",
+        Some(&product.produced),
+    );
+    factory.feed(vec![
+        collected(
+            "col-1",
+            &[
+                ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("objects.bundle", &product.bundle, "git:bundle"),
+                ("report.json", &report, "out/report.json"),
+            ],
+        ),
+        acknowledged(),
+    ]);
+
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged)
+    );
+    assert_eq!(
+        artifact_facts(&rig.store, &seeded.execution_id),
+        vec![ArtifactFact::Present {
+            digest: sha256_hex("artifact-v1", &manifest),
+        }],
+        "the commit-carried bound manifest still resolves Present"
     );
 }
 
@@ -3113,6 +3931,7 @@ fn a_replayed_collection_repairs_lost_artifact_facts() {
         "col-1",
         &[
             ("handoff.json", &product.handoff, "out/handoff.json"),
+            ("artifact.json", &manifest, "out/artifact.json"),
             ("objects.bundle", &product.bundle, "git:bundle"),
             ("report.json", &report, "out/report.json"),
         ],
@@ -3247,6 +4066,7 @@ fn the_remote_handoff_drives_the_claim_check_and_republishes() {
             "col-1",
             &[
                 ("handoff.json", &product.handoff, "out/handoff.json"),
+                ("artifact.json", &manifest, "out/artifact.json"),
                 ("objects.bundle", &product.bundle, "git:bundle"),
                 ("report.json", &report, "out/report.json"),
             ],
@@ -3841,6 +4661,7 @@ fn an_over_bound_collection_delivers_by_chunked_pull() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -3852,8 +4673,18 @@ fn an_over_bound_collection_delivers_by_chunked_pull() {
     ]);
 
     // Pass 1 proves the writer gone; pass 2 runs the inline collect
-    // (incomplete) then the pull's declare/chunk/finalize legs and
-    // the acknowledge — one sweep, as the recorded series mints them.
+    // (incomplete) then the pull's legs up to the per-pass bound; the
+    // journaled resume finishes the pull on pass 3 — the recorded
+    // series mints each leg in order.
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
     drive_remote(
         &rig.store,
         &config(),
@@ -3983,6 +4814,7 @@ fn a_chunked_collect_resume_resends_the_recorded_leg() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -4112,6 +4944,7 @@ fn a_chunked_collect_resume_after_an_unproven_leg() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -4240,6 +5073,7 @@ fn a_chunked_collect_resume_over_journaled_progress() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -4390,6 +5224,7 @@ fn a_conflicting_collect_leg_fences_instead_of_sealing() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -4502,6 +5337,7 @@ fn a_conflicting_replay_on_a_resent_leg_fences() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -4700,12 +5536,13 @@ fn a_limit_exceeded_collect_without_the_capability_fails_the_execution() {
     );
 }
 
-/// e-44 (#670): an Execution that already settled `failed|stopped`
-/// keeps its recorded outcome when a permanent collection refusal
-/// lands afterward. The work-wide time bound recorded `stopping|fail`
-/// before the writer's collection verdict arrived; the late `invalid`
-/// row is durable evidence under its own closed class, never a
-/// rewrite of the already-recorded terminal outcome.
+/// e-44 (#670): an Execution that already settled terminal keeps its
+/// recorded outcome when a permanent collection refusal lands
+/// afterward. The work-wide time bound recorded `stopping|fail` with
+/// its `automatic_time_exhausted` cause (#816) before the writer's
+/// collection verdict arrived; the late `invalid` row is durable
+/// evidence under its own closed class, never a rewrite of the
+/// already-recorded terminal outcome.
 #[test]
 fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
     let rig = rig("late-invalid");
@@ -4715,7 +5552,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
 
     sup.consume_requests(&rig.store, NOW).unwrap();
     // The `automatic_time_exhausted` mint's own shape: the Execution
-    // records `stopping|fail` ahead of the stop proof.
+    // records `stopping|fail` with its cause ahead of the stop proof.
     let exec = rig
         .store
         .transact(|tx| tx.execution(&seeded.execution_id))
@@ -4724,6 +5561,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
     let mut stopping = exec.clone();
     stopping.state = ExecutionState::Stopping;
     stopping.desired_action = Some(DesiredAction::Fail);
+    stopping.stop_cause = Some("automatic_time_exhausted".into());
     rig.store
         .transact(|tx| {
             tx.apply(&Effect::UpdateExecution {
@@ -4732,8 +5570,9 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
             })
         })
         .unwrap();
-    // The bound stop proof settles `failed|stopped` — before the
-    // collect question is ever answered, exactly the e-44 ordering.
+    // The bound stop proof settles `failed|automatic_time_exhausted` —
+    // before the collect question is ever answered, exactly the e-44
+    // ordering.
     drive_remote(
         &rig.store,
         &config(),
@@ -4750,7 +5589,7 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
         .expect("execution row");
     assert_eq!(
         (execution.state, execution.terminal_code.as_deref()),
-        (ExecutionState::Failed, Some("stopped")),
+        (ExecutionState::Failed, Some("automatic_time_exhausted")),
         "the stop proof settles the recorded failure first"
     );
     // The late answer: the endpoint seals the permanent refusal —
@@ -4783,12 +5622,15 @@ fn a_terminal_execution_keeps_its_outcome_past_a_late_limit_exceeded() {
         .expect("execution row");
     assert_eq!(
         (execution.state.clone(), execution.terminal_code.clone()),
-        (ExecutionState::Failed, Some("stopped".to_string())),
+        (
+            ExecutionState::Failed,
+            Some("automatic_time_exhausted".to_string())
+        ),
         "the late refusal never rewrites a terminal outcome: {execution:?}"
     );
     assert_eq!(
         execution.outcome.as_ref().map(|o| o.code.as_deref()),
-        Some(Some("stopped")),
+        Some(Some("automatic_time_exhausted")),
         "the recorded outcome keeps its own cause"
     );
 }
@@ -4833,6 +5675,7 @@ fn a_finished_collect_reclaims_its_scratch_trees() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", vec![7u8; 900_000], "out/runtime.log"),
@@ -4854,6 +5697,7 @@ fn a_finished_collect_reclaims_its_scratch_trees() {
         )
         .unwrap();
     };
+    drive();
     drive();
     drive();
     assert_eq!(
@@ -5054,6 +5898,7 @@ fn a_degenerate_chunk_size_seals_limit_exceeded() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest_req.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log.clone(), "out/runtime.log"),
@@ -5173,13 +6018,14 @@ fn a_large_pull_spreads_its_legs_across_passes() {
         "completed",
         Some(&product.produced),
     );
-    // declare + 4 log chunks + 3 small items + finalize = 9 legs —
-    // one over the per-pass bound.
+    // declare + 4 log chunks + 4 small items + finalize = 10 legs —
+    // two over the per-pass bound.
     let big_log: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
     factory.stage_collection(
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", big_log, "out/runtime.log"),
@@ -5231,7 +6077,7 @@ fn a_large_pull_spreads_its_legs_across_passes() {
         Some(ExecutorCollectionState::Acknowledged),
         "the journaled resume finishes the pull on the next pass"
     );
-    assert_eq!(collect_legs(&factory), 9);
+    assert_eq!(collect_legs(&factory), 10);
     assert_eq!(
         report_classifications(&rig.store, &seeded.execution_id),
         vec!["Success".to_string()]
@@ -5279,6 +6125,7 @@ fn a_dropped_collect_capability_never_sees_a_recorded_leg() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
@@ -5397,6 +6244,7 @@ fn a_permanently_dropped_collect_capability_fences_unanswerable() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
@@ -5491,6 +6339,7 @@ fn a_manifest_violating_chunk_faults_instead_of_sealing() {
         "col-1",
         vec![
             ("handoff.json", product.handoff.clone(), "out/handoff.json"),
+            ("artifact.json", manifest.clone(), "out/artifact.json"),
             ("objects.bundle", product.bundle.clone(), "git:bundle"),
             ("report.json", report.clone(), "out/report.json"),
             ("runtime.log", vec![9u8; 900_000], "out/runtime.log"),
@@ -5556,5 +6405,83 @@ fn a_manifest_violating_chunk_faults_instead_of_sealing() {
         execution.state,
         ExecutionState::Paused,
         "no RepairPause: nothing terminal was recorded"
+    );
+}
+
+/// #772 review: an invalid collection's sealed verdict forces the
+/// rosy claim to `Invalid` — and the refused report's parsed member
+/// claims never persist as durable violated/inconclusive ids. A
+/// report the collection contract refused to adopt contributes no
+/// claim set: the lane owes missing evidence a recheck, not standing
+/// ids derived from rejected input.
+#[test]
+fn a_negative_report_on_an_invalid_collection_persists_no_member_claims() {
+    let rig = rig("invalid-collection-claims");
+    let seeded = seed_remote_invariant_check(&rig, "remote-ic-invalid-claims");
+    let (driver, _factory) =
+        ScriptedFactory::up(vec![prepared(), started(), stopped_exited(INCARNATION, 0)]);
+    let sup = remote_supervisor(&rig, driver.clone());
+    sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW,
+    )
+    .unwrap();
+    let invocation = invocation_for(&rig.store, &seeded.request_id).unwrap();
+    let wire = wire_request(&rig.store, &seeded.request_id);
+    let report = membered_report(
+        &seeded.request_id,
+        &invocation.id.0,
+        &wire.request_digest,
+        "invariant_check",
+        "negative",
+        "violations_found",
+        None,
+        json!([{"id": "no-todo", "verdict": "violates", "refs": []}]),
+    );
+    seed_unrepaired_terminal_collection(
+        &rig,
+        &seeded,
+        "col-1",
+        &[
+            ("report.json", report.as_slice(), "out/report.json"),
+            ("runtime.log", b"log tail\n", "out/runtime.log"),
+        ],
+    );
+    drive_remote(
+        &rig.store,
+        &config(),
+        driver.as_ref(),
+        &sweep_env(&rig),
+        None,
+        NOW + 120,
+    )
+    .unwrap();
+
+    let (classification, violated_ids, inconclusive_ids) =
+        execution_facts(&rig.store, &seeded.execution_id)
+            .into_iter()
+            .find_map(|f| match f {
+                ObservationFact::WorkerReport {
+                    classification,
+                    violated_ids,
+                    inconclusive_ids,
+                    ..
+                } => Some((classification, violated_ids, inconclusive_ids)),
+                _ => None,
+            })
+            .expect("one WorkerReport fact");
+    assert!(
+        matches!(classification, ReportClassification::Invalid { .. }),
+        "the rosy claim falls back to the sealed reason: {classification:?}"
+    );
+    assert!(
+        violated_ids.is_empty() && inconclusive_ids.is_empty(),
+        "the refused report's member claims are never durable: \
+         {violated_ids:?} {inconclusive_ids:?}"
     );
 }

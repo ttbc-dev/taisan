@@ -35,11 +35,12 @@ use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
-    IssueBodyRef, IssueSnapshotBody, RequestBase, RequestBudget, RequiredCapabilities,
-    ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence, ReviewSourceRef,
-    ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence,
-    VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository,
-    WorkerRequestBody, WorkerRequestV2, goal_body_bytes, goal_body_digest,
+    IssueBodyRef, IssueSnapshotBody, REFUSAL_CONSTRAINT_PREFIX, RequestBase, RequestBudget,
+    RequiredCapabilities, ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence,
+    ReviewSourceRef, ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT,
+    VerificationEvidence, VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue,
+    WireRepository, WorkerReportV2, WorkerRequestBody, WorkerRequestV2, goal_body_bytes,
+    goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -712,6 +713,14 @@ struct Durable {
     /// Failed mechanical verification results on the predecessor
     /// artifact — the pre-publication fix evidence.
     failed_verification: Vec<VerificationResult>,
+    /// The still-standing violated invariant ids as
+    /// `(artifact_id, produced, invariant_id)` triples (#772): a
+    /// report-judged violation records no `VerificationResult`, so the
+    /// repair Fix binds these as `invariant`-kind failed evidence
+    /// instead of refusing `evidence_missing`. The artifact is the
+    /// durable row that produced the judged revision — a scope no
+    /// artifact owns cannot honestly bind and is left out.
+    violated_invariants: Vec<(String, String, String)>,
     /// Every recorded verification result on the assessed artifact —
     /// pass, fail, and inconclusive alike — the machine evidence an
     /// InvariantCheck judges from.
@@ -728,6 +737,12 @@ struct Durable {
     /// freshness check instead of letting the spec-recorded token go
     /// stale under a `Matches` gate (#703).
     effective_sources: Vec<(String, String)>,
+    /// The newest producing Invocation's accepted report when it
+    /// carried `commit_screen_refused` (#780): `Some` marks the retry
+    /// context owes the bounded refusal evidence — the retained
+    /// report's CAS id, or `None` when the fact kept no bytes (the
+    /// marker still forwards, its coordinates absent).
+    refusal_evidence: Option<Option<String>>,
 }
 
 fn gather(
@@ -819,6 +834,15 @@ fn gather(
         None
     };
 
+    // The custody-refusal evidence (#780) is producing-lane context
+    // only: Coding and Fix requests scope the newest producing
+    // attempt's accepted report; read-only roles never mint one.
+    let refusal_evidence = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
+        refused_commit_evidence(tx, &work.id)?
+    } else {
+        None
+    };
+
     let needs_predecessor = matches!(
         request.role,
         InvocationRole::Fix | InvocationRole::InvariantCheck | InvocationRole::Review
@@ -834,9 +858,15 @@ fn gather(
         None
     };
 
-    let (target, latest_round, judged_round, failed_verification, verification) = match request.role
-    {
-        InvocationRole::Coding => (None, None, None, vec![], vec![]),
+    let (
+        target,
+        latest_round,
+        judged_round,
+        failed_verification,
+        violated_invariants,
+        verification,
+    ) = match request.role {
+        InvocationRole::Coding => (None, None, None, vec![], vec![], vec![]),
         InvocationRole::Fix => {
             let Some(predecessor) = &predecessor else {
                 return Err(refusal(DispatchRefusal::ArtifactUnavailable {
@@ -848,6 +878,25 @@ fn gather(
                 .into_iter()
                 .filter(|r| r.result == VerificationOutcome::Fail)
                 .collect();
+            // A report-judged invariant violation is repair evidence
+            // too (#772): it records no `VerificationResult`, so the
+            // still-standing negative items — the same scopes the
+            // override disposition discharges — bind as
+            // `invariant`-kind failed evidence below. Each scope names
+            // the artifact that produced its judged revision: an
+            // accepted head and a pending produced are different
+            // artifacts, and the evidence body's `produced` must agree
+            // with the artifact it stamps.
+            let mut violated = Vec::new();
+            for (produced, id) in
+                workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)?
+            {
+                if let Some(artifact_id) =
+                    workloop_core::work::lane_artifact_id_for_produced(tx, &work, &produced)?
+                {
+                    violated.push((artifact_id, produced, id));
+                }
+            }
             let target = workloop_core::work::current_target(tx, &work.id)?;
             let latest_round = tx.latest_round(&work.id)?;
             // The review origin exists only when the current target's
@@ -877,7 +926,7 @@ fn gather(
                 },
                 None => None,
             };
-            (target, latest_round, judged_round, failed, vec![])
+            (target, latest_round, judged_round, failed, violated, vec![])
         }
         InvocationRole::InvariantCheck => {
             let Some(predecessor) = &predecessor else {
@@ -889,12 +938,12 @@ fn gather(
             // verification run on the assessed artifact — pass, fail,
             // and inconclusive — never just the failures.
             let verification = tx.verification_results(predecessor.artifact_id())?;
-            (None, None, None, vec![], verification)
+            (None, None, None, vec![], vec![], verification)
         }
         InvocationRole::Review => {
             let target = workloop_core::work::current_target(tx, &work.id)?;
             let latest_round = tx.latest_round(&work.id)?;
-            (target, latest_round, None, vec![], vec![])
+            (target, latest_round, None, vec![], vec![], vec![])
         }
     };
 
@@ -908,10 +957,81 @@ fn gather(
         latest_round,
         judged_round,
         failed_verification,
+        violated_invariants,
         verification,
         adopted_binding,
         effective_sources,
+        refusal_evidence,
     })
+}
+
+/// The newest producing Invocation's first-accepted WorkerReport fact
+/// when it carried `commit_screen_refused` (#780) — the outer `Some`
+/// marks the refusal, the inner carries the retained report's CAS id
+/// (`None` when the fact kept no bytes). Any other verdict — or no
+/// verdict at all — forwards nothing: the retry binds the freshest
+/// producing outcome, never an older refusal a successor already
+/// consumed. "Newest" is the last Coding/Fix Invocation across the
+/// Work's executions in record order; first-accepted wins inside one
+/// Invocation, the same rule `terminal_report_outcome` reads.
+fn refused_commit_evidence(
+    tx: &dyn ReadView,
+    work_id: &workloop_core::domain::WorkId,
+) -> Result<Option<Option<String>>, StoreError> {
+    let mut newest: Option<Option<Option<String>>> = None;
+    for execution in tx.executions_for_work(work_id)? {
+        let mut accepted: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
+        for observation in tx.observations_for_execution(&execution.id)? {
+            if let ObservationFact::WorkerReport {
+                invocation_id,
+                reason_code,
+                report,
+                ..
+            } = &observation.fact
+            {
+                accepted.entry(invocation_id.0.clone()).or_insert_with(|| {
+                    (reason_code.as_deref() == Some("commit_screen_refused"))
+                        .then(|| report.as_ref().map(|e| e.body_id.clone()))
+                });
+            }
+        }
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            ) {
+                newest = Some(accepted.get(&invocation.id.0).cloned().flatten());
+            }
+        }
+    }
+    Ok(newest.flatten())
+}
+
+/// Render the `commit_screen_refused` retry context (#780): resolve
+/// the retained report body, parse `reason.refusal`, and bound it to
+/// the marked `constraints` entry the worker contract names — or the
+/// bare marker when the fact kept no bytes or the bytes no longer
+/// resolve or parse. The marker still forwards either way: the durable
+/// fact, not the body, is the evidence a refusal happened, and
+/// forwarding context is never a dispatch refusal.
+fn refusal_constraint(
+    bodies: &BodyStore,
+    catalog: &dyn BodyCatalog,
+    body_id: Option<&str>,
+) -> String {
+    let refusal = body_id
+        .and_then(|id| bodies.resolve(catalog, id).ok().flatten())
+        .and_then(|resolved| serde_json::from_slice::<WorkerReportV2>(&resolved.bytes).ok())
+        .and_then(|report| report.reason.refusal);
+    match refusal {
+        Some(refusal) => refusal.constraint_entry(),
+        None => format!(
+            "{REFUSAL_CONSTRAINT_PREFIX} the previous attempt's managed commit was refused — \
+             the staged diff carried credential-shaped literals. The report carried no refusal \
+             evidence; re-check the staged diff for credential-shaped literals before \
+             re-committing."
+        ),
+    }
 }
 
 /// Build the durable v2 request body for one pending `InvocationRequest`.
@@ -976,6 +1096,18 @@ pub fn build_request_body(
     // places and the retained goal digest binds it too. Absent a note
     // the list is the spec's constraints verbatim.
     let mut constraints = durable.spec.payload.constraints.clone();
+    // The custody-refusal evidence (#780) rides the same marked
+    // constraints member the resume note uses — the task's closed
+    // member set admits nothing else, and the entry renders into the
+    // retained goal body, so the retry receives it identically in
+    // both places.
+    if let Some(body_id) = &durable.refusal_evidence {
+        constraints.push(refusal_constraint(
+            &dispatch.bodies,
+            catalog,
+            body_id.as_deref(),
+        ));
+    }
     if let Some(note) = &request.resume_note {
         constraints.push(format!("operator-resume-note: {note}"));
     }
@@ -1174,10 +1306,17 @@ pub fn build_request_body(
                     match origin {
                         Some(o) => o,
                         None => {
-                            if durable.failed_verification.is_empty() {
+                            // A report-judged invariant violation is
+                            // repair evidence too (#772): the settled
+                            // `Negative` items on the produced revision
+                            // bind as `invariant`-kind failed evidence,
+                            // so the resume-routed repair Fix mints
+                            // instead of refusing `evidence_missing`.
+                            let violated = &durable.violated_invariants;
+                            if durable.failed_verification.is_empty() && violated.is_empty() {
                                 return Err(refusal(DispatchRefusal::EvidenceMissing {
                                     detail:
-                                        "no failed verification evidence or current review judgment binds this fix"
+                                        "no failed verification evidence, recorded invariant violation, or current review judgment binds this fix"
                                             .into(),
                                 }));
                             }
@@ -1222,6 +1361,47 @@ pub fn build_request_body(
                                 failed_evidence.push(FailedEvidence {
                                     evidence_id: result.id.clone(),
                                     kind: "verification".into(),
+                                    digest,
+                                });
+                            }
+                            for (artifact_id, produced, invariant_id) in violated {
+                                let body = FailedEvidenceBody {
+                                    format: FAILED_EVIDENCE_FORMAT.into(),
+                                    work_id: durable.work.id.0.clone(),
+                                    artifact_id: artifact_id.clone(),
+                                    evidence_id: format!("invariant:{produced}:{invariant_id}"),
+                                    kind: "invariant".into(),
+                                    requirement: invariant_id.clone(),
+                                    argv: vec![],
+                                    produced: produced.clone(),
+                                    result: "fail".into(),
+                                    output: format!(
+                                        "the invariant check judged {invariant_id} violated on this artifact"
+                                    ),
+                                };
+                                let bytes = body.canonical_bytes();
+                                let digest = body.wire_digest();
+                                let resolved = retain_derived(
+                                    &dispatch.bodies,
+                                    catalog,
+                                    "failed-evidence",
+                                    &digest,
+                                    &bytes,
+                                    now_unix_seconds,
+                                    horizon,
+                                )?;
+                                input_total =
+                                    input_total.saturating_add(resolved.bytes.len() as u64);
+                                if input_total > MAX_INPUT_TOTAL_BYTES {
+                                    return Err(refusal(DispatchRefusal::BodyOversize {
+                                        detail: format!(
+                                            "request inputs exceed {MAX_INPUT_TOTAL_BYTES} bytes total"
+                                        ),
+                                    }));
+                                }
+                                failed_evidence.push(FailedEvidence {
+                                    evidence_id: body.evidence_id.clone(),
+                                    kind: "invariant".into(),
                                     digest,
                                 });
                             }
