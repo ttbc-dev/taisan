@@ -254,9 +254,7 @@ impl ConflictEscalation {
     /// from. An unbindable escalation leaves no marker — nothing
     /// recorded can arm a repair for it.
     pub fn obligation_signature(&self) -> Option<String> {
-        if self.episode.is_none() {
-            return None;
-        }
+        self.episode.as_ref()?;
         serde_json::to_string(self).ok()
     }
 
