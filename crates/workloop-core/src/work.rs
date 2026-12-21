@@ -2634,8 +2634,13 @@ fn decide_resume(
             None => conflict_repair_claim_blocked(tx, work_id)?,
         };
         if let Some(blocker) = blocked {
+            // Every blocker is a re-checkable marker — an extension or
+            // a claim release clears it — so the refusal is transient
+            // (#326): persisting it under the caller's key would replay
+            // the stale refusal after the marker clears instead of
+            // re-evaluating the obligation.
             return Ok((
-                rejected_now(
+                rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
                     Some(work_id.clone()),

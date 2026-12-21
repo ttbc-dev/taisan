@@ -1573,12 +1573,16 @@ fn a_blocked_conflict_obligation_repairs_after_budget_extension_and_resume() {
     )
     .unwrap();
     let CommandDecision::Rejected {
-        reason, evidence, ..
+        reason,
+        evidence,
+        transient,
+        ..
     } = &d
     else {
         panic!("a still-blocked obligation refuses the resume: {d:?}");
     };
     assert_eq!(*reason, RejectionCode::Ineligible);
+    assert!(*transient, "a marker-state refusal persists no decision");
     assert!(
         evidence.iter().any(|e| e.contains("automatic time")),
         "the refusal names the standing blocker: {evidence:?}"
@@ -2014,26 +2018,26 @@ fn a_foreign_claim_blocks_the_obligation_until_the_owner_releases() {
 
     // While the holder's claim stands the resume refuses with the
     // live owner named — arming the repair would write into the Issue
-    // another Work owns.
-    let d = handle_command(
-        &store,
-        &config,
-        &resume_cmd(
-            "resume-foreign-blocked",
-            &work_id,
-            work_version(&store, &work_id),
-            blocked.id.clone(),
-        ),
-        NOW + 1,
-    )
-    .unwrap();
+    // another Work owns. The refusal is transient: a live claim is a
+    // re-checkable marker, so nothing persists under the caller's key.
+    let blocked_resume = resume_cmd(
+        "resume-foreign-blocked",
+        &work_id,
+        work_version(&store, &work_id),
+        blocked.id.clone(),
+    );
+    let d = handle_command(&store, &config, &blocked_resume, NOW + 1).unwrap();
     let CommandDecision::Rejected {
-        reason, evidence, ..
+        reason,
+        evidence,
+        transient,
+        ..
     } = &d
     else {
         panic!("a foreign claim refuses the resume: {d:?}");
     };
     assert_eq!(*reason, RejectionCode::Ineligible);
+    assert!(*transient, "a marker-state refusal persists no decision");
     assert!(
         evidence.iter().any(|e| e.contains("owned by")),
         "the refusal names the live owner: {evidence:?}"
@@ -2045,7 +2049,9 @@ fn a_foreign_claim_blocks_the_obligation_until_the_owner_releases() {
     assert_eq!(still.state, ExecutionState::Paused);
 
     // The owner releases: the resumed obligation admits and takes the
-    // claim for the repair's lifetime.
+    // claim for the repair's lifetime. The verbatim refused command
+    // resubmits under its own key — the transient refusal recorded
+    // nothing, so the replay re-decides against the cleared marker.
     store
         .transact(|tx| {
             tx.apply(&Effect::ReleaseIssueClaims {
@@ -2053,18 +2059,7 @@ fn a_foreign_claim_blocks_the_obligation_until_the_owner_releases() {
             })
         })
         .unwrap();
-    let d = handle_command(
-        &store,
-        &config,
-        &resume_cmd(
-            "resume-foreign-clear",
-            &work_id,
-            work_version(&store, &work_id),
-            blocked.id.clone(),
-        ),
-        NOW + 2,
-    )
-    .unwrap();
+    let d = handle_command(&store, &config, &blocked_resume, NOW + 2).unwrap();
     assert!(
         matches!(d, CommandDecision::Accepted { .. }),
         "resume accepted once the claim clears: {d:?}"
