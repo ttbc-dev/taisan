@@ -58,13 +58,16 @@ The run identity each artifact carries:
 
 - `armed`/`running`: the review Invocation request id
   (`<execution>:inv:<n>`).
-- `settled`: the review request id when resolvable from the verdict's
-  Execution (latest `Review`-role Invocation), else the Execution id;
+- `settled`: the arm-recorded review request id for the same
+  change+head when one exists — the `<execution>:inv:<n>` the
+  `armed`/`running` signals carry — else the verdict's Execution id;
   the sealed round id rides `detail` when one exists.
-- `resolution:<kind>:<cmd>`: the resolved Execution id; `detail`
-  carries the evidence ref — the round and judgment id for
+- `resolution:<kind>:<cmd>`: the resolved Execution id, or the Work
+  id for resolutions that name no Execution
+  (`extend_budget`/`extend_fix_budget`); `detail` carries the evidence
+  ref — the round and judgment id for
   `judge_findings`/`release_judgment`, the command id plus the named
-  record (execution / attention) for the halt resolutions.
+  record (execution / attention / work) for the halt resolutions.
 
 ## 3. The artifacts and their vehicles
 
@@ -83,10 +86,12 @@ contract test covers each artifact type.
   reads `find_comment(marker)`: identical stored body → applied
   no-op; different body → `update_comment` patch; absent →
   `comment_on_pull`; listing failure → `unknown`. The reconcile read
-  treats a marker comment whose stored body differs from the
-  recorded payload as `Indeterminate` — a lost patch and a foreign
-  body are indistinguishable, so the row stays pending and the next
-  pass re-patches.
+  settles a marker comment whose stored body differs from the
+  recorded payload terminal `Failed` — the marker names the one
+  shared status comment, so a different stored body means this
+  obligation's write never landed (an earlier artifact's text
+  survives); the failed vehicle frees the row and the service pass's
+  re-issue re-patches it.
 
 `UpsertComment` requires a comment edit: `GitHubApi::update_comment`
 (`PATCH repos/{slug}/issues/comments/{id}`) joins `comment_on_pull`

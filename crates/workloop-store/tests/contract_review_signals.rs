@@ -1321,3 +1321,86 @@ fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() 
         assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
     }
 }
+
+#[test]
+fn accepted_budget_extensions_commit_resolution_obligations_naming_the_work() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-extend");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "extend-1",
+            CommandBody::ExtendBudget {
+                work_id: work.clone(),
+                expected_work_version: version,
+                additional_seconds: 600,
+                rationale: "keep going".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("extend-budget must be accepted: {decision:?}")
+    };
+    let rows = signals(&store, &work);
+    let row = signal_for(&rows, &format!("resolution:extend_budget:{}", command_id.0));
+    // The extension names no Execution — the run identity falls back
+    // to the Work and the evidence names the updated Work policy,
+    // never a formatted budget string in either slot.
+    assert!(
+        row.body.contains(&format!("run: {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains(&format!("evidence: work {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains("decision: +600 automatic seconds"),
+        "{}",
+        row.body
+    );
+
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "extend-2",
+            CommandBody::ExtendFixBudget {
+                work_id: work.clone(),
+                expected_work_version: version,
+                additional_invocations: 2,
+                rationale: "more fixes".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("extend-fix-budget must be accepted: {decision:?}")
+    };
+    let rows = signals(&store, &work);
+    let row = signal_for(
+        &rows,
+        &format!("resolution:extend_fix_budget:{}", command_id.0),
+    );
+    assert!(
+        row.body.contains(&format!("run: {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains("decision: +2 fix invocations"),
+        "{}",
+        row.body
+    );
+}

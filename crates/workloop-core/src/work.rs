@@ -424,21 +424,23 @@ fn emit_resolution_signal(
             work_id,
             additional_seconds,
             ..
-        } => target_resolution(
+        } => target_resolution_evidence(
             tx,
             work_id,
             "extend_budget",
             &format!("+{additional_seconds} automatic seconds"),
+            &format!("work {}", work_id.0),
         )?,
         CommandBody::ExtendFixBudget {
             work_id,
             additional_invocations,
             ..
-        } => target_resolution(
+        } => target_resolution_evidence(
             tx,
             work_id,
             "extend_fix_budget",
             &format!("+{additional_invocations} fix invocations"),
+            &format!("work {}", work_id.0),
         )?,
         CommandBody::Cancel {
             work_id,
