@@ -303,7 +303,7 @@ A `credential_ref` names a slot, not a secret. Resolution happens once per use a
 | `file:` | `file:/absolute/path` | Absolute path; regular file; owner-only permissions (`0600`, or `0400`) verified before reading; symlinks resolved and rechecked | Reads the file's exact bytes; a permission failure is `credential.unresolvable`, never a weaker read |
 | `command:` | `command:["argv",...]` | Non-empty argv; deterministic executable resolution (absolute path or pinned lookup); no shell | Executes the command in the adapter's trusted context and captures stdout; stderr and exit code bound the failure reason |
 
-Failure classes at resolution: `credential.missing` (slot undefined), `credential.unresolvable` (provider failed — unset variable, unreadable file, nonzero command), `credential.expired` (provider or adapter reports expiry), `credential.actor_mismatch` (resolved identity differs from the bound actor). Every failure is typed and bounded for display; the secret value can never appear in a failure message.
+Failure classes at resolution: `credential.missing` (slot undefined), `credential.unresolvable` (provider failed — unset variable, unreadable file, nonzero command), `credential.expired` (provider or adapter reports expiry), `credential.actor_mismatch` (resolved identity differs from the bound actor). On the review lanes — `review` and `discussion` bindings, the dedicated reviewer identities — the same violation is held and recorded as `reviewer_actor_mismatch`, since review effects publish only under that bound reviewer identity; every other lane keeps the generic class. Every failure is typed and bounded for display; the secret value can never appear in a failure message.
 
 ## Roles and permission matrix
 
@@ -389,7 +389,7 @@ Values are illustrative, not executed evidence.
 | `credential_ref = "file:~/token.txt"` | Load error: `file:` requires an absolute path and `~` is not expanded |
 | `file:` target is `0644` | `credential.unresolvable` at check stage 3; secret never read under weak permissions |
 | Token rotated in place, same actor slug verified by probe | Existing Work and unresolved intents unaffected; next apply resolves the new secret |
-| Reviewer `credential_ref` now resolves to a different actor | `credential.actor_mismatch`; existing Work keeps its original reviewer binding — new binding serves new Work only |
+| Reviewer `credential_ref` now resolves to a different actor | `reviewer_actor_mismatch` (the review-lane name of the actor-mismatch violation); existing Work keeps its original reviewer binding — new binding serves new Work only |
 | `check` on a host with no `bwrap` | Stage 6 fails `runtime.missing` with the isolation primitive named; earlier stages' passes are still reported |
 | `check --probe` reports `push_ref: denied` for the publication actor | Admission of Work requiring `push_ref` will refuse at the admission boundary; nothing was dispatched |
 | Config adds `comment_write` to review requirements mid-Work | Existing Work's saved binding/policy unchanged; the new floor applies to Work accepted afterward |
@@ -426,7 +426,7 @@ Named checks for the configuration contract suite (CF). Planned contract scenari
 | CF-17 | Workspace/state path nesting violation | Refused at check stage 4 |
 | CF-18 | `use = "source"` repo targeted by a publication intent | Refused structurally before any adapter call |
 | CF-19 | Model/runtime version pin vs. observed binary | Mismatch is `runtime.version_mismatch`; loaded config records the pin actually verified |
-| CF-20 | Credential resolving to wrong actor | `credential.actor_mismatch` — never silently rebinds |
+| CF-20 | Credential resolving to wrong actor | `credential.actor_mismatch` (`reviewer_actor_mismatch` on the review lanes) — never silently rebinds |
 | CF-21 | Recovery/retention key invalid in the same file | Same load-error path as other keys; one schema, one validator |
 | CF-22 | Deterministic runtime resolution | `worker.argv` resolution ignores ambient PATH surprises; explicit overrides only |
 | CF-23 | Sanitized example parses | The documented example loads under the same validator |

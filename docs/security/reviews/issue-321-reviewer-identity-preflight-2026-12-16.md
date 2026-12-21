@@ -5,10 +5,12 @@
   exercised-slice re-stamp and this record file itself are the only
   content not covered by the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus five independent
+  `docs/security/audit-checklist.md`, plus ten independent
   shadow-review rounds (verdicts `41b3ca7669b6`, `7ad5561819c7`,
-  `2f6cdd19d9ca`, `d6703c9747e3`, `1c6a217d5476`) — every finding's
-  disposition is recorded below.
+  `2f6cdd19d9ca`, `d6703c9747e3`, `4d075cf2fbcf`, `ca33046bde9a`,
+  `1c6a217d5476`, `f98cde0a9733`, `1bd18e0668c4`, `cee01552d4e3`) —
+  every finding's disposition is recorded below or in its review
+  thread.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs`,
   `crates/workloop-github/src/{probe,credential,gh_cli,adapter,api,lib,
   fixture,sparse_fixture}.rs`, `crates/workloop-core/src/{ports,work,
@@ -25,8 +27,10 @@
 
 - **Review effects publish only under the Work's bound reviewer
   identity.** The review/discussion actor bound at acceptance is what
-  publishes review feedback, inline comments, thread replies, and
-  thread resolves; an outcome attributable to a foreign identity is
+  publishes the lane's mintable effects — review feedback, thread
+  replies, and thread resolves (`inline_comment` has no `HostAction`
+  variant, so no lane mints it); an outcome attributable to a foreign
+  identity is
   the named violation class `reviewer_actor_mismatch` at every
   credential gate and at receipt ingest
   (`supervisor.rs`, `fixture.rs:1763`, `sparse_fixture.rs:552` via
@@ -95,7 +99,7 @@
   capability name outside the closed host vocabulary under ANY role
   (bound or unbound, worker configured or not), refuses config
   resolution — a misspelled floor is never a silently dropped
-  requirement. A named role's floor composes with the structural six
+  requirement. A named role's floor composes with the structural five
   at the gate: a configured capability the probe does not confirm
   refuses the launch naming it (`Installation::capability_floor`,
   `request_v2_dispatch.rs`
@@ -128,33 +132,52 @@
   both fixtures compare via `reviewer_actor_mismatch_reason`, and
   `probe_actor` canonicalizes `read.host_instance` before comparing
   against the bound actor's host.
-- **Verdict `2f6cdd19d9ca` — the preflight hardcoded the structural
-  six and ignored the configured `[capabilities.required].review`
+- **Verdict `2f6cdd19d9ca` — the preflight hardcoded the then-six-item
+  structural floor and ignored the configured `[capabilities.required].review`
   floor; the probe did not prove the pinned host/repository context;
   `check --probe` had no probe backend; the brief file was still in
   the tree** (`supervisor.rs`, `probe.rs`, `main.rs`). **Resolved** —
-  the gate composes the structural six with
+  the gate composes the structural floor with
   `review_capability_floor`; the ambient arm proves the host through
   `client.configured_host_instance()` and the repository through the
   proven credential's read; `check_probe_backend` wires a
   `GithubProbe` per bound github host behind `HostRoutingProbe`; the
   brief file is gone.
 - **Verdict `d6703c9747e3` — the support axis still came from the
-  adapter's `declared_capabilities()`, which omits four of the six
-  review-lane capabilities, so every Review launch refused
+  adapter's `declared_capabilities()`, which omits four of the
+  then-six review-lane capabilities, so every Review launch refused
   `reviewer_permission_unavailable`; and `Installation.
   capabilities_required` was only ever empty — the configured review
   floor had no populated carrier** (`main.rs`, `lib.rs`,
-  `supervisor.rs`). **Resolved** — the wiring now passes
-  `GITHUB_HOST_CAPABILITIES`, the github host's operation vocabulary
-  (the impl commit's stated contract: the support axis is the host's
-  operation vocabulary, not the adapter's outbox intent-admission
-  set), with a contract test pinning the full canonical surface and
-  the adapter surface as its subset; and `capabilities_required` is
-  documented as the record's runtime counterpart of the profile's
+  `supervisor.rs`). **Resolved at that head; the support-axis half
+  superseded.** `capabilities_required` is documented as the
+  record's runtime counterpart of the profile's
   `[capabilities.required]` under the two-file split, with the
-  floor-reaches-gate path test-covered. This record and the
+  floor-reaches-gate path test-covered — that half stands. The
+  support-axis fix landed as host-vocabulary wiring, which verdict
+  `1c6a217d5476` (below) reversed to the adapter's implemented
+  surface: both wirings now pass
+  `GitHubAdapter::declared_capabilities()`, and the host-vocabulary
+  symbol that round introduced no longer exists. This record and the
   `check --probe` doc correction are the docs findings' resolution.
+- **Verdict `4d075cf2fbcf` — no new candidates: both detections were
+  suppressed as duplicates of existing discussion — the
+  `capabilities_required` map accepting unknown role keys/capability
+  names without whole-map validation, and the local Review lane
+  running the reviewer probe ahead of the Execution-readiness gate**
+  (`lib.rs`, `supervisor.rs`). **Resolved** — the whole-map
+  validation landed under `1c6a217d5476` (`workloop_config()`
+  validates every role's list before any worker-argv early return),
+  and `61f62f6e` gates the preflight on launchability so a
+  non-Ready Execution never triggers the probe.
+- **Verdict `ca33046bde9a` — the same whole-map validation gap:
+  `capability_floor` only validated the requested role's list and the
+  runtime only ever asked for `ActorRole::Review`, so unknown
+  capability names under `publication`/`discussion` were silently
+  accepted** (`lib.rs`). **Resolved** — adjudicated under
+  `1c6a217d5476`: the record's whole `capabilities_required` map
+  validates at load with dedicated refusals for unknown role keys
+  and unbound-role capabilities.
 - **Verdict `1c6a217d5476` — the launch gate was wired only for the
   canonical `github.com` host so GHE installs skipped the probe; the
   gate selected only `ActorRole::Review` so a discussion-bound
@@ -178,6 +201,46 @@
   floor, the whole-map refusals, and the GHE routed read. The fifth
   finding (missing security review record) was already resolved —
   this update records the verdict's dispositions.
+- **Verdict `f98cde0a9733` — the preflight's structural floor
+  required `review_feedback`/`inline_comment`/`thread_reply`/
+  `thread_resolve` while `GitHubAdapter::declared_capabilities()`
+  declares none of them, so every github-bound Review launch refused
+  `reviewer_permission_unavailable`** (`supervisor.rs`). **Resolved —
+  as designed.** The floor dropped `inline_comment` (no `HostAction`
+  variant exists for any adapter to implement — HC-OPT-04, floor of
+  five since `61f62f6e`), and the remaining refusals are the
+  completion condition's required fail-closed: a launch whose
+  publish path cannot perform the operations must not start.
+  Recorded under Accepted residues.
+- **Verdict `1bd18e0668c4` — no new candidates: the sole kept-open
+  item was the `reviewer_actor_mismatch` documentation gap**
+  (`docs/installation-config.md`). **Resolved** — folded into the
+  `cee01552d4e3` round below: the configuration contract now names
+  the class in the failure-class paragraph, the reviewer literal
+  example, and CF-20.
+- **Verdict `cee01552d4e3` — the adapter's ambient-identity proof
+  paths stamped `HostActorRef::host` from the intent's or
+  repository's pinned host rather than the transport's
+  `configured_host_instance()`; the `reviewer_actor_mismatch`
+  failure class was undocumented in `installation-config.md`; and
+  this record contradicted itself (structural six vs the shipped
+  five, the host-vocabulary wiring marked resolved after its
+  reversal, inline comments claimed as published effects)**
+  (`adapter.rs`, `docs/installation-config.md`, this record).
+  **Resolved** — all three ambient proof sites (`bind_intent_credential`,
+  the capability probe's ambient arm, and the write receipt's
+  `authenticated_actor`) now stamp `configured_host_instance()`,
+  matching `probe.rs` and the `GitHubApi` contract, so a bound-host/
+  transport-host divergence compares unequal and fails closed; the
+  named-credential lane was already stamped inside
+  `GhCliApi::authenticate`, and the test transport now models the
+  same contract — a seat pinned to a host the transport does not
+  serve is unrecognized, so no fake world can attest a foreign-host
+  identity; the
+  configuration contract names `reviewer_actor_mismatch` in the
+  failure-class paragraph, the reviewer literal example, and CF-20;
+  and this record's current-state claims now match the shipped
+  code.
 
 ## Accepted residues
 

@@ -531,10 +531,19 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         if let Some(value) = &self.active_credential {
-            return Ok(self
-                .credential_seats
-                .get(value)
-                .map(|actor| actor.actor.as_str().to_string()));
+            return match self.credential_seats.get(value) {
+                // A credential is only provable on the host its seat
+                // names — the real transport's `api user` call hits
+                // the configured host, so a foreign-host seat is a
+                // denial here, not an identity.
+                Some(actor) if actor.host == self.configured_host_instance() => {
+                    Ok(Some(actor.actor.as_str().to_string()))
+                }
+                Some(_) => Err(ApiError::Refused {
+                    reason: "the host denies the credential".into(),
+                }),
+                None => Ok(None),
+            };
         }
         Ok(self.viewer_login.clone())
     }
@@ -554,12 +563,17 @@ impl GitHubApi for InMemoryGitHub {
         &mut self,
         credential: &ResolvedCredential,
     ) -> Result<HostActorRef, CredentialError> {
-        self.credential_seats
-            .get(credential.expose())
-            .cloned()
-            .ok_or_else(|| {
-                CredentialError::unresolvable("the host does not recognize the credential")
-            })
+        match self.credential_seats.get(credential.expose()) {
+            // The transport proves identity only on the host it
+            // serves: a seat pinned to another host models a token
+            // this host does not recognize — unresolvable, the same
+            // outcome `GhCliApi::authenticate` produces when the
+            // configured host's `api user` rejects the value.
+            Some(actor) if actor.host == self.configured_host_instance() => Ok(actor.clone()),
+            _ => Err(CredentialError::unresolvable(
+                "the host does not recognize the credential",
+            )),
+        }
     }
 
     fn read_repository(&mut self, repository: &RepositoryRef) -> Result<Option<String>, ApiError> {

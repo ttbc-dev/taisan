@@ -242,9 +242,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // Ambient first — a credential a previous intent left bound
             // must not impersonate the ambient login.
             self.client.set_credential(None);
+            // `gh api user` answers for the transport's own configured
+            // host: the proven host is `configured_host_instance()`,
+            // never the intent's pinned spelling — a login proved on a
+            // different host compares unequal and fails closed instead
+            // of standing in as the bound actor for a foreign host.
             let proven = self.client.viewer().ok().flatten().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             });
@@ -1554,9 +1559,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // ambient identity reports `unknown`, never a
                 // guessed grant.
                 self.client.set_credential(None);
+                // The proven host is the transport's configured
+                // instance — `viewer()` only ever answers for the host
+                // the transport serves; a repository pinned elsewhere
+                // fabricates nothing.
                 let proven = self.client.viewer().ok().flatten().and_then(|login| {
                     HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: host.clone(),
+                        host: self.client.configured_host_instance(),
                         actor,
                     })
                 });
@@ -3630,7 +3639,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let authenticated_actor = viewer.as_ref().ok().and_then(|login| {
             login.as_ref().and_then(|login| {
                 HostActorId::new(login).ok().map(|actor| HostActorRef {
-                    host: intent.host.clone(),
+                    host: self.client.configured_host_instance(),
                     actor,
                 })
             })
