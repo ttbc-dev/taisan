@@ -6627,7 +6627,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             // Recover from workspace + checkpoints + worker-runtime store.
             let workspace = self.workspace_of(&execution.work_id);
-            let mut recovered: Vec<(RequiredArtifact, String, PathBuf)> = Vec::new();
+            let mut recovered: Vec<(RequiredArtifact, String, Vec<PathBuf>)> = Vec::new();
             for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
                 for required in &invocation.required_artifacts {
                     // A declared path has an fs effect only as its
@@ -6638,17 +6638,33 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     else {
                         continue;
                     };
-                    if let Some(dir) = find_artifact(&workspace, &name) {
-                        recovered.push((required.clone(), name, dir));
+                    let dirs = find_artifact_dirs(&workspace, &name);
+                    if !dirs.is_empty() {
+                        recovered.push((required.clone(), name, dirs));
                     }
                 }
             }
             // Promote and evaluate every recovered artifact first: the
             // facts a pass can report decide whether the pass consumed
             // the bounded-recovery policy at all.
+            let invocations = store.transact(|tx| tx.invocations_for_execution(&execution.id))?;
+            // The supersede of root debris belongs to the producing
+            // writer — the latest Coding/Fix Invocation that resolved
+            // `Done`, the same record `assess_completion` reads. Every
+            // other Invocation sharing the required set still reports
+            // its own verdict on the bytes the pass leaves, but letting
+            // a superseded writer promote would flip the workspace out
+            // from under the producing verdict mid-pass (#826).
+            let producing_id = invocations
+                .iter()
+                .rposition(|i| {
+                    matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                        && i.state == InvocationState::Done
+                })
+                .map(|i| invocations[i].id.clone());
             let mut reports: Vec<(InvocationRequest, InvocationId, String, ArtifactFact)> =
                 Vec::new();
-            for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
+            for invocation in &invocations {
                 let request = match store.transact(|tx| tx.request(&invocation.request_id))? {
                     Some(r) => r,
                     None => continue,
@@ -6656,22 +6672,57 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 let v2_manifest = store
                     .transact(|tx| tx.worker_request_body(&invocation.request_id))?
                     .is_some();
-                for (required, name, dir) in &recovered {
+                for (required, name, dirs) in &recovered {
                     if !invocation.required_artifacts.contains(required) {
                         continue;
                     }
                     // Promote into the workspace root so downstream
                     // evidence paths are uniform. A hit already in
                     // the root needs no copy (copying a file onto
-                    // itself truncates it), and a symlinked slot is
-                    // never written through — the fact evaluation
+                    // itself truncates it) — except while the root
+                    // bytes are a manifest bound to another producer:
+                    // that is supersede-able shim debris, never
+                    // repository content, so the run's own stored copy
+                    // replaces it rather than being shadowed by the
+                    // first hit forever (#826). The copy bound to this
+                    // invocation is preferred; absent one, the first
+                    // stored copy that is not itself foreign debris
+                    // still earns its promoted verdict — an opaque
+                    // payload reads `Unfulfillable` on a tracked slot
+                    // exactly like the absent-slot promotion. A stored
+                    // copy that is also foreign debris supersedes
+                    // nothing and is never promoted. A symlinked slot
+                    // is never written through — the fact evaluation
                     // below reports it on its own. The walk covers
                     // every component of the workspace-relative path,
                     // not only the leaf: under a nested declared name
                     // a symlinked ancestor resolves `dest` outside the
                     // workspace just as a leaf link does.
                     let dest = workspace.join(name);
-                    if dir != &workspace
+                    let promote_from = if dirs.first() == Some(&workspace)
+                        && producing_id.as_ref() == Some(&invocation.id)
+                    {
+                        let binding_of = |dir: &PathBuf| {
+                            std::fs::read(dir.join(name))
+                                .map(|bytes| manifest_binding(&bytes, invocation))
+                                .unwrap_or(ManifestBinding::Foreign { producer: None })
+                        };
+                        if matches!(binding_of(&workspace), ManifestBinding::Foreign { .. }) {
+                            dirs.iter()
+                                .skip(1)
+                                .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                                .or_else(|| {
+                                    dirs.iter().skip(1).find(|dir| {
+                                        !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
+                                    })
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        dirs.first()
+                    };
+                    if let Some(dir) = promote_from
                         && !path_has_symlink_component(&workspace, Path::new(name))
                         && std::fs::copy(dir.join(name), &dest).is_err()
                     {
@@ -6688,8 +6739,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // never have observed (#826). Thinner states stay
                     // unreported — recovery is still in flight for
                     // them.
-                    let state = match artifact_fact(&workspace, required, &invocation, v2_manifest)
-                    {
+                    let state = match artifact_fact(&workspace, required, invocation, v2_manifest) {
                         fact @ (ArtifactFact::Present { .. }
                         | ArtifactFact::ManifestDebris { .. }
                         | ArtifactFact::Unfulfillable { .. }) => fact,
@@ -6976,15 +7026,28 @@ pub(crate) fn required_artifacts(request: &InvocationRequest) -> Vec<RequiredArt
 
 /// Whether `name` exists in the workspace root, checkpoints, or the
 /// worker-runtime artifact store. Returns the directory holding it.
+#[cfg(test)]
 fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
-    for dir in [
+    find_artifact_dirs(workspace, name).into_iter().next()
+}
+
+/// Every directory holding `name` — the workspace root, checkpoints,
+/// and the worker-runtime artifact store — in shadowing precedence.
+/// The recovery pass needs the full list: a workspace-root hit that
+/// classifies as supersede-able `ManifestDebris` is replaced by the
+/// run's own stored copy (#826), so the copies behind the root must
+/// stay visible rather than being shadowed by the first hit.
+fn find_artifact_dirs(workspace: &Path, name: &str) -> Vec<PathBuf> {
+    [
         workspace.to_path_buf(),
         workspace.join(".checkpoints"),
         workspace.join(".artifact-store"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|dir| {
         let candidate = dir.join(name);
         let Ok(rel) = candidate.strip_prefix(workspace) else {
-            continue;
+            return false;
         };
         // symlink_metadata, never metadata: a link's target may live
         // outside the workspace, and a found artifact is promoted —
@@ -6995,16 +7058,13 @@ fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
         // component — a link planted at either re-roots the candidate
         // onto host files. Only a non-empty regular file counts.
         if path_has_symlink_component(workspace, rel) {
-            continue;
+            return false;
         }
-        if std::fs::symlink_metadata(&candidate)
+        std::fs::symlink_metadata(&candidate)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false)
-        {
-            return Some(dir);
-        }
-    }
-    None
+    })
+    .collect()
 }
 
 /// Whether any component of the workspace-relative `rel_path` is a

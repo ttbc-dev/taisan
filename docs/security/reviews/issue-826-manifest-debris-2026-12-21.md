@@ -11,7 +11,8 @@
   consult, the `sweep_one` exhaustion hold),
   `crates/workloop-exec/src/supervisor.rs` (`ManifestBinding::Foreign`
   producer retention, the `artifact_fact` tracked-slot split, the
-  `run_recovery_scoped` report filter),
+  `run_recovery_scoped` report filter and debris-supersede promotion
+  via `find_artifact_dirs`),
   `crates/workloop-exec/src/remote_collect.rs` (pattern update for the
   richer `Foreign` variant — behavior unchanged), and the normative
   prose in `docs/worker-protocol.md` / `docs/lifecycle.md` /
@@ -81,7 +82,31 @@ mechanism, not by hope.
   `terminal_report_outcome` mapping (`failure` → `failed`, with the
   standard outstanding-intent drain first; `unavailable` → pause)
   applies, so a parked-on-recovery Execution sees the identical
-  verdict the `reconciliation` park would have produced.
+  verdict the `reconciliation` park would have produced. The deferral
+  arm additionally re-reasons the wait to `reconciliation`
+  (`re_reason_deferred_to_outbox`) so a deferred report settle cannot
+  be outrun by recovery exhaustion — the same handoff the collision
+  deferral already made.
+- **The debris-supersede write never touches repository content or
+  symlinked paths.** `run_recovery_scoped` promotes a stored copy
+  over a workspace-root hit only when the root bytes themselves parse
+  as `taisan.worker.artifact/1` bound to another producer — shim
+  debris, not content — and prefers the copy bound to this
+  Invocation; a stored copy that is itself foreign debris is never
+  promoted. The destination walk re-runs
+  `path_has_symlink_component` on the workspace-relative path before
+  `std::fs::copy`, and `find_artifact_dirs` admits only non-symlink,
+  non-empty regular files inside the workspace tree, so the write can
+  neither follow a planted link nor overwrite bytes the manifest
+  contract did not already name as supersede-able. A Worker that
+  plants manifest-shaped bytes at the slot gets its own store bytes
+  written over them — the consequence stays inside the execution
+  workspace and the promoted payload still faces `artifact_fact`'s
+  bound-manifest/digest gates before it can count as `Present`.
+  Promotion is gated to the producing writer (the latest `Done`
+  Coding/Fix Invocation): superseded Invocations sharing the required
+  set report their verdicts on the settled bytes but never drive a
+  write, so concurrent promote decisions cannot fight over the slot.
 
 ## Findings and dispositions
 

@@ -13725,12 +13725,17 @@ fn a_tracked_foreign_manifest_at_finish_is_recoverable_debris() {
         "debris never records the structural refusal"
     );
 
-    // The debris is supersede-able in fact: once the worktree entry
-    // is gone — the custody hygiene the lane moved to — the same
-    // bounded pass promotes this invocation's bound store copy over
-    // it and reports `Present`, exactly like an absent slot.
-    std::fs::remove_file(ws.join("artifact.json")).unwrap();
+    // The debris is supersede-able in fact: the same bounded pass
+    // promotes this invocation's bound store copy over the tracked
+    // debris — the root entry never needs deleting — and reports
+    // `Present`, exactly like an absent slot.
     sup.run_recovery(&store, NOW + 1).unwrap();
+    assert!(
+        std::fs::read_to_string(ws.join("artifact.json"))
+            .unwrap()
+            .contains(&invocation.id.0),
+        "the bound manifest replaced the foreign debris at the slot"
+    );
     let observations = store
         .transact(|tx| tx.observations_for_execution(&e))
         .unwrap();
@@ -16084,6 +16089,148 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
         exec.terminal_code.as_deref(),
         Some("artifact_unfulfillable"),
         "the deferred refusal, never recovery exhaustion: {exec:?}"
+    );
+}
+
+/// The same lane handoff the collision deferral applies (#826): a
+/// refused writer's terminal report settling behind an outstanding
+/// host write leaves the recovery lane too — an Execution kept on
+/// `artifact_recovery` would keep being selected, burn attempts, and
+/// settle `artifact_recovery_exhausted` ahead of the outbox, masking
+/// the request-level `worker_report_failure` the deferral is holding.
+#[test]
+fn a_deferred_report_failure_leaves_the_recovery_lane() {
+    let root = tmp_root("deferred-report-debris");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-deferred-report-debris",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
+    let (_src, base, newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "inv-current/artifact.json".into(),
+                    invocation_id: inv_current.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(newer.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    park_waiting(&store, &e);
+
+    // A recoverable absence parks the lane; the publish chain then
+    // leaves a delivery-bound intent outstanding — the write the
+    // terminal report settle must defer behind — and a second loss
+    // re-parks the lane.
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &inv_current,
+        ArtifactFact::Present {
+            digest: "ab".repeat(32),
+        },
+        NOW + 1,
+    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the publish chain recorded a push_ref intent");
+    assert_eq!(pending.status, HostActionStatus::Pending);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 2);
+    assert_eq!(
+        execution(&store, &e).waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the re-lost artifact re-parked the Execution on the recovery lane"
+    );
+
+    // The writer's refused terminal report lands: the settle defers
+    // onto the outstanding write — and leaves the recovery lane,
+    // never burning an attempt nor risking an exhaustion settle
+    // ahead of the receipt.
+    record_worker_report(
+        &store,
+        &e,
+        &inv_current,
+        &rid,
+        ReportClassification::Failure {
+            code: "invalid_request".into(),
+        },
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the outstanding host write defers the report failure: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the deferred report settle waits on the outbox, not on recovery: {exec:?}"
+    );
+    assert_eq!(
+        exec.recovery_attempts_used, 0,
+        "a decided request burns no recovery attempt: {exec:?}"
+    );
+
+    // The reconciling receipt lands the request-level outcome the
+    // report carried — never recovery exhaustion.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(exec.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: pending.action_id.clone(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport lost".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Failed);
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the deferred report outcome, never recovery exhaustion: {exec:?}"
     );
 }
 
