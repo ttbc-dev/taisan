@@ -2105,3 +2105,102 @@ fn crash_after_publication_keeps_the_push_receipt_durable() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #312 — a sealed verdict's committed obligation delivers through the
+/// real outbox path: the minted `PostComment` vehicle applies against
+/// the guarded head, and its `CommentPosted` receipt marks the ledger
+/// row `delivered`.
+#[test]
+fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+
+    // The terminal pass verdict commits its publication obligation and
+    // mints the vehicle in the same transaction (#312).
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    assert_eq!(gh.applied(), &["post_comment:test-host/local-repo:cr-1"]);
+    let rows = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        workloop_core::publication::PublicationState::Delivered,
+        "the applied comment receipt settled the obligation"
+    );
+}
+
+/// #312 — a head that already moved refuses the vehicle: the
+/// obligation stays `pending` with the failure recorded, for the
+/// service pass's supersede-or-reissue decision.
+#[test]
+fn a_moved_head_refuses_the_vehicle_and_keeps_the_obligation_pending() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-stale");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    // The remote head moved past the verdict's head before the vehicle
+    // drained.
+    gh.set_head("cr-1", "head-2");
+
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    assert!(gh.applied().is_empty(), "the head guard refused the post");
+    let rows = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        workloop_core::publication::PublicationState::Pending
+    );
+    assert_eq!(rows[0].last_failure.as_deref(), Some("expected head moved"));
+    assert!(
+        rows[0].action_id.is_none(),
+        "the failed vehicle freed the row for re-issue or supersede"
+    );
+}

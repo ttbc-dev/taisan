@@ -462,6 +462,21 @@ pub enum Effect {
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
     },
+    /// Full-row upsert of one review-verdict publication obligation
+    /// (`docs/review-publication.md`, #312). One row per
+    /// `(repository, change_request, head, verdict)` — enforced by the
+    /// `one_publication_per_verdict` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewPublication {
+        publication: crate::publication::ReviewPublication,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable publication-ledger decision row.
+    InsertPublicationDecision {
+        decision: crate::publication::PublicationDecision,
+    },
 }
 
 /// The active installation intake-settings record: the content
@@ -1454,6 +1469,46 @@ pub trait ReadView {
         _repository: &RepositoryRef,
     ) -> Result<Option<EventSequence>, StoreError> {
         Ok(None)
+    }
+
+    /// Every publication obligation for the pair, oldest first —
+    /// verdict-commit dedup and supersede history. Stores without the
+    /// ledger return none.
+    fn publications_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` obligation — the service pass's work list.
+    fn pending_publications(
+        &self,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every obligation the Work's verdicts committed — the
+    /// queryable per-(head, verdict) publication state.
+    fn publications_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn publication_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::publication::ReviewPublication>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only decision rows for one obligation, oldest first.
+    fn publication_decisions(
+        &self,
+        _publication_id: &str,
+    ) -> Result<Vec<crate::publication::PublicationDecision>, StoreError> {
+        Ok(Vec::new())
     }
 
     /// The occurrence set of one sealed round.

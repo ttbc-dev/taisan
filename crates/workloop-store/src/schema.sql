@@ -1,6 +1,6 @@
--- workloop v38 store: current-state tables enforcing structural
+-- workloop v39 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 38` marks the format; a stamped older file with
+-- `PRAGMA user_version = 39` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -75,7 +75,10 @@
 -- cursor the source-refresh queue's least-recently-serviced ordering
 -- reads (#809); v38 adds executions.stop_cause, the typed cause
 -- recorded with a `fail` stop intent so writer-stop settlement names
--- the reason — not the mechanism — as the terminal code (#816).
+-- the reason — not the mechanism — as the terminal code (#816); v39
+-- adds the review_publications durable verdict-publication ledger and
+-- the review_publication_decisions append-only log (#312,
+-- docs/review-publication.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -1006,6 +1009,60 @@ CREATE TABLE IF NOT EXISTS review_repository_service (
     repository TEXT PRIMARY KEY,
     recorded_seq INTEGER NOT NULL
 );
+
+-- The review-verdict publication ledger (#312,
+-- docs/review-publication.md): one durable obligation per
+-- (repository, change_request, head, verdict), committed in the same
+-- transaction as the terminal verdict itself. The row outlives the
+-- outbox intent it names — `action_id` is only the current delivery
+-- vehicle, retried under the next live Execution until the artifact
+-- lands (`delivered`), a newer head's verdict or a head move retires
+-- it (`superseded`), or the bounded re-issue budget exhausts
+-- (`pending` with an `exhausted` decision). `recorded_seq` doubles as
+-- the row's optimistic version, the same contract review_arms
+-- follows.
+CREATE TABLE IF NOT EXISTS review_publications (
+    publication_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    -- The full ChangeRequestRef the artifact targets (JSON).
+    "change" TEXT NOT NULL,
+    -- The head the verdict examined; JSON CommitRevision.
+    head TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('pass','findings','inconclusive')),
+    findings_count INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL,
+    round_id TEXT,
+    marker TEXT NOT NULL,
+    body TEXT NOT NULL,
+    action_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','delivered','superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_failure TEXT,
+    recorded_seq INTEGER NOT NULL,
+    delivered_seq INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_publication_per_verdict
+    ON review_publications (repository, change_request, head, verdict, findings_count);
+CREATE INDEX IF NOT EXISTS review_publications_work
+    ON review_publications (work_id);
+CREATE INDEX IF NOT EXISTS review_publications_pending
+    ON review_publications (state) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS review_publications_action
+    ON review_publications (action_id) WHERE action_id IS NOT NULL;
+
+-- Append-only publication decision log: every verdict commit,
+-- vehicle mint, receipt mark, supersede, re-issue, and bound hit.
+CREATE TABLE IF NOT EXISTS review_publication_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id TEXT NOT NULL REFERENCES review_publications(publication_id),
+    seq INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS review_publication_decisions_pub
+    ON review_publication_decisions (publication_id);
 
 -- Base-revision verification baseline (#693): every declared
 -- verification argv run once on the unmodified base commit, before

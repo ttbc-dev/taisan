@@ -412,6 +412,14 @@ pub struct WorkPolicy {
     /// bound existed decode to the documented default.
     #[serde(default = "default_unavailable_retries")]
     pub unavailable_retries: u32,
+    /// Bounded re-issue budget for one review-verdict publication
+    /// obligation (#312, `docs/review-publication.md`): each failed or
+    /// dead delivery vehicle the service pass replaces debits this
+    /// count, and exhaustion leaves the row `pending` — queryable —
+    /// with an `exhausted` decision recorded. Rows written before the
+    /// bound existed decode to the documented default.
+    #[serde(default = "default_max_review_publication_attempts")]
+    pub max_review_publication_attempts: u32,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
@@ -426,6 +434,10 @@ fn default_unavailable_retries() -> u32 {
     3
 }
 
+fn default_max_review_publication_attempts() -> u32 {
+    8
+}
+
 impl Default for WorkPolicy {
     fn default() -> Self {
         Self {
@@ -438,6 +450,7 @@ impl Default for WorkPolicy {
             automatic_time_limit_seconds: 4 * 3600,
             max_review_arms_per_change: default_max_review_arms_per_change(),
             unavailable_retries: default_unavailable_retries(),
+            max_review_publication_attempts: default_max_review_publication_attempts(),
         }
     }
 }

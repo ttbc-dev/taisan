@@ -13,6 +13,7 @@ pub mod placement;
 pub mod ports;
 pub mod projection;
 pub mod provenance;
+pub mod publication;
 pub mod review;
 pub mod stage;
 pub mod store;

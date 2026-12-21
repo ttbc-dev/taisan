@@ -193,6 +193,10 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         LimitInput::Int(14400)
     );
     assert_eq!(profile.recovery.unavailable_retries, LimitInput::Int(3));
+    assert_eq!(
+        profile.recovery.max_review_publication_attempts,
+        LimitInput::Int(8)
+    );
 
     // Retention defaults (docs/retention-policy.md), including the
     // archive `unlimited` pair.
@@ -727,6 +731,21 @@ fn limit_values_follow_the_approved_policies() {
     let err = parse_profile(&text).unwrap_err();
     assert!(
         err.contains("recovery.unavailable_retries"),
+        "expected the key: {err}"
+    );
+
+    // The publication re-issue bound (#312) refuses zero and
+    // `unlimited` like every recovery limit key.
+    let text = base_profile() + "[recovery]\nmax_review_publication_attempts = 0\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.max_review_publication_attempts"),
+        "expected the key: {err}"
+    );
+    let text = base_profile() + "[recovery]\nmax_review_publication_attempts = \"unlimited\"\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.max_review_publication_attempts"),
         "expected the key: {err}"
     );
 
