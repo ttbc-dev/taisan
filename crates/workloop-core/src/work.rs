@@ -2622,7 +2622,14 @@ fn decide_resume(
         let usage = tx
             .work_usage(work_id)?
             .unwrap_or_else(|| WorkUsage::new(work_id));
-        let blocked = match conflict_repair_budget_blocked(&work, &usage, now_unix_seconds) {
+        // The pause this resume would close is not yet folded into
+        // `human_wait_seconds_total`: charge the still-open span as
+        // human-decision waiting — the same basis `decide_extend_budget`
+        // sizes the extension against and `fire_requeue_intent` gates
+        // on — or the held span itself re-blocks the repair the
+        // operator's extension already cleared.
+        let charged = usage_charging_open_pause(&usage, &execution, now_unix_seconds);
+        let blocked = match conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
             Some(blocker) => Some(blocker),
             None => conflict_repair_claim_blocked(tx, work_id)?,
         };
@@ -6979,7 +6986,10 @@ fn conflict_repair_obligation(
 /// mint-time gate in `trigger_conflict_repair` and the resume-time
 /// re-evaluation of a recorded obligation (#830) share this predicate
 /// so the blocker that escalated the episode is the same one `resume`
-/// re-checks. Returns the blocker description, `None` when both hold.
+/// re-checks. `usage` is the caller's charging basis — a still-open
+/// pause is folded in by `usage_charging_open_pause` so held time is
+/// never billed as automatic. Returns the blocker description, `None`
+/// when both hold.
 fn conflict_repair_budget_blocked(
     work: &Work,
     usage: &WorkUsage,
@@ -7053,7 +7063,15 @@ fn trigger_conflict_repair(
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
-    if let Some(blocker) = conflict_repair_budget_blocked(&work, &usage, now_unix_seconds) {
+    // The Work's still-open pause — when the active Execution holds
+    // one — is human-decision waiting, never automatic usage: evaluate
+    // the bounds on the basis `close_pause_effects` will persist, like
+    // `decide_extend_budget`'s consumed figure and the resume gate.
+    let charged = match tx.active_execution(work_id)? {
+        Some(active) => usage_charging_open_pause(&usage, &active, now_unix_seconds),
+        None => usage,
+    };
+    if let Some(blocker) = conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
         return escalate_conflict(
             tx,
             config,

@@ -1907,3 +1907,113 @@ fn a_paused_executions_conflict_obligation_repairs_on_resume() {
         serde_json::json!(["src/c.rs"])
     );
 }
+
+/// #834 review: the resume re-evaluation reads the automatic-time
+/// bound on the same basis `extend-budget` sizes against — the
+/// still-open pause folded into human-decision waiting — or a held
+/// Work's pause span re-blocks a repair the extension already cleared.
+#[test]
+fn a_resume_reevaluates_against_the_pause_adjusted_automatic_consumption() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "conflict-obligation-pause-basis");
+    finish(&store, &work_id);
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - 5 * 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            Ok(())
+        })
+        .unwrap();
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: Some(rev("base-2")),
+        target_revision: Some(rev("base-2")),
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-pb-1",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/a.rs"],
+        ),
+        NOW,
+    )
+    .unwrap();
+    let blocked = store
+        .transact(|tx| tx.executions_for_work(&work_id))
+        .unwrap()
+        .last()
+        .expect("escalation successor")
+        .clone();
+    assert_eq!(blocked.state, ExecutionState::Paused);
+
+    // The hold sits for two hours before the operator answers: the
+    // extension is sized against the pause-adjusted consumption
+    // (18_000s), so it clears only just. A gate that read the raw
+    // usage — the open pause billed as automatic — would still see
+    // 25_200s spent and refuse the resume the extension cleared.
+    let d = handle_command(
+        &store,
+        &config,
+        &cmd(
+            "extend-tight",
+            CommandBody::ExtendBudget {
+                work_id: work_id.clone(),
+                expected_work_version: work_version(&store, &work_id),
+                additional_seconds: 18_001 - 14_400,
+                rationale: "admit the recorded conflict repair".into(),
+            },
+        ),
+        NOW + 2 * 3600,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "a tight extension clears the pause-adjusted figure: {d:?}"
+    );
+    let d = handle_command(
+        &store,
+        &config,
+        &resume_cmd(
+            "resume-held",
+            &work_id,
+            work_version(&store, &work_id),
+            blocked.id.clone(),
+        ),
+        NOW + 2 * 3600 + 1,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "the held span never bills as automatic: {d:?}"
+    );
+    let armed = store
+        .transact(|tx| tx.execution(&blocked.id))
+        .unwrap()
+        .expect("resumed successor");
+    assert_eq!(armed.state, ExecutionState::Queued);
+    assert_eq!(armed.next_role, Some(InvocationRole::Fix));
+    assert_eq!(
+        armed.input.input["kind"],
+        serde_json::json!("conflict_repair")
+    );
+    let admitted = store
+        .transact(|tx| {
+            workloop_core::work::admit_queued(tx, &config, &blocked.id, NOW + 2 * 3600 + 2)
+        })
+        .unwrap();
+    assert!(admitted.is_some(), "the armed repair admits");
+    assert_eq!(
+        store.transact(|tx| tx.pending_requests()).unwrap().len(),
+        1,
+        "one bounded repair mints"
+    );
+}
