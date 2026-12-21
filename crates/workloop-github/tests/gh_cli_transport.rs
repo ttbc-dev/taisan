@@ -15,8 +15,10 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::adapter::GitHubAdapter;
-use workloop_github::api::{ApiError, GitHubApi};
-use workloop_github::credential::{OsProviders, resolve_credential};
+use workloop_github::api::{ApiError, GitHubApi, PermissionEvidence};
+use workloop_github::credential::{
+    AccessLevel, OsProviders, ResolvedCredential, resolve_credential,
+};
 use workloop_github::gh_cli::GhCliApi;
 
 fn repository() -> RepositoryRef {
@@ -1664,6 +1666,274 @@ esac
     assert!(
         calls(&dir).is_empty(),
         "no attempt ever reached the stub: {}",
+        calls(&dir)
+    );
+}
+
+// -------------------------------------------------------------------
+// App-installation credentials (#836): the minted envelope rides any
+// provider slot (a `file:` one here); the transport proves identity
+// through the GraphQL `viewer` — REST `/user` refuses installation
+// tokens — and answers the grant question from the mint's asserted
+// permission map, verified live where a cheap read exists.
+// -------------------------------------------------------------------
+
+/// Write `contents` as an owner-only credential file under `dir` and
+/// resolve it through the `file:` provider — the same resolution
+/// surface the `command:` mint's envelope lands on.
+fn file_credential(dir: &Path, name: &str, contents: &str) -> ResolvedCredential {
+    let path = dir.join(name);
+    fs::write(&path, contents).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(&path, perms).unwrap();
+    resolve_credential(
+        Some(&CredentialRef::trusted(
+            format!("file:{}", path.display()).as_str(),
+        )),
+        &OsProviders,
+    )
+    .unwrap()
+}
+
+/// The `gh` stub the installation path drives: the GraphQL `viewer`
+/// answers the proven login, the repository read answers scope, and
+/// the cheap per-domain reads answer `[]`. `login` is what `viewer`
+/// reports.
+fn installation_stub(dir: &Path, name: &str, login: &str) -> PathBuf {
+    stub_gh(
+        dir,
+        name,
+        &format!(
+            r#"
+case "$2" in
+  graphql) echo '{{"data":{{"viewer":{{"login":"{login}"}}}}}}' ;;
+  repos/owner/repo) echo '{{"id":1,"full_name":"owner/repo"}}' ;;
+  repos/owner/repo/contents) echo '[]' ;;
+  repos/owner/repo/pulls) echo '[]' ;;
+  repos/owner/repo/issues) echo '[]' ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#
+        ),
+    )
+}
+
+/// A minted-envelope credential proves its actor through the GraphQL
+/// `viewer` — never REST `/user` — and its grant read answers the
+/// mint's asserted map verified live: a domain whose read succeeds
+/// stands, and a domain with no cheap read stands on the assertion.
+#[test]
+fn an_installation_envelope_proves_identity_and_grants() {
+    let dir = tempdir("app-installation");
+    let gh = installation_stub(&dir, "gh", "taisan-review[bot]");
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write","pull_requests":"write","issues":"read","checks":"write"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+
+    let actor = api.authenticate(&credential).unwrap();
+    assert_eq!(actor.actor.as_str(), "taisan-review[bot]");
+
+    api.set_credential(Some(credential));
+    let permissions = api.read_permissions(&repository()).unwrap();
+    assert!(permissions.push, "contents:write is the push grant");
+    assert!(permissions.pull, "a reachable repository proves read");
+    match &permissions.evidence {
+        PermissionEvidence::Installation(domains) => {
+            assert_eq!(domains.get("pull_requests"), Some(&AccessLevel::Write));
+            assert_eq!(domains.get("issues"), Some(&AccessLevel::Read));
+            assert_eq!(
+                domains.get("checks"),
+                Some(&AccessLevel::Write),
+                "a domain with no cheap verifying read stands on the mint's assertion"
+            );
+        }
+        other => panic!("the minted envelope yields installation evidence, not {other:?}"),
+    }
+    assert!(
+        !calls(&dir)
+            .lines()
+            .any(|line| line.starts_with("api user ")),
+        "REST /user is never the installation identity surface: {}",
+        calls(&dir)
+    );
+}
+
+/// A restricted mint map is a definitive grant answer, not unknown:
+/// the read-level domains hold and `contents` without write leaves
+/// the push grant denied.
+#[test]
+fn a_restricted_installation_denies_the_unheld_level() {
+    let dir = tempdir("app-restricted");
+    let gh = installation_stub(&dir, "gh", "taisan-review[bot]");
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"read","pull_requests":"read","issues":"read"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+
+    let permissions = api.read_permissions(&repository()).unwrap();
+    assert!(!permissions.push, "contents:read never authorizes a push");
+    match &permissions.evidence {
+        PermissionEvidence::Installation(domains) => {
+            assert_eq!(domains.get("contents"), Some(&AccessLevel::Read));
+        }
+        other => panic!("expected installation evidence: {other:?}"),
+    }
+}
+
+/// A live refusal on an asserted domain drops it from the verified
+/// map — a revoked or misstated grant does not survive to a
+/// capability answer.
+#[test]
+fn a_refused_domain_read_drops_the_asserted_grant() {
+    let dir = tempdir("app-domain-refused");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo) echo '{"id":1,"full_name":"owner/repo"}' ;;
+  repos/owner/repo/contents) echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
+  repos/owner/repo/pulls) echo '[]' ;;
+  repos/owner/repo/issues) echo '[]' ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#,
+    );
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write","pull_requests":"write","issues":"read"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+
+    let permissions = api.read_permissions(&repository()).unwrap();
+    match &permissions.evidence {
+        PermissionEvidence::Installation(domains) => {
+            assert!(
+                domains.get("contents").is_none(),
+                "a refused live read removes the asserted domain: {domains:?}"
+            );
+            assert_eq!(domains.get("pull_requests"), Some(&AccessLevel::Write));
+        }
+        other => panic!("expected installation evidence: {other:?}"),
+    }
+    assert!(!permissions.push);
+}
+
+/// A repository outside the installation's selection refuses the
+/// scope read — the grant question stays unproven.
+#[test]
+fn an_out_of_scope_repository_refuses_the_installation_read() {
+    let dir = tempdir("app-out-of-scope");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#,
+    );
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+
+    let err = api.read_permissions(&repository()).unwrap_err();
+    assert!(
+        matches!(err, ApiError::Refused { .. }),
+        "an out-of-scope repository is a definite refusal, never unknown grants: {err:?}"
+    );
+}
+
+/// A mint claiming a different actor than the token's proven login is
+/// a malformed credential — `credential.unresolvable`, never a
+/// believed identity.
+#[test]
+fn a_mint_actor_disagreeing_with_the_proven_login_fails() {
+    let dir = tempdir("app-actor-mismatch");
+    let gh = installation_stub(&dir, "gh", "other-app[bot]");
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+
+    let err = api.authenticate(&credential).unwrap_err();
+    assert_eq!(
+        err.code(),
+        "credential.unresolvable",
+        "the mint's claim must yield to the proven actor: {err}"
+    );
+}
+
+/// The asserted expiry is a floor checked before any call is spent:
+/// an already-past `expires_at` is `credential.expired` and the
+/// transport never reaches the stub.
+#[test]
+fn an_expired_installation_assertion_fails_before_any_call() {
+    let dir = tempdir("app-expired");
+    let gh = installation_stub(&dir, "gh", "taisan-review[bot]");
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write"},"expires_at":1}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+
+    let err = api.authenticate(&credential).unwrap_err();
+    assert_eq!(err.code(), "credential.expired", "{err}");
+    assert!(
+        calls(&dir).is_empty(),
+        "the expiry floor refuses before spending a host call: {}",
+        calls(&dir)
+    );
+}
+
+/// A bare `ghs_` token with no mint assertion still proves its
+/// identity through the GraphQL `viewer` — but the grant question is
+/// honestly unproven: the token's own permission set has no
+/// introspection surface, so the read reports the unproven evidence
+/// shape rather than all-false collaborator bits.
+#[test]
+fn a_bare_installation_token_proves_identity_not_grants() {
+    let dir = tempdir("app-bare-token");
+    let gh = installation_stub(&dir, "gh", "taisan-review[bot]");
+    let credential = file_credential(&dir, "app-token", "ghs_bare_token");
+    assert!(credential.is_installation_credential());
+    assert!(credential.installation_assertion().is_none());
+    let mut api = GhCliApi::with_gh(gh);
+
+    let actor = api.authenticate(&credential).unwrap();
+    assert_eq!(actor.actor.as_str(), "taisan-review[bot]");
+
+    api.set_credential(Some(credential));
+    let permissions = api.read_permissions(&repository()).unwrap();
+    assert!(
+        matches!(
+            permissions.evidence,
+            PermissionEvidence::InstallationUnproven
+        ),
+        "no assertion means no provable grants: {permissions:?}"
+    );
+    assert!(
+        !calls(&dir)
+            .lines()
+            .any(|line| line.starts_with("api repos/")),
+        "an unproven installation spends no repository read: {}",
         calls(&dir)
     );
 }

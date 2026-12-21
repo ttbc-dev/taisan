@@ -36,14 +36,14 @@
 //! window between the read and the PATCH can still be overwritten when
 //! the new head remains a descendant.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use workloop_core::identity::{
     ChangeRequestId, HostActorId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
@@ -52,10 +52,10 @@ use workloop_core::identity::{
 use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::api::{
-    ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment, RemoteIssue,
+    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
 };
-use crate::credential::{CredentialError, ResolvedCredential};
+use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
 /// Default per-call ceiling for one `gh` subprocess. A hung transport
 /// must not stall the adapter loop forever.
@@ -191,7 +191,35 @@ pub struct GhCliApi {
     /// authenticates under the declared credential rather than `gh`'s
     /// ambient login. `None` keeps the ambient identity.
     credential: Option<ResolvedCredential>,
+    /// The class the bound credential belongs to (#836) — the
+    /// permission read's vocabulary depends on it: collaborator bits
+    /// for user-class credentials, the mint's verified domain map for
+    /// App installations. `Ambient` means the ambient identity whose
+    /// class `viewer` determines once it proves a login.
+    credential_class: CredentialClass,
     read_deadline: Option<Instant>,
+}
+
+/// The credential class a permission read answers under (#836).
+/// Installation access tokens cannot answer REST `/user` and carry no
+/// collaborator `permissions` object, so the two classes read
+/// different surfaces.
+#[derive(Debug)]
+enum CredentialClass {
+    /// The ambient credential — class unknown until `viewer` proves
+    /// the login; reads use the collaborator vocabulary until then.
+    Ambient,
+    /// A user-class credential (PAT, OAuth, user token) or any bound
+    /// credential that is not installation-class.
+    Collaborator,
+    /// An App-installation credential carrying the mint's grant
+    /// assertion.
+    Installation(InstallationAssertion),
+    /// An App-installation credential without a minted assertion —
+    /// a bare `ghs_` token or a proven `[bot]` ambient identity. The
+    /// token's own permission set is not introspectable, so no grant
+    /// is provable.
+    InstallationUnproven,
 }
 
 impl GhCliApi {
@@ -205,6 +233,7 @@ impl GhCliApi {
             pull_numbers: HashMap::new(),
             hostname: None,
             credential: None,
+            credential_class: CredentialClass::Ambient,
             read_deadline: None,
         }
     }
@@ -220,6 +249,7 @@ impl GhCliApi {
             pull_numbers: HashMap::new(),
             hostname: None,
             credential: None,
+            credential_class: CredentialClass::Ambient,
             read_deadline: None,
         }
     }
@@ -789,6 +819,116 @@ impl GhCliApi {
         Err(classify_push(&output))
     }
 
+    /// `gh api graphql` for the `viewer{login}` identity read (#836) —
+    /// the one self-identity surface every credential class answers:
+    /// PATs and OAuth tokens get their user login back, App
+    /// installation tokens get `<app-slug>[bot]` (REST `/user` refuses
+    /// them with `Resource not accessible by integration`). The login
+    /// is the proven actor, never a claimed one.
+    fn graphql_viewer(
+        &self,
+        token_override: Option<&ResolvedCredential>,
+    ) -> Result<String, ApiError> {
+        let args = vec![
+            "graphql".to_string(),
+            "-f".to_string(),
+            "query={viewer{login}}".to_string(),
+        ];
+        let output = self.run_as(&args, None, token_override)?;
+        if !output.success {
+            return Err(self.classify_err("graphql", &output));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
+                reason: format!("gh api graphql: unparseable response: {e}"),
+            })?;
+        value
+            .pointer("/data/viewer/login")
+            .and_then(|v| v.as_str())
+            .map(|login| login.to_string())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "gh api graphql: viewer response missing login".into(),
+            })
+    }
+
+    /// The proven `HostActorRef` for a login the identity reads
+    /// answered — paired with the transport's configured host, never
+    /// the request's spelling.
+    fn actor_for_login(&self, login: String) -> Result<HostActorRef, CredentialError> {
+        let actor = HostActorId::new(login).map_err(|_| {
+            CredentialError::unresolvable("the host reports an unparseable identity")
+        })?;
+        Ok(HostActorRef {
+            host: self.configured_host_instance(),
+            actor,
+        })
+    }
+
+    /// The grant read for an App-installation credential (#836): the
+    /// pinned repository's own read is the scope proof — a repository
+    /// outside the token's installation selection refuses — and the
+    /// mint's asserted domains are verified live where a cheap
+    /// no-side-effect read exists (`contents`, `pull_requests`,
+    /// `issues`; `metadata` is implicit in the repository read). A
+    /// domain whose live read is refused is dropped — the assertion
+    /// was minted moments ago, but a revoked or misstated grant must
+    /// not survive to a capability answer. Domains without a cheap
+    /// verifying read stand on the assertion alone: the mint observed
+    /// them in the `access_tokens` response, and the provider's stdout
+    /// is the same trusted channel the token itself arrived on.
+    fn read_installation_permissions(
+        &self,
+        repository: &RepositoryRef,
+        assertion: &InstallationAssertion,
+    ) -> Result<RepositoryPermissions, ApiError> {
+        let slug = Self::slug(repository)?;
+        // Scope + validity: the pinned repository must answer under
+        // the token itself. A 404/403 here is the out-of-scope signal
+        // — `api` surfaces it as `Refused`, which callers record as
+        // unknown grants, never a guessed permission.
+        self.api("GET", &format!("repos/{slug}"), None)?;
+        let mut domains = BTreeMap::new();
+        for (domain, level) in &assertion.permissions {
+            let endpoint = match domain.as_str() {
+                "contents" => Some(format!("repos/{slug}/contents")),
+                "pull_requests" => Some(format!("repos/{slug}/pulls")),
+                "issues" => Some(format!("repos/{slug}/issues")),
+                _ => None,
+            };
+            let Some(endpoint) = endpoint else {
+                domains.insert(domain.clone(), *level);
+                continue;
+            };
+            let args = vec![
+                endpoint.clone(),
+                "--method".to_string(),
+                "GET".to_string(),
+                "-f".to_string(),
+                "state=all".to_string(),
+                "-f".to_string(),
+                "per_page=1".to_string(),
+            ];
+            let output = self.run_as(&args, None, None)?;
+            if output.success {
+                domains.insert(domain.clone(), *level);
+                continue;
+            }
+            match output.http_status {
+                // A definite refusal is revocation evidence — the
+                // domain drops out of the verified map.
+                Some(status) if (400..500).contains(&status) => {}
+                _ => return Err(self.classify_err(&endpoint, &output)),
+            }
+        }
+        Ok(RepositoryPermissions {
+            push: domains
+                .get("contents")
+                .is_some_and(|level| *level >= AccessLevel::Write),
+            pull: true,
+            evidence: PermissionEvidence::Installation(domains),
+        })
+    }
+
     /// `gh api graphql` — the one GraphQL call the REST surface cannot
     /// express: resolving a change-request node id to its pull number
     /// *and* confirming the node lives in this repository.
@@ -1190,6 +1330,15 @@ fn marker_envelope(marker: &str) -> String {
     format!("<!-- {marker} -->")
 }
 
+/// Current unix time in seconds — the asserted-expiry floor the
+/// minted-envelope check applies before spending a host call.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl GitHubApi for GhCliApi {
     fn configured_host_instance(&self) -> HostInstanceId {
         HostInstanceId::trusted(canonical_host_instance(
@@ -1198,16 +1347,44 @@ impl GitHubApi for GhCliApi {
     }
 
     fn viewer(&mut self) -> Result<Option<String>, ApiError> {
-        let user = self.api("GET", "user", None)?;
-        match user.get("login").and_then(|v| v.as_str()) {
-            Some(login) => Ok(Some(login.to_string())),
-            None => Err(ApiError::Unknown {
-                reason: "gh api user: response missing login".into(),
-            }),
+        // `/user` is the REST identity read; a credential class the
+        // REST surface refuses — App installation tokens among them —
+        // still answers GraphQL's `viewer`, the other proven-identity
+        // surface (#836).
+        let login = match self.api("GET", "user", None) {
+            Ok(user) => user
+                .get("login")
+                .and_then(|v| v.as_str())
+                .map(|login| login.to_string())
+                .ok_or_else(|| ApiError::Unknown {
+                    reason: "gh api user: response missing login".into(),
+                })?,
+            Err(_) => self.graphql_viewer(None)?,
+        };
+        // The ambient identity's class is what the proven login shows:
+        // a `[bot]` actor is an App installation identity whose grant
+        // set the collaborator permission read cannot answer.
+        if self.credential.is_none() {
+            self.credential_class = if login.ends_with("[bot]") {
+                CredentialClass::InstallationUnproven
+            } else {
+                CredentialClass::Collaborator
+            };
         }
+        Ok(Some(login))
     }
 
     fn set_credential(&mut self, credential: Option<ResolvedCredential>) {
+        self.credential_class = match &credential {
+            Some(credential) => match credential.installation_assertion() {
+                Some(assertion) => CredentialClass::Installation(assertion.clone()),
+                None if credential.is_installation_credential() => {
+                    CredentialClass::InstallationUnproven
+                }
+                None => CredentialClass::Collaborator,
+            },
+            None => CredentialClass::Ambient,
+        };
         self.credential = credential;
     }
 
@@ -1215,24 +1392,59 @@ impl GitHubApi for GhCliApi {
         &mut self,
         credential: &ResolvedCredential,
     ) -> Result<HostActorRef, CredentialError> {
+        let unverifiable =
+            || CredentialError::unresolvable("the host denies or cannot verify the credential");
+        if credential.is_installation_credential() {
+            // The mint's asserted expiry is a floor checked before any
+            // call is spent; the live read below stays authoritative.
+            if let Some(expires_at) = credential
+                .installation_assertion()
+                .and_then(|assertion| assertion.expires_at_unix)
+                && expires_at <= unix_now()
+            {
+                return Err(CredentialError::expired(
+                    "the minted token's asserted expiry has passed",
+                ));
+            }
+            // Installation tokens cannot answer REST `/user`; the
+            // GraphQL `viewer` is their proven-identity surface —
+            // it answers `<app-slug>[bot]` under the candidate token
+            // itself, never the bound or ambient credential.
+            let login = self
+                .graphql_viewer(Some(credential))
+                .map_err(|_| unverifiable())?;
+            // The mint's actor claim is checked against the proven
+            // login: an assertion naming a different app is a
+            // malformed credential, not a different binding.
+            if let Some(assertion) = credential.installation_assertion()
+                && assertion.actor != login
+            {
+                return Err(CredentialError::unresolvable(
+                    "the mint's claimed actor disagrees with the credential's proven actor",
+                ));
+            }
+            return self.actor_for_login(login);
+        }
         // `gh api user` under the candidate token — never the bound
         // credential and never `gh`'s ambient login — answers which
-        // actor the resolved value acts as.
-        let user = self
-            .api_as("GET", "user", None, Some(credential))
-            .map_err(|_| {
-                CredentialError::unresolvable("the host denies or cannot verify the credential")
-            })?;
-        let login = user
-            .get("login")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| CredentialError::unresolvable("gh api user: response missing login"))?;
-        let actor = HostActorId::new(login)
-            .map_err(|_| CredentialError::unresolvable("gh api user: unparseable login"))?;
-        Ok(HostActorRef {
-            host: self.configured_host_instance(),
-            actor,
-        })
+        // actor the resolved value acts as. A REST refusal falls to
+        // the GraphQL `viewer` once: a credential the `/user` surface
+        // cannot read may still prove its identity there, and the
+        // proven login is the evidence either way.
+        match self.api_as("GET", "user", None, Some(credential)) {
+            Ok(user) => {
+                let login = user.get("login").and_then(|v| v.as_str()).ok_or_else(|| {
+                    CredentialError::unresolvable("gh api user: response missing login")
+                })?;
+                self.actor_for_login(login.to_string())
+            }
+            Err(_) => {
+                let login = self
+                    .graphql_viewer(Some(credential))
+                    .map_err(|_| unverifiable())?;
+                self.actor_for_login(login)
+            }
+        }
     }
 
     fn read_repository(&mut self, repository: &RepositoryRef) -> Result<Option<String>, ApiError> {
@@ -1251,19 +1463,39 @@ impl GitHubApi for GhCliApi {
         &mut self,
         repository: &RepositoryRef,
     ) -> Result<RepositoryPermissions, ApiError> {
-        let slug = Self::slug(repository)?;
-        let repo = self.api("GET", &format!("repos/{slug}"), None)?;
-        // Absent bits are not granted: only an explicit `true` in the
-        // host's own permissions object authorizes a capability.
-        let bit = |name: &str| {
-            repo.pointer(&format!("/permissions/{name}"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-        };
-        Ok(RepositoryPermissions {
-            push: bit("push"),
-            pull: bit("pull"),
-        })
+        match &self.credential_class {
+            CredentialClass::Installation(assertion) => {
+                let assertion = assertion.clone();
+                self.read_installation_permissions(repository, &assertion)
+            }
+            // An installation credential without the mint's assertion
+            // cannot answer the grant question — the token's own
+            // permission set has no introspection surface — so the
+            // read reports the unproven evidence shape rather than the
+            // all-false collaborator bits a `ghs_` token's repository
+            // read would carry.
+            CredentialClass::InstallationUnproven => Ok(RepositoryPermissions {
+                evidence: PermissionEvidence::InstallationUnproven,
+                ..RepositoryPermissions::default()
+            }),
+            CredentialClass::Ambient | CredentialClass::Collaborator => {
+                let slug = Self::slug(repository)?;
+                let repo = self.api("GET", &format!("repos/{slug}"), None)?;
+                // Absent bits are not granted: only an explicit `true`
+                // in the host's own permissions object authorizes a
+                // capability.
+                let bit = |name: &str| {
+                    repo.pointer(&format!("/permissions/{name}"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                };
+                Ok(RepositoryPermissions {
+                    push: bit("push"),
+                    pull: bit("pull"),
+                    evidence: PermissionEvidence::Collaborator,
+                })
+            }
+        }
     }
 
     fn read_branch(

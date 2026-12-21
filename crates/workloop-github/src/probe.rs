@@ -4,10 +4,11 @@
 //! `check --probe` can ask the same questions before any effect.
 //!
 //! Every answer is proven, never configured: the identity read is the
-//! transport's own `user` answer under the role's credential slot —
+//! transport's own proven login under the role's credential slot —
 //! `default` (or an absent slot) means the ambient login — and the
-//! grant axis reads repository permission bits under that same
-//! credential only when it provably authenticates as the bound actor.
+//! grant axis reads the credential class's permission evidence under
+//! that same credential only when it provably authenticates as the
+//! bound actor.
 //! A slot that cannot resolve, a credential acting as a foreign
 //! identity, or a permission read the host fails all report
 //! `unknown`: unconfirmed is never granted.
@@ -28,7 +29,7 @@ use workloop_core::ports::{
     IdentityRead, ObservedIdentity, ProbePort,
 };
 
-use crate::adapter::capability_needs_write;
+use crate::adapter::capability_grant;
 use crate::api::{GitHubApi, RepositoryPermissions};
 use crate::credential::{CredentialProviders, ResolvedCredential, resolve_credential};
 
@@ -315,17 +316,17 @@ impl<C: GitHubApi> ProbePort for GithubProbe<C> {
                         Some(_) => CapabilitySupport::Unsupported,
                         None => CapabilitySupport::Unknown,
                     },
-                    grant: match (capability, permissions) {
+                    grant: match (capability, &permissions) {
                         (Some(capability), Some(permissions)) => {
-                            let granted = if capability_needs_write(&capability) {
-                                permissions.push
-                            } else {
-                                permissions.pull
-                            };
-                            if granted {
-                                CapabilityGrant::Allowed
-                            } else {
-                                CapabilityGrant::Denied
+                            match capability_grant(&capability, permissions) {
+                                Some(true) => CapabilityGrant::Allowed,
+                                Some(false) => CapabilityGrant::Denied,
+                                // A proven credential whose grant set
+                                // is not provable — an installation
+                                // token without a mint assertion —
+                                // reports `unknown`, never a guessed
+                                // allow or deny (#836).
+                                None => CapabilityGrant::Unknown,
                             }
                         }
                         _ => CapabilityGrant::Unknown,

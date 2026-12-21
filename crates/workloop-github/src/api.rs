@@ -25,7 +25,7 @@ use workloop_core::identity::{
 use workloop_core::mergeability::MergeabilityState;
 use workloop_core::observation::{CheckConclusion, IssueState};
 
-use crate::credential::{CredentialError, ResolvedCredential};
+use crate::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
 /// One transport-level failure of a GitHub API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub enum ApiError {
 /// `unknown`, never a guessed grant.
 /// `Default` is no access: a transport that cannot answer must
 /// never default to a grant.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RepositoryPermissions {
     /// Write-level access: ref updates, change-request writes,
     /// comments, and review/thread mutations.
@@ -53,6 +53,38 @@ pub struct RepositoryPermissions {
     /// Read-level access: repository, branch, change-request, review,
     /// check, and issue reads.
     pub pull: bool,
+    /// Which permission vocabulary the bits came from (#836).
+    /// `Collaborator` — the repository `permissions` object a
+    /// user-class credential's read reports; the coarse `push`/`pull`
+    /// split is authoritative.
+    /// `Installation(domains)` — a minted App installation token's
+    /// verified per-domain grants; `push`/`pull` carry the coarse
+    /// projection (`pull` = the repository read succeeded,
+    /// `push` = `contents:write|admin`), and the per-capability grant
+    /// consults the domain map.
+    /// `InstallationUnproven` — an installation credential without a
+    /// minted grant assertion: the host offers no no-side-effect read
+    /// of the token's own permissions, so every capability grant is
+    /// `unknown` — never a guessed allow and never a guessed deny.
+    pub evidence: PermissionEvidence,
+}
+
+/// Where a [`RepositoryPermissions`] answer's grant evidence comes
+/// from — the collaborator permission bits a user-class credential's
+/// repository read reports, or the verified domain map of an
+/// App-installation credential.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PermissionEvidence {
+    /// The repository `permissions` object — `push`/`pull` are the
+    /// whole answer.
+    #[default]
+    Collaborator,
+    /// The installation token's effective permission domains,
+    /// verified at read time.
+    Installation(std::collections::BTreeMap<String, AccessLevel>),
+    /// The credential is installation-class but carried no grant
+    /// assertion — nothing about its grant set is provable.
+    InstallationUnproven,
 }
 
 /// Whether the host lists the pull request as open. A closed pull is

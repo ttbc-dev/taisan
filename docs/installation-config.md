@@ -303,6 +303,16 @@ A `credential_ref` names a slot, not a secret. Resolution happens once per use a
 | `file:` | `file:/absolute/path` | Absolute path; regular file; owner-only permissions (`0600`, or `0400`) verified before reading; symlinks resolved and rechecked | Reads the file's exact bytes; a permission failure is `credential.unresolvable`, never a weaker read |
 | `command:` | `command:["argv",...]` | Non-empty argv; deterministic executable resolution (absolute path or pinned lookup); no shell | Executes the command in the adapter's trusted context and captures stdout; stderr and exit code bound the failure reason |
 
+Any provider may also answer a single JSON **credential envelope** instead of a bare token. The envelope is the minted-credential form for GitHub App installation tokens (#836): an installation token cannot answer REST `/user` and cannot introspect its own permission set, so the mint ships the grant set it observed in the `access_tokens` response beside the secret:
+
+```json
+{"kind":"github_app_installation","token":"ghs_…",
+ "actor":"<app-slug>[bot]","permissions":{"contents":"write","pull_requests":"write"},
+ "expires_at":<unix-seconds>}
+```
+
+`kind` must be `github_app_installation` exactly; `actor` is the claimed `<app-slug>[bot]` identity; `permissions` maps GitHub App permission domains to `read`/`write`/`admin`; `expires_at` is an optional unix-seconds floor. A resolved value that starts with `{` claims the envelope form — a malformed envelope is `credential.unresolvable`, never repaired into a bare token. The assertion travels only inside the resolved credential: the adapter proves identity live (GraphQL `viewer` answers `<app-slug>[bot]` for installation tokens) and proves repository scope under the token, cross-checks the claimed actor against the proven login, and verifies asserted permission domains against cheap live reads where one exists. A bare `ghs_` token resolves but carries no grant assertion — its permissions probe honestly reports `unknown`, never a guessed grant. `scripts/s1/mint-app-token.py` is the reference mint.
+
 Failure classes at resolution: `credential.missing` (slot undefined), `credential.unresolvable` (provider failed — unset variable, unreadable file, nonzero command), `credential.expired` (provider or adapter reports expiry), `credential.actor_mismatch` (resolved identity differs from the bound actor). On the review lanes — `review` and `discussion` bindings, the dedicated reviewer identities — the same violation is held and recorded as `reviewer_actor_mismatch`, since review effects publish only under that bound reviewer identity; every other lane keeps the generic class. Every failure is typed and bounded for display; the secret value can never appear in a failure message.
 
 ## Roles and permission matrix

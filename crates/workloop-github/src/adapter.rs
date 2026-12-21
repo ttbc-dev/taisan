@@ -67,11 +67,11 @@ use workloop_core::work::{
 };
 
 use crate::api::{
-    ApiError, GitHubApi, PullState, RemoteMergeability, RemotePull, RemoteReview,
-    RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteMergeability, RemotePull,
+    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
 };
 use crate::credential::{
-    CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
+    AccessLevel, CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
 };
 
 /// Which credential a capability probe binds before reading
@@ -1635,7 +1635,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         CapabilityState::Denied
                     },
                     authorization: if permissions.is_some() && scoped_refresh {
-                        capability_authorization(*capability, permissions)
+                        capability_authorization(*capability, permissions.as_ref())
                     } else if scoped_work.is_some() {
                         latest
                             .as_ref()
@@ -1645,7 +1645,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             .map(|entry| entry.authorization)
                             .unwrap_or(CapabilityState::Unknown)
                     } else {
-                        capability_authorization(*capability, permissions)
+                        capability_authorization(*capability, permissions.as_ref())
                     },
                 }
             })
@@ -4890,43 +4890,98 @@ fn attribute_change(
 
 /// The permission bit a capability's `authorization` reads: the
 /// write-class capabilities need `push`, the read-class need `pull` —
-/// the repository permission model's coarse split.
+/// the repository permission model's coarse split. The class is
+/// derived from [`capability_permission_requirement`] so the two
+/// vocabularies can never drift: a capability whose App-permission
+/// requirement is `Write` or above is write-class.
 pub(crate) fn capability_needs_write(capability: &HostCapability) -> bool {
-    matches!(
-        capability,
-        HostCapability::PushRef
-            | HostCapability::ChangeRequestCreate
-            | HostCapability::ChangeRequestUpdate
-            | HostCapability::CommentWrite
-            | HostCapability::ChecksWrite
-            | HostCapability::InlineComment
-            | HostCapability::ReviewFeedback
-            | HostCapability::Approve
-            | HostCapability::RequestChanges
-            | HostCapability::ThreadReply
-            | HostCapability::ThreadResolve
-            | HostCapability::MarkReady
-    )
+    capability_permission_requirement(capability).1 >= AccessLevel::Write
+}
+
+/// The GitHub App permission domain and level an installation token
+/// must hold to grant `capability` (#836). The collaborator
+/// permission model collapses writes into `push`; the App model is
+/// per-domain, so every capability names the domain its operations
+/// need. `metadata` is never a requirement — the repository read that
+/// establishes scope already proves it, and GitHub grants it to every
+/// installation.
+pub(crate) fn capability_permission_requirement(
+    capability: &HostCapability,
+) -> (&'static str, AccessLevel) {
+    match capability {
+        HostCapability::RepositoryRead => ("contents", AccessLevel::Read),
+        HostCapability::RepositoryReadMetadata => ("metadata", AccessLevel::Read),
+        HostCapability::PullRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::BranchRead => ("contents", AccessLevel::Read),
+        HostCapability::PushRef => ("contents", AccessLevel::Write),
+        HostCapability::ChangeRequestCreate => ("pull_requests", AccessLevel::Write),
+        HostCapability::ChangeRequestUpdate => ("pull_requests", AccessLevel::Write),
+        HostCapability::ChangeRequestRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::ChangeRequestList => ("pull_requests", AccessLevel::Read),
+        HostCapability::ReviewRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::ReviewFindingsRead => ("pull_requests", AccessLevel::Read),
+        // Pull-request conversation comments live on the issues API;
+        // review threads and review verdicts live on pull_requests.
+        HostCapability::CommentWrite => ("issues", AccessLevel::Write),
+        HostCapability::CommentRead => ("issues", AccessLevel::Read),
+        HostCapability::ThreadResolve => ("pull_requests", AccessLevel::Write),
+        HostCapability::IssueRead => ("issues", AccessLevel::Read),
+        HostCapability::IssueList => ("issues", AccessLevel::Read),
+        HostCapability::ChecksRead => ("checks", AccessLevel::Read),
+        HostCapability::ChecksWrite => ("checks", AccessLevel::Write),
+        HostCapability::InlineComment => ("pull_requests", AccessLevel::Write),
+        HostCapability::ReviewFeedback => ("pull_requests", AccessLevel::Write),
+        HostCapability::Approve => ("pull_requests", AccessLevel::Write),
+        HostCapability::RequestChanges => ("pull_requests", AccessLevel::Write),
+        HostCapability::ThreadReply => ("pull_requests", AccessLevel::Write),
+        HostCapability::MarkReady => ("pull_requests", AccessLevel::Write),
+    }
+}
+
+/// Whether the permission read grants `capability`: `Some(bool)` is a
+/// definitive answer, `None` is unproven — an installation credential
+/// with no grant assertion, or a capability the evidence cannot map.
+/// Callers report `None` as `unknown`, never as a guessed grant.
+pub(crate) fn capability_grant(
+    capability: &HostCapability,
+    permissions: &RepositoryPermissions,
+) -> Option<bool> {
+    match &permissions.evidence {
+        PermissionEvidence::Collaborator => Some(if capability_needs_write(capability) {
+            permissions.push
+        } else {
+            permissions.pull
+        }),
+        PermissionEvidence::InstallationUnproven => None,
+        PermissionEvidence::Installation(domains) => {
+            let (domain, level) = capability_permission_requirement(capability);
+            // `metadata` is implicit: GitHub grants it to every
+            // installation and the repository read that produced this
+            // evidence already proved it live.
+            if domain == "metadata" {
+                return Some(true);
+            }
+            // A domain the assertion does not name is a definitive
+            // absence — the mint's map is the token's whole grant
+            // set, so missing means denied, never unknown.
+            Some(domains.get(domain).is_some_and(|held| *held >= level))
+        }
+    }
 }
 
 /// One entry's authorization state: `unknown` when the permission
-/// read could not confirm the bits — unconfirmed is never granted.
+/// read could not confirm the grant — unconfirmed is never granted.
 fn capability_authorization(
     capability: HostCapability,
-    permissions: Option<RepositoryPermissions>,
+    permissions: Option<&RepositoryPermissions>,
 ) -> CapabilityState {
     let Some(permissions) = permissions else {
         return CapabilityState::Unknown;
     };
-    let granted = if capability_needs_write(&capability) {
-        permissions.push
-    } else {
-        permissions.pull
-    };
-    if granted {
-        CapabilityState::Authorized
-    } else {
-        CapabilityState::Denied
+    match capability_grant(&capability, permissions) {
+        Some(true) => CapabilityState::Authorized,
+        Some(false) => CapabilityState::Denied,
+        None => CapabilityState::Unknown,
     }
 }
 
