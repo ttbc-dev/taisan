@@ -3909,3 +3909,51 @@ fn a_held_outbox_intent_leaves_a_durable_hold_record() {
     assert_eq!(second.since_seq, first.since_seq);
     assert!(second.last_seen_seq > first.last_seen_seq);
 }
+
+/// #334 — the upsert's already-current step writes nothing: the
+/// remote stores the intent's body under our own authorship, so the
+/// guarded write settles `applied` on the listing alone — `applied`
+/// records host writes, and a no-op is not one.
+#[test]
+fn an_upsert_comment_already_current_writes_nothing_and_records_no_write() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, opened_head) = push_and_open(&mut adapter, &store, &config, "upcur");
+    let marker = "wl-review-status-x";
+    adapter.client_mut().seed_comment(
+        &repo(),
+        change.change_request.as_str(),
+        marker,
+        "review status: armed\n\n<!-- wl-review-status-x -->",
+        "pub-agent",
+    );
+
+    let upsert = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: opened_head,
+            marker: marker.into(),
+            body: "review status: armed".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &upsert), HostActionStatus::Applied);
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the current stored body needs no write: {:?}",
+        adapter.client().writes()
+    );
+    assert!(
+        !adapter
+            .applied()
+            .iter()
+            .any(|a| a.starts_with("upsert_comment:")),
+        "a no-op upsert records no host write: {:?}",
+        adapter.applied()
+    );
+}
