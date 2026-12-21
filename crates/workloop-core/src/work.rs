@@ -2831,6 +2831,52 @@ fn decide_resume(
             now_unix_seconds,
         );
     }
+    // A pause recorded by a conflict escalation is a recorded repair
+    // obligation, and resume is the formal re-evaluation of its
+    // admission (#830). The blockers that pushed the episode to a
+    // human — the Work-wide automatic-time and fix bounds, and a
+    // foreign source claim — are re-checked while the decision is
+    // still reversible: still blocked refuses the resume and leaves
+    // the hold for the next intervention, cleared lets
+    // `paused_requeue_effects` arm the bounded repair on the resumed
+    // lane. Refusing here is the escalation's own trade: queueing a
+    // blocked obligation would only reproduce the bare
+    // `automatic_time_exhausted`/`fix_budget_exhausted` outcome the
+    // escalation existed to avoid.
+    if conflict_repair_obligation(tx, &execution)?.is_some() {
+        let usage = tx
+            .work_usage(work_id)?
+            .unwrap_or_else(|| WorkUsage::new(work_id));
+        // The pause this resume would close is not yet folded into
+        // `human_wait_seconds_total`: charge the still-open span as
+        // human-decision waiting — the same basis `decide_extend_budget`
+        // sizes the extension against and `fire_requeue_intent` gates
+        // on — or the held span itself re-blocks the repair the
+        // operator's extension already cleared.
+        let charged = usage_charging_open_pause(&usage, &execution, now_unix_seconds);
+        let blocked = match conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
+            Some(blocker) => Some(blocker),
+            None => conflict_repair_claim_blocked(tx, work_id)?,
+        };
+        if let Some(blocker) = blocked {
+            // Every blocker is a re-checkable marker — an extension or
+            // a claim release clears it — so the refusal is transient
+            // (#326): persisting it under the caller's key would replay
+            // the stale refusal after the marker clears instead of
+            // re-evaluating the obligation.
+            return Ok((
+                rejected_transient(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(work_id.clone()),
+                    vec![format!(
+                        "the recorded conflict repair is still blocked: {blocker}"
+                    )],
+                ),
+                vec![],
+            ));
+        }
+    }
     let (effects, seq, next_version) =
         paused_requeue_effects(tx, &work, &execution, note, now_unix_seconds)?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
@@ -3650,6 +3696,33 @@ fn paused_requeue_effects(
     // request; the non-Command callers pass the recorded note back so
     // a pending one is never silently dropped.
     next.resume_note = note.map(str::to_string);
+    let mut reacquired_claims: Vec<IssueRef> = Vec::new();
+    // A pause recorded by a conflict escalation discharges through the
+    // resumed lane itself: the recorded obligation rebuilds the bounded
+    // request — the same payload `trigger_conflict_repair` writes on a
+    // queued re-entry — so the mint binds the recorded pair without a
+    // fresh observation or a moved revision (#830). The blockers
+    // re-checked at the `decide_resume` gate; the armed payload also
+    // witnesses the episode for `conflict_episode_already_recorded`,
+    // so a steady conflicted pair still mints exactly one repair.
+    if let Some(request) = conflict_repair_obligation(tx, execution)? {
+        next.next_role = Some(request.role());
+        next.input.input = request.payload;
+        // The paused successor an escalation minted holds no source
+        // claims — a paused row owns none by rule — so the resumed
+        // lane re-acquires them here, the same take `retry` and the
+        // conflict successor mint perform: without them the repair
+        // would write while another Work owns the Issue. Rows the
+        // Work still holds (an active Execution paused in place
+        // keeps its claims) are skipped — claim inserts conflict on
+        // re-insert; a row a different Work owns fails closed.
+        for issue in tx.issue_refs(&work.id)? {
+            match tx.issue_claim(&issue)? {
+                Some(owner) if owner == work.id => {}
+                _ => reacquired_claims.push(issue),
+            }
+        }
+    }
     // #787: recorded finding decisions that cover the current round
     // resolve to their judgment here, inside the consuming transaction —
     // an auto-disposed pause materializes its exact set the moment its
@@ -3712,6 +3785,12 @@ fn paused_requeue_effects(
         work: next_work,
         expected: work.version,
     });
+    if !reacquired_claims.is_empty() {
+        effects.push(Effect::InsertIssueClaims {
+            work_id: work.id.clone(),
+            issues: reacquired_claims,
+        });
+    }
     effects.push(Effect::UpdateExecution {
         execution: next,
         expected_state: ExecutionState::Paused,
@@ -5592,7 +5671,10 @@ pub fn admit_queued_role(
                         target.head.object
                     ),
                     vec![RepairPrerequisite::AutomaticRequeue],
-                    Some(InvocationRole::Review),
+                    Some(RepairContinuation {
+                        role: Some(InvocationRole::Review),
+                        decision_signature: None,
+                    }),
                     now_unix_seconds,
                 );
             }
@@ -6258,16 +6340,28 @@ fn pause_for_repair(
     )
 }
 
-/// `pause_for_repair` plus an optional continuation: `Some(role)`
-/// records the role the pause's authorized requeue admits — the same
-/// `next_role` an arm or a judgment records on the paused row.
+/// The continuation a `pause_for_repair` authorizes beyond the hold
+/// itself: `role` records the role the pause's authorized requeue
+/// admits — the same `next_role` an arm or a judgment records on the
+/// paused row — and `decision_signature` is the structured evidence
+/// riding the recorded decision that a later re-evaluation binds (the
+/// conflict escalation's obligation marker, #830). A plain hold
+/// records neither.
+struct RepairContinuation {
+    role: Option<InvocationRole>,
+    decision_signature: Option<String>,
+}
+
+/// `pause_for_repair` plus an optional continuation (see
+/// `RepairContinuation`): the role the authorized requeue admits and
+/// the signature a later re-evaluation binds.
 fn pause_for_repair_continuation(
     tx: &mut dyn TxView,
     execution: &Execution,
     classification: &str,
     detail: &str,
     prerequisites: Vec<RepairPrerequisite>,
-    continuation: Option<InvocationRole>,
+    continuation: Option<RepairContinuation>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
     match execution.state {
@@ -6277,7 +6371,7 @@ fn pause_for_repair_continuation(
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
             next.paused_since_unix_seconds = Some(now_unix_seconds);
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -6297,7 +6391,7 @@ fn pause_for_repair_continuation(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -6313,7 +6407,7 @@ fn pause_for_repair_continuation(
             next.stop_cause = None;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -6335,7 +6429,7 @@ fn pause_for_repair_continuation(
             work_id: execution.work_id.clone(),
             execution_id: Some(execution.id.clone()),
             classification: classification.into(),
-            signature: None,
+            signature: continuation.and_then(|c| c.decision_signature),
             prerequisites,
             detail: detail.into(),
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
@@ -7317,6 +7411,86 @@ fn mergeability_target_key(target: &DiffTarget) -> Vec<u8> {
     }))
 }
 
+/// The conflict repair obligation this Execution's pause still holds
+/// open: `Some` when the escalation that recorded the hold left a
+/// bindable episode in its decision `signature` and that recorded
+/// detail is still the Execution's pause reason — the same hold-reason
+/// discrimination the `invariant_violation` requeue derivation applies.
+/// A pause taken over by a later hold (`detail != pause_reason`) leaves
+/// the ledger record behind for the hold that owns the reason, and an
+/// escalation recorded against a different Execution stays its own.
+/// The rebuilt request carries the exact recorded pair: re-evaluation
+/// through `resume` needs no fresh observation and no moved revision
+/// (#830).
+fn conflict_repair_obligation(
+    tx: &dyn ReadView,
+    execution: &Execution,
+) -> Result<Option<ConflictFixRequest>, StoreError> {
+    let Some(reason) = execution.pause_reason.as_deref() else {
+        return Ok(None);
+    };
+    Ok(tx
+        .recovery_decisions(&execution.work_id)?
+        .iter()
+        .filter(|decision| {
+            decision.execution_id.as_ref() == Some(&execution.id)
+                && decision.classification == "conflict_unresolvable"
+                && decision.detail == reason
+        })
+        .filter_map(|decision| {
+            decision
+                .signature
+                .as_deref()
+                .and_then(ConflictEscalation::obligation_request)
+        })
+        .next_back())
+}
+
+/// The Work-wide bounds a conflict repair admission must clear — the
+/// mint-time gate in `trigger_conflict_repair` and the resume-time
+/// re-evaluation of a recorded obligation (#830) share this predicate
+/// so the blocker that escalated the episode is the same one `resume`
+/// re-checks. `usage` is the caller's charging basis — a still-open
+/// pause is folded in by `usage_charging_open_pause` so held time is
+/// never billed as automatic. Returns the blocker description, `None`
+/// when both hold.
+fn conflict_repair_budget_blocked(
+    work: &Work,
+    usage: &WorkUsage,
+    now_unix_seconds: i64,
+) -> Option<String> {
+    if automatic_seconds_used(usage, now_unix_seconds)
+        .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+    {
+        return Some("Work-wide automatic time limit reached".into());
+    }
+    if usage.fix_invocations_used >= work.policy.max_fix_invocations {
+        return Some("Work-wide fix invocation bound reached".into());
+    }
+    None
+}
+
+/// A foreign live claim on any of the Work's source Issues blocks
+/// conflict repair admission — same shared predicate as
+/// `conflict_repair_budget_blocked`, returning the blocker
+/// description. A residue claim owned by a dead Execution is released
+/// in-transaction by `live_issue_claim` rather than blocking — the
+/// first live claim returns early, so residue behind it is only swept
+/// on the next evaluation.
+fn conflict_repair_claim_blocked(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+) -> Result<Option<String>, StoreError> {
+    for issue in &tx.issue_refs(work_id)? {
+        if let Some((owner, _)) = live_issue_claim(tx, issue)?
+            && &owner != work_id
+        {
+            return Ok(Some(format!("source {issue} is now owned by {}", owner.0)));
+        }
+    }
+    Ok(None)
+}
+
 /// Produce the bounded Fix-class request for a conflict. A terminal Work
 /// gets a successor Execution dedicated to the repair; a queued Work can
 /// re-enter under the Fix role. A Work with a writer already in flight is
@@ -7344,39 +7518,33 @@ fn trigger_conflict_repair(
     // A conflict repair is a new automatic attempt charged against the
     // Work-wide automatic-time budget. When that budget is already
     // spent, admission would terminally fail the Execution with
-    // `automatic_time_exhausted` instead of dispatching the Fix.
-    // Escalate with the exact conflict paths so a human decides.
+    // `automatic_time_exhausted` instead of dispatching the Fix. The
+    // Work-wide Fix bound gates at this seam for the same reason:
+    // admission would hold the Execution with a bare
+    // `fix_budget_exhausted` that drops the conflict reason and paths,
+    // and the recorded episode never re-triggers. Escalate with the
+    // exact conflict paths so a human decides. The predicate is shared
+    // with the `resume` re-evaluation of the recorded obligation
+    // (#830) so the blocker named here is the same one resume checks.
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
-    if automatic_seconds_used(&usage, now_unix_seconds)
-        .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
-    {
+    // The Work's still-open pause — when the active Execution holds
+    // one — is human-decision waiting, never automatic usage: evaluate
+    // the bounds on the basis `close_pause_effects` will persist, like
+    // `decide_extend_budget`'s consumed figure and the resume gate.
+    let charged = match tx.active_execution(work_id)? {
+        Some(active) => usage_charging_open_pause(&usage, &active, now_unix_seconds),
+        None => usage,
+    };
+    if let Some(blocker) = conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
         return escalate_conflict(
             tx,
             config,
             work_id,
             ConflictEscalation {
                 episode: Some(request.episode.clone()),
-                reason: "Work-wide automatic time limit reached; conflict repair requires an operator decision".into(),
-                paths: request.paths.clone(),
-            },
-            now_unix_seconds,
-        );
-    }
-    // The Work-wide Fix bound gates at this seam for the same reason:
-    // admission would hold the Execution with a bare
-    // `fix_budget_exhausted` that drops the conflict reason and paths,
-    // and the recorded episode never re-triggers. Escalate while the
-    // exact paths are still in hand.
-    if usage.fix_invocations_used >= work.policy.max_fix_invocations {
-        return escalate_conflict(
-            tx,
-            config,
-            work_id,
-            ConflictEscalation {
-                episode: Some(request.episode.clone()),
-                reason: "Work-wide fix invocation bound reached; conflict repair requires an operator decision".into(),
+                reason: format!("{blocker}; conflict repair requires an operator decision"),
                 paths: request.paths.clone(),
             },
             now_unix_seconds,
@@ -7466,22 +7634,18 @@ fn trigger_conflict_repair(
         );
     }
     let issue_refs = tx.issue_refs(work_id)?;
-    for issue in &issue_refs {
-        if let Some((owner, _)) = live_issue_claim(tx, issue)?
-            && &owner != work_id
-        {
-            return escalate_conflict(
-                tx,
-                config,
-                work_id,
-                ConflictEscalation {
-                    episode: Some(request.episode.clone()),
-                    reason: format!("source {issue} is now owned by {}", owner.0),
-                    paths: request.paths.clone(),
-                },
-                now_unix_seconds,
-            );
-        }
+    if let Some(blocker) = conflict_repair_claim_blocked(tx, work_id)? {
+        return escalate_conflict(
+            tx,
+            config,
+            work_id,
+            ConflictEscalation {
+                episode: Some(request.episode.clone()),
+                reason: blocker,
+                paths: request.paths.clone(),
+            },
+            now_unix_seconds,
+        );
     }
     let spec = tx
         .spec(work_id, Some(work.spec))?
@@ -7543,6 +7707,11 @@ fn escalate_conflict(
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let reason = conflict_reason(&escalation.reason, &escalation.paths);
+    // The episode rides the recorded decision's `signature`: the hold
+    // is "repair admission blocked", not "obligation dropped", and the
+    // signature is what a resume re-evaluates once the blocker clears —
+    // eligibility needs no fresh observation or moved revision (#830).
+    let signature = escalation.obligation_signature();
     let Some(work) = tx.work(work_id)? else {
         return Ok(());
     };
@@ -7553,6 +7722,11 @@ fn escalate_conflict(
         // re-observation dedupes at ingest, so nothing would ever mint
         // the hold the contract requires. The decision ledger carries
         // the same reason and paths the moved-state pause would write.
+        // Its `signature` still binds the episode for audit — but the
+        // hold belongs to the earlier pause reason
+        // (`detail != pause_reason`), so `conflict_repair_obligation`
+        // never arms a resume for it: the obligation stays inert until
+        // a pause owns the conflict reason (#830).
         if matches!(
             active.state,
             ExecutionState::Paused | ExecutionState::Stopping
@@ -7567,7 +7741,7 @@ fn escalate_conflict(
                     work_id: work_id.clone(),
                     execution_id: Some(active.id.clone()),
                     classification: "conflict_unresolvable".into(),
-                    signature: None,
+                    signature,
                     prerequisites: vec![RepairPrerequisite::OperatorDecision],
                     detail: reason,
                     usage_after: serde_json::to_value(&usage).unwrap_or_default(),
@@ -7576,12 +7750,16 @@ fn escalate_conflict(
             })?;
             return Ok(());
         }
-        pause_for_repair(
+        pause_for_repair_continuation(
             tx,
             &active,
             "conflict_unresolvable",
             &reason,
             vec![RepairPrerequisite::OperatorDecision],
+            signature.map(|decision_signature| RepairContinuation {
+                role: None,
+                decision_signature: Some(decision_signature),
+            }),
             now_unix_seconds,
         )?;
         return Ok(());
@@ -7608,18 +7786,42 @@ fn escalate_conflict(
         input,
     )?;
     paused.state = ExecutionState::Paused;
-    paused.pause_reason = Some(reason);
+    paused.pause_reason = Some(reason.clone());
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
     paused.paused_since_unix_seconds = Some(now_unix_seconds);
     // A successor inherits nothing from the dead lineage: a `pending`
     // intent that outlived its owning Execution is tombstoned with this
     // commit, never fired under the new Execution's identity (#576).
     retire_pending_intents(tx, work_id)?;
+    let paused_id = paused.id.clone();
     tx.apply(&Effect::InsertExecution { execution: paused })?;
     // The paused successor still closes the execution-less wait — its
     // own `paused_since` takes over as the open human-decision span
     // (#831).
     close_wait(tx, work_id, None, now_unix_seconds)?;
+    // The blocked obligation lands on the decision ledger like every
+    // other escalation path — its `signature` is what `resume`
+    // re-evaluates — while `detail == pause_reason` keeps the row off
+    // Attention (the paused successor already surfaces `paused_judgment`).
+    if signature.is_some() {
+        let usage = tx
+            .work_usage(work_id)?
+            .unwrap_or_else(|| WorkUsage::new(work_id));
+        let seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: Some(paused_id),
+                classification: "conflict_unresolvable".into(),
+                signature,
+                prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                detail: reason,
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        })?;
+    }
     // A paused successor holds no issue claims — only an active
     // Execution does. Re-acquiring them here would both contradict
     // that rule and collide with a newer Work already owning a
@@ -10603,7 +10805,10 @@ fn mechanical_lane_settle(
                     artifact.artifact_id,
                 ),
                 vec![RepairPrerequisite::AutomaticRequeue],
-                Some(InvocationRole::Fix),
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Fix),
+                    decision_signature: None,
+                }),
                 now_unix_seconds,
             )?;
         } else {
