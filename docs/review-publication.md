@@ -44,7 +44,7 @@ can never be missing for its obligation:
 | Sealed complete round, zero occurrences | `seal_round` | `pass` |
 | Sealed complete round, ≥1 occurrence | `seal_round` | `findings` with `findings_count` |
 | Parked review failure (`Transient` exhausted, `Credential`, `NonRetryableProvider`) | `park_review_failure` | `inconclusive` |
-| Review collection `limit_exceeded` refusal — lane and arm-vehicle settles | `settle_invocation` / `review_discharged` | `inconclusive` |
+| Review collection `limit_exceeded` refusal — lane and arm-vehicle settles | `assess_completion` / `assess_review_arm_discharge` | `inconclusive` |
 
 Dedup is on `(repository, change_request, head, verdict,
 findings_count)` — the rendered artifact's identity — enforced by the
@@ -62,11 +62,17 @@ the stale row's head differs, `verdict_changed` when it shares the
 head. A `delivered` row is never rewritten: the posted comment is
 history, and the newer verdict's own artifact posts beside it.
 
-A verdict committed for a head the recorded `ChangeHead` evidence
-already moved past commits `superseded` itself — no doomed vehicle is
-minted — and retires only siblings that are stale under the same rule;
-the observed head's own pending obligation is never the casualty of a
-stale verdict.
+Head staleness is *evidenced*, never inferred from inequality: a head
+is moved-past only when a `ChangeHead` observation recorded it current
+and a later `ChangeHead` recorded a different one — commit SHAs carry
+no ordering, and a verdict for a head newer than anything yet recorded
+(the webhook path seals the round before the pull read lands the new
+`ChangeHead`) is the freshest head claim, not a stale one. A verdict
+committed for a moved-past head commits `superseded` itself — no
+doomed vehicle is minted — and retires only siblings stale under the
+same rule; the observed head's own pending obligation is never the
+casualty of a stale verdict, and an unproven head's vehicle lets its
+`expected_head` guard arbitrate the truth at post time.
 
 ## 3. The artifact and its vehicle
 
@@ -85,10 +91,20 @@ the capability report's `CommentWrite` grant, and head-guarded by
 owns the mint when one exists; the fresh pending vehicle itself counts
 among `settlement_blocking_actions`, so a terminal settle that would
 retire it defers until delivery resolves
-(`defer_terminal_while_outstanding`). When no live Execution, no
-publication actor, or no grant exists at commit, the row commits
+(`defer_terminal_while_outstanding`). The freed row keeps the same
+hold: `settle_blocking_publications` counts a `pending` obligation
+whose vehicle died or was never minted as settlement-blocking exactly
+while a vehicle could still deliver — attempts unspent, the Work's
+latest Execution live and `host_write`-granted, a publication actor
+bound, `CommentWrite` usable — so the settle cannot retire the last
+Execution that could carry the re-issue. An unmintable or exhausted
+row cannot defer (there is no in-flight effect to wait for, the same
+rule a denied-grant pending intent follows). When no live Execution,
+no publication actor, or no grant exists at commit, the row commits
 `pending` vehicle-less — `vehicle_unavailable` in the decision log —
-and the service pass offers it every pass.
+and the service pass offers it every pass, appending the
+`vehicle_unavailable` decision only once per unbroken run so the
+append-only log does not grow with the tick rate.
 
 ## 4. Receipts, retry, supersede, exhaustion
 
@@ -96,18 +112,25 @@ and the service pass offers it every pass.
   receipt on an already-superseded row — the artifact posted before its
   head guard could refuse — still resolves `delivered`: the ledger's
   truth is the posted comment, and the `superseded` decision stays in
-  the log as why the obligation had already closed.
+  the log as why the obligation had already closed. A receipt against a
+  row already terminal under the same outcome is idempotent — a
+  duplicate `applied` re-entering through the terminal-intent branch
+  rewrites nothing and records no second decision.
 - `failed`/`unsupported`/`retired` → `delivery_failed`: the row stays
   `pending`, `last_failure` records the reason, `action_id` clears, and
   the service pass re-mints. `retire_pending_intents` on terminal
   settle is folded in the same way by the service pass's dead-vehicle
   check — the tombstone applies no `HostActionResult`, so the pass
   records the failure and re-issues.
-- A pending obligation whose recorded head evidence shows the change
-  moved past the verdict's head is `superseded` — the head-guarded
-  artifact could never land — and a newer verdict's commit supersedes
-  every still-pending obligation of the change, same-head verdict
-  changes included (`verdict_changed`).
+- A pending obligation whose head the recorded `ChangeHead` evidence
+  proves moved-past (observed current, then observed moved — §2) is
+  `superseded` — the head-guarded artifact could never land — and a
+  newer verdict's commit supersedes every stale or same-head
+  still-pending obligation of the change, same-head verdict changes
+  included (`verdict_changed`). Supersede retires only a
+  `pending` vehicle: `unknown` is a write that may already have landed
+  at the host and stays reconcilable (lifecycle.md rule 6), and its
+  eventual receipt still resolves the row through the kept `action_id`.
 - Re-issue is bounded by `work.policy.max_review_publication_attempts`
   (policy key `max_review_publication_attempts`, default 8; the
   validated profile surface `recovery.max_review_publication_attempts`

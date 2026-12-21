@@ -16,7 +16,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
-use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, RepositoryRef};
+use crate::identity::{
+    ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
+};
 use crate::observation::{HostActionStatus, ObservationFact};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::WorkloopConfig;
@@ -327,26 +329,27 @@ pub(crate) fn commit_publication(
     } else {
         run_id.to_string()
     };
-    // Recorded head evidence newer than this verdict's head makes the
-    // artifact un-postable — the vehicle's `expected_head` guard
-    // refuses it — and marks this commit stale: a stale verdict may
-    // retire siblings stale under the same rule but never the observed
-    // head's own obligation.
-    let observed = observed_head(tx, &target.change)?;
-    let stale_head = observed.as_ref().is_some_and(|h| h != &target.head);
+    // Recorded head evidence proving this verdict's head moved past —
+    // observed current, then observed moved — makes the artifact
+    // un-postable and marks this commit stale. A verdict for a head
+    // newer than anything yet recorded is the freshest claim, not a
+    // stale one: the webhook path seals the round before the pull read
+    // lands the new `ChangeHead`. A stale verdict may retire siblings
+    // stale under the same rule but never the observed head's own
+    // obligation — the latest `ChangeHead` is never moved-past.
+    let stale_head = head_moved_past(tx, &target.change, &target.head)?;
     for stale in &siblings {
         if stale.state != PublicationState::Pending || stale.publication_id == publication_id {
             continue;
         }
-        let reason = if stale_head {
-            if Some(&stale.head) == observed.as_ref() {
-                continue;
-            }
-            "head_moved"
-        } else if stale.head == target.head {
+        let reason = if stale.head == target.head {
             "verdict_changed"
-        } else {
+        } else if head_moved_past(tx, &target.change, &stale.head)? {
             "head_moved"
+        } else {
+            // Head direction unproven by recorded evidence — leave the
+            // pending artifact to its `expected_head` guard.
+            continue;
         };
         supersede(tx, stale, reason)?;
     }
@@ -427,23 +430,35 @@ pub(crate) fn commit_publication(
     Ok(publication)
 }
 
-/// Mark one obligation `superseded` and retire its undelivered
-/// vehicle in the same transaction. Returns the row as written so the
-/// caller holds the current `recorded_seq`.
+/// Mark one obligation `superseded` and retire its `pending` vehicle
+/// in the same transaction. Returns the row as written so the caller
+/// holds the current `recorded_seq`.
 fn supersede(
     tx: &mut dyn TxView,
     publication: &ReviewPublication,
     reason: &str,
 ) -> Result<ReviewPublication, StoreError> {
     if let Some(action_id) = &publication.action_id {
-        tx.apply(&Effect::UpdateHostActionIntent {
-            action_id: action_id.clone(),
-            status: HostActionStatus::Retired {
-                reason: "superseded".into(),
-            },
-            authenticated_actor: None,
-            effects: vec![],
-        })?;
+        let status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        // Only a `pending` vehicle retires — `unknown` is a write that
+        // may already have landed at the host and stays reconcilable
+        // (lifecycle.md rule 6, same as `retire_pending_intent_effects`);
+        // its eventual receipt still resolves this row through the kept
+        // `action_id`. An already-terminal vehicle needs no tombstone.
+        if status == Some(HostActionStatus::Pending) {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Retired {
+                    reason: "superseded".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })?;
+        }
     }
     let mut next = publication.clone();
     next.state = PublicationState::Superseded;
@@ -475,62 +490,132 @@ pub(crate) fn note_publication_receipt(
     let Some(publication) = tx.publication_for_action(action_id)? else {
         return Ok(());
     };
-    let (decision, reason) = match status {
-        HostActionStatus::Applied => ("delivered", None),
+    let failure = match status {
+        HostActionStatus::Applied => None,
         HostActionStatus::Failed { reason }
         | HostActionStatus::Unsupported { reason }
-        | HostActionStatus::Retired { reason } => ("delivery_failed", Some(reason.clone())),
+        | HostActionStatus::Retired { reason } => Some(reason.clone()),
         _ => return Ok(()),
     };
-    if publication.state == PublicationState::Pending {
-        let mut next = publication.clone();
-        match status {
-            HostActionStatus::Applied => {
-                next.state = PublicationState::Delivered;
-                next.delivered_seq = Some(tx.alloc_seq()?);
-            }
-            _ => {
-                next.last_failure = reason.clone();
-                next.action_id = None;
-            }
+    let mut next = publication.clone();
+    match (publication.state, &failure) {
+        (PublicationState::Pending, None) => {
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
         }
-        upsert_publication(tx, &mut next, publication.recorded_seq)?;
-    } else if status == &HostActionStatus::Applied {
-        // The artifact landed before its obligation superseded — a
-        // late receipt on the retired vehicle. The row's truth is the
-        // posted comment: `delivered` records what actually happened
-        // and `superseded` stays in the decision log as why the
-        // obligation had already closed.
-        let mut next = publication.clone();
-        next.state = PublicationState::Delivered;
-        next.delivered_seq = Some(tx.alloc_seq()?);
-        upsert_publication(tx, &mut next, publication.recorded_seq)?;
+        (PublicationState::Pending, Some(reason)) => {
+            next.last_failure = Some(reason.clone());
+            next.action_id = None;
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "delivery_failed",
+                Some(reason.clone()),
+            )
+        }
+        (PublicationState::Superseded, None) => {
+            // The artifact landed before its obligation superseded — a
+            // late receipt on the retired vehicle. The row's truth is
+            // the posted comment: `delivered` records what actually
+            // happened and `superseded` stays in the decision log as
+            // why the obligation had already closed.
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
+        }
+        // A receipt against a row already terminal under the same
+        // outcome is idempotent — a duplicate `applied` re-enters here
+        // because the terminal-intent branch in `reconcile_intent`
+        // does not advance the intent status; rewriting `delivered_seq`
+        // would lie, and a failure receipt against a closed row carries
+        // no transition to record.
+        _ => Ok(()),
     }
-    record_decision(tx, &publication.publication_id, decision, reason)
 }
 
-/// The newest `ChangeHead` evidence recorded for a change, if any —
-/// the head staleness both the verdict commit and the service pass's
-/// supersede check key on.
-fn observed_head(
+/// Pending obligations that still hold a terminal settle — the
+/// ledger-side half of `settlement_blocking_actions`. A vehicle that
+/// settled non-applied frees its row for re-issue, but the freed row
+/// leaves no intent for the intent-side predicate to count: without
+/// this one the terminal settle retires the last Execution that could
+/// carry the re-issue and the obligation strands `pending` forever.
+/// An obligation defers exactly while a vehicle could still deliver —
+/// attempts unspent, the Work's latest Execution live and
+/// write-granted, a publication actor bound, `comment_write` reported
+/// usable. An unmintable or exhausted row cannot defer: there is no
+/// in-flight effect to wait for, the same rule a pending intent under
+/// a denied grant follows.
+pub(crate) fn settle_blocking_publications(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Vec<String>, StoreError> {
+    let mintable = tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .max_by_key(|e| e.ordinal)
+        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
+        && work.binding.actor_for(ActorRole::Publication).is_some()
+        && crate::work::capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::CommentWrite,
+        )?;
+    if !mintable {
+        return Ok(vec![]);
+    }
+    Ok(tx
+        .pending_publications()?
+        .into_iter()
+        .filter(|p| {
+            p.work_id == work.id && p.attempts < work.policy.max_review_publication_attempts
+        })
+        .map(|p| p.publication_id)
+        .collect())
+}
+
+/// Whether recorded `ChangeHead` evidence proves `head` is moved-past:
+/// the change was observed at this head and then observed at a
+/// different, later one. Mere inequality is not staleness — commit
+/// SHAs carry no ordering, and a verdict for a head newer than
+/// anything yet recorded (the webhook path seals the round before the
+/// pull read lands the new `ChangeHead`) is the freshest head claim,
+/// not a stale one. An obligation whose head is unproven keeps its
+/// `pending` row and lets the vehicle's `expected_head` guard
+/// arbitrate the truth at post time; this is the supersede predicate
+/// both the verdict commit and the service pass share.
+fn head_moved_past(
     tx: &dyn ReadView,
     target_change: &ChangeRequestRef,
-) -> Result<Option<CommitRevision>, StoreError> {
-    Ok(tx
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    let mut positions: Vec<((i64, usize), CommitRevision)> = vec![];
+    for (index, o) in tx
         .observations_for_change(target_change)?
         .iter()
         .enumerate()
-        .filter_map(|(index, o)| {
-            if let ObservationFact::ChangeHead { change, head } = &o.fact
-                && change == target_change
-            {
-                Some((o.observed_unix_seconds, index, head.clone()))
-            } else {
-                None
-            }
-        })
-        .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, head)| head))
+    {
+        if let ObservationFact::ChangeHead {
+            change,
+            head: recorded,
+        } = &o.fact
+            && change == target_change
+        {
+            positions.push(((o.observed_unix_seconds, index), recorded.clone()));
+        }
+    }
+    let Some(latest) = positions.iter().max_by_key(|(key, _)| key) else {
+        return Ok(false);
+    };
+    if &latest.1 == head {
+        return Ok(false);
+    }
+    Ok(positions
+        .iter()
+        .any(|(key, recorded)| recorded == head && *key < latest.0))
 }
 
 /// One bounded pass over the pending-publication ledger — the
@@ -668,9 +753,11 @@ fn service_one(
         // the row stays pending as the queryable record.
         return Ok(ServiceOutcome::Unchanged);
     };
-    // A head the evidence shows already moved on can never take the
-    // artifact — the intent's `expected_head` guard refuses it.
-    if observed_head(tx, &publication.change)?.is_some_and(|h| h != publication.head) {
+    // A head the evidence proves moved-past can never take the
+    // artifact — the intent's `expected_head` guard refuses it. A head
+    // newer than anything yet recorded is unproven, not stale, and
+    // keeps retrying until evidence or the guard resolves it.
+    if head_moved_past(tx, &publication.change, &publication.head)? {
         supersede(tx, publication, "head_moved")?;
         return Ok(ServiceOutcome::Superseded);
     }
@@ -712,12 +799,22 @@ fn service_one(
             Ok(ServiceOutcome::Reissued)
         }
         None => {
-            record_decision(
-                tx,
-                &publication.publication_id,
-                "vehicle_unavailable",
-                Some("no publication actor or comment_create grant".into()),
-            )?;
+            // The pass re-offers a vehicle-less row every tick — a
+            // still-unavailable mint appends the decision only once
+            // per unbroken run of them, so the append-only ledger does
+            // not grow with the tick rate.
+            let already = tx
+                .publication_decisions(&publication.publication_id)?
+                .last()
+                .is_some_and(|d| d.decision == "vehicle_unavailable");
+            if !already {
+                record_decision(
+                    tx,
+                    &publication.publication_id,
+                    "vehicle_unavailable",
+                    Some("no publication actor or comment_create grant".into()),
+                )?;
+            }
             Ok(ServiceOutcome::Unchanged)
         }
     }

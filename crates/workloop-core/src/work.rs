@@ -6149,7 +6149,7 @@ fn pause_for_repair_continuation(
 
 /// The latest capability state a report recorded for (host, capability);
 /// `None` means no report exists — the capability is unconfirmed.
-fn capability_held(
+pub(crate) fn capability_held(
     tx: &dyn ReadView,
     host: &crate::identity::HostInstanceId,
     capability: &HostCapability,
@@ -8579,8 +8579,13 @@ fn settle_after_writer_gone(
     // so deferring on it stalls the outcome forever. The
     // `host_action_result` observation re-drives this settle once the
     // intent is resolved.
+    let publications_blocking = match tx.work(&execution.work_id)? {
+        Some(work) => !crate::publication::settle_blocking_publications(tx, &work)?.is_empty(),
+        None => false,
+    };
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
-        && !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+        && (!crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+            || publications_blocking)
     {
         return Ok(());
     }
@@ -13766,7 +13771,13 @@ fn defer_while_outstanding(
     execution_id: &ExecutionId,
     deferring: &str,
 ) -> Result<bool, StoreError> {
-    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty() {
+    let publications_blocking = match tx.work(work_id)? {
+        Some(work) => !crate::publication::settle_blocking_publications(tx, &work)?.is_empty(),
+        None => false,
+    };
+    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty()
+        && !publications_blocking
+    {
         return Ok(false);
     }
     tx.apply(&Effect::RecordDeferral {
