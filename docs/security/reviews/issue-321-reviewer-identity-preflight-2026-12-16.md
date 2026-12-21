@@ -5,11 +5,11 @@
   exercised-slice re-stamp and this record file itself are the only
   content not covered by the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus twelve independent
+  `docs/security/audit-checklist.md`, plus thirteen independent
   shadow-review rounds (verdicts `41b3ca7669b6`, `7ad5561819c7`,
   `2f6cdd19d9ca`, `d6703c9747e3`, `4d075cf2fbcf`, `ca33046bde9a`,
   `1c6a217d5476`, `f98cde0a9733`, `1bd18e0668c4`, `cee01552d4e3`,
-  `96edb6ae59f1`, `4195f00c4fb0`) —
+  `96edb6ae59f1`, `4195f00c4fb0`, `27e2c7bb1d17`) —
   every finding's disposition is recorded below or in its review
   thread.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs`,
@@ -62,8 +62,14 @@
   dispatch path runs the same gate before it records anything — the
   credential that publishes review effects resolves coordinator-side
   regardless of where the worker runs
-  (`supervisor.rs:3999`), so placement cannot route around the
-  preflight.
+  (`supervisor.rs:4004`), so placement cannot route around the
+  preflight. One boundary is carved out: a request whose `start`
+  operation is already recorded (`has_recorded_start`) skips the
+  preflight — the gate proved (or a pass predating the gate
+  committed) on the dispatch that recorded the start, and what
+  remains is replay/reconcile work; a probe failure must never
+  consume the request or pause its Execution while a possibly-live
+  remote writer holds the binding (verdict `27e2c7bb1d17`).
 - **A named credential slot that cannot be resolved is a fail-closed
   answer, never an ambient fallback.** `SlotResolution::Unresolvable`
   is its own arm (`probe.rs:41-45,84-95`): `proven_actor` and
@@ -291,12 +297,41 @@
   re-stamped to the current checkout: mismatch ingest
   `work.rs:7313-7327`, `reviewer_preflight` `supervisor.rs:3193-3304`
   with the local gate at `supervisor.rs:3383` and the remote gate at
-  `supervisor.rs:3999`, `SlotResolution`/`resolve_slot`
+  `supervisor.rs:4004`, `SlotResolution`/`resolve_slot`
   `probe.rs:41-45,84-95`, and the ambient arm plus pinned-repository
   read `probe.rs:108-127,159-177,249-267`. The round's suppressed
   duplicate — `declared_capabilities` omitting
   `review_feedback`/`thread_reply`/`thread_resolve` — is the accepted
   residue below, unchanged.
+- **Verdict `27e2c7bb1d17` — a resumed remote Review request whose
+  `start` op was recorded without an Invocation could re-enter the
+  reviewer preflight: a probe failure there would `refuse_dispatch` —
+  consume the request, pause its Execution, and release the slot —
+  without reconciling a possibly-live remote writer; and the
+  suppressed duplicate `RequestView.refusal` doc still claimed a
+  closed `request.*` refusal-code vocabulary that
+  `reviewer_permission_unavailable` does not match**
+  (`supervisor.rs`, `projection.rs`). **Resolved** — the remote gate
+  now also requires `!has_recorded_start`: the recorded `start` is
+  the launch boundary the gate guards, the gate proved on the
+  dispatch that recorded it, and what remains on a resume is
+  replay/reconcile work — the recorded-start gates
+  (`start_verdict_proves_never_started`, `adopted_terminal`,
+  `remote_slot_busy`) already own every post-boundary refusal, so
+  the preflight neither spends a probe nor becomes a third terminal
+  path over the same durable rows. The `projection.rs:135` doc now
+  names the `request.*` request-integrity codes plus the named lane
+  class for identity/permission refusals, matching the
+  `DispatchRefused.code` vocabulary at `observation.rs`. Regression
+  test `a_remote_review_request_past_its_recorded_start_spends_no_probe`
+  seeds the crashed-dispatch rows (recorded body + binding +
+  unanswered `start`, no Invocation), seats an all-denied probe, and
+  proves the resume spends no capability read, records no refusal,
+  reaches the dispatch port, and stays pending for the reconcile
+  drive with the Execution still `Ready`. The round's kept-open item —
+  the per-role capability floor for discussion-bound identities — is
+  the adjudicated design recorded under `96edb6ae59f1` above,
+  unchanged and awaiting the owner's contract decision.
 
 ## Accepted residues
 

@@ -3994,9 +3994,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // the same as local ones (#321): the reviewer credential that
         // publishes review effects resolves coordinator-side, so the
         // coordinator's probe proves the grant set before the remote
-        // dispatch records anything. A bound request already past
-        // dispatch is the reconcile driver's, never this gate's.
+        // dispatch records anything. A request whose `start` op is
+        // already recorded is past that boundary — the gate proved (or
+        // a pass predating the gate committed) on the dispatch that
+        // recorded it, and what remains is replay/reconcile work:
+        // re-probing spends nothing useful, and a probe failure must
+        // never consume the request or pause its Execution while a
+        // possibly-live remote writer holds the binding.
         if request.role == InvocationRole::Review
+            && !has_recorded_start
             && let Some(refusal) = self.reviewer_preflight(store, request)?
         {
             let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);

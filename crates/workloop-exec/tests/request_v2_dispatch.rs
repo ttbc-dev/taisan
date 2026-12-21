@@ -22,6 +22,9 @@ use workloop_core::executor::{
     ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, MAX_VERIFY_ATTEMPTS,
     VerificationRunRecord, collection_digest,
 };
+use workloop_core::executor::{
+    ExecutorCommandV1, ExecutorIdentity, ExecutorOperation, OperationKind,
+};
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
@@ -3108,6 +3111,255 @@ fn a_remote_review_launch_refuses_naming_the_denied_reviewer_permission() {
     let exec = execution(&store, &e);
     assert_eq!(exec.state, ExecutionState::Paused);
     assert_eq!(exec.review_rounds_used, 0);
+}
+
+/// The dispatch port a resumed request reaches: it records each call
+/// so the test can prove the pass drove all the way to the driver,
+/// then answers `IncarnationDrift` — the park a request whose recorded
+/// binding's incarnation is dead takes while reconcile decides (#756).
+struct DriftDispatch {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for DriftDispatch {
+    fn dispatch(
+        &self,
+        _store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        _request: &InvocationRequest,
+        _invocation_id: &InvocationId,
+        _body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::IncarnationDrift {
+                detail: "the recorded incarnation is dead".into(),
+            },
+        )
+    }
+
+    fn session(
+        &self,
+        _endpoint: &workloop_core::placement::BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "no session in this test".into(),
+            },
+        )
+    }
+}
+
+/// Regression (#768 review): the durable rows a crashed dispatch
+/// leaves — an executor binding and its recorded-but-unanswered
+/// `start` — mean the launch boundary is already crossed. Resuming
+/// that remote Review request must skip the reviewer permission
+/// preflight: the gate proved on the dispatch that recorded the
+/// start, the endpoint's writer is possibly-live, and a probe
+/// failure must never consume the request or pause its Execution
+/// while reconcile still owns the binding. The pass drives straight
+/// to the resume — no capability read, no refusal, the request
+/// stays pending for the reconcile drive.
+#[test]
+fn a_remote_review_request_past_its_recorded_start_spends_no_probe() {
+    let root = tmp_root("review-remote-resume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _produced) = git_source(&root);
+    // The probe would deny every permission the gate asks about — if
+    // the resume ran the preflight again the request would refuse
+    // `reviewer_permission_unavailable` and pause the Execution.
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Denied),
+        ("branch_read", CapabilityGrant::Denied),
+        ("review_feedback", CapabilityGrant::Denied),
+        ("thread_reply", CapabilityGrant::Denied),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let port = std::sync::Arc::new(DriftDispatch {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_remote_dispatch(port.clone());
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revresume", vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request_placed(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+        Some(PlacementBinding {
+            executor: "edge-1".into(),
+            target: PlacementTarget::Remote,
+            endpoint: Some(bound_endpoint()),
+            schema_version: 1,
+            config_digest: "0".repeat(64),
+        }),
+    );
+    // The rows the crashed first dispatch committed, in order: the
+    // immutable request body (durable before any remote operation
+    // exists), the endpoint binding, and its recorded-but-unanswered
+    // `start` — the commit-before-send split leaves a possibly-live
+    // writer no Invocation row can attest.
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: String::new(),
+        store_id: store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: w.0.clone(),
+        execution_id: e.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.clone(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: store
+                .transact(|tx| tx.spec(&w, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: workloop_core::worker_v2::DiffTarget {
+                change: "cr-1".into(),
+                base: base.clone(),
+                head: "f".repeat(40),
+                diff_digest: "d".repeat(64),
+                target_revision: None,
+            },
+            review_source: ReviewSourceRef {
+                source: "ghcr".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+                source_revision: "rev-1".into(),
+            },
+        },
+    };
+    wire.request_digest = wire.digest();
+    let body_digest = wire.digest();
+    let fields = ExecutorBindingFields {
+        installation_id: "inst-fixture".into(),
+        endpoint_id: "edge-1".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: "inc-1".into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: body_digest.clone(),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: ExecutorLimits::default(),
+    };
+    let start = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: fields.installation_id.clone(),
+            endpoint_id: fields.endpoint_id.clone(),
+            endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+            bound_incarnation_id: fields.bound_incarnation_id.clone(),
+            request_id: rid1.clone(),
+            invocation_id: fields.invocation_id.clone(),
+            request_digest: fields.request_digest.clone(),
+        },
+        format!("{rid1}:start:1"),
+        OperationKind::Start,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: rid1.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "the resume spends no capability read — the preflight already proved on the recorded dispatch"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "no refusal — a possibly-live writer is reconcile's, never this gate's: {refusals:?}"
+    );
+    assert_eq!(
+        port.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the resume drove to the dispatch port, which parked it for reconcile"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(
+        pending_ids(&store).contains(&rid1),
+        "the request stays pending — the drift park re-arms it for the reconcile drive"
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "the Execution is never paused on a recorded-start resume"
+    );
 }
 
 // The adopted (review-only) Work has no acknowledged handoff — its

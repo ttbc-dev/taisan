@@ -132,7 +132,10 @@ pub struct RequestView {
     /// dispatch-refusal fact names it, and `consumed` when the row was
     /// consumed with neither (a dispatch gate that can never launch it).
     pub liveness: String,
-    /// The closed `request.*` refusal code when refused.
+    /// The refusal code when refused: a `request.*` dispatch-refusal
+    /// code for request-integrity refusals, or the named lane class
+    /// for identity/permission refusals — e.g.
+    /// `reviewer_permission_unavailable` (#321).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

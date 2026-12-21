@@ -971,7 +971,7 @@ impl DispatchRefusal {
     }
 
     /// The detail half of the refusal — provider/store prose that
-    /// never enters the closed `request.*` code.
+    /// never enters the typed refusal code.
     pub fn detail(&self) -> &str {
         match self {
             Self::SnapshotMissing { detail }
