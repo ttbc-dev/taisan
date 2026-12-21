@@ -200,11 +200,13 @@ func (r *replay) match(w http.ResponseWriter, req *http.Request) (recordedRespon
 // whitespace are client serialization details, not part of the call.
 // Numbers keep their exact digits — decoding through float64 would
 // let adjacent integers above 2^53 compare equal. A non-JSON body (gh
-// never sends one) compares byte-exact. The sentinel `"*"` records a
-// request whose body carries a run-computed value the fixture cannot
-// pre-render — matching it by (method, target) alone.
+// never sends one) compares byte-exact. The sentinel `{"*":true}`
+// records a request whose body carries a run-computed value the
+// fixture cannot pre-render — matching it by (method, target) alone.
+// (The sentinel is a JSON object, never a bare string: scenario.sh's
+// recording scan `json.loads` every string body.)
 func sameBody(actual, expected []byte) bool {
-	if bytes.Equal(bytes.TrimSpace(expected), []byte(`"*"`)) {
+	if bytes.Equal(bytes.TrimSpace(expected), []byte(`{"*":true}`)) {
 		return true
 	}
 	if len(actual) == 0 || len(expected) == 0 {

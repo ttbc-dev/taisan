@@ -4875,7 +4875,9 @@
       "request": {
         "method": "POST",
         "target": "/repos/shimpeiws/coding-worker-smoke/issues/131/comments",
-        "body": "*"
+        "body": {
+          "*": true
+        }
       },
       "response": {
         "status": 201,

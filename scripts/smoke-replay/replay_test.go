@@ -205,14 +205,14 @@ func TestWorkBranchTokensAndServedReport(t *testing.T) {
 }
 
 // A comment write's request body carries a run-computed marker the
-// fixture cannot pre-render: the `"*"` sentinel matches it by
+// fixture cannot pre-render: the `{"*":true}` sentinel matches it by
 // (method, target) alone, and `{request_body}` echoes the posted
 // `body` member back so the adapter's payload digest reconciles the
 // write as its own.
 func TestWildcardBodyAndRequestEcho(t *testing.T) {
 	player := &replay{
 		entries: []interaction{{
-			Request:  recordedRequest{Method: "POST", Target: "/repos/example/smoke/issues/9/comments", Body: []byte(`"*"`)},
+			Request:  recordedRequest{Method: "POST", Target: "/repos/example/smoke/issues/9/comments", Body: []byte(`{"*":true}`)},
 			Response: recordedResponse{Status: 201, Body: []byte(`{"id":42,"body":"{request_body}"}`)},
 		}},
 	}
