@@ -16357,6 +16357,108 @@ fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
     );
 }
 
+/// Superseding root debris is the producing writer's move alone: a
+/// superseded Invocation sharing the required set must never write
+/// the slot — and nobody may copy the root file onto itself (a
+/// self-copy truncates it). Here the root holds foreign debris while
+/// only the stale writer has a bound store copy, so the pass leaves
+/// the file byte-for-byte untouched.
+#[test]
+fn a_superseded_writers_store_copy_never_rewrites_the_slot() {
+    let root = tmp_root("supersede-writer-gate");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-gate", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    // inv-stale (superseded, v2) owns the store copy; inv-current is
+    // the producing writer and holds nothing in the stores.
+    insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "rid-stale",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    save_v2_request_body(&store, &w, &e, "rid-stale", "inv-stale", &base);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        ArtifactFact::Missing,
+        NOW,
+    );
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(
+        ws.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "other-execution:inv:0",
+            "invocation_id": "inv-foreign",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track foreign manifest"]);
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        store_dir.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "rid-stale",
+            "invocation_id": "inv-stale",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let before = std::fs::read(ws.join("artifact.json")).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read(ws.join("artifact.json")).unwrap(),
+        before,
+        "no invocation may rewrite the slot except the producing writer"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: ArtifactFact::ManifestDebris { .. },
+                        ..
+                    } if invocation_id.0 == "inv-current"
+                )
+            }),
+        "the producing writer still reports the debris verdict"
+    );
+}
+
 /// A cancel committed while declared verification work is pending
 /// does not skip the owned child: the bounded verification run still
 /// executes and records its result while the Execution is stopping,

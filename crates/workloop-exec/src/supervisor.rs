@@ -6699,23 +6699,32 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // a symlinked ancestor resolves `dest` outside the
                     // workspace just as a leaf link does.
                     let dest = workspace.join(name);
-                    let promote_from = if dirs.first() == Some(&workspace)
-                        && producing_id.as_ref() == Some(&invocation.id)
-                    {
-                        let binding_of = |dir: &PathBuf| {
-                            std::fs::read(dir.join(name))
-                                .map(|bytes| manifest_binding(&bytes, invocation))
-                                .unwrap_or(ManifestBinding::Foreign { producer: None })
-                        };
-                        if matches!(binding_of(&workspace), ManifestBinding::Foreign { .. }) {
-                            dirs.iter()
-                                .skip(1)
-                                .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
-                                .or_else(|| {
-                                    dirs.iter().skip(1).find(|dir| {
-                                        !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
+                    let promote_from = if dirs.first() == Some(&workspace) {
+                        // The root already holds the file — copy
+                        // nothing for ordinary invocations (copying a
+                        // file onto itself truncates it). Only the
+                        // producing writer may supersede debris here.
+                        if producing_id.as_ref() == Some(&invocation.id) {
+                            let binding_of = |dir: &PathBuf| {
+                                std::fs::read(dir.join(name))
+                                    .map(|bytes| manifest_binding(&bytes, invocation))
+                                    .unwrap_or(ManifestBinding::Foreign { producer: None })
+                            };
+                            if matches!(binding_of(&workspace), ManifestBinding::Foreign { .. }) {
+                                dirs.iter()
+                                    .skip(1)
+                                    .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                                    .or_else(|| {
+                                        dirs.iter().skip(1).find(|dir| {
+                                            !matches!(
+                                                binding_of(dir),
+                                                ManifestBinding::Foreign { .. }
+                                            )
+                                        })
                                     })
-                                })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -6723,6 +6732,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         dirs.first()
                     };
                     if let Some(dir) = promote_from
+                        && dir != &workspace
                         && !path_has_symlink_component(&workspace, Path::new(name))
                         && std::fs::copy(dir.join(name), &dest).is_err()
                     {
