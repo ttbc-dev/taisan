@@ -219,6 +219,19 @@ Coverage evidence the reconciler needs beyond this ledger already
 exists: sealed rounds per target (`rounds_for_work`), the minted
 request's arm provenance, and the `change_binding` mapping (§4).
 
+The ledger also feeds the execution-less wait accounting (#831): an
+open (`pending`/`deferred`) arm is a durable machinery continuation,
+so it keeps a linked Work's human-wait marker closed — the Work is
+waiting on the machinery, not the operator. The linkage runs three
+ways: `bound_work_id`, the `change_bindings` row for the pair, and the
+Work's own `works.change_binding` adoption record. Every arm open or
+death transition re-evaluates the wait across all three directions —
+a recorded `pending` arm closes the marker on linked dead Works, and
+`skipped`/`dropped` (or a skipped-before-binding arm, whose
+`bound_work_id` never resolved) re-checks and re-opens it. An `armed`
+arm stays machinery-owned until its mint lands, where the mint seam
+itself folds and closes the span.
+
 ## 4. Arming authority and composition
 
 **Core owns arming authority** — the arm ledger's transitions are

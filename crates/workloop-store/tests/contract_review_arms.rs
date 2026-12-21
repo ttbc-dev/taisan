@@ -1229,6 +1229,152 @@ fn an_open_arm_keeps_the_wait_machinery_owned_until_it_drops() {
     );
 }
 
+/// #831: a fresh `pending` arm on the bound Work's change is a pending
+/// continuation — the machinery owns the wait again, so the anchored
+/// execution-less marker closes and its span folds into
+/// `human_wait_seconds_total` at the record.
+#[test]
+fn a_fresh_arm_closes_the_dead_works_execution_less_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-link");
+    let owned = change("cr-link", 8);
+    bind_change(&store, &work, &owned);
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens at the settle.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-link-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    // The arm records open against the bound change: the wait is the
+    // machinery's again from that instant.
+    let outcome = arm_review(&store, &config(), &request(&owned, &rev("h-2")), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is able to mint — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
+/// #831: an arm skipped *before* binding resolution still holds
+/// `bound_work_id = None` — the death re-check must reach the linked
+/// Work through the change binding, not only through the bound slot.
+#[test]
+fn an_unbound_arms_skip_reopens_the_linked_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-skip");
+    let owned = change("cr-skip", 9);
+    bind_change(&store, &work, &owned);
+    // The pending arm's head is already covered by an armed row whose
+    // recorded review vehicle is still outstanding — the first
+    // evaluation skips it `covered` before binding resolution, leaving
+    // `bound_work_id` unset.
+    let (vehicle_work, e2) = submit_work(&store, "k-vehicle");
+    insert_arm(
+        &store,
+        armed_row("arm-cover", &owned, &rev("h-1"), &vehicle_work, &e2),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open", &owned, &rev("h-1"), ArmState::Pending),
+    );
+
+    // The last Execution settles — but the open arm can still mint, so
+    // the execution-less wait stays closed.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-skip-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is still able to mint — the wait is the machinery's"
+    );
+
+    // The gate skips the arm covered: nothing is left able to act, so
+    // the wait opens inside the same service pass — resolved through
+    // the change binding even though `bound_work_id` was never set.
+    let at = NOW + DEBOUNCE as i64;
+    service(&store, &config(), at);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the covered head skips the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(at),
+        "the unbound skip left nothing able to act — the wait opens"
+    );
+}
+
 fn read_execution_state(store: &SqliteStore, id: &ExecutionId) -> ExecutionState {
     store
         .transact(|tx| tx.execution(id))

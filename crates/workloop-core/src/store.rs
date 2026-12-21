@@ -1144,6 +1144,16 @@ pub trait ReadView {
     }
 
     fn works(&self) -> Result<Vec<Work>, StoreError>;
+    /// Works whose own adoption record (`works.change_binding`) names
+    /// the change — the `change_binding`-JSON direction of the
+    /// arm↔Work linkage the execution-less wait re-checks on every arm
+    /// open/death transition (#831). A `works()` scan would deserialize
+    /// every Work row on that hot path; the predicate runs store-side.
+    fn works_bound_to_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError>;
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;

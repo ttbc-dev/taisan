@@ -214,6 +214,13 @@ impl ReadView for FailingTx<'_> {
     fn works(&self) -> Result<Vec<Work>, StoreError> {
         unimplemented!()
     }
+    fn works_bound_to_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<Work>, StoreError> {
+        unimplemented!()
+    }
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError> {
         unimplemented!()
     }

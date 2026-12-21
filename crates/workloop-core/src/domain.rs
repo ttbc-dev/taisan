@@ -615,6 +615,16 @@ pub struct WorkUsage {
     /// read exactly as before.
     #[serde(default)]
     pub human_wait_open_since_unix_seconds: Option<i64>,
+    /// `human_wait_seconds_total` (plus any still-open wait's span) at
+    /// the instant `first_dispatch_unix_seconds` anchored (#831): the
+    /// automatic window starts at first dispatch, so waiting recorded
+    /// before it — a queued Work's execution-less wait folded on the
+    /// next mint — is not subtracted from it. `None` on rows written
+    /// before the field existed: pre-dispatch waiting then had no
+    /// recording channel, so the baseline reads `0` and the derivation
+    /// is unchanged.
+    #[serde(default)]
+    pub human_wait_seconds_at_first_dispatch: Option<u64>,
     /// The "last serviced" record for each recorded change on the Work
     /// — one entry per pair, updated in place on every service. The
     /// merge-detection and merge-scan passes order by it; keeping it
@@ -764,6 +774,7 @@ impl WorkUsage {
             last_progress_basis: None,
             human_wait_seconds_total: 0,
             human_wait_open_since_unix_seconds: None,
+            human_wait_seconds_at_first_dispatch: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
         }

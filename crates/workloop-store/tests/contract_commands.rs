@@ -12863,6 +12863,7 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
              PRAGMA user_version=40;",
         )
         .unwrap();
@@ -12944,6 +12945,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
         conn.execute_batch(
             "ALTER TABLE works DROP COLUMN change_binding; \
              ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
              PRAGMA user_version=22;",
         )
         .unwrap();
@@ -18631,6 +18633,98 @@ fn the_execution_less_wait_after_settle_is_not_automatic_time() {
         usage.human_wait_seconds_total,
         50_000 - 50,
         "the closed wait span folds into the human-wait ledger"
+    );
+}
+
+/// #831: the wait folded before the first dispatch — a queued Work's
+/// execution-less span recorded on the retry mint — is not subtracted
+/// from the automatic window, which only starts at dispatch: the
+/// ceiling refusal then sees the full post-dispatch elapsed figure.
+#[test]
+fn the_pre_dispatch_wait_is_not_subtracted_from_the_automatic_window() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pw1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .policy
+        .automatic_time_limit_seconds;
+
+    // The queued Execution settles terminal before any dispatch — the
+    // spent invocation bound fails it at the admission seam, and the
+    // execution-less wait opens at the settle.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // The operator's retry lands `wait` seconds past the settle — far
+    // past the ceiling's worth of elapsed time: the mint folds the
+    // open span (`wait`) into human_wait_seconds_total.
+    let wait = limit + 50_000;
+    let retry_at = NOW + 50 + wait as i64;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw3", &work_id, work_version(&store, &work_id), &e1),
+        retry_at,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_seconds_total, wait);
+
+    // The successor dispatches — first_dispatch anchors here and the
+    // folded pre-dispatch wait becomes the baseline.
+    let dispatch_at = retry_at + 10;
+    let admitted = store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e2, dispatch_at))
+        .unwrap();
+    assert!(admitted.is_some(), "the queued successor admits");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch,
+        Some(wait),
+        "the pre-dispatch wait is recorded as the window's baseline"
+    );
+    force_state(&store, &e2, ExecutionState::Failed);
+
+    // `elapsed` automatic seconds past the dispatch — the whole window
+    // consumed: the pre-dispatch wait is not subtracted, so the
+    // refusal names the full elapsed figure.
+    let elapsed = limit + 100;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw4", &work_id, work_version(&store, &work_id), &e2),
+        dispatch_at + elapsed as i64,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{elapsed} s used of {limit} s limit")),
+        "only post-dispatch waiting is subtracted: {evidence}"
     );
 }
 

@@ -1484,6 +1484,20 @@ impl SqliteStore {
             // the `works.change_binding` ALTER above — the backfill's
             // last NOT EXISTS reads that column, and stores stamped
             // before v23 only gain it there.
+            let has_wait_baseline: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='human_wait_seconds_at_first_dispatch')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_wait_baseline {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN human_wait_seconds_at_first_dispatch INTEGER",
+                )
+                .map_err(internal)?;
+            }
             let has_open_wait: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
@@ -3528,6 +3542,10 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
         // execution-less wait simply reads unset, as before the field
         // existed.
         human_wait_open_since_unix_seconds: row.get(12)?,
+        // NULL on rows migrated from a pre-#831 store — pre-dispatch
+        // waiting had no recording channel, so the baseline reads as
+        // before: zero.
+        human_wait_seconds_at_first_dispatch: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
     })
 }
 
@@ -3536,7 +3554,8 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
-    source_refresh_services, human_wait_open_since_unix_seconds";
+    source_refresh_services, human_wait_open_since_unix_seconds, \
+    human_wait_seconds_at_first_dispatch";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -4232,6 +4251,26 @@ impl ReadView for Tx<'_> {
         self.query_all(
             &format!("SELECT {WORK_COLS} FROM works ORDER BY created_seq"),
             [],
+            work_from_row,
+        )
+    }
+
+    fn works_bound_to_change(
+        &self,
+        repository: &workloop_core::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError> {
+        // The adoption record stores the change ref as nested JSON;
+        // the predicate mirrors the backfill's own `$.change` paths so
+        // both sides name the same rows.
+        self.query_all(
+            &format!(
+                "SELECT {WORK_COLS} FROM works \
+                      WHERE json_extract(change_binding, '$.change.repository') = ?1 \
+                        AND json_extract(change_binding, '$.change.change_request') = ?2 \
+                      ORDER BY created_seq"
+            ),
+            params![json(repository)?, change_request],
             work_from_row,
         )
     }
@@ -5763,8 +5802,9 @@ impl TxView for Tx<'_> {
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
                      merge_check_services, source_refresh_services, \
-                     human_wait_open_since_unix_seconds) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                     human_wait_open_since_unix_seconds, \
+                     human_wait_seconds_at_first_dispatch) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -5779,6 +5819,7 @@ impl TxView for Tx<'_> {
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
                         usage.human_wait_open_since_unix_seconds,
+                        usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                     ],
                 )?;
             }
@@ -7058,7 +7099,8 @@ impl TxView for Tx<'_> {
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
                      merge_check_services=?11, source_refresh_services=?12, \
-                     human_wait_open_since_unix_seconds=?13 \
+                     human_wait_open_since_unix_seconds=?13, \
+                     human_wait_seconds_at_first_dispatch=?14 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -7074,6 +7116,7 @@ impl TxView for Tx<'_> {
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
                         usage.human_wait_open_since_unix_seconds,
+                        usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                     ],
                 )?;
             }

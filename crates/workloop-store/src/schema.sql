@@ -178,6 +178,11 @@ CREATE TABLE IF NOT EXISTS work_usage (
     -- charges, folded into human_wait_seconds_total at the next mint.
     -- Null on rows written before the column existed.
     human_wait_open_since_unix_seconds INTEGER,
+    -- human_wait_seconds_total at the first-dispatch anchor (#831):
+    -- the automatic window starts at dispatch, so waiting recorded
+    -- before it is never subtracted from it. Null on rows written
+    -- before the column existed — the baseline then reads 0.
+    human_wait_seconds_at_first_dispatch INTEGER,
     last_progress_basis TEXT,
     merge_check_services TEXT,
     -- Bounded per-source "last serviced" records ordering the

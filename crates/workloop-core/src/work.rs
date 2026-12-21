@@ -5808,6 +5808,18 @@ pub fn admit_queued_role(
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     if usage.first_dispatch_unix_seconds.is_none() {
         usage.first_dispatch_unix_seconds = Some(now_unix_seconds);
+        // The automatic window starts at this dispatch — waiting
+        // recorded before it (an execution-less wait folded on the
+        // mint that led here, #831) must not be subtracted from it,
+        // so the baseline is the recorded total plus any still-open
+        // span.
+        usage.human_wait_seconds_at_first_dispatch = Some(
+            usage.human_wait_seconds_total.saturating_add(
+                usage
+                    .human_wait_open_since_unix_seconds
+                    .map_or(0, |since| (now_unix_seconds - since).max(0) as u64),
+            ),
+        );
     }
     usage.last_dispatch_unix_seconds = Some(now_unix_seconds);
     if role == InvocationRole::Fix {
@@ -13964,7 +13976,14 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
     let open_wait = usage
         .human_wait_open_since_unix_seconds
         .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
-    let waits = usage.human_wait_seconds_total.saturating_add(open_wait);
+    // Only waiting recorded inside the window counts: the baseline is
+    // the total at first dispatch, so pre-dispatch waiting (a queued
+    // Work's execution-less wait folded on the mint) never charges
+    // against it (#831).
+    let waits = usage
+        .human_wait_seconds_total
+        .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+        .saturating_add(open_wait);
     Some(elapsed - waits.min(elapsed))
 }
 

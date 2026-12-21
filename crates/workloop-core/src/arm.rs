@@ -516,10 +516,21 @@ pub(crate) fn arm_review_tx(
             "skipped",
             Some("reviewer_axis"),
         )?;
+        for work_id in wait_linked_works(tx, &arm)? {
+            crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+        }
         return Ok(ArmOutcome::Skipped {
             arm_id,
             reason: "reviewer_axis".into(),
         });
+    }
+
+    // The freshly-open arm is a pending continuation for every Work
+    // the change links to: a Work whose execution-less wait marker was
+    // anchored hands the wait back to the machinery — the marker
+    // closes (#831).
+    for work_id in wait_linked_works(tx, &arm)? {
+        crate::work::close_wait(tx, &work_id, None, now_unix_seconds)?;
     }
 
     // D6 quiet window: a fresh `pending` arm evaluates only when the
@@ -925,15 +936,45 @@ fn evaluate(
             arm.closed_reason = Some(reason.clone());
             upsert_arm(tx, arm, Some(expected))?;
             record_decision(tx, &arm.arm_id, arm.source, "skipped", Some(&reason))?;
-            // The last open arm closing may leave the bound Work with
-            // nothing able to act — the execution-less wait opens
+            // The last open arm closing may leave a linked Work with
+            // nothing able to act — the execution-less wait opens on
+            // every Work the change names, bound or merely bindable
             // (#831).
-            if let Some(work_id) = &arm.bound_work_id {
-                crate::work::settle_wait(tx, work_id, None, None, now_unix_seconds)?;
+            for work_id in wait_linked_works(tx, arm)? {
+                crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
             }
         }
     }
     Ok(())
+}
+
+/// Every Work the arm's change durably links to — `bound_work_id`,
+/// the `change_bindings` row, and any Work carrying the pair in its
+/// own adoption record (`works.change_binding`): the same directions
+/// `execution_less_wait_opens` consults, so an arm's open/death
+/// transitions re-evaluate the wait on all of them (#831).
+fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, StoreError> {
+    let mut ids: Vec<WorkId> = Vec::new();
+    if let Some(work_id) = &arm.bound_work_id {
+        ids.push(work_id.clone());
+    }
+    if let Some(binding) =
+        tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())?
+        && !ids.contains(&binding.work_id)
+    {
+        ids.push(binding.work_id);
+    }
+    // The adoption-record direction is filtered store-side — a full
+    // `works()` scan would deserialize every Work row on every arm
+    // transition (#831).
+    for work in
+        tx.works_bound_to_change(&arm.change.repository, arm.change.change_request.as_str())?
+    {
+        if !ids.contains(&work.id) {
+            ids.push(work.id.clone());
+        }
+    }
+    Ok(ids)
 }
 
 fn drop_arm(
@@ -948,15 +989,18 @@ fn drop_arm(
     arm.next_revisit_unix_seconds = None;
     upsert_arm(tx, arm, Some(expected))?;
     record_decision(tx, &arm.arm_id, arm.source, "dropped", Some(reason))?;
+    // The dropped arm was a durable pending continuation: with it gone
+    // a linked Work may hold nothing able to act — the execution-less
+    // wait re-checks and opens on every Work the change names, bound
+    // or merely bindable (#831).
+    for work_id in wait_linked_works(tx, arm)? {
+        crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+    }
     // Attention (D4): a bound drop rides the bound Work's recovery
     // ledger — a bound Work with no resolved Execution still anchors;
     // an unbound drop is a standing arm record the global attention
     // scan surfaces directly.
     if let Some(work_id) = &arm.bound_work_id {
-        // The dropped arm was a durable pending continuation: with it
-        // gone the bound Work may hold nothing able to act — the
-        // execution-less wait re-checks and opens (#831).
-        crate::work::settle_wait(tx, work_id, None, None, now_unix_seconds)?;
         let usage = tx
             .work_usage(work_id)?
             .unwrap_or_else(|| WorkUsage::new(work_id));
@@ -1034,7 +1078,7 @@ fn gate(
                     let binding = ChangeBinding {
                         repository: arm.change.repository.clone(),
                         change_request: arm.change.change_request.as_str().to_string(),
-                        work_id,
+                        work_id: work_id.clone(),
                         target_branch: target_branch.or_else(|| arm.target_branch.clone()),
                         base: None,
                         target_revision: None,
@@ -1045,6 +1089,12 @@ fn gate(
                         binding: binding.clone(),
                         expected_seq: 0,
                     })?;
+                    // The fresh binding makes this open arm a pending
+                    // continuation for the resolved Work: a Work whose
+                    // execution-less wait marker was anchored hands the
+                    // wait back to the machinery — the marker closes
+                    // (#831).
+                    crate::work::close_wait(tx, &work_id, None, now_unix_seconds)?;
                     Some(binding)
                 }
                 None => None,
