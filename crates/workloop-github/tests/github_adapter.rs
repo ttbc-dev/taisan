@@ -3701,6 +3701,7 @@ fn a_marker_match_with_a_different_body_never_settles_a_comment_intent() {
         change.change_request.as_str(),
         "workloop",
         "a foreign body under our marker",
+        "foreign-commenter",
     );
 
     // Pending intent: reconcile-before-write sees the marker but a
@@ -3794,6 +3795,7 @@ fn a_stored_comment_with_the_marker_envelope_settles_applied() {
         change.change_request.as_str(),
         "workloop",
         "hello\n\n<!-- workloop -->",
+        "pub-agent",
     );
 
     let unknown_id = insert_intent(

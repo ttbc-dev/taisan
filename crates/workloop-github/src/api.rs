@@ -189,6 +189,11 @@ pub struct RemoteReviewFinding {
 pub struct RemoteComment {
     pub comment_id: String,
     pub body: String,
+    /// The host-reported author login — the upsert's ownership check
+    /// binds the marker match to the intent's own actor (#334): any
+    /// PR participant can copy the public marker into a foreign
+    /// comment, but they cannot author as our credential.
+    pub author: String,
     /// The workloop marker tag the posting intent carried, echoed by
     /// the host so a lost response can be reconciled by marker.
     pub marker: String,
@@ -303,12 +308,28 @@ pub trait GitHubApi {
 
     /// Find a comment by its marker on one pull request — the
     /// reconciliation read for a comment whose response was lost.
+    /// `author: Some(..)` binds the match to the intent's own actor — a
+    /// foreign comment carrying the public marker is not ours to adopt
+    /// or patch (the upserted status comment's rule, #334); `None`
+    /// matches any author (the posted comment's marker scan).
     fn find_comment(
         &mut self,
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError>;
+
+    /// Rewrite the stored body of the identified comment, preserving
+    /// `marker` in the stored form — the upserted status comment's
+    /// write (#334). Returns the host's stored read-back.
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError>;
 
     /// List the pull requests opened from `source_branch` — the
     /// reconciliation read for an `open_change_request` whose response

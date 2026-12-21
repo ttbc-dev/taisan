@@ -225,6 +225,7 @@ impl InMemoryGitHub {
         change_id: &str,
         marker: &str,
         body: &str,
+        author: &str,
     ) {
         self.comments.push((
             repository.to_string(),
@@ -232,6 +233,7 @@ impl InMemoryGitHub {
             RemoteComment {
                 comment_id: format!("c-seeded-{}", self.comments.len()),
                 body: body.to_string(),
+                author: author.to_string(),
                 marker: marker.to_string(),
             },
         ));
@@ -773,6 +775,13 @@ impl GitHubApi for InMemoryGitHub {
         let comment = RemoteComment {
             comment_id: format!("c-{}", self.next_comment),
             body: body.to_string(),
+            author: self
+                .active_credential
+                .as_ref()
+                .and_then(|credential| self.credential_seats.get(credential))
+                .map(|actor| actor.actor.as_str().to_string())
+                .or_else(|| self.viewer_login.clone())
+                .unwrap_or_default(),
             marker: marker.to_string(),
         };
         self.comments.push((
@@ -793,6 +802,7 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
@@ -804,8 +814,39 @@ impl GitHubApi for InMemoryGitHub {
                 repo == &repository.to_string()
                     && change == change_id.as_str()
                     && comment.marker == marker
+                    && author.is_none_or(|a| comment.author == a)
             })
             .map(|(_, _, comment)| comment.clone()))
+    }
+
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError> {
+        if let Some(err) = self.take_refusal("update_comment") {
+            return Err(err);
+        }
+        let Some((_, _, comment)) = self
+            .comments
+            .iter_mut()
+            .find(|(_, _, comment)| comment.comment_id == comment_id)
+        else {
+            return Err(ApiError::Refused {
+                reason: "comment not found".into(),
+            });
+        };
+        comment.body = body.to_string();
+        comment.marker = marker.to_string();
+        let updated = comment.clone();
+        self.writes
+            .push(format!("upsert_comment:{repository}:{comment_id}"));
+        if let Some(err) = self.take_lost("update_comment") {
+            return Err(err);
+        }
+        Ok(updated)
     }
 
     fn list_open_pulls_on_base(

@@ -1,6 +1,6 @@
--- workloop v39 store: current-state tables enforcing structural
+-- workloop v40 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 39` marks the format; a stamped older file with
+-- `PRAGMA user_version = 40` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -78,7 +78,9 @@
 -- the reason — not the mechanism — as the terminal code (#816); v39
 -- adds the review_publications durable verdict-publication ledger and
 -- the review_publication_decisions append-only log (#312,
--- docs/review-publication.md).
+-- docs/review-publication.md); v40 adds the review_signals durable
+-- head-signal ledger and the review_signal_decisions append-only log
+-- (#334, docs/review-signals.md).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -1103,3 +1105,64 @@ CREATE TABLE IF NOT EXISTS artifact_verify_envs (
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (artifact_id, requirement)
 );
+
+-- The review head-signal ledger (#334, docs/review-signals.md): one
+-- durable obligation per (repository, change_request, head, artifact),
+-- committed in the same transaction as the arm/launch/settle lifecycle
+-- transition or the accepted halt/judgment resolution Command it
+-- publishes. The `artifact` tag names the (head, state) idempotency
+-- key: `armed`/`running`/`settled` for the append-only lifecycle
+-- signals, `status:<state>` for the one upserted status comment per
+-- change request, `resolution:<kind>:<command_id>` for a resolution
+-- comment. The row outlives the outbox intent it names — `action_id`
+-- is only the current delivery vehicle, retried under the next live
+-- Execution until the artifact lands (`delivered`), a newer head — or
+-- for status rows a newer (head, state) — retires it (`superseded`),
+-- or the bounded re-issue budget exhausts (`pending` with an
+-- `exhausted` decision). `recorded_seq` doubles as the row's
+-- optimistic version, the same contract review_arms follows.
+CREATE TABLE IF NOT EXISTS review_signals (
+    signal_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    -- The full ChangeRequestRef the artifact targets (JSON).
+    "change" TEXT NOT NULL,
+    -- The head the transition bound; JSON CommitRevision.
+    head TEXT NOT NULL,
+    -- The (head, state) idempotency tag: armed | running | settled |
+    -- status:<state> | resolution:<kind>:<command_id>.
+    artifact TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    -- Secondary evidence the body renders — the sealed round id for
+    -- settled, the decision/evidence summary for resolutions.
+    detail TEXT,
+    marker TEXT NOT NULL,
+    body TEXT NOT NULL,
+    action_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','delivered','superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_failure TEXT,
+    recorded_seq INTEGER NOT NULL,
+    delivered_seq INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_signal_per_artifact
+    ON review_signals (repository, change_request, head, artifact);
+CREATE INDEX IF NOT EXISTS review_signals_work
+    ON review_signals (work_id);
+CREATE INDEX IF NOT EXISTS review_signals_pending
+    ON review_signals (state) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS review_signals_action
+    ON review_signals (action_id) WHERE action_id IS NOT NULL;
+
+-- Append-only signal decision log: every signal commit, vehicle mint,
+-- receipt mark, supersede, re-issue, and bound hit.
+CREATE TABLE IF NOT EXISTS review_signal_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id TEXT NOT NULL REFERENCES review_signals(signal_id),
+    seq INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS review_signal_decisions_sig
+    ON review_signal_decisions (signal_id);

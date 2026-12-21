@@ -1,0 +1,1508 @@
+//! The review head-signal ledger contract (`docs/review-signals.md`,
+//! #334):
+//!
+//! - each head-bound review lifecycle transition — the arm's `armed`,
+//!   the review Invocation's `running`, the terminal verdict's
+//!   `settled` — commits its durable signal obligation in the same
+//!   transaction as the transition, plus the paired upserted
+//!   `status:<state>` artifact;
+//! - the obligation is idempotent per `(change, head, artifact)`: a
+//!   recommitted state addresses the existing row and mints nothing;
+//!   a pending `status:` sibling under a different `(head, state)`
+//!   retires `state_moved`, a pending row under a moved head
+//!   `head_moved`;
+//! - accepted halt/judgment resolution Commands commit a
+//!   `resolution:<kind>:<command_id>` artifact carrying the decision
+//!   and its evidence ref;
+//! - delivery rides the same vehicle contract `review_publications`
+//!   (#312) carries — `PostComment` for append-only artifacts,
+//!   `UpsertComment` under the shared per-change marker for the
+//!   status comment — `applied` marks `delivered`, a dead vehicle is
+//!   re-minted by the bounded service pass until
+//!   `policy.max_review_publication_attempts` records `exhausted`.
+
+use std::collections::BTreeSet;
+
+use workloop_core::arm::*;
+use workloop_core::command::*;
+use workloop_core::domain::*;
+use workloop_core::identity::*;
+use workloop_core::observation::*;
+use workloop_core::signal::{SignalStatus, service_review_signals};
+use workloop_core::store::*;
+use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
+use workloop_store::sqlite::SqliteStore;
+
+const NOW: i64 = 1_700_000_000;
+const DEBOUNCE: u64 = 300;
+
+fn host() -> HostInstanceId {
+    HostInstanceId::trusted("test-host")
+}
+
+fn repo() -> RepositoryRef {
+    RepositoryRef::new(host(), RepositoryId::trusted("local-repo"))
+}
+
+fn rev(object: &str) -> CommitRevision {
+    CommitRevision::new(repo(), object).unwrap()
+}
+
+fn change() -> ChangeRequestRef {
+    ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    }
+}
+
+fn target(head: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: None,
+    }
+}
+
+fn publisher() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    }
+}
+
+fn config() -> WorkloopConfig {
+    WorkloopConfig {
+        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: DEBOUNCE,
+        host: HostTemplate {
+            adapter: AdapterId::trusted("fixture"),
+            repository: repo(),
+            contract_version: 1,
+            actors: vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor: publisher(),
+                credential_ref: CredentialRef::trusted("cred-publication"),
+            }],
+        },
+        declared_capabilities: BTreeSet::from([
+            HostCapability::RepositoryRead,
+            HostCapability::PushRef,
+            HostCapability::ChangeRequestCreate,
+            HostCapability::ChangeRequestRead,
+            HostCapability::ChecksRead,
+            HostCapability::ReviewFindingsRead,
+            HostCapability::CommentWrite,
+        ]),
+        lanes: LanePolicy::default(),
+        required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
+        allowed_effects: AllowedEffects {
+            workspace_write: true,
+            host_write: true,
+            network: false,
+        },
+        budget: ExecutionBudget::default(),
+        policy: WorkPolicy::default(),
+    }
+}
+
+fn store() -> SqliteStore {
+    SqliteStore::in_memory(1).unwrap()
+}
+
+/// A lane Work whose bound Execution starts `queued` — live and
+/// `host_write`-granted, so the commit-time mint finds a vehicle owner.
+fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+/// `submit` under an explicit config — the Work records `cfg.policy`,
+/// which the service pass's re-issue bound reads back.
+fn submit_with(store: &SqliteStore, cfg: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
+    let decision = handle_command(
+        store,
+        cfg,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: "change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = decision
+    else {
+        panic!("submit must succeed: {decision:?}")
+    };
+    (work, execution_id)
+}
+
+fn emit(store: &SqliteStore, work_id: &WorkId, fact: ObservationFact) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn emit_scoped(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    fact: ObservationFact,
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// The capability report the mint gate reads: `comment_create` is the
+/// capability both comment vehicles require.
+fn grant_comment_write(store: &SqliteStore) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::CommentWrite,
+                    support: CapabilityState::Supported,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn set_execution_state(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    from: ExecutionState,
+    to: ExecutionState,
+) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            execution.state = to;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+}
+
+/// The durable lane binding a committed `open_change_request` receipt
+/// writes: `(repository, change) -> work`.
+fn bind_change(store: &SqliteStore, work_id: &WorkId) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: change().change_request.as_str().to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// The applied `open_change_request` intent + receipt + live head a
+/// Work owes before `current_target` can name the change.
+fn bind_open(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: "work/x".into(),
+                        target_branch: "main".into(),
+                        title: "t".into(),
+                        body: "b".into(),
+                    },
+                    payload_digest: "digest-act-open".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: "act-open".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: change(),
+                head: rev(head),
+                source_branch: "work/x".into(),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev(head),
+        },
+    );
+}
+
+fn request(head: &str) -> ArmRequest {
+    ArmRequest {
+        change: change(),
+        event_head: rev(head),
+        source: ArmSource::Webhook,
+        author: Some("human-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("work/x".into()),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+    }
+}
+
+/// Arm the review against `head`: a bound waiting lane carries no live
+/// producer, so the arm releases as soon as the quiet window passes.
+fn arm(store: &SqliteStore, work_id: &WorkId, head: &str) -> ReviewArm {
+    set_execution_state(
+        store,
+        &store
+            .transact(|tx| Ok(tx.active_execution(work_id)?.unwrap().id))
+            .unwrap(),
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    bind_change(store, work_id);
+    arm_review(store, &config(), &request(head), NOW).unwrap();
+    service_review_arms(
+        store,
+        &config(),
+        NOW + DEBOUNCE as i64,
+        &mut || NOW,
+        None,
+        None,
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .next()
+                .unwrap())
+        })
+        .unwrap()
+}
+
+fn insert_invocation(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    id: &str,
+    request_id: &str,
+    role: InvocationRole,
+    state: InvocationState,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(id.into()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role,
+                    state,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// Seal a complete round for `head` — empty `source_keys` is the
+/// no-findings pass, non-empty is `findings: N`.
+fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::Review {
+            target: target(head),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: source_keys
+                .iter()
+                .map(|key| OccurrenceInput {
+                    source_key: key.to_string(),
+                    content_digest: None,
+                    severity: None,
+                    position: None,
+                    thread_id: None,
+                    summary: None,
+                    disposition: None,
+                })
+                .collect(),
+        },
+    );
+}
+
+/// Record a `ChangeHead` observation — the recorded-head evidence the
+/// supersede predicates key on. Staleness is evidenced, never inferred
+/// from inequality: a head is moved-past only once an earlier
+/// `ChangeHead` named it and a later one named a different head.
+fn observe_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev(head),
+        },
+    );
+}
+
+/// The adapter's applied receipt for an obligation's vehicle — the
+/// `CommentPosted` effect echoes the intent's change, marker, and body
+/// digest.
+fn deliver(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    marker: &str,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "comment-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::CommentPosted {
+                change: change.clone(),
+                comment_id: "c-1".into(),
+                actor: publisher(),
+                marker: marker.into(),
+                body_digest,
+                target: None,
+            }],
+        },
+    );
+}
+
+/// The adapter's failed receipt for an obligation's vehicle.
+fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: reason.into(),
+            },
+            effects: vec![],
+        },
+    );
+}
+
+fn signals(store: &SqliteStore, work_id: &WorkId) -> Vec<workloop_core::signal::ReviewSignal> {
+    store.transact(|tx| tx.signals_for_work(work_id)).unwrap()
+}
+
+fn signal_for<'a>(
+    rows: &'a [workloop_core::signal::ReviewSignal],
+    artifact: &str,
+) -> &'a workloop_core::signal::ReviewSignal {
+    rows.iter()
+        .find(|s| s.artifact == artifact)
+        .unwrap_or_else(|| panic!("a `{artifact}` obligation exists: {rows:?}"))
+}
+
+fn decisions(store: &SqliteStore, signal_id: &str) -> Vec<String> {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .signal_decisions(signal_id)?
+                .iter()
+                .map(|d| d.decision.clone())
+                .collect::<Vec<_>>())
+        })
+        .unwrap()
+}
+
+fn intent(store: &SqliteStore, action_id: &str) -> HostActionIntent {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent recorded")
+}
+
+fn service(
+    store: &SqliteStore,
+    scope: Option<&WorkId>,
+) -> workloop_core::signal::SignalServiceReport {
+    let mut clock = || NOW;
+    service_review_signals(store, &config(), NOW, &mut clock, None, scope).unwrap()
+}
+
+/// The field presence every artifact body owes (#334 §3): the
+/// `head:`/`run:`/`work:` identity lines.
+fn assert_identity_fields(
+    row: &workloop_core::signal::ReviewSignal,
+    head: &CommitRevision,
+    run: &str,
+    work: &WorkId,
+) {
+    assert!(row.body.contains(&format!("head: {head}")), "{}", row.body);
+    assert!(row.body.contains(&format!("run: {run}")), "{}", row.body);
+    assert!(
+        row.body.contains(&format!("work: {}", work.0)),
+        "{}",
+        row.body
+    );
+}
+
+fn command(key: &str, body: CommandBody) -> CommandRequest {
+    CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: key.into(),
+        body,
+    }
+}
+
+fn work_version(store: &SqliteStore, work_id: &WorkId) -> WorkVersion {
+    store
+        .transact(|tx| Ok(tx.work(work_id)?.unwrap().version))
+        .unwrap()
+}
+
+/// The occurrence ids of the Work's latest sealed round — the exact
+/// set a `JudgeFindings` decision list must cover.
+fn occurrence_ids(store: &SqliteStore, work_id: &WorkId) -> Vec<String> {
+    store
+        .transact(|tx| {
+            let Some(round) = tx.latest_round(work_id)? else {
+                return Ok(vec![]);
+            };
+            Ok(tx
+                .occurrences(&round.id)?
+                .into_iter()
+                .map(|o| o.id)
+                .collect::<Vec<_>>())
+        })
+        .unwrap()
+}
+
+// --- lifecycle emissions -------------------------------------------------
+
+#[test]
+fn an_armed_review_commits_the_armed_and_status_obligations() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-arm");
+    grant_comment_write(&store);
+
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 2, "armed + status:armed: {rows:?}");
+    let armed = signal_for(&rows, "armed");
+    assert_eq!(armed.head, rev("head-1"));
+    assert_eq!(armed.state, SignalStatus::Pending);
+    assert_eq!(
+        armed.run_id,
+        arm.armed_request_id.clone().expect("armed request id")
+    );
+    assert_identity_fields(armed, &rev("head-1"), &armed.run_id.clone(), &work);
+    let status = signal_for(&rows, "status:armed");
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_identity_fields(status, &rev("head-1"), &status.run_id.clone(), &work);
+
+    // The append-only artifact posts a fresh comment; the status
+    // artifact upserts under the shared per-change marker.
+    let armed_intent = intent(&store, armed.action_id.as_deref().unwrap());
+    assert!(matches!(
+        armed_intent.action,
+        HostAction::PostComment { .. }
+    ));
+    let status_intent = intent(&store, status.action_id.as_deref().unwrap());
+    let HostAction::UpsertComment {
+        marker,
+        expected_head,
+        ..
+    } = &status_intent.action
+    else {
+        panic!("the status vehicle is an UpsertComment: {status_intent:?}")
+    };
+    assert_eq!(*marker, status.marker);
+    assert!(marker.starts_with("wl-review-status-"));
+    assert_eq!(*expected_head, rev("head-1"));
+}
+
+#[test]
+fn a_running_review_invocation_commits_the_running_obligations() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-run");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    // The armed review's request launches: the mint moved the bound
+    // Execution `waiting`→`ready`, and a Review-role Invocation going
+    // `running` is the launch signal (#334 §2).
+    let state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(state, ExecutionState::Ready);
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-1",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-1".into()),
+            process_identity: "pid:7".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    let rows = signals(&store, &work);
+    let running = signal_for(&rows, "running");
+    assert_eq!(running.head, rev("head-1"));
+    assert_eq!(running.run_id, request_id);
+    assert_identity_fields(running, &rev("head-1"), &request_id, &work);
+    let status = signal_for(&rows, "status:running");
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_identity_fields(status, &rev("head-1"), &request_id, &work);
+    // The one upserted comment may only ever show the latest state —
+    // the pending `status:armed` row retired `state_moved`.
+    let armed_status = signal_for(&rows, "status:armed");
+    assert_eq!(armed_status.state, SignalStatus::Superseded);
+    assert!(decisions(&store, &armed_status.signal_id).contains(&"superseded".to_string()));
+}
+
+/// An arm dispatched while the bound Execution is paused records the
+/// continuation (`armed_execution_id`, `next_role = Review`) with no
+/// request id — the resume mints the Invocation under the arm's own
+/// correlation, so its `running` still resolves the minted request's
+/// run identity through the arm rather than falling back to the
+/// Execution id (#334, paused-arm launch correlation).
+#[test]
+fn a_paused_arm_launch_commits_the_running_obligations_on_resume() {
+    let store = store();
+    let cfg = config();
+    let (work, execution) = submit(&store, "sig-paused-arm");
+    grant_comment_write(&store);
+
+    // Arm while paused: dispatch records the continuation without a
+    // request id.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Paused,
+    );
+    bind_change(&store, &work);
+    arm_review(&store, &cfg, &request("head-1"), NOW).unwrap();
+    service_review_arms(&store, &cfg, NOW + DEBOUNCE as i64, &mut || NOW, None, None).unwrap();
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_work(&work)?
+                .into_iter()
+                .next()
+                .expect("the armed review"))
+        })
+        .unwrap();
+    assert_eq!(arm.armed_request_id, None);
+    assert_eq!(arm.armed_execution_id.as_ref(), Some(&execution));
+
+    // Resume requeues the paused Execution; the recorded
+    // `next_role = Review` mints the Invocation at admission.
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-paused-arm-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    // Admission minted the continuation request — `<eid>:inv:<n>` —
+    // under the arm-recorded `next_role = Review`.
+    let request_id = store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            let exec = tx.execution(&execution)?.unwrap();
+            Ok(format!("{}:inv:{}", exec.id.0, exec.invocations_used))
+        })
+        .unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-paused",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-paused".into()),
+            process_identity: "pid:9".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    // The launch signal correlates through the arm's bound Execution —
+    // its run identity is the minted request id, not the Execution id.
+    let rows = signals(&store, &work);
+    let running = signal_for(&rows, "running");
+    assert_eq!(running.head, rev("head-1"));
+    assert_eq!(running.run_id, request_id);
+    assert_identity_fields(running, &rev("head-1"), &request_id, &work);
+    let status = signal_for(&rows, "status:running");
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_identity_fields(status, &rev("head-1"), &request_id, &work);
+}
+
+#[test]
+fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-settle");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 2, "settled + status:settled: {rows:?}");
+    let settled = signal_for(&rows, "settled");
+    assert_eq!(settled.head, rev("head-1"));
+    assert_eq!(settled.state, SignalStatus::Pending);
+    // No arm bound this review — the run identity falls back to the
+    // verdict's Execution.
+    assert_eq!(settled.run_id, execution.0);
+    assert!(settled.body.contains("head-1"));
+    assert!(
+        settled
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("round:"))
+    );
+    assert_identity_fields(settled, &rev("head-1"), &execution.0, &work);
+    let status = signal_for(&rows, "status:settled");
+    assert_identity_fields(status, &rev("head-1"), &execution.0, &work);
+    let status_intent = intent(&store, status.action_id.as_deref().unwrap());
+    assert!(matches!(
+        status_intent.action,
+        HostAction::UpsertComment { .. }
+    ));
+}
+
+#[test]
+fn an_accepted_cancel_commits_the_resolution_obligation() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-res");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    let version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-1".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: Some(execution.clone()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("cancel must be accepted: {decision:?}")
+    };
+
+    let rows = signals(&store, &work);
+    let [row] = &rows[..] else {
+        panic!("one resolution obligation: {rows:?}")
+    };
+    assert_eq!(row.artifact, format!("resolution:cancel:{}", command_id.0));
+    assert_eq!(row.head, rev("head-1"));
+    assert_eq!(row.run_id, work.0);
+    assert!(row.body.contains("decision: cancelled"));
+    assert!(
+        row.body
+            .contains(&format!("evidence: execution {}", execution.0))
+    );
+    assert!(row.body.contains(&format!("command: {}", command_id.0)));
+    assert!(row.marker.starts_with("wl-review-resolution-"));
+    // The cancel already retired the Work's live Execution — the
+    // obligation is durable and queryable but no vehicle can mint
+    // under a cancelled lane.
+    assert!(row.action_id.is_none());
+    assert_eq!(
+        decisions(&store, &row.signal_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+}
+
+// --- obligation lifecycle ------------------------------------------------
+
+#[test]
+fn a_recommitted_transition_mints_nothing() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-dedup");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &[]);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 2, "(change, head, artifact) dedups");
+    for row in &rows {
+        assert_eq!(row.attempts, 1, "the recommit mints no new vehicle");
+    }
+}
+
+#[test]
+fn an_applied_receipt_marks_the_obligation_delivered() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-deliver");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &change(),
+        &settled.marker,
+        &settled.body,
+    );
+
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    assert_eq!(settled.state, SignalStatus::Delivered);
+    assert!(settled.delivered_seq.is_some());
+    assert!(
+        store
+            .transact(|tx| Ok(!tx
+                .pending_signals()?
+                .iter()
+                .any(|s| s.artifact == "settled")))
+            .unwrap()
+    );
+    assert_eq!(
+        decisions(&store, &settled.signal_id),
+        vec!["committed", "vehicle_minted", "delivered"]
+    );
+}
+
+#[test]
+fn a_dead_vehicle_is_reissued_by_the_bounded_service_pass() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-reissue");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+    let vehicle = settled.action_id.clone().unwrap();
+
+    fail_delivery(&store, &work, &vehicle, "rate limited");
+
+    // The settled row's dead vehicle frees it for re-issue; the
+    // status row's still-outstanding vehicle is the receipt's
+    // business, not the pass's.
+    let report = service(&store, None);
+    assert_eq!(report.reissued, 1, "the freed row re-mints");
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    assert_eq!(settled.state, SignalStatus::Pending);
+    let new_vehicle = settled.action_id.clone().expect("re-issued vehicle");
+    assert_ne!(new_vehicle, vehicle);
+    assert_eq!(settled.attempts, 2);
+    assert_eq!(
+        decisions(&store, &settled.signal_id),
+        vec!["committed", "vehicle_minted", "delivery_failed", "reissued"]
+    );
+}
+
+#[test]
+fn a_newer_head_artifact_supersedes_the_stale_pending_obligations() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-moved");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+    let vehicle = settled.action_id.clone().unwrap();
+
+    // The evidence shows the change moved head-1 → head-2; a newer
+    // head's artifacts commit: the pending `head-1` obligations retire
+    // `head_moved` — their head-guarded vehicles could never land —
+    // and the vehicles retire with them.
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 4);
+    for row in rows.iter().filter(|r| r.head == rev("head-1")) {
+        assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
+    }
+    for row in rows.iter().filter(|r| r.head == rev("head-2")) {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+    }
+    let stale_intent = intent(&store, &vehicle);
+    assert!(
+        matches!(stale_intent.status, HostActionStatus::Retired { .. }),
+        "{:?}",
+        stale_intent.status
+    );
+}
+
+#[test]
+fn a_non_review_invocation_running_mints_no_signal() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-nonrev");
+    grant_comment_write(&store);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Ready,
+    );
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-coding",
+        &format!("{}:inv:0", execution.0),
+        InvocationRole::Coding,
+        InvocationState::Prepared,
+    );
+
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-coding".into()),
+            process_identity: "pid:9".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    assert!(
+        signals(&store, &work).is_empty(),
+        "a Coding Invocation's launch is not a review signal"
+    );
+}
+
+#[test]
+fn a_re_reported_running_dedupes_on_the_same_obligation() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-rerun");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let request_id = arm.armed_request_id.clone().unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-1",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+
+    let running_fact = || ObservationFact::ProcessState {
+        invocation_id: InvocationId("inv-1".into()),
+        process_identity: "pid:7".into(),
+        state: ProcessStateFact::Running,
+        exit_code: None,
+    };
+    emit_scoped(&store, &work, &execution, running_fact());
+    // The uncertain-recovery re-report lands on an already-running
+    // Execution — even replayed through the emit path the committed
+    // row's own idempotency mints nothing.
+    emit_scoped(&store, &work, &execution, running_fact());
+
+    let rows = signals(&store, &work);
+    assert_eq!(
+        rows.len(),
+        4,
+        "armed + status:armed + running + status:running: {rows:?}"
+    );
+    let running = signal_for(&rows, "running");
+    assert_eq!(running.attempts, 1, "the re-report mints no new vehicle");
+}
+
+#[test]
+fn accepted_judgments_commit_their_resolution_obligations() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-judge");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &["f1"]);
+
+    let decisions = occurrence_ids(&store, &work)
+        .into_iter()
+        .map(|occurrence_id| FindingDecision {
+            occurrence_id,
+            choice: FindingChoice::Dismiss,
+            rationale: Some("accepted".into()),
+        })
+        .collect();
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-1",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+                decisions,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        command_id: judge_id,
+        ..
+    } = judge
+    else {
+        panic!("judge must be accepted: {judge:?}")
+    };
+
+    let rows = signals(&store, &work);
+    let judge_row = signal_for(&rows, &format!("resolution:judge_findings:{}", judge_id.0));
+    assert_eq!(judge_row.head, rev("head-1"));
+    assert!(
+        judge_row.body.contains("decision: 1 occurrence decisions"),
+        "{}",
+        judge_row.body
+    );
+    assert!(
+        judge_row.body.contains("evidence: round "),
+        "{}",
+        judge_row.body
+    );
+    assert!(
+        judge_row.body.contains(&format!("command: {}", judge_id.0)),
+        "{}",
+        judge_row.body
+    );
+    // Judgment resolutions name no Execution — the run identity is
+    // the Work id (docs/review-signals.md §2).
+    assert_eq!(judge_row.run_id, work.0);
+    assert_identity_fields(judge_row, &rev("head-1"), &work.0, &work);
+
+    // `release_judgment` binds only a paused or waiting Execution.
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+    let release = handle_command(
+        &store,
+        &config(),
+        &command(
+            "release-1",
+            CommandBody::ReleaseJudgment {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        command_id: release_id,
+        ..
+    } = release
+    else {
+        panic!("release must be accepted: {release:?}")
+    };
+
+    let rows = signals(&store, &work);
+    let release_row = signal_for(
+        &rows,
+        &format!("resolution:release_judgment:{}", release_id.0),
+    );
+    assert_eq!(release_row.head, rev("head-1"));
+    assert_eq!(release_row.run_id, work.0);
+    assert!(
+        release_row.body.contains("decision: gate released"),
+        "{}",
+        release_row.body
+    );
+    assert!(
+        release_row.body.contains("evidence: round "),
+        "{}",
+        release_row.body
+    );
+}
+
+// --- obligation lifecycle ------------------------------------------------
+
+#[test]
+fn the_attempt_bound_records_exhausted_not_a_silent_drop() {
+    let store = store();
+    let mut cfg = config();
+    // One attempt covers the commit-time mint, so a dead vehicle hits
+    // the bound on the first service pass.
+    cfg.policy.max_review_publication_attempts = 1;
+    let (work, _) = submit_with(&store, &cfg, "sig-exhaust");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+    let vehicle = settled.action_id.clone().unwrap();
+
+    fail_delivery(&store, &work, &vehicle, "rate limited");
+
+    let report = service(&store, None);
+    assert_eq!(report.exhausted, 1, "{report:?}");
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    // The row stays pending and queryable — the decision log carries
+    // the spent bound, never a silent drop.
+    assert_eq!(settled.state, SignalStatus::Pending);
+    assert!(decisions(&store, &settled.signal_id).contains(&"exhausted".to_string()));
+}
+
+#[test]
+fn the_service_pass_supersedes_a_pending_row_past_a_moved_head() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-svc-moved");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "cancel-1",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: Some(execution.clone()),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("cancel must be accepted: {decision:?}")
+    };
+    // The cancel retired the live Execution — the resolution row is
+    // durable but carries no vehicle.
+    let rows = signals(&store, &work);
+    let row = signal_for(&rows, &format!("resolution:cancel:{}", command_id.0)).clone();
+    assert!(row.action_id.is_none());
+
+    // The head moves past the artifact's head — a vehicle minted now
+    // could never land, so the pass closes the row superseded.
+    emit(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev("head-2"),
+        },
+    );
+
+    let report = service(&store, None);
+    assert_eq!(report.superseded, 1, "{report:?}");
+    let rows = signals(&store, &work);
+    let row = signal_for(&rows, &row.artifact);
+    assert_eq!(row.state, SignalStatus::Superseded);
+    assert!(decisions(&store, &row.signal_id).contains(&"superseded".to_string()));
+}
+
+#[test]
+fn a_retryable_pending_signal_holds_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "sig-settle");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // The seal commits the publication plus the `settled` and
+    // `status:settled` signal obligations. Deliver the publication
+    // and status vehicles so the freed `settled` row is the only
+    // outstanding write — the terminal settle must defer on it
+    // exactly as if the vehicle were still in flight
+    // (`settle_blocking_signals`).
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.marker,
+        &publication.body,
+    );
+    let status_row = signal_for(&signals(&store, &work), "status:settled").clone();
+    deliver(
+        &store,
+        &work,
+        status_row.action_id.as_deref().unwrap(),
+        &status_row.change,
+        &status_row.marker,
+        &status_row.body,
+    );
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    fail_delivery(&store, &work, settled.action_id.as_deref().unwrap(), "boom");
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-settle-resume-1",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            decision,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "the retryable signal obligation defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+
+    // The service pass re-mints under the still-live Execution; once
+    // the artifact is delivered the obligation no longer defers.
+    let report = service(&store, None);
+    assert_eq!(report.reissued, 1, "{report:?}");
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().expect("re-issued vehicle"),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-settle-resume-2",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: version,
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a delivered signal obligation releases the settle: {decision:?}"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
+fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-ahead");
+    grant_comment_write(&store);
+
+    // A signal for a head newer than anything yet recorded — the
+    // newest recorded head is still head-1 when head-2's artifacts
+    // commit — is the freshest head claim, not a stale one: mere
+    // inequality must not mark it stale, and its vehicle's
+    // `expected_head` guard arbitrates at post time (#312's evidenced
+    // staleness, mirrored for signals).
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = signals(&store, &work);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+        assert!(
+            row.action_id.is_some(),
+            "an artifact ahead of the evidence keeps its vehicle"
+        );
+    }
+
+    // The vehicles' head guard refusing is what an actual move looks
+    // like; once the pull read lands the head-2 `ChangeHead` the
+    // evidence proves head-1 moved-past and the pass closes the rows.
+    for row in rows.iter().filter(|r| r.head == rev("head-1")) {
+        fail_delivery(
+            &store,
+            &work,
+            row.action_id.as_deref().unwrap(),
+            "head moved",
+        );
+    }
+    observe_head(&store, &work, "head-2");
+    let report = service(&store, Some(&work));
+    assert_eq!(report.superseded, 2, "{report:?}");
+
+    let rows = signals(&store, &work);
+    for row in rows.iter().filter(|r| r.head == rev("head-1")) {
+        assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
+    }
+    for row in rows.iter().filter(|r| r.head == rev("head-2")) {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+    }
+}
+
+#[test]
+fn accepted_budget_extensions_commit_resolution_obligations_naming_the_work() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-extend");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "extend-1",
+            CommandBody::ExtendBudget {
+                work_id: work.clone(),
+                expected_work_version: version,
+                additional_seconds: 600,
+                rationale: "keep going".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("extend-budget must be accepted: {decision:?}")
+    };
+    let rows = signals(&store, &work);
+    let row = signal_for(&rows, &format!("resolution:extend_budget:{}", command_id.0));
+    // The extension names no Execution — the run identity falls back
+    // to the Work and the evidence names the updated Work policy,
+    // never a formatted budget string in either slot.
+    assert!(
+        row.body.contains(&format!("run: {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains(&format!("evidence: work {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains("decision: +600 automatic seconds"),
+        "{}",
+        row.body
+    );
+
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "extend-2",
+            CommandBody::ExtendFixBudget {
+                work_id: work.clone(),
+                expected_work_version: version,
+                additional_invocations: 2,
+                rationale: "more fixes".into(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        panic!("extend-fix-budget must be accepted: {decision:?}")
+    };
+    let rows = signals(&store, &work);
+    let row = signal_for(
+        &rows,
+        &format!("resolution:extend_fix_budget:{}", command_id.0),
+    );
+    assert!(
+        row.body.contains(&format!("run: {}", work.0)),
+        "{}",
+        row.body
+    );
+    assert!(
+        row.body.contains("decision: +2 fix invocations"),
+        "{}",
+        row.body
+    );
+}

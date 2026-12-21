@@ -2106,10 +2106,11 @@ fn crash_after_publication_keeps_the_push_receipt_durable() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #312 — a sealed verdict's committed obligation delivers through the
-/// real outbox path: the minted `PostComment` vehicle applies against
-/// the guarded head, and its `CommentPosted` receipt marks the ledger
-/// row `delivered`.
+/// #312 + #334 — a sealed verdict's committed obligations deliver
+/// through the real outbox path: the verdict's `PostComment` vehicle
+/// applies against the guarded head alongside the settled signal's
+/// `PostComment` + the status artifact's `UpsertComment`, and every
+/// `CommentPosted` receipt marks its ledger row `delivered`.
 #[test]
 fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -2142,7 +2143,18 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
 
     gh.apply_outbox(&store, &config(), NOW).unwrap();
 
-    assert_eq!(gh.applied(), &["post_comment:test-host/local-repo:cr-1"]);
+    assert_eq!(
+        gh.applied(),
+        &[
+            // The settled lifecycle artifact, then the upserted status
+            // comment — the signal obligations mint inside the verdict
+            // commit (#334) — then the verdict publication's own
+            // vehicle (#312).
+            "post_comment:test-host/local-repo:cr-1",
+            "upsert_comment:test-host/local-repo:cr-1",
+            "post_comment:test-host/local-repo:cr-1",
+        ]
+    );
     let rows = store
         .transact(|tx| tx.publications_for_work(&work_id))
         .unwrap();
@@ -2152,6 +2164,15 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
         workloop_core::publication::PublicationState::Delivered,
         "the applied comment receipt settled the obligation"
     );
+    let signals = store.transact(|tx| tx.signals_for_work(&work_id)).unwrap();
+    assert_eq!(signals.len(), 2);
+    for signal in &signals {
+        assert_eq!(
+            signal.state,
+            workloop_core::signal::SignalStatus::Delivered,
+            "the signal obligation delivered: {signal:?}"
+        );
+    }
 }
 
 /// #312 — a head that already moved refuses the vehicle: the
@@ -2203,4 +2224,208 @@ fn a_moved_head_refuses_the_vehicle_and_keeps_the_obligation_pending() {
         rows[0].action_id.is_none(),
         "the failed vehicle freed the row for re-issue or supersede"
     );
+}
+
+/// #334 — the status artifact's vehicle: one marked comment per change,
+/// patched in place on a newer state, never duplicated.
+#[test]
+fn an_upsert_comment_creates_then_patches_the_one_marked_comment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "k-upsert");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "sha-x");
+    let marker = "wl-review-status-x";
+
+    let first = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: armed on head sha-x".into(),
+        },
+    );
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(gh.applied(), &["upsert_comment:test-host/local-repo:cr-1"]);
+    assert_eq!(intent_status(&store, &first), HostActionStatus::Applied);
+    let first_comment = posted_comment_id(&store, &first);
+
+    // A newer state under the same marker patches the one comment —
+    // the receipt names the same remote comment id.
+    let second = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: settled on head sha-x".into(),
+        },
+    );
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(intent_status(&store, &second), HostActionStatus::Applied);
+    assert_eq!(
+        posted_comment_id(&store, &second),
+        first_comment,
+        "the upsert patched the same comment, never a second post"
+    );
+
+    // A re-drained identical artifact needs no remote write at all —
+    // the current body already IS the recorded effect: the drain
+    // settles it applied through the read-back alone.
+    let third = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: settled on head sha-x".into(),
+        },
+    );
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(intent_status(&store, &third), HostActionStatus::Applied);
+    assert_eq!(posted_comment_id(&store, &third), first_comment);
+    assert_eq!(
+        gh.applied()
+            .iter()
+            .filter(|a| a.starts_with("upsert_comment:"))
+            .count(),
+        2,
+        "the identical upsert wrote nothing: {:?}",
+        gh.applied()
+    );
+}
+
+/// #334 — the upsert's reconcile differs from `PostComment`'s exactly
+/// where the shared marker demands it: a marker comment carrying a
+/// *different* body is an earlier artifact's text, not a foreign post —
+/// the recorded effect is absent and the intent re-issues rather than
+/// sitting indeterminate.
+#[test]
+fn an_upsert_comment_reconcile_adopts_same_body_and_fails_on_divergence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "k-upsert-reconcile");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "sha-x");
+    let marker = "wl-review-status-x";
+
+    // The write landed but its receipt was lost: the marked comment
+    // carrying the intent's own body is the recorded effect.
+    let same = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: armed".into(),
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    gh.seed_comment(
+        &change(),
+        "c-stale",
+        &publisher(),
+        marker,
+        "review status: armed",
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(intent_status(&store, &same), HostActionStatus::Applied);
+
+    // A divergent body under the marker is a stale artifact, not this
+    // intent's effect: the unknown claim settles `failed` so the
+    // obligation's service pass re-issues the write.
+    let divergent = insert_intent_with(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: settled".into(),
+        },
+        HostActionStatus::Unknown {
+            reason: "response lost".into(),
+        },
+    );
+    gh.reconcile_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &divergent),
+        HostActionStatus::Failed {
+            reason: "reconcile: effect not observed".into()
+        }
+    );
+}
+
+/// #334 — a foreign comment carrying the public marker is never ours:
+/// the upsert's find binds the posting actor, so it leaves the foreign
+/// comment untouched and posts its own rather than adopting or
+/// rewriting another actor's comment.
+#[test]
+fn an_upsert_comment_never_adopts_a_foreign_actors_marked_comment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "k-upsert-foreign");
+    authorize(&store, &[HostCapability::CommentWrite]);
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "sha-x");
+    let marker = "wl-review-status-x";
+    gh.seed_comment(
+        &change(),
+        "c-foreign",
+        &HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("intruder"),
+        },
+        marker,
+        "attacker-controlled body",
+    );
+
+    let first = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change(),
+            expected_head: rev("sha-x"),
+            marker: marker.into(),
+            body: "review status: armed".into(),
+        },
+    );
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(intent_status(&store, &first), HostActionStatus::Applied);
+    assert_ne!(
+        posted_comment_id(&store, &first),
+        "c-foreign",
+        "the upsert posted its own comment, never adopted the foreign one"
+    );
+    assert_eq!(
+        gh.comment_body("c-foreign"),
+        Some("attacker-controlled body"),
+        "the foreign comment's body is untouched"
+    );
+}
+
+fn posted_comment_id(store: &SqliteStore, action_id: &str) -> String {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id)
+                .and_then(|i| {
+                    i.effects.iter().find_map(|e| match e {
+                        NormalizedEffectFact::CommentPosted { comment_id, .. } => {
+                            Some(comment_id.clone())
+                        }
+                        _ => None,
+                    })
+                }))
+        })
+        .unwrap()
+        .expect("the receipt carries the posted comment id")
 }

@@ -182,6 +182,12 @@ pub struct WorkDetailView {
     /// verdict) `pending`/`delivered`/`superseded` state.
     #[serde(default)]
     pub publications: Vec<PublicationView>,
+    /// The Work's review head-signal obligations (#334,
+    /// `docs/review-signals.md`) — the queryable per-(head, artifact)
+    /// `pending`/`delivered`/`superseded` state for the lifecycle
+    /// signals, the upserted status comment, and resolution comments.
+    #[serde(default)]
+    pub signals: Vec<SignalView>,
 }
 
 /// The queryable delivery state of one publication obligation.
@@ -194,6 +200,23 @@ pub struct PublicationView {
     pub findings_count: u32,
     pub run_id: String,
     pub state: crate::publication::PublicationState,
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+    pub action_id: Option<String>,
+    pub marker: String,
+}
+
+/// The queryable delivery state of one signal obligation (#334).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalView {
+    pub signal_id: String,
+    pub change_request: String,
+    pub head: CommitRevision,
+    /// `armed` | `running` | `settled` | `status:<state>` |
+    /// `resolution:<kind>:<command_id>`.
+    pub artifact: String,
+    pub run_id: String,
+    pub state: crate::signal::SignalStatus,
     pub attempts: u32,
     pub last_failure: Option<String>,
     pub action_id: Option<String>,
@@ -980,6 +1003,23 @@ pub fn work_detail(
         })
         .collect();
 
+    let signals = tx
+        .signals_for_work(&work.id)?
+        .into_iter()
+        .map(|s| SignalView {
+            signal_id: s.signal_id,
+            change_request: s.change_request,
+            head: s.head,
+            artifact: s.artifact,
+            run_id: s.run_id,
+            state: s.state,
+            attempts: s.attempts,
+            last_failure: s.last_failure,
+            action_id: s.action_id,
+            marker: s.marker,
+        })
+        .collect();
+
     Ok(QueryResult::Found {
         value: WorkDetailView {
             work_id: work.id.clone(),
@@ -994,6 +1034,7 @@ pub fn work_detail(
             attention,
             evidence,
             publications,
+            signals,
         },
         as_of: tx.last_seq()?,
         sources,

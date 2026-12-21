@@ -1030,6 +1030,26 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
         &row.marker,
         &row.body,
     );
+    // The same seal minted the #334 signal obligations — their
+    // outstanding vehicles hold the settle the same way the
+    // publication's did, so deliver them too before the settle can
+    // proceed.
+    for signal in store
+        .transact(|tx| tx.signals_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.state == workloop_core::signal::SignalStatus::Pending)
+    {
+        deliver(
+            &store,
+            &work,
+            signal.action_id.as_deref().expect("signal vehicle"),
+            &signal.change,
+            &signal.head,
+            &signal.marker,
+            &signal.body,
+        );
+    }
     let work_version = store
         .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
         .unwrap();

@@ -1138,6 +1138,15 @@ impl FixtureGithub {
         });
     }
 
+    /// Test control: the stored body of the identified comment — what
+    /// the remote still attributes after an upsert ran.
+    pub fn comment_body(&self, comment_id: &str) -> Option<&str> {
+        self.comments
+            .iter()
+            .find(|comment| comment.comment_id == comment_id)
+            .map(|comment| comment.body.as_str())
+    }
+
     /// Test control: register a change the remote attributes to
     /// `actor`, opened from `source_branch` onto `target_branch` —
     /// the remote record a reconcile read adopts when the create's
@@ -2082,6 +2091,52 @@ impl FixtureGithub {
                     },
                 }
             }
+            HostAction::UpsertComment {
+                change,
+                marker,
+                body,
+                ..
+            } => {
+                let marked: Vec<&PostedComment> = self
+                    .comments
+                    .iter()
+                    .filter(|comment| {
+                        comment.change_id == change.change_request.as_str()
+                            && &comment.marker == marker
+                            && comment.actor == intent.actor
+                    })
+                    .collect();
+                match marked.as_slice() {
+                    [posted] if &posted.body == body => {
+                        let body_digest = workloop_core::domain::sha256_hex(
+                            "comment-v1",
+                            &workloop_core::domain::canonical_json(&serde_json::json!({
+                                "body": posted.body,
+                            })),
+                        );
+                        ObservedEffect::Present {
+                            actor: posted.actor.clone(),
+                            fact: Box::new(NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: posted.comment_id.clone(),
+                                actor: posted.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest,
+                                target: None,
+                            }),
+                        }
+                    }
+                    // The upserted marker names the one status comment
+                    // (#334): a different stored body is an earlier
+                    // artifact's text, not a foreign post — the
+                    // recorded effect is absent and the intent's
+                    // guarded write patches it.
+                    [_] | [] => ObservedEffect::Absent,
+                    _ => ObservedEffect::Indeterminate {
+                        reason: "multiple comments carry the recorded marker".into(),
+                    },
+                }
+            }
             HostAction::PublishReviewFeedback { change, head, body } => {
                 // A review is bound to the revision it was posted
                 // against: a body-identical review on an older head is
@@ -2459,6 +2514,7 @@ impl FixtureGithub {
             match &intent.action {
                 HostAction::UpdateChangeRequest { change, .. }
                 | HostAction::PostComment { change, .. }
+                | HostAction::UpsertComment { change, .. }
                 | HostAction::PublishReviewFeedback { change, .. }
                 | HostAction::ReplyToThread { change, .. }
                 | HostAction::ResolveThread { change, .. }
@@ -3659,6 +3715,95 @@ impl FixtureGithub {
                         .iter()
                         .find(|c| c.comment_id == comment_id)
                         .expect("the just-written comment");
+                    let body_digest = workloop_core::domain::sha256_hex(
+                        "comment-v1",
+                        &workloop_core::domain::canonical_json(&serde_json::json!({
+                            "body": posted.body,
+                        })),
+                    );
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Applied,
+                            vec![NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: posted.comment_id.clone(),
+                                actor: posted.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest,
+                                target: None,
+                            }],
+                        )),
+                        now,
+                    )?;
+                } else {
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                }
+            }
+            HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
+            } => {
+                let actual = self.changes.get(change.change_request.as_str()).cloned();
+                if actual.as_deref() == Some(expected_head.object.as_str()) {
+                    // The upsert key (#334): the marker names the one
+                    // status comment — absent → create; stale body →
+                    // rewrite in place; already current → no write.
+                    let comment_id = match self.comments.iter_mut().find(|comment| {
+                        comment.change_id == change.change_request.as_str()
+                            && &comment.marker == marker
+                            && comment.actor == authenticated
+                    }) {
+                        Some(existing) => {
+                            existing.body = body.clone();
+                            existing.comment_id.clone()
+                        }
+                        None => {
+                            let comment_id = format!("c-{}", intent.action_id);
+                            self.comments.push(PostedComment {
+                                change_id: change.change_request.as_str().to_string(),
+                                comment_id: comment_id.clone(),
+                                actor: authenticated.clone(),
+                                marker: marker.clone(),
+                                body: body.clone(),
+                            });
+                            comment_id
+                        }
+                    };
+                    self.bump(&ReadSubject::Pr {
+                        change: change.clone(),
+                    });
+                    self.applied.push(format!(
+                        "upsert_comment:{}:{}",
+                        intent.repository, change.change_request
+                    ));
+                    if std::mem::take(&mut self.crash_next_apply) {
+                        return Ok(AttemptOutcome::Crashed);
+                    }
+                    // Read-back: the receipt cites the stored comment
+                    // the upsert produced — never the attempted
+                    // payload.
+                    self.apply_queued_mutations();
+                    let posted = self
+                        .comments
+                        .iter()
+                        .find(|c| c.comment_id == comment_id)
+                        .expect("the upserted comment");
                     let body_digest = workloop_core::domain::sha256_hex(
                         "comment-v1",
                         &workloop_core::domain::canonical_json(&serde_json::json!({

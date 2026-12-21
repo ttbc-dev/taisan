@@ -1202,6 +1202,9 @@ impl SparseHost {
             HostAction::PostComment { .. } => {
                 unsupported(self, "post_comment")?;
             }
+            HostAction::UpsertComment { .. } => {
+                unsupported(self, "upsert_comment")?;
+            }
             HostAction::PublishReviewFeedback { .. } => {
                 unsupported(self, "publish_review_feedback")?;
             }

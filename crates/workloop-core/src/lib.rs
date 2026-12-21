@@ -15,6 +15,7 @@ pub mod projection;
 pub mod provenance;
 pub mod publication;
 pub mod review;
+pub mod signal;
 pub mod stage;
 pub mod store;
 pub mod work;

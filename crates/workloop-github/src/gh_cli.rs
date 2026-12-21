@@ -1467,6 +1467,12 @@ impl GitHubApi for GhCliApi {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            author: value
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
             marker: marker.to_string(),
         })
     }
@@ -1476,6 +1482,7 @@ impl GitHubApi for GhCliApi {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
         let slug = Self::slug(repository)?;
         if !valid_marker(marker) {
@@ -1493,6 +1500,13 @@ impl GitHubApi for GhCliApi {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .is_some_and(|body| body.contains(&envelope))
+                    && author.is_none_or(|login| {
+                        comment
+                            .get("user")
+                            .and_then(|u| u.get("login"))
+                            .and_then(|v| v.as_str())
+                            == Some(login)
+                    })
             })
             .map(|comment| RemoteComment {
                 comment_id: comment.get("id").map(|v| v.to_string()).unwrap_or_default(),
@@ -1501,8 +1515,61 @@ impl GitHubApi for GhCliApi {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string(),
+                author: comment
+                    .get("user")
+                    .and_then(|u| u.get("login"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 marker: marker.to_string(),
             }))
+    }
+
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError> {
+        let slug = Self::slug(repository)?;
+        if !valid_marker(marker) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid comment marker: {marker:?}"),
+            });
+        }
+        // The id joins the request path — digits only, never an
+        // arbitrary path segment.
+        if comment_id.is_empty() || !comment_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid comment id: {comment_id:?}"),
+            });
+        }
+        let value = self.api(
+            "PATCH",
+            &format!("repos/{slug}/issues/comments/{comment_id}"),
+            Some(&serde_json::json!({
+                "body": comment_body(body, marker),
+            })),
+        )?;
+        Ok(RemoteComment {
+            comment_id: value
+                .get("id")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| comment_id.to_string()),
+            body: value
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            author: value
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            marker: marker.to_string(),
+        })
     }
 
     fn list_pulls_on_branch(
