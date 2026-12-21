@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -200,6 +201,56 @@ func TestWorkBranchTokensAndServedReport(t *testing.T) {
 	served := player.servedReport()
 	if len(served) != 1 || served[0].Interaction != 1 || served[0].URI != req.URL.RequestURI() {
 		t.Fatalf("served report = %+v", served)
+	}
+}
+
+// A comment write's request body carries a run-computed marker the
+// fixture cannot pre-render: the `"*"` sentinel matches it by
+// (method, target) alone, and `{request_body}` echoes the posted
+// `body` member back so the adapter's payload digest reconciles the
+// write as its own.
+func TestWildcardBodyAndRequestEcho(t *testing.T) {
+	player := &replay{
+		entries: []interaction{{
+			Request:  recordedRequest{Method: "POST", Target: "/repos/example/smoke/issues/9/comments", Body: []byte(`"*"`)},
+			Response: recordedResponse{Status: 201, Body: []byte(`{"id":42,"body":"{request_body}"}`)},
+		}},
+	}
+	posted := `{"body":"verdict\n\n<!-- wl-review-verdict-pub-0123 -->"}`
+	req := httptest.NewRequest(
+		"POST",
+		"https://api.github.com/repos/example/smoke/issues/9/comments",
+		strings.NewReader(posted),
+	)
+	w := httptest.NewRecorder()
+	player.ServeHTTP(w, req)
+	if w.Code != 201 {
+		t.Fatalf("response = %d %q", w.Code, w.Body.String())
+	}
+	var reply struct {
+		ID   int    `json:"id"`
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&reply); err != nil {
+		t.Fatalf("response is not valid JSON: %v (%q)", err, w.Body.String())
+	}
+	want := `verdict\n\n<!-- wl-review-verdict-pub-0123 -->`
+	if reply.ID != 42 || reply.Body != strings.Replace(want, `\n`, "\n", -1) {
+		t.Fatalf("echo = %+v", reply)
+	}
+
+	// A POST body without a `body` member cannot resolve the echo:
+	// the entry is skipped and the request refuses like any other
+	// unmatched call.
+	req = httptest.NewRequest(
+		"POST",
+		"https://api.github.com/repos/example/smoke/issues/9/comments",
+		strings.NewReader(`{"other":1}`),
+	)
+	w = httptest.NewRecorder()
+	player.ServeHTTP(w, req)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("response = %d %q", w.Code, w.Body.String())
 	}
 }
 

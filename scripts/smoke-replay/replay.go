@@ -168,6 +168,22 @@ func (r *replay) match(w http.ResponseWriter, req *http.Request) (recordedRespon
 		if response.Body, err = substitute(response.Body, r.binds); err != nil {
 			continue
 		}
+		// `{request_body}` echoes the request body's `body` member into
+		// the recorded answer — a write whose reply mirrors the posted
+		// payload (the comment body carries a run-computed marker the
+		// fixture cannot pre-render). Like an unresolvable `{token}`,
+		// a request without the member falls back to an earlier entry.
+		if bytes.Contains(response.Body, []byte("{request_body}")) {
+			echo, ok := requestBodyMember(body)
+			if !ok {
+				continue
+			}
+			response.Body = bytes.ReplaceAll(
+				response.Body,
+				[]byte("{request_body}"),
+				[]byte(escapeJSONString(echo)),
+			)
+		}
 		// sanitize rewrites volatile values inside the Link header too —
 		// an unresolvable token there is the same "not yet" answer.
 		link, err := substitute([]byte(response.Link), r.binds)
@@ -184,8 +200,13 @@ func (r *replay) match(w http.ResponseWriter, req *http.Request) (recordedRespon
 // whitespace are client serialization details, not part of the call.
 // Numbers keep their exact digits — decoding through float64 would
 // let adjacent integers above 2^53 compare equal. A non-JSON body (gh
-// never sends one) compares byte-exact.
+// never sends one) compares byte-exact. The sentinel `"*"` records a
+// request whose body carries a run-computed value the fixture cannot
+// pre-render — matching it by (method, target) alone.
 func sameBody(actual, expected []byte) bool {
+	if bytes.Equal(bytes.TrimSpace(expected), []byte(`"*"`)) {
+		return true
+	}
 	if len(actual) == 0 || len(expected) == 0 {
 		return len(actual) == len(expected)
 	}
@@ -207,6 +228,32 @@ func sameBody(actual, expected []byte) bool {
 		return bytes.Equal(actual, expected)
 	}
 	return reflect.DeepEqual(actualJSON, expectedJSON)
+}
+
+// requestBodyMember reads the `body` string member of a JSON request
+// body — the payload field `{request_body}` echoes back.
+func requestBodyMember(request []byte) (string, bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(request, &object) != nil {
+		return "", false
+	}
+	var value string
+	raw, ok := object["body"]
+	if !ok || json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// escapeJSONString renders s as the interior of a JSON string —
+// `{request_body}` tokens sit inside recorded string values, so the
+// substitution keeps the fixture valid JSON.
+func escapeJSONString(s string) string {
+	data, err := json.Marshal(s)
+	if err != nil || len(data) < 2 {
+		return s
+	}
+	return string(data[1 : len(data)-1])
 }
 
 func (r *replay) result() error {

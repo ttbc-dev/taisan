@@ -4860,6 +4860,33 @@
           "title": "smoke replay: end-to-end remote candidate"
         }
       }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/issues/131/comments?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": []
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "target": "/repos/shimpeiws/coding-worker-smoke/issues/131/comments",
+        "body": "*"
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "body": "{request_body}",
+          "id": 9999999001,
+          "user": {
+            "login": "shimpeiws"
+          }
+        }
+      }
     }
   ]
 }
