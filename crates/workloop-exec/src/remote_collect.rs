@@ -390,7 +390,7 @@ fn produced_is_manifest_only_delta(
                     Ok(Some(base_blob)) if matches!(
                         crate::supervisor::manifest_binding(&base_blob, invocation),
                         crate::supervisor::ManifestBinding::Bound
-                            | crate::supervisor::ManifestBinding::Foreign
+                            | crate::supervisor::ManifestBinding::Foreign { .. }
                     )
                 );
                 if !mechanical_drop {
@@ -980,7 +980,10 @@ fn validate_produced(
                                     ),
                                 }
                             } else if !artifact_slot
-                                && matches!(binding, crate::supervisor::ManifestBinding::Foreign)
+                                && matches!(
+                                    binding,
+                                    crate::supervisor::ManifestBinding::Foreign { .. }
+                                )
                             {
                                 // A manifest naming another producer is stale
                                 // evidence, never `Present` — the local rule

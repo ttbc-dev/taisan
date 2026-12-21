@@ -1336,6 +1336,7 @@ fn artifact_states(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<Strin
                 ArtifactFact::Missing => "missing".into(),
                 ArtifactFact::Corrupt { .. } => "corrupt".into(),
                 ArtifactFact::Unfulfillable { .. } => "unfulfillable".into(),
+                ArtifactFact::ManifestDebris { .. } => "manifest_debris".into(),
             }),
             _ => None,
         })

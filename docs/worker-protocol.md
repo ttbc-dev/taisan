@@ -271,8 +271,12 @@ the produced sweep drops the slot from the index — while any other
 committed entry remains repository content it never rewrites: a
 non-manifest payload, a body beyond the probe bound, or a non-file
 entry such as a symlink, whose blob body is link-target text and
-never manifest evidence (the local
-`Unfulfillable` collision applies unchanged). The slot's class is
+never manifest evidence (the supervisor's
+local finish/recovery classification in `artifact_fact` applies
+unchanged to non-manifest bytes as `Unfulfillable`, while a tracked
+manifest-shaped entry there classifies as supersede-able
+`ManifestDebris` — the collection-side evidence-binding check keeps
+`Unfulfillable` for any non-`Bound` blob, #826). The slot's class is
 decided by the committed tree at HEAD, never the runtime-writable
 workspace file: letting the current bytes classify the slot would
 let an untrusted runtime launder tracked repository content into the
