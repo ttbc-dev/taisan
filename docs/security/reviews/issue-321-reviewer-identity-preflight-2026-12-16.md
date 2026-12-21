@@ -5,11 +5,11 @@
   exercised-slice re-stamp and this record file itself are the only
   content not covered by the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus eleven independent
+  `docs/security/audit-checklist.md`, plus twelve independent
   shadow-review rounds (verdicts `41b3ca7669b6`, `7ad5561819c7`,
   `2f6cdd19d9ca`, `d6703c9747e3`, `4d075cf2fbcf`, `ca33046bde9a`,
   `1c6a217d5476`, `f98cde0a9733`, `1bd18e0668c4`, `cee01552d4e3`,
-  `96edb6ae59f1`) —
+  `96edb6ae59f1`, `4195f00c4fb0`) —
   every finding's disposition is recorded below or in its review
   thread.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs`,
@@ -35,7 +35,7 @@
   the named violation class `reviewer_actor_mismatch` at every
   credential gate and at receipt ingest
   (`supervisor.rs`, `fixture.rs:1763`, `sparse_fixture.rs:552` via
-  `reviewer_actor_mismatch_reason`, `work.rs:6147`). The mismatch is a
+  `reviewer_actor_mismatch_reason`, `work.rs:7313-7327`). The mismatch is a
   durable outbox hold — never retried under the ambient login, never
   attributed to the bound actor.
 - **No review launch without a proven permission set — for every
@@ -47,8 +47,8 @@
   `branch_read`, `review_feedback`, `thread_reply`,
   `thread_resolve` — the operations the lane's effects can mint)
   on the bound repository, composed with that
-  role's configured floor (`supervisor.rs:3182-3282`, gate at
-  `supervisor.rs:3362`). The structural set is lane-wide on
+  role's configured floor (`supervisor.rs:3193-3304`, gate at
+  `supervisor.rs:3383`). The structural set is lane-wide on
   purpose: `review`/`discussion` are the one lane's dedicated
   identities and either can carry any review-lane action kind, so
   a discussion-bound identity proves the same five — never a
@@ -62,18 +62,18 @@
   dispatch path runs the same gate before it records anything — the
   credential that publishes review effects resolves coordinator-side
   regardless of where the worker runs
-  (`supervisor.rs:3919`), so placement cannot route around the
+  (`supervisor.rs:3999`), so placement cannot route around the
   preflight.
 - **A named credential slot that cannot be resolved is a fail-closed
   answer, never an ambient fallback.** `SlotResolution::Unresolvable`
-  is its own arm (`probe.rs:41-45,79-90`): `proven_actor` and
+  is its own arm (`probe.rs:41-45,84-95`): `proven_actor` and
   `proven_permissions` return the resolution failure rather than
   substituting the ambient credential's read. Only the ambient arm
   pairs `viewer()` with the transport's own
   `configured_host_instance()` — the proven host comes from the
   resolved credential's transport, and the pinned repository is
   reported only after that credential's `read_repository` succeeds
-  (`probe.rs:110-127,241-268`); a request-fabricated host cannot
+  (`probe.rs:108-127,159-177,249-267`); a request-fabricated host cannot
   stand in for what the transport proved.
 - **The support axis is the adapter's implemented surface — three
   distinct questions, three distinct answers.** Host operation
@@ -283,6 +283,20 @@
   GHE-capable wiring reached today only through `check --probe`,
   because `RunHost::from_config_with_transport` refuses a
   non-`github.com` host before the dispatch loop runs.
+- **Verdict `4195f00c4fb0` — several code locators in this record no
+  longer pointed at the behavior they describe: the receipt-ingest
+  citation `work.rs:6147` had drifted onto `reassess_source_gates`,
+  and the preflight, gate, and probe ranges had shifted with later
+  heads** (this record). **Resolved** — every `file.rs:N` citation
+  re-stamped to the current checkout: mismatch ingest
+  `work.rs:7313-7327`, `reviewer_preflight` `supervisor.rs:3193-3304`
+  with the local gate at `supervisor.rs:3383` and the remote gate at
+  `supervisor.rs:3999`, `SlotResolution`/`resolve_slot`
+  `probe.rs:41-45,84-95`, and the ambient arm plus pinned-repository
+  read `probe.rs:108-127,159-177,249-267`. The round's suppressed
+  duplicate — `declared_capabilities` omitting
+  `review_feedback`/`thread_reply`/`thread_resolve` — is the accepted
+  residue below, unchanged.
 
 ## Accepted residues
 
