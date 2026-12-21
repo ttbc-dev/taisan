@@ -13541,14 +13541,15 @@ fn an_absent_tracked_artifact_json_stays_on_the_recovery_path() {
     );
 }
 
-/// A store copy bound to another producer, promoted onto a tracked
-/// slot, is superseded shim debris — never the non-manifest
-/// collision (#826 class D). The recovery pass reports
-/// `ManifestDebris` so the record keeps the foreign binding, the
-/// Execution stays on the bounded-recovery path, and a later pass
-/// may still promote this invocation's bound manifest over it.
+/// A store copy bound to another producer is never promoted onto a
+/// tracked slot (#826): superseding nothing, writing it would only
+/// manufacture debris the slot never held, so the pass leaves the
+/// absent slot absent — the verdict stays recoverable `missing`, no
+/// `ManifestDebris` or `Unfulfillable` fact is minted, and the
+/// Execution keeps the bounded-recovery path for a bound copy that
+/// may still appear on a later pass.
 #[test]
-fn a_promoted_foreign_copy_on_a_tracked_slot_reports_manifest_debris() {
+fn a_foreign_store_copy_is_never_promoted_onto_a_tracked_slot() {
     let root = tmp_root("tracked-artifact-foreign");
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
@@ -13563,9 +13564,9 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_reports_manifest_debris() {
 
     // The tracked worktree entry is absent while the index still
     // tracks it, and the runtime's artifact store holds a manifest
-    // bound to a DIFFERENT producer — the stale copy recovery
-    // promotes onto the tracked slot, where this invocation's bound
-    // manifest may still supersede it.
+    // bound to a DIFFERENT producer — foreign to every local
+    // Invocation, so the recovery pass promotes nothing and the slot
+    // keeps its recoverable `missing` verdict.
     let ws = sup.workspace_of(&w);
     std::fs::remove_file(ws.join("artifact.json")).unwrap();
     let store_dir = ws.join(".artifact-store");
@@ -13597,7 +13598,11 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_reports_manifest_debris() {
     );
     let invocation = invocation_for(&store, &rid).expect("invocation recorded");
     assert!(
-        store
+        !ws.join("artifact.json").exists(),
+        "a foreign store copy supersedes nothing — the slot stays absent"
+    );
+    assert!(
+        !store
             .transact(|tx| tx.observations_for_execution(&e))
             .unwrap()
             .iter()
@@ -13611,7 +13616,7 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_reports_manifest_debris() {
                     } if invocation_id == &invocation.id
                 )
             }),
-        "the recovery pass reported the promoted copy as manifest debris"
+        "no debris verdict is manufactured for a copy that was never promoted"
     );
     assert!(
         !store
@@ -16402,16 +16407,15 @@ fn an_outbox_deferred_execution_is_never_recovery_exhausted() {
     );
 }
 
-/// The bound keeps pricing a verdict that does not end the wait:
-/// manifest debris recorded under a superseded Invocation is stale
-/// evidence — the producing writer's own record carries no verdict,
-/// so `assess_completion` cannot settle and the Execution stays on
-/// the lane. That pass is still bounded recovery, charged after its
-/// reports prove the wait continued, and every later pass that
-/// re-finds the stale debris is charged again — the attempt bound,
+/// The bound keeps pricing a pass that does not end the wait: the
+/// only stored copy is bound to a superseded Invocation — foreign to
+/// the producing writer — so the pass promotes nothing, reports no
+/// verdict at all, and stays bounded recovery, charged after its
+/// reports prove the wait continued. Every later pass that re-finds
+/// the same foreign-only store is charged again — the attempt bound,
 /// not only the deadline, prices the loop.
 #[test]
-fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
+fn a_lane_bound_recovery_pass_still_charges_an_attempt() {
     let root = tmp_root("lane-bound-refusal");
     let store = SqliteStore::in_memory(1).unwrap();
     let (w, e, rid) = admit(&store, "v2-lane-bound-refusal", vec![]);
@@ -16442,10 +16446,10 @@ fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
         "the producing writer's missing artifact parked the lane"
     );
 
-    // A tracked slot whose worktree entry is absent, and a foreign
-    // bound manifest the pass promotes onto it — supersede-able
-    // debris under the v2 slot rule, never the class E collision
-    // (#826).
+    // A tracked slot whose worktree entry is absent, and a store
+    // copy bound to the superseded writer — foreign to the producing
+    // `inv-current`, so the pass promotes nothing: a foreign copy
+    // supersedes nothing and is never written (#826).
     let sup = Supervisor::new(
         PosixProcessControl,
         root.join("workspaces"),
@@ -16476,16 +16480,16 @@ fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
     )
     .unwrap();
 
-    // The pass reports the debris under the superseded Invocation;
-    // the producing writer's record decides nothing, the Execution
-    // stays on the lane, and the attempt is charged after the
-    // reports — in-flight recovery like any other.
+    // The pass reports nothing — a foreign-only store promotes no
+    // copy and manufactures no verdict — the Execution stays on the
+    // lane, and the attempt is charged after the reports: in-flight
+    // recovery like any other.
     sup.run_recovery(&store, NOW + 1).unwrap();
     let exec = execution(&store, &e);
     assert_eq!(
         exec.state,
         ExecutionState::Waiting,
-        "a stale verdict settles nothing for the producing writer: {exec:?}"
+        "a pass with nothing to promote settles nothing: {exec:?}"
     );
     assert_eq!(
         exec.waiting_reason,
@@ -16494,10 +16498,14 @@ fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
     );
     assert_eq!(
         exec.recovery_attempts_used, 1,
-        "a verdict that leaves the Execution on the lane is charged: {exec:?}"
+        "a pass that leaves the Execution on the lane is charged: {exec:?}"
     );
     assert!(
-        store
+        !ws.join("artifact.json").exists(),
+        "the superseded writer's bound copy is foreign to the producing writer — never promoted"
+    );
+    assert!(
+        !store
             .transact(|tx| tx.observations_for_execution(&e))
             .unwrap()
             .iter()
@@ -16505,13 +16513,12 @@ fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
                 matches!(
                     &o.fact,
                     ObservationFact::Artifact {
-                        invocation_id,
                         state: ArtifactFact::ManifestDebris { .. },
                         ..
-                    } if invocation_id.0 == "inv-stale"
+                    }
                 )
             }),
-        "the debris verdict was recorded under the superseded Invocation"
+        "no debris verdict is manufactured for a copy that was never promoted"
     );
 
     // The stale debris is re-found on every pass; the attempt bound
@@ -16763,6 +16770,100 @@ fn a_tracked_opaque_slot_is_never_rewritten_by_recovery() {
                 )
             }),
         "the class E refusal was still reported"
+    );
+}
+
+/// The absent-slot pick never takes directory precedence over the
+/// bound copy (#826): a `.checkpoints` opaque payload sits ahead of
+/// `.artifact-store` in the walk, but promoting it onto the tracked
+/// slot would read `Unfulfillable` — a fast-fail ahead of the bound
+/// copy that exists. The pass promotes the bound copy instead.
+#[test]
+fn an_absent_slot_promotes_the_bound_copy_over_earlier_debris() {
+    let root = tmp_root("absent-slot-bound-pick");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-absent-slot-pick", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    // inv-stale (superseded) shares the required set: its earlier
+    // iteration must not land a checkpoint copy ahead of the
+    // producing writer's bound store copy either.
+    insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "rid-stale",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    save_v2_request_body(&store, &w, &e, "rid-stale", "inv-stale", &base);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    // The slot is tracked but the worktree entry is absent — the
+    // class D setup — while `.checkpoints` holds an opaque payload
+    // ahead of the bound `.artifact-store` copy in walk order.
+    std::fs::write(ws.join("artifact.json"), "repository content\n").unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track artifact.json"]);
+    std::fs::remove_file(ws.join("artifact.json")).unwrap();
+    let checkpoints = ws.join(".checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    std::fs::write(checkpoints.join("artifact.json"), "checkpoint debris\n").unwrap();
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        bound,
+        "the bound store copy wins over the earlier-precedence checkpoint payload"
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    let facts: Vec<&ArtifactFact> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::Artifact { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        facts
+            .iter()
+            .any(|f| matches!(f, ArtifactFact::Present { .. })),
+        "the promoted bound copy reported Present: {facts:?}"
+    );
+    assert!(
+        !facts
+            .iter()
+            .any(|f| matches!(f, ArtifactFact::Unfulfillable { .. })),
+        "no opaque checkpoint payload was promoted into a fast-fail: {facts:?}"
     );
 }
 

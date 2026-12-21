@@ -6692,21 +6692,59 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // `Unfulfillable` marks tracked repository content
                     // the shim never rewrites and `Present` already
                     // *is* the invocation's evidence — neither is
-                    // written over. The copy bound to this invocation
-                    // is preferred; absent one, the first stored copy
-                    // that is not itself foreign debris still earns
-                    // its promoted verdict — an opaque payload reads
-                    // `Unfulfillable` on a tracked slot exactly like
-                    // the absent-slot promotion. A stored copy that
-                    // is also foreign debris supersedes nothing and
-                    // is never promoted. A symlinked slot is never
-                    // written through — the fact evaluation below
-                    // reports it on its own. The walk covers every
-                    // component of the workspace-relative path, not
-                    // only the leaf: under a nested declared name a
-                    // symlinked ancestor resolves `dest` outside the
-                    // workspace just as a leaf link does.
+                    // written over. Whether the pass supersedes a root
+                    // hit or fills an absent slot, only the producing
+                    // writer writes — every other Invocation reports
+                    // its verdict on the bytes the pass leaves — and
+                    // the pick never takes directory precedence over
+                    // the bound copy: an earlier `.checkpoints`
+                    // opaque payload promoted ahead of a bound
+                    // `.artifact-store` copy would turn a recoverable
+                    // absence into a tracked `Unfulfillable` fast-fail
+                    // (#826). A symlinked slot is never written
+                    // through — the fact evaluation below reports it
+                    // on its own. The walk covers every component of
+                    // the workspace-relative path, not only the leaf:
+                    // under a nested declared name a symlinked
+                    // ancestor resolves `dest` outside the workspace
+                    // just as a leaf link does.
                     let dest = workspace.join(name);
+                    let binding_of = |dir: &PathBuf| {
+                        std::fs::read(dir.join(name))
+                            .map(|bytes| manifest_binding(&bytes, invocation))
+                            .unwrap_or(ManifestBinding::Foreign { producer: None })
+                    };
+                    // The stored-copy pick is identical whichever slot
+                    // state the pass found: the copy bound to this
+                    // invocation is preferred; absent one, the first
+                    // stored copy that is not itself foreign debris
+                    // still earns its promoted verdict — an opaque
+                    // payload reads `Unfulfillable` on a tracked slot
+                    // exactly like the absent-slot promotion. A stored
+                    // copy that is also foreign debris supersedes
+                    // nothing and is never promoted.
+                    let stored_copy = || {
+                        dirs.iter()
+                            .filter(|dir| *dir != &workspace)
+                            .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                            .or_else(|| {
+                                dirs.iter().filter(|dir| *dir != &workspace).find(|dir| {
+                                    !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
+                                })
+                            })
+                    };
+                    // Promotion belongs to the producing writer when
+                    // it declares this artifact — a pass that let a
+                    // superseded Invocation's earlier-precedence copy
+                    // (foreign debris or an opaque payload) land first
+                    // could turn a recoverable absence into a tracked
+                    // `Unfulfillable` fast-fail ahead of the bound
+                    // store copy. An artifact no producing writer
+                    // declares keeps the every-invocation promotion.
+                    let producing_declares = producing_id
+                        .as_ref()
+                        .and_then(|pid| invocations.iter().find(|i| i.id == *pid))
+                        .is_some_and(|p| p.required_artifacts.contains(required));
                     let promote_from = if dirs.first() == Some(&workspace) {
                         // The root already holds the file — copy
                         // nothing for ordinary invocations (copying a
@@ -6722,24 +6760,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                                     | ArtifactFact::ManifestDebris { .. }
                             )
                         {
-                            let binding_of = |dir: &PathBuf| {
-                                std::fs::read(dir.join(name))
-                                    .map(|bytes| manifest_binding(&bytes, invocation))
-                                    .unwrap_or(ManifestBinding::Foreign { producer: None })
-                            };
-                            dirs.iter()
-                                .skip(1)
-                                .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
-                                .or_else(|| {
-                                    dirs.iter().skip(1).find(|dir| {
-                                        !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
-                                    })
-                                })
+                            stored_copy()
                         } else {
                             None
                         }
+                    } else if !producing_declares || producing_id.as_ref() == Some(&invocation.id) {
+                        stored_copy()
                     } else {
-                        dirs.first()
+                        None
                     };
                     if let Some(dir) = promote_from
                         && dir != &workspace
