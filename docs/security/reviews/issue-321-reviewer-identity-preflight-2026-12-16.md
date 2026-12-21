@@ -38,9 +38,10 @@
   supervisor asks the wired `ProbePort` whether each dedicated
   reviewer identity the Work binds — the frozen `review` AND
   `discussion` actors and credential slots recorded at acceptance —
-  holds the lane's structural six (`repository_read`, `branch_read`,
-  `review_feedback`, `inline_comment`, `thread_reply`,
-  `thread_resolve`) on the bound repository, composed with that
+  holds the lane's structural floor (`repository_read`,
+  `branch_read`, `review_feedback`, `thread_reply`,
+  `thread_resolve` — the operations the lane's effects can mint)
+  on the bound repository, composed with that
   role's configured floor (`supervisor.rs:3182-3282`, gate at
   `supervisor.rs:3362`). A discussion-bound identity is never a
   skipped question: its own binding is probed and proven or the
@@ -191,13 +192,18 @@
   --probe` reports against the profile, the gate against the record.
 - The production support surface now answers implementation support
   — `GitHubAdapter` does not implement `review_feedback`,
-  `inline_comment`, `thread_reply`, `thread_resolve`, or
-  `mark_ready`, so GitHub-bound reviewer launches currently refuse
+  `thread_reply`, `thread_resolve`, or `mark_ready`, so GitHub-bound
+  reviewer launches currently refuse
   `reviewer_permission_unavailable` naming the first unimplemented
   capability. That is the completion condition's required behavior —
   a launch whose publish path cannot perform the operations must not
   start — held alongside the accepted outbox gap above; closing the
   gap makes the gate pass, it does not need the gate weakened.
+  `inline_comment` left the structural floor (#768): it has no
+  `HostAction` variant (HC-OPT-04), so no adapter can implement it
+  and no lane effect can mint it — an operator can still require it
+  via `capabilities_required` and gets the same honest refusal until
+  the operation exists.
 - Installations binding no `github` host keep the `check --probe`
   stage fail-closed `capability.unknown` — deliberate, never a
   fabricated result.

@@ -2523,7 +2523,7 @@ impl ProbePort for SeatedProbe {
     }
 }
 
-/// The six required reviewer capabilities the #321 gate asks about,
+/// The required reviewer capabilities the #321 gate asks about,
 /// each with the grant the test seats for it.
 fn probe_reporting(
     report: &[(&str, CapabilityGrant)],
@@ -2669,6 +2669,49 @@ fn a_review_launch_refuses_when_no_probe_can_prove_the_permission_set() {
     );
 }
 
+/// The Execution-state gate precedes the reviewer probe (#768): a
+/// pending Review request on a non-`Ready` Execution can never
+/// launch, so the preflight spends no live credential resolution or
+/// capability read on it, records no refusal, and the consume path
+/// retires the request exactly like every other role's.
+#[test]
+fn a_review_request_on_a_non_ready_execution_spends_no_probe() {
+    let root = tmp_root("review-notready");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[("repository_read", CapabilityGrant::Denied)]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, e, rid1) = review_pending(&store, "v2-revnotready");
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution exists");
+            let from = exec.state.clone();
+            exec.state = ExecutionState::Paused;
+            exec.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "a non-launchable Execution spends no capability read"
+    );
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "a non-`Ready` Execution earns no refusal record — `DispatchRefused` ingest only acts on `Ready`"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
 /// A probe answering with a denied grant is the same refusal, naming
 /// the missing permission — the launch never reaches the publish
 /// path that would surface it downstream (#321).
@@ -2683,7 +2726,6 @@ fn a_review_launch_refuses_naming_the_denied_reviewer_permission() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
     ]);
@@ -2732,7 +2774,6 @@ fn a_permission_complete_reviewer_launches_the_review() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
     ]);
@@ -2792,7 +2833,6 @@ fn a_configured_review_floor_reaches_the_launch_gate() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
         ("mark_ready", CapabilityGrant::Denied),
@@ -2839,7 +2879,6 @@ fn a_review_launch_probes_a_discussion_bound_reviewer_identity() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
     ]);
@@ -2886,7 +2925,6 @@ fn a_review_launch_probes_every_bound_reviewer_identity() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
     ]);
@@ -2942,7 +2980,6 @@ fn a_configured_discussion_floor_reaches_the_launch_gate() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
         ("mark_ready", CapabilityGrant::Denied),
@@ -2993,7 +3030,6 @@ fn a_remote_review_launch_refuses_naming_the_denied_reviewer_permission() {
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
-        ("inline_comment", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
     ]);

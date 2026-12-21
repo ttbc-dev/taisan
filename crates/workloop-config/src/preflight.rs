@@ -2028,7 +2028,6 @@ fn documented_required_capabilities() -> BTreeMap<&'static str, Vec<&'static str
             "repository_read",
             "branch_read",
             "review_feedback",
-            "inline_comment",
             "thread_reply",
             "thread_resolve",
         ],

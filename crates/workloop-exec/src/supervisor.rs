@@ -1503,11 +1503,18 @@ pub struct Supervisor<P: ProcessControlPort> {
 /// review threads. The deployment's configured
 /// `[capabilities.required].review` floor composes on top — the
 /// launch gate checks the union.
-const REVIEW_REQUIRED_CAPABILITIES: [&str; 6] = [
+///
+/// `inline_comment` is deliberately absent: `post_inline_comment`
+/// has no `HostAction` variant (host-conformance HC-OPT-04), so no
+/// adapter can implement it and no lane effect can mint it — asking
+/// for it would refuse every launch on every adapter, fixture
+/// included. A deployment that needs it names it in
+/// `capabilities_required` and gets the same honest refusal until
+/// the operation exists.
+const REVIEW_REQUIRED_CAPABILITIES: [&str; 5] = [
     "repository_read",
     "branch_read",
     "review_feedback",
-    "inline_comment",
     "thread_reply",
     "thread_resolve",
 ];
@@ -3178,12 +3185,27 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// mint. Every other shortfall — no probe wired, an unresolvable
     /// credential slot, a credential authenticating as a foreign
     /// identity, a failed permission read, an unconfirmed or denied
-    /// grant — refuses closed.
+    /// grant — refuses closed. A request whose Execution is not
+    /// `Ready` skips the gate entirely — a non-launchable Execution
+    /// spends no probe and earns no refusal record.
     fn reviewer_preflight(
         &self,
         store: &impl Store,
         request: &InvocationRequest,
     ) -> Result<Option<DispatchRefusal>, StoreError> {
+        // The Execution-state gate precedes every spend, exactly as
+        // the v1 probe gate and `start_v2`'s check below it: a
+        // request whose Execution is not `Ready` can never launch, so
+        // the preflight spends no live credential resolution or
+        // remote capability read on it — and a refusal committed here
+        // would land on `DispatchRefused` ingest that only acts on a
+        // `Ready` Execution.
+        let launchable = store
+            .transact(|tx| tx.execution(&request.execution_id))?
+            .is_some_and(|e| e.state == ExecutionState::Ready);
+        if !launchable {
+            return Ok(None);
+        }
         let unavailable = |capability: &str| {
             Some(DispatchRefusal::ReviewerPermissionUnavailable {
                 capability: capability.to_string(),
