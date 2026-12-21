@@ -591,6 +591,17 @@ pub struct WorkUsage {
     /// Total recorded human-decision waiting, subtracted from elapsed
     /// wall time when computing automatic usage.
     pub human_wait_seconds_total: u64,
+    /// The still-open human-decision wait's anchor — `Some(t)` while
+    /// the Work holds no nonterminal Execution and no open arm could
+    /// still mint one (#831). From `t` the Work can advance only on a
+    /// human Command or a fresh external event, so the span is
+    /// human-decision waiting: the derivation
+    /// (`automatic_seconds_used`) charges it meanwhile, and it folds
+    /// into `human_wait_seconds_total` when the next Execution is
+    /// minted. `None` on rows written before the field existed — they
+    /// read exactly as before.
+    #[serde(default)]
+    pub human_wait_open_since_unix_seconds: Option<i64>,
     /// The "last serviced" record for each recorded change on the Work
     /// — one entry per pair, updated in place on every service. The
     /// merge-detection and merge-scan passes order by it; keeping it
@@ -739,6 +750,7 @@ impl WorkUsage {
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
+            human_wait_open_since_unix_seconds: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
         }

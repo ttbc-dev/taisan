@@ -4456,11 +4456,14 @@ fn a_cancelled_paused_execution_releases_its_capacity_slot() {
 }
 
 /// #710: cancelling while `paused` deliberately does NOT fold the open
-/// pause span — the terminal row keeps `paused_since` recorded and
-/// `paused_seconds_total` untouched, mirroring `human_wait_seconds_total`
-/// (which is likewise not charged on cancel). A cancelled row is never
-/// swept, so the open marker can never leak into a later active-time
-/// check.
+/// pause span on the Execution row — the terminal row keeps
+/// `paused_since` recorded and `paused_seconds_total` untouched. A
+/// cancelled row is never swept, so the open marker can never leak into
+/// a later active-time check. The Work-side ledger closes differently
+/// (#831): the wait the span recorded was human-decision waiting, and
+/// `cancelled` ends it — the same commit folds the span into
+/// `human_wait_seconds_total` and opens the execution-less wait marker,
+/// since nothing remains that could still mint a successor.
 #[test]
 fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -4472,7 +4475,7 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
             &req(
                 "cpn2",
                 CommandBody::Cancel {
-                    work_id,
+                    work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: None,
                 },
@@ -4490,7 +4493,23 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     );
     assert_eq!(
         e.paused_seconds_total, 0,
-        "cancel does not fold the pause span"
+        "cancel does not fold the pause span on the Execution row"
+    );
+    // The Work-side ledger closes what the row leaves open: the ended
+    // pause span joins human-decision waiting and the execution-less
+    // wait marker opens at the settle instant (#831).
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 3600,
+        "the ended pause span folds into human wait at cancel"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 3600),
+        "nothing left to act — the execution-less wait opens"
     );
     // A terminal row is never re-evaluated: sweeping past the wall
     // deadline leaves it cancelled, not failed.
@@ -12290,7 +12309,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12355,7 +12374,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12407,7 +12426,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12500,7 +12519,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12598,7 +12617,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12707,7 +12726,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12767,7 +12786,140 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 38, "the upgrade lands on the current format");
+    assert_eq!(version, 39, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: a v38 store lacks the `work_usage.human_wait_open_since_unix_seconds`
+/// marker column; opening it adds the column and — forward-looking only —
+/// anchors the marker at the upgrade instant for every Work that is
+/// already mid-wait (no nonterminal Execution, no open arm able to mint
+/// one). A dead Work still holding an open arm keeps waiting on the
+/// machinery, not the operator: no marker. A live Work is untouched.
+#[test]
+fn a_v38_store_anchors_the_wait_marker_on_already_dead_works() {
+    let root = temp_root("upgrade-v38-wait-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work, live_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        // Two dead Works — only the executions differ at upgrade time;
+        // the second keeps an open arm bound through its change.
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        let (live_work, _e_live) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live"), NOW).unwrap(),
+        );
+        drop(store);
+        (dead_work, armed_dead_work, live_work)
+    };
+    // Reshape into a faithful v38 file: the marker column absent, the
+    // open arm bound to the second dead Work's change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             PRAGMA user_version=38;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-migrated', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    // Reopen: the column lands and the backfill anchors only the Work
+    // that has nothing left able to act.
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v38 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the already-dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "an open arm can still mint — the wait stays the machinery's"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "a live Work is untouched"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 39, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -12849,7 +13001,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -17350,7 +17502,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -17456,7 +17608,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38, "the upgrade lands on the current format");
+        assert_eq!(version, 39, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -18364,6 +18516,84 @@ fn an_unextended_automatic_time_limit_refuses_the_retry() {
             .len(),
         1,
         "the refusal mints no successor Execution"
+    );
+}
+
+// ---- #831: the execution-less wait is human-decision waiting ----
+
+/// #831: when a Work's last Execution settles terminal and nothing can
+/// still mint a successor, the wait that follows is the operator's, not
+/// automatic usage — the open marker at
+/// `human_wait_open_since_unix_seconds` excludes it from the Work-wide
+/// ceiling, so a retry answered long after the settle is not refused on
+/// a ceiling the dead span consumed (production w-159: ~150,000s of
+/// terminal-but-unpaused time drained most of the budget). The recorded
+/// span folds into `human_wait_seconds_total` at the mint that ends it.
+#[test]
+fn the_execution_less_wait_after_settle_is_not_automatic_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dw1"), NOW).unwrap());
+    // 100 automatic seconds already spent when the last Execution
+    // settles.
+    spend_automatic_seconds(&store, &work_id, 100);
+    // The spent invocation bound settles the queued Execution terminal
+    // at the admission seam — no other Execution, no open arm.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 50),
+        "the execution-less wait opens at the terminal settle"
+    );
+
+    // 50,000s of operator time later — far past the 14,400s ceiling —
+    // the dead span charged nothing: the retry is admitted, not refused
+    // on a consumed ceiling.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("dw2", &work_id, work_version(&store, &work_id), &e1),
+        NOW + 50_000,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The recorded wait joins the durable total the instant the
+    // successor mints, and the open marker clears.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_open_since_unix_seconds, None);
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        50_000 - 50,
+        "the closed wait span folds into the human-wait ledger"
     );
 }
 

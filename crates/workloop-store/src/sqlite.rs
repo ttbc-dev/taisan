@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `38` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `37`
+//! `PRAGMA user_version` is the format gate: `39` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `38`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -145,8 +145,13 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `38` adds `executions.stop_cause`, the typed cause recorded with a
 /// `fail` stop intent so writer-stop settlement names the reason —
 /// not the mechanism — as the terminal code (#816).
+/// `39` adds `work_usage.human_wait_open_since_unix_seconds`, the
+/// open anchor of the execution-less wait — a Work whose last
+/// nonterminal Execution settled with no open arm able to mint a
+/// successor waits on a human Command, and the derivation charges
+/// that span as human-decision waiting, not automatic usage (#831).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 38;
+pub(crate) const FORMAT_VERSION: i64 = 39;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1335,6 +1340,64 @@ impl SqliteStore {
             if !has_stop_cause {
                 tx.execute_batch("ALTER TABLE executions ADD COLUMN stop_cause TEXT")
                     .map_err(internal)?;
+            }
+            // v38 → v39: the open execution-less wait anchor (#831).
+            // Rows written before the column existed decode to NULL —
+            // the marker simply reads unset, exactly as before the
+            // field existed: their dead span was never recorded, and
+            // no retroactive correction is owed.
+            let has_open_wait: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='human_wait_open_since_unix_seconds')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_open_wait {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN human_wait_open_since_unix_seconds INTEGER",
+                )
+                .map_err(internal)?;
+                // The forward-looking half: a Work already holding no
+                // nonterminal Execution — and no open arm able to mint
+                // one — is mid-wait on a human Command right now, so
+                // the marker anchors at the upgrade instant rather
+                // than letting the pre-existing drain continue. The
+                // span before it stays unrecorded — no retroactive
+                // correction. The predicate mirrors the runtime check:
+                // nothing nonterminal left, no open arm bound to the
+                // Work (bound_work_id), bound through the change's live
+                // row (change_bindings), or reachable through the Work's
+                // own adoption record (works.change_binding JSON).
+                tx.execute(
+                    "UPDATE work_usage \
+                     SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
+                     WHERE human_wait_open_since_unix_seconds IS NULL \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM executions e \
+                         WHERE e.work_id = work_usage.work_id \
+                         AND e.state NOT IN ('succeeded','failed','cancelled')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         WHERE a.bound_work_id = work_usage.work_id \
+                         AND a.state IN ('pending','deferred')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         JOIN change_bindings b \
+                           ON b.repository = a.repository \
+                          AND b.change_request = a.change_request \
+                         WHERE b.work_id = work_usage.work_id \
+                         AND a.state IN ('pending','deferred')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         JOIN works w ON w.id = work_usage.work_id \
+                         WHERE a.state IN ('pending','deferred') \
+                         AND a.repository = json_extract(w.change_binding, '$.change.repository') \
+                         AND a.change_request = json_extract(w.change_binding, '$.change.change_request'))",
+                    [],
+                )
+                .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
                 .query_row(
@@ -3117,6 +3180,10 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // NULL on rows migrated from a pre-#831 store — the open
+        // execution-less wait simply reads unset, as before the field
+        // existed.
+        human_wait_open_since_unix_seconds: row.get(12)?,
     })
 }
 
@@ -3125,7 +3192,7 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
-    source_refresh_services";
+    source_refresh_services, human_wait_open_since_unix_seconds";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -5234,8 +5301,9 @@ impl TxView for Tx<'_> {
                      first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
-                     merge_check_services, source_refresh_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                     merge_check_services, source_refresh_services, \
+                     human_wait_open_since_unix_seconds) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -5249,6 +5317,7 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        usage.human_wait_open_since_unix_seconds,
                     ],
                 )?;
             }
@@ -6489,7 +6558,8 @@ impl TxView for Tx<'_> {
                      last_dispatch_unix_seconds=?7, \
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
-                     merge_check_services=?11, source_refresh_services=?12 \
+                     merge_check_services=?11, source_refresh_services=?12, \
+                     human_wait_open_since_unix_seconds=?13 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -6504,6 +6574,7 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        usage.human_wait_open_since_unix_seconds,
                     ],
                 )?;
             }

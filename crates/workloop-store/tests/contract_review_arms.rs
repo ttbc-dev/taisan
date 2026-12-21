@@ -1148,6 +1148,95 @@ fn a_dropped_bound_decision_surfaces_attention_on_the_owning_work() {
     );
 }
 
+/// #831: an open arm bound to the Work's change can still mint a
+/// successor — the wait belongs to the machinery, so the terminal
+/// settle does NOT open the execution-less marker. When the gate then
+/// drops that arm and nothing remains able to act, the same commit
+/// opens the marker: from there the wait is the operator's.
+#[test]
+fn an_open_arm_keeps_the_wait_machinery_owned_until_it_drops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-wait");
+    let owned = change("cr-wait", 7);
+    bind_change(&store, &work, &owned);
+    // The change's D7 bound is already spent by the armed row, so the
+    // pending arm's next evaluation drops it; while it holds open it is
+    // the machinery's pending continuation.
+    insert_arm(
+        &store,
+        arm_row("arm-spent", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open", &owned, &rev("h-1"), ArmState::Pending),
+    );
+
+    // The last Execution settles — but the open arm can still mint, so
+    // the execution-less wait stays closed.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-wait-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is still able to mint — the wait is the machinery's"
+    );
+
+    // The gate evaluates the due arm, the spent bound drops it, and the
+    // bound drop re-checks the marker: nothing left able to act, so the
+    // execution-less wait opens inside the same service pass.
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let at = NOW + DEBOUNCE as i64;
+    service(&store, &config, at);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(at),
+        "the bound drop left nothing able to act — the wait opens"
+    );
+}
+
+fn read_execution_state(store: &SqliteStore, id: &ExecutionId) -> ExecutionState {
+    store
+        .transact(|tx| tx.execution(id))
+        .unwrap()
+        .expect("execution exists")
+        .state
+}
+
 /// INV-002: the repository-level cursor services the stalest scope
 /// first — a repository with no coverage rows precedes every serviced
 /// one, and a bounded pass rotates instead of always leading with the

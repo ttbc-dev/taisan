@@ -19,7 +19,7 @@ The following names are target configuration keys, not implemented options. All 
 | `recovery.max_fix_invocations` | 3 | Work-wide automatic correction dispatches after initial implementation, including verification and review fixes; exhaustion pauses for an operator decision answered by `extend-fix-budget` (#769) |
 | `recovery.equivalent_failure_limit` | 2 | Consecutive equivalent failed validations after correction before human attention |
 | `recovery.no_progress_seconds` | 1800 | Warning and diagnostic threshold; this threshold alone never authorizes a forced stop |
-| `recovery.automatic_time_limit_seconds` | 14400 | Cumulative time from first dispatch in automatic execution or automatic waiting; exclude human-decision waiting |
+| `recovery.automatic_time_limit_seconds` | 14400 | Cumulative time from first dispatch in automatic execution or automatic waiting; exclude human-decision waiting, including the execution-less interval after the Work's last nonterminal Execution settles with no automatic continuation durably pending (#831) |
 | `recovery.unavailable_retries` | 3 | Re-issues after non-positive report classifications: invariant-check re-issues after `unavailable` reports (#456) and Review-Invocation retries after transient-class review failures (#320); the count is durable and Work-wide across successor Executions; exhaustion pauses the lane for an operator decision |
 
 The Work-wide four-hour limit supplements the existing per-Execution Invocation, review, runtime, and artifact-recovery bounds. It does not replace them. Human waiting cannot replenish either budget. A time limit prohibits new attempts and initiates safe stopping; it does not establish termination.

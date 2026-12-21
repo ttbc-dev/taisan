@@ -861,7 +861,7 @@ fn evaluate(
                 } else {
                     "producer_unknown"
                 };
-                drop_arm(tx, arm, reason, expected)?;
+                drop_arm(tx, arm, reason, expected, now_unix_seconds)?;
                 return Ok(());
             }
             let hold_changed = arm.hold_reason != Some(hold);
@@ -892,13 +892,19 @@ fn evaluate(
             record_decision(tx, &arm.arm_id, arm.source, "deferred", Some(hold.as_str()))?;
         }
         Eval::Dropped { reason } => {
-            drop_arm(tx, arm, &reason, expected)?;
+            drop_arm(tx, arm, &reason, expected, now_unix_seconds)?;
         }
         Eval::Skipped { reason } => {
             arm.state = ArmState::Skipped;
             arm.closed_reason = Some(reason.clone());
             upsert_arm(tx, arm, Some(expected))?;
             record_decision(tx, &arm.arm_id, arm.source, "skipped", Some(&reason))?;
+            // The last open arm closing may leave the bound Work with
+            // nothing able to act — the execution-less wait opens
+            // (#831).
+            if let Some(work_id) = &arm.bound_work_id {
+                crate::work::settle_wait(tx, work_id, None, None, now_unix_seconds)?;
+            }
         }
     }
     Ok(())
@@ -909,6 +915,7 @@ fn drop_arm(
     arm: &mut ReviewArm,
     reason: &str,
     expected: EventSequence,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     arm.state = ArmState::Dropped;
     arm.closed_reason = Some(reason.to_string());
@@ -920,6 +927,10 @@ fn drop_arm(
     // an unbound drop is a standing arm record the global attention
     // scan surfaces directly.
     if let Some(work_id) = &arm.bound_work_id {
+        // The dropped arm was a durable pending continuation: with it
+        // gone the bound Work may hold nothing able to act — the
+        // execution-less wait re-checks and opens (#831).
+        crate::work::settle_wait(tx, work_id, None, None, now_unix_seconds)?;
         let usage = tx
             .work_usage(work_id)?
             .unwrap_or_else(|| WorkUsage::new(work_id));
@@ -1264,6 +1275,9 @@ fn dispatch(
             tx.apply(&Effect::InsertExecution {
                 execution: successor.clone(),
             })?;
+            // The minted vehicle closes the execution-less wait the
+            // bound ship's settle opened (#831).
+            crate::work::close_wait(tx, &work.id, None, now_unix_seconds)?;
             admit_review(tx, config, &successor, now_unix_seconds)
         }
         _ => Ok(Eval::Deferred {

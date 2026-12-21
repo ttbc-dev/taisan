@@ -1,6 +1,6 @@
--- workloop v38 store: current-state tables enforcing structural
+-- workloop v39 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 38` marks the format; a stamped older file with
+-- `PRAGMA user_version = 39` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -75,7 +75,10 @@
 -- cursor the source-refresh queue's least-recently-serviced ordering
 -- reads (#809); v38 adds executions.stop_cause, the typed cause
 -- recorded with a `fail` stop intent so writer-stop settlement names
--- the reason — not the mechanism — as the terminal code (#816).
+-- the reason — not the mechanism — as the terminal code (#816); v39
+-- adds work_usage.human_wait_open_since_unix_seconds, the open anchor
+-- of the execution-less wait a Work holds once its last nonterminal
+-- Execution settled with no open arm able to mint a successor (#831).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -164,6 +167,12 @@ CREATE TABLE IF NOT EXISTS work_usage (
     last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
+    -- The open execution-less wait's anchor (#831): set while the Work
+    -- holds no nonterminal Execution and no open arm could mint one —
+    -- the span is human-decision waiting the automatic-time derivation
+    -- charges, folded into human_wait_seconds_total at the next mint.
+    -- Null on rows written before the column existed.
+    human_wait_open_since_unix_seconds INTEGER,
     last_progress_basis TEXT,
     merge_check_services TEXT,
     -- Bounded per-source "last serviced" records ordering the
