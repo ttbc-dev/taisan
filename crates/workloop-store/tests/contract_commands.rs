@@ -19589,6 +19589,64 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
     );
 }
 
+/// #831 follow-up: the supervision deadline mirrors
+/// `automatic_seconds_used`'s exclusion — waiting recorded inside the
+/// automatic window (the total minus the first-dispatch baseline, plus
+/// the still-open execution-less wait span) widens it; the pre-dispatch
+/// fold the baseline names never does.
+#[test]
+fn the_supervision_deadline_charges_only_in_window_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 500;
+            usage.human_wait_seconds_at_first_dispatch = Some(500);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — its runtime deadline is
+    // unset, so the recorded deadline is exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "the baseline wait never widens the deadline"
+    );
+    // A still-open execution-less marker extends by its elapsed span.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.human_wait_open_since_unix_seconds = Some(NOW + 600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 100),
+        "the open span extends the deadline by its elapsed wait"
+    );
+}
+
 // ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
 
 fn extend_fix_budget(

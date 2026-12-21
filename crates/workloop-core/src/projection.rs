@@ -1788,10 +1788,21 @@ pub fn supervision(
     ) && let Some(first) = usage.first_dispatch_unix_seconds
     {
         // First dispatch + the limit + excluded human waiting = the
-        // wall-clock instant the automatic-time ceiling fires.
+        // wall-clock instant the automatic-time ceiling fires. Only
+        // waiting recorded inside the window counts — the same
+        // exclusion `automatic_seconds_used` derives (#831): the total
+        // minus the first-dispatch baseline, plus the still-open
+        // execution-less wait span.
+        let open_wait = usage
+            .human_wait_open_since_unix_seconds
+            .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
+        let excluded = usage
+            .human_wait_seconds_total
+            .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+            .saturating_add(open_wait);
         let work_deadline = first
             .saturating_add(bounded_seconds(work.policy.automatic_time_limit_seconds))
-            .saturating_add(bounded_seconds(usage.human_wait_seconds_total));
+            .saturating_add(bounded_seconds(excluded));
         deadline = Some(deadline.map_or(work_deadline, |d| d.min(work_deadline)));
     }
     let holder = ReservationHolder::Execution {
