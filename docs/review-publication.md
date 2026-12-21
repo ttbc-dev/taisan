@@ -44,7 +44,7 @@ can never be missing for its obligation:
 | Sealed complete round, zero occurrences | `seal_round` | `pass` |
 | Sealed complete round, ≥1 occurrence | `seal_round` | `findings` with `findings_count` |
 | Parked review failure (`Transient` exhausted, `Credential`, `NonRetryableProvider`) | `park_review_failure` | `inconclusive` |
-| Review collection `limit_exceeded` refusal — lane and arm-vehicle settles | `settle_invocation` / `review_discharged` | `inconclusive` |
+| Review collection `limit_exceeded` refusal — lane and arm-vehicle settles | `assess_completion` / `assess_review_arm_discharge` | `inconclusive` |
 
 Dedup is on `(repository, change_request, head, verdict,
 findings_count)` — the rendered artifact's identity — enforced by the
@@ -62,11 +62,17 @@ the stale row's head differs, `verdict_changed` when it shares the
 head. A `delivered` row is never rewritten: the posted comment is
 history, and the newer verdict's own artifact posts beside it.
 
-A verdict committed for a head the recorded `ChangeHead` evidence
-already moved past commits `superseded` itself — no doomed vehicle is
-minted — and retires only siblings that are stale under the same rule;
-the observed head's own pending obligation is never the casualty of a
-stale verdict.
+Head staleness is *evidenced*, never inferred from inequality: a head
+is moved-past only when a `ChangeHead` observation recorded it current
+and a later `ChangeHead` recorded a different one — commit SHAs carry
+no ordering, and a verdict for a head newer than anything yet recorded
+(the webhook path seals the round before the pull read lands the new
+`ChangeHead`) is the freshest head claim, not a stale one. A verdict
+committed for a moved-past head commits `superseded` itself — no
+doomed vehicle is minted — and retires only siblings stale under the
+same rule; the observed head's own pending obligation is never the
+casualty of a stale verdict, and an unproven head's vehicle lets its
+`expected_head` guard arbitrate the truth at post time.
 
 ## 3. The artifact and its vehicle
 
@@ -116,11 +122,12 @@ append-only log does not grow with the tick rate.
   settle is folded in the same way by the service pass's dead-vehicle
   check — the tombstone applies no `HostActionResult`, so the pass
   records the failure and re-issues.
-- A pending obligation whose recorded head evidence shows the change
-  moved past the verdict's head is `superseded` — the head-guarded
-  artifact could never land — and a newer verdict's commit supersedes
-  every still-pending obligation of the change, same-head verdict
-  changes included (`verdict_changed`). Supersede retires only a
+- A pending obligation whose head the recorded `ChangeHead` evidence
+  proves moved-past (observed current, then observed moved — §2) is
+  `superseded` — the head-guarded artifact could never land — and a
+  newer verdict's commit supersedes every stale or same-head
+  still-pending obligation of the change, same-head verdict changes
+  included (`verdict_changed`). Supersede retires only a
   `pending` vehicle: `unknown` is a write that may already have landed
   at the host and stays reconcilable (lifecycle.md rule 6), and its
   eventual receipt still resolves the row through the kept `action_id`.

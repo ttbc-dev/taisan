@@ -329,26 +329,27 @@ pub(crate) fn commit_publication(
     } else {
         run_id.to_string()
     };
-    // Recorded head evidence newer than this verdict's head makes the
-    // artifact un-postable — the vehicle's `expected_head` guard
-    // refuses it — and marks this commit stale: a stale verdict may
-    // retire siblings stale under the same rule but never the observed
-    // head's own obligation.
-    let observed = observed_head(tx, &target.change)?;
-    let stale_head = observed.as_ref().is_some_and(|h| h != &target.head);
+    // Recorded head evidence proving this verdict's head moved past —
+    // observed current, then observed moved — makes the artifact
+    // un-postable and marks this commit stale. A verdict for a head
+    // newer than anything yet recorded is the freshest claim, not a
+    // stale one: the webhook path seals the round before the pull read
+    // lands the new `ChangeHead`. A stale verdict may retire siblings
+    // stale under the same rule but never the observed head's own
+    // obligation — the latest `ChangeHead` is never moved-past.
+    let stale_head = head_moved_past(tx, &target.change, &target.head)?;
     for stale in &siblings {
         if stale.state != PublicationState::Pending || stale.publication_id == publication_id {
             continue;
         }
-        let reason = if stale_head {
-            if Some(&stale.head) == observed.as_ref() {
-                continue;
-            }
-            "head_moved"
-        } else if stale.head == target.head {
+        let reason = if stale.head == target.head {
             "verdict_changed"
-        } else {
+        } else if head_moved_past(tx, &target.change, &stale.head)? {
             "head_moved"
+        } else {
+            // Head direction unproven by recorded evidence — leave the
+            // pending artifact to its `expected_head` guard.
+            continue;
         };
         supersede(tx, stale, reason)?;
     }
@@ -555,28 +556,45 @@ pub(crate) fn settle_blocking_publications(
         .collect())
 }
 
-/// The newest `ChangeHead` evidence recorded for a change, if any —
-/// the head staleness both the verdict commit and the service pass's
-/// supersede check key on.
-fn observed_head(
+/// Whether recorded `ChangeHead` evidence proves `head` is moved-past:
+/// the change was observed at this head and then observed at a
+/// different, later one. Mere inequality is not staleness — commit
+/// SHAs carry no ordering, and a verdict for a head newer than
+/// anything yet recorded (the webhook path seals the round before the
+/// pull read lands the new `ChangeHead`) is the freshest head claim,
+/// not a stale one. An obligation whose head is unproven keeps its
+/// `pending` row and lets the vehicle's `expected_head` guard
+/// arbitrate the truth at post time; this is the supersede predicate
+/// both the verdict commit and the service pass share.
+fn head_moved_past(
     tx: &dyn ReadView,
     target_change: &ChangeRequestRef,
-) -> Result<Option<CommitRevision>, StoreError> {
-    Ok(tx
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    let mut positions: Vec<((i64, usize), CommitRevision)> = vec![];
+    for (index, o) in tx
         .observations_for_change(target_change)?
         .iter()
         .enumerate()
-        .filter_map(|(index, o)| {
-            if let ObservationFact::ChangeHead { change, head } = &o.fact
-                && change == target_change
-            {
-                Some((o.observed_unix_seconds, index, head.clone()))
-            } else {
-                None
-            }
-        })
-        .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, head)| head))
+    {
+        if let ObservationFact::ChangeHead {
+            change,
+            head: recorded,
+        } = &o.fact
+            && change == target_change
+        {
+            positions.push(((o.observed_unix_seconds, index), recorded.clone()));
+        }
+    }
+    let Some(latest) = positions.iter().max_by_key(|(key, _)| key) else {
+        return Ok(false);
+    };
+    if &latest.1 == head {
+        return Ok(false);
+    }
+    Ok(positions
+        .iter()
+        .any(|(key, recorded)| recorded == head && *key < latest.0))
 }
 
 /// One bounded pass over the pending-publication ledger — the
@@ -714,9 +732,11 @@ fn service_one(
         // the row stays pending as the queryable record.
         return Ok(ServiceOutcome::Unchanged);
     };
-    // A head the evidence shows already moved on can never take the
-    // artifact — the intent's `expected_head` guard refuses it.
-    if observed_head(tx, &publication.change)?.is_some_and(|h| h != publication.head) {
+    // A head the evidence proves moved-past can never take the
+    // artifact — the intent's `expected_head` guard refuses it. A head
+    // newer than anything yet recorded is unproven, not stale, and
+    // keeps retrying until evidence or the guard resolves it.
+    if head_moved_past(tx, &publication.change, &publication.head)? {
         supersede(tx, publication, "head_moved")?;
         return Ok(ServiceOutcome::Superseded);
     }

@@ -217,6 +217,21 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
     );
 }
 
+/// Record a `ChangeHead` observation — the recorded-head evidence the
+/// supersede predicates key on. Staleness is evidenced, never
+/// inferred from inequality: a head is moved-past only once an earlier
+/// `ChangeHead` named it and a later one named a different head.
+fn observe_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev(head),
+        },
+    );
+}
+
 /// The adapter's applied receipt for the obligation's vehicle: the
 /// `CommentPosted` effect must echo the intent's change, marker, and
 /// body digest or the claim reconciles `unknown`, never `applied`.
@@ -500,10 +515,12 @@ fn a_new_head_supersedes_the_stale_pending_artifact() {
     let (work, _) = submit(&store, "pub-6");
     grant_comment_write(&store);
 
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let stale = publications(&store, &work).remove(0);
     let stale_vehicle = stale.action_id.clone().unwrap();
 
+    observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
 
     let rows = publications(&store, &work);
@@ -735,19 +752,13 @@ fn a_stale_head_verdict_commits_superseded_and_keeps_the_current_pending() {
     grant_comment_write(&store);
 
     // Head-2's verdict is on the ledger and the evidence already
-    // shows head-2 current; a verdict for head-1 committing late must
-    // not retire it nor mint a doomed vehicle.
+    // shows the change moved head-1 → head-2; a verdict for head-1
+    // committing late must not retire it nor mint a doomed vehicle.
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-2", &[]);
     let current = publications(&store, &work).remove(0);
     let current_vehicle = current.action_id.clone().unwrap();
-    emit(
-        &store,
-        &work,
-        ObservationFact::ChangeHead {
-            change: change(),
-            head: rev("head-2"),
-        },
-    );
+    observe_head(&store, &work, "head-2");
 
     seal_review(&store, &work, "head-1", &["f-1"]);
 
@@ -783,9 +794,11 @@ fn a_late_applied_receipt_on_the_retired_vehicle_resolves_delivered() {
     // posted before the retire. A late `applied` receipt on that
     // retired vehicle is evidence the artifact landed: the row's
     // truth is the posted comment, not the supersede race.
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let stale = publications(&store, &work).remove(0);
     let vehicle = stale.action_id.clone().unwrap();
+    observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
     assert_eq!(
         publications(&store, &work)
@@ -868,9 +881,11 @@ fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
     // intent stays `Retired`, so a second identical `applied` receipt
     // re-enters the ledger hook — it must not re-sequence the row or
     // append a second `delivered` decision.
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let stale = publications(&store, &work).remove(0);
     let vehicle = stale.action_id.clone().unwrap();
+    observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
     deliver(
         &store,
@@ -1050,6 +1065,7 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
     let store = store();
     let (work, _) = submit(&store, "pub-21");
     grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let stale = publications(&store, &work).remove(0);
     let vehicle = stale.action_id.clone().unwrap();
@@ -1070,6 +1086,7 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
             effects: vec![],
         },
     );
+    observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
 
     let row = publications(&store, &work)
@@ -1108,4 +1125,74 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
         .find(|r| r.publication_id == stale.publication_id)
         .unwrap();
     assert_eq!(row.state, PublicationState::Delivered);
+}
+
+#[test]
+fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-22");
+    grant_comment_write(&store);
+
+    // The webhook path seals the new commit's round before the pull
+    // read lands its `ChangeHead` — the newest recorded head is still
+    // head-1 when head-2's verdict commits. Mere inequality must not
+    // mark the verdict stale: it is the freshest head claim, and its
+    // vehicle's `expected_head` guard arbitrates at post time (#312
+    // shadow review).
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let older = publications(&store, &work).remove(0);
+
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = publications(&store, &work);
+    let ahead = rows.iter().find(|r| r.head == rev("head-2")).unwrap();
+    assert_eq!(ahead.state, PublicationState::Pending);
+    assert!(
+        ahead.action_id.is_some(),
+        "a verdict ahead of the evidence keeps its vehicle"
+    );
+    // head-1's obligation is unproven too — nothing yet says the head
+    // moved past it — so the commit retires neither row.
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.publication_id == older.publication_id)
+            .unwrap()
+            .state,
+        PublicationState::Pending
+    );
+
+    // The vehicle's head guard refusing is what an actual move looks
+    // like; once the pull read lands the head-2 `ChangeHead` the
+    // evidence proves head-1 moved-past and the pass closes the row.
+    fail_delivery(
+        &store,
+        &work,
+        older.action_id.as_deref().unwrap(),
+        "head moved",
+    );
+    observe_head(&store, &work, "head-2");
+    let mut clock = || NOW;
+    let report = workloop_core::publication::service_review_publications(
+        &store,
+        &config(),
+        NOW,
+        &mut clock,
+        None,
+        Some(&work),
+    )
+    .unwrap();
+    assert_eq!(report.superseded, 1);
+
+    let rows = publications(&store, &work);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.publication_id == older.publication_id)
+            .unwrap()
+            .state,
+        PublicationState::Superseded
+    );
+    let ahead = rows.iter().find(|r| r.head == rev("head-2")).unwrap();
+    assert_eq!(ahead.state, PublicationState::Pending);
+    assert!(ahead.action_id.is_some());
 }
