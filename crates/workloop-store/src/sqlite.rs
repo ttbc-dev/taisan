@@ -1421,64 +1421,6 @@ impl SqliteStore {
                 tx.execute_batch("ALTER TABLE executions ADD COLUMN stop_cause TEXT")
                     .map_err(internal)?;
             }
-            // v40 → v41: the open execution-less wait anchor (#831).
-            // Rows written before the column existed decode to NULL —
-            // the marker simply reads unset, exactly as before the
-            // field existed: their dead span was never recorded, and
-            // no retroactive correction is owed.
-            let has_open_wait: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
-                     WHERE name='human_wait_open_since_unix_seconds')",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if !has_open_wait {
-                tx.execute_batch(
-                    "ALTER TABLE work_usage ADD COLUMN human_wait_open_since_unix_seconds INTEGER",
-                )
-                .map_err(internal)?;
-                // The forward-looking half: a Work already holding no
-                // nonterminal Execution — and no open arm able to mint
-                // one — is mid-wait on a human Command right now, so
-                // the marker anchors at the upgrade instant rather
-                // than letting the pre-existing drain continue. The
-                // span before it stays unrecorded — no retroactive
-                // correction. The predicate mirrors the runtime check:
-                // nothing nonterminal left, no open arm bound to the
-                // Work (bound_work_id), bound through the change's live
-                // row (change_bindings), or reachable through the Work's
-                // own adoption record (works.change_binding JSON).
-                tx.execute(
-                    "UPDATE work_usage \
-                     SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
-                     WHERE human_wait_open_since_unix_seconds IS NULL \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM executions e \
-                         WHERE e.work_id = work_usage.work_id \
-                         AND e.state NOT IN ('succeeded','failed','cancelled')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         WHERE a.bound_work_id = work_usage.work_id \
-                         AND a.state IN ('pending','deferred')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         JOIN change_bindings b \
-                           ON b.repository = a.repository \
-                          AND b.change_request = a.change_request \
-                         WHERE b.work_id = work_usage.work_id \
-                         AND a.state IN ('pending','deferred')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         JOIN works w ON w.id = work_usage.work_id \
-                         WHERE a.state IN ('pending','deferred') \
-                         AND a.repository = json_extract(w.change_binding, '$.change.repository') \
-                         AND a.change_request = json_extract(w.change_binding, '$.change.change_request'))",
-                    [],
-                )
-                .map_err(internal)?;
-            }
             let has_placement_binding: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invocation_requests') \
@@ -1531,6 +1473,67 @@ impl SqliteStore {
                 tx.execute_batch(
                     "ALTER TABLE works ADD COLUMN provenance TEXT NOT NULL DEFAULT 'lane' \
                      CHECK (provenance IN ('lane','adopted'))",
+                )
+                .map_err(internal)?;
+            }
+            // v40 → v41: the open execution-less wait anchor (#831).
+            // Rows written before the column existed decode to NULL —
+            // the marker simply reads unset, exactly as before the
+            // field existed: their dead span was never recorded, and
+            // no retroactive correction is owed. This block sits after
+            // the `works.change_binding` ALTER above — the backfill's
+            // last NOT EXISTS reads that column, and stores stamped
+            // before v23 only gain it there.
+            let has_open_wait: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='human_wait_open_since_unix_seconds')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_open_wait {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN human_wait_open_since_unix_seconds INTEGER",
+                )
+                .map_err(internal)?;
+                // The forward-looking half: a Work already holding no
+                // nonterminal Execution — and no open arm able to mint
+                // one — is mid-wait on a human Command right now, so
+                // the marker anchors at the upgrade instant rather
+                // than letting the pre-existing drain continue. The
+                // span before it stays unrecorded — no retroactive
+                // correction. The predicate mirrors the runtime check:
+                // nothing nonterminal left, no open arm bound to the
+                // Work (bound_work_id), bound through the change's live
+                // row (change_bindings), or reachable through the Work's
+                // own adoption record (works.change_binding JSON).
+                tx.execute(
+                    "UPDATE work_usage \
+                     SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
+                     WHERE human_wait_open_since_unix_seconds IS NULL \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM executions e \
+                         WHERE e.work_id = work_usage.work_id \
+                         AND e.state NOT IN ('succeeded','failed','cancelled')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         WHERE a.bound_work_id = work_usage.work_id \
+                         AND a.state IN ('pending','deferred')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         JOIN change_bindings b \
+                           ON b.repository = a.repository \
+                          AND b.change_request = a.change_request \
+                         WHERE b.work_id = work_usage.work_id \
+                         AND a.state IN ('pending','deferred')) \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM review_arms a \
+                         JOIN works w ON w.id = work_usage.work_id \
+                         WHERE a.state IN ('pending','deferred') \
+                         AND a.repository = json_extract(w.change_binding, '$.change.repository') \
+                         AND a.change_request = json_extract(w.change_binding, '$.change.change_request'))",
+                    [],
                 )
                 .map_err(internal)?;
             }

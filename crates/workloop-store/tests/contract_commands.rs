@@ -12924,6 +12924,43 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831 follow-up: a store stamped before v23 genuinely lacks
+/// `works.change_binding` — the v41 backfill reads that column for the
+/// adoption-record arm path, so it must run only after the v23 ALTER
+/// has landed. A faithful pre-v23 file (the column dropped, the stamp
+/// re-set) upgrades in place without error.
+#[test]
+fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
+    let root = temp_root("upgrade-v22-wait-marker");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let d = handle_command(&store, &config(), &submit("u-old"), NOW).unwrap();
+        assert!(matches!(d, CommandDecision::Accepted { .. }));
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN change_binding; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             PRAGMA user_version=22;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a pre-v23 store upgrades in place");
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 41, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
 /// and `invocation_requests.resume_note` columns; opening it adds both
 /// inside the idempotent upgrade transaction, stamped rows survive and
