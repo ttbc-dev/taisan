@@ -62,12 +62,21 @@ The run identity each artifact carries:
   change+head when one exists — the `<execution>:inv:<n>` the
   `armed`/`running` signals carry — else the verdict's Execution id;
   the sealed round id rides `detail` when one exists.
-- `resolution:<kind>:<cmd>`: the resolved Execution id, or the Work
-  id for resolutions that name no Execution
-  (`extend_budget`/`extend_fix_budget`); `detail` carries the evidence
+- `resolution:<kind>:<cmd>`: the resolved Execution id for the
+  resolutions that name one (`resume`/`retry`), else the Work id
+  (`cancel`, `extend_budget`, `extend_fix_budget`, `acknowledge`,
+  `judge_findings`, `release_judgment`); `detail` carries the evidence
   ref — the round and judgment id for
   `judge_findings`/`release_judgment`, the command id plus the named
   record (execution / attention / work) for the halt resolutions.
+
+The run-identity lookups bind through the arm ledger, which keeps one
+row per `(repository, change_request)` — a re-arm under a newer head
+rewrites that row's `armed_request_id`/`resolved_head`. The lane's
+single-arm-per-change rule means a live review Invocation always
+finds its own arm row; a still-running Invocation whose arm row was
+re-armed falls back to the caller's fallback id rather than inherit
+another run's identity.
 
 ## 3. The artifacts and their vehicles
 

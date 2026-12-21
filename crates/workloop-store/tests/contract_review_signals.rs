@@ -1012,7 +1012,10 @@ fn accepted_judgments_commit_their_resolution_obligations() {
         "{}",
         judge_row.body
     );
-    assert_identity_fields(judge_row, &rev("head-1"), &judge_row.run_id.clone(), &work);
+    // Judgment resolutions name no Execution — the run identity is
+    // the Work id (docs/review-signals.md §2).
+    assert_eq!(judge_row.run_id, work.0);
+    assert_identity_fields(judge_row, &rev("head-1"), &work.0, &work);
 
     // `release_judgment` binds only a paused or waiting Execution.
     set_execution_state(
@@ -1049,6 +1052,7 @@ fn accepted_judgments_commit_their_resolution_obligations() {
         &format!("resolution:release_judgment:{}", release_id.0),
     );
     assert_eq!(release_row.head, rev("head-1"));
+    assert_eq!(release_row.run_id, work.0);
     assert!(
         release_row.body.contains("decision: gate released"),
         "{}",
