@@ -408,23 +408,35 @@ pub(crate) fn commit_publication(
     Ok(publication)
 }
 
-/// Mark one obligation `superseded` and retire its undelivered
-/// vehicle in the same transaction. Returns the row as written so the
-/// caller holds the current `recorded_seq`.
+/// Mark one obligation `superseded` and retire its `pending` vehicle
+/// in the same transaction. Returns the row as written so the caller
+/// holds the current `recorded_seq`.
 fn supersede(
     tx: &mut dyn TxView,
     publication: &ReviewPublication,
     reason: &str,
 ) -> Result<ReviewPublication, StoreError> {
     if let Some(action_id) = &publication.action_id {
-        tx.apply(&Effect::UpdateHostActionIntent {
-            action_id: action_id.clone(),
-            status: HostActionStatus::Retired {
-                reason: "superseded".into(),
-            },
-            authenticated_actor: None,
-            effects: vec![],
-        })?;
+        let status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        // Only a `pending` vehicle retires — `unknown` is a write that
+        // may already have landed at the host and stays reconcilable
+        // (lifecycle.md rule 6, same as `retire_pending_intent_effects`);
+        // its eventual receipt still resolves this row through the kept
+        // `action_id`. An already-terminal vehicle needs no tombstone.
+        if status == Some(HostActionStatus::Pending) {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Retired {
+                    reason: "superseded".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })?;
+        }
     }
     let mut next = publication.clone();
     next.state = PublicationState::Superseded;

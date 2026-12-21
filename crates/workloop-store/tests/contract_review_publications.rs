@@ -1044,3 +1044,68 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
         .unwrap();
     assert_eq!(execution_state, ExecutionState::Failed);
 }
+
+#[test]
+fn supersede_keeps_an_unknown_vehicle_reconcilable() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-21");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let vehicle = stale.action_id.clone().unwrap();
+
+    // `unknown` is a write that may already have landed: supersede
+    // closes the obligation but must not tombstone the intent —
+    // lifecycle.md rule 6 keeps it reconcilable, same as
+    // `retire_pending_intent_effects` on terminal settle.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: vehicle.clone(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    seal_review(&store, &work, "head-2", &[]);
+
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Superseded);
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == vehicle))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(intent.status, HostActionStatus::Unknown { .. }),
+        "an unknown write stays reconcilable, never retired: {:?}",
+        intent.status
+    );
+
+    // The comment may indeed have landed — its reconciled `applied`
+    // receipt resolves the superseded row `delivered`.
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Delivered);
+}

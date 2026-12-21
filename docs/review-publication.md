@@ -120,7 +120,10 @@ append-only log does not grow with the tick rate.
   moved past the verdict's head is `superseded` — the head-guarded
   artifact could never land — and a newer verdict's commit supersedes
   every still-pending obligation of the change, same-head verdict
-  changes included (`verdict_changed`).
+  changes included (`verdict_changed`). Supersede retires only a
+  `pending` vehicle: `unknown` is a write that may already have landed
+  at the host and stays reconcilable (lifecycle.md rule 6), and its
+  eventual receipt still resolves the row through the kept `action_id`.
 - Re-issue is bounded by `work.policy.max_review_publication_attempts`
   (policy key `max_review_publication_attempts`, default 8; the
   validated profile surface `recovery.max_review_publication_attempts`
