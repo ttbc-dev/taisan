@@ -236,6 +236,15 @@ pub struct IdentityEvidence {
     /// When the observation was made (unix seconds). Refreshed by a
     /// passing `check --probe`.
     pub observed_unix_seconds: i64,
+    /// When a fully passing `check --probe` last verified this role's
+    /// identity and capability surface against the live adapter (#837).
+    /// Absent means no probe run was ever recorded — `init` seeds
+    /// identity evidence from explicit observed pointers and does not
+    /// mint probe evidence it never ran. A plain `check` requires the
+    /// marker per bound role: deploy readiness rests on a recorded
+    /// probe, never on init-time observation alone.
+    #[serde(default)]
+    pub probe_unix_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -817,6 +826,13 @@ impl Profile {
                 return Err(format!(
                     "identity_evidence.{name}.observed_unix_seconds: negative observation time {} is refused",
                     evidence.observed_unix_seconds
+                ));
+            }
+            if let Some(probed) = evidence.probe_unix_seconds
+                && probed < 0
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_unix_seconds: negative probe time {probed} is refused"
                 ));
             }
         }

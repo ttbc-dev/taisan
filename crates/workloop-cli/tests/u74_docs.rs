@@ -135,8 +135,8 @@ const STEP_TRANSCRIPT_PINS: &[(&str, &[&[&str]])] = &[
             ],
             &[
                 "$ taisan check",
-                "\"status\": \"not_run\"",
-                "\"success\": true",
+                "\"code\": \"identity.probe_evidence_absent\"",
+                "\"success\": false",
             ],
             &[
                 "$ taisan check --probe",

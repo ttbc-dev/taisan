@@ -235,7 +235,11 @@ each role's list with the lane's structural minimum, so a deployment
 extends what a bound identity must prove and never weakens what the
 lane's effects mechanically need; absent entries mean no configured
 floor, and names outside the closed host-capability vocabulary refuse
-at read), the runtime-boundary keys
+at read — as do names whose only contract operation can never be
+implemented (`approve`, `request_changes`, `inline_comment`; the
+reconciliation is recorded in
+[required-capability-reconciliation](required-capability-reconciliation.md)),
+the runtime-boundary keys
 `worker_credential_ref`, `worker_provider_config`, and
 `worker_model_api_hosts`, the verification-boundary keys
 `verification_toolchain`, `verification_cache_paths`, and
@@ -335,14 +339,14 @@ Two boundaries, both auditable and non-destructive.
 
 **`check`** runs an ordered read-only fail-closed preflight. Each stage names its failure and stops the sequence:
 
-1. Parse `config.toml` (schema_version, unknown keys, structural validity)
-2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness, and repository-id form (a `github` host binds the `owner/name` slug)
+1. Parse `config.toml` (schema_version, unknown keys, structural validity), then capability semantics: a required capability that names a contract operation no adapter can implement is `capability.unsatisfiable`, and a record floor that diverges from the profile's `[capabilities.required]` for a role the record actually keys is `capability.floor_mismatch`
+2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness, and repository-id form (a `github` host binds the `owner/name` slug). A plain check additionally requires recorded probe evidence for each bound role (`identity.probe_evidence_absent` until a `check --probe` pass records it); the probe itself bootstraps that evidence
 3. Credential references: provider shape valid, slots resolvable in *existence* (env present, file readable with `0600`, command exits zero) — values are never echoed
 4. Paths: state/workspace/bodies/handoff roots exist or are creatable, writable, correctly nested; a v2 profile additionally requires the absolute provider-config path and every verification toolchain/cache path to be present and readable
 5. Worker runtime: `worker.argv` resolves deterministically, `runtime_version` constraint matches the observed binary, and a v2 profile's runtime credential reference resolves in existence without echoing its value
 6. Isolation primitives and operational profile: `bwrap` and the CONNECT-proxy endpoint are present, and (v2) the model-API host set, in-process host driver, read-only mount set, and verification toolchain can be resolved. A missing primitive refuses v2 dispatch; it never degrades to hygiene-only
 7. Store: schema version recognized, no unknown/corrupt state
-8. `--probe` only: read-only `capabilities()` calls for each bound actor and the pinned repository context; reported per operation and actor
+8. `--probe` only: read-only `capabilities()` calls for each bound actor and the pinned repository context. The question set per bound role composes the lane's structural minimum with the profile's required capabilities and the record floor — the same union the launch gate asks — so a passing probe proves exactly what dispatch will demand. Support and grant are reported on independent axes per operation and actor: `supported`+`denied` and `unsupported`+`allowed` surface as distinct diagnostics, never collapsed into one verdict
 
 `check` is read-only: it creates no Work, mutates no config, and touches no remote state beyond the opt-in probe. Its output is a structured per-stage report — absent config, malformed TOML, missing/expired/unresolvable credentials, and unwritable paths are each distinct results with the exact key/path named. A passing `check` proves declared prerequisites, not live namespace or egress enforcement; the operational negative probes in [v0.3 §14](v0.3.md#14-operational-launch-verification-and-host-composition) are separate evidence.
 
@@ -358,6 +362,9 @@ Configuration, authentication, and environment failures follow the shared repair
 | Expired/denied credential | `credential.expired` / `credential.unresolvable` | Operator renews credential; `check` stage 3 passes | Fresh resolution succeeds; bound actor still matches |
 | Lost permission on a required op | `capability.denied` | Operator re-grants or binds an authorized actor | Fresh capability evidence `allowed` |
 | Unsupported required capability | `capability.unsupported` | Change required profile or adapter (new binding) | Cannot repair existing Work — new Work only |
+| Required capability with no implementable contract operation | `capability.unsatisfiable` | Operator drops the unsatisfiable name or binds a role/lane that does not require it | `check` stage 1 passes |
+| Record floor diverging from the profile's required set | `capability.floor_mismatch` | Operator reconciles `capabilities_required` with `[capabilities.required]` (or clears the record entry to mean no configured floor) | `check` stage 1 passes |
+| No recorded probe evidence for a bound role | `identity.probe_evidence_absent` | Operator runs `check --probe` once to record the evidence | Fresh `check` reads `probe_unix_seconds` |
 | Source unavailable | `source.unavailable` | Transient: hold/retry within recovery bounds | Fresh authoritative read |
 | Absent worker runtime | `runtime.missing` | Operator installs the pinned runtime | `check` stage 5 passes |
 | Runtime version mismatch | `runtime.version_mismatch` | Upgrade runtime or update the pin deliberately | Observed version satisfies the pin |

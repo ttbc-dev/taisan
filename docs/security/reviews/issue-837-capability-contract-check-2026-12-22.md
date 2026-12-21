@@ -1,0 +1,108 @@
+# Per-change security review — issue #837 (production review capability contract validation)
+
+- **Reviewed head**: the `issue-837-agent` branch's working diff at
+  review time; the record file itself is not covered by the pin.
+- **Reviewer**: implementer self-review against
+  `docs/security/audit-checklist.md` and the `AGENTS.md` invariants,
+  plus one independent review round (verdict — the self-review
+  subagent pass whose findings' dispositions are recorded below).
+- **Scope**: `crates/workloop-core/src/identity.rs`,
+  `crates/workloop-config/src/{lib,profile,preflight}.rs`,
+  `crates/workloop-cli/src/main.rs`,
+  `crates/workloop-exec/src/supervisor.rs`, the contract-test updates
+  under `crates/workloop-config/tests/` and
+  `crates/workloop-cli/tests/`, and the normative text in
+  `docs/installation-config.md`.
+- **Required tier**: `review-policy.md` "Review required" — the diff
+  touches `crates/workloop-exec/src/supervisor.rs` and
+  `docs/installation-config.md`, both named trust-boundary surfaces.
+
+## Invariants checked at the check/probe boundaries
+
+- **A change that adds a check is reviewed for fail-closed behavior on
+  its own error paths.** Every new diagnostic is a refusal, never a
+  degraded pass: `capability.unsatisfiable` fails stage 1 before any
+  adapter or credential is consulted; `capability.floor_mismatch`
+  compares resolved `HostCapability` sets so a misspelling can never
+  launder a divergence into agreement; `identity.probe_evidence_absent`
+  fails stage 2 on plain `check` when no recorded `--probe` pass exists.
+  The probe-stage rewrite preserves fail-closed semantics under
+  collect-all: `refresh_identity_evidence` — the only write the stage
+  performs — runs only when `diagnostics.is_empty()`, so a partially
+  failed probe can never stamp readiness evidence
+  (`preflight.rs` `stage_probe`; test `probe_reports_support_and_grant_
+  axes_independently` asserts the collect, and the refresh gate is the
+  load-bearing line of that path).
+- **Support and grant stay separate axes.** The probe stage evaluates
+  `status.support` and `status.grant` in independent matches —
+  `unsupported` never masquerades as `denied`, an unreadable axis stays
+  `unknown`, and a single answer failing both axes surfaces both
+  diagnostics. This matches the contract's three-axis model
+  (`docs/repository-host-contract.md`: host vocabulary, adapter
+  implementation, credential grant) and never collapses a `denied`
+  into an `unsupported` verdict that would misdirect the repair actor.
+- **Readiness evidence is recorded, never assumed.** A plain `check`
+  requires `probe_unix_seconds` per bound role; only a passing
+  `check --probe` writes it (`refresh_identity_evidence`), and a failed
+  or never-run probe leaves it absent so the next plain check still
+  refuses. The marker carries no permission semantics — it is the
+  recorded fact that the opt-in probe passed — matching the existing
+  `observed_unix_seconds` evidence rule (negative values refuse at
+  load, `profile.rs:835`).
+- **The structural floor moved, never changed.** The review-lane
+  structural floor relocated from `supervisor.rs` to
+  `workloop-core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` so the
+  `check --probe` question set and the supervisor's launch gate read
+  one source — the five capabilities are byte-identical, and the
+  supervisor's gate composition (structural ∪ record floor) is
+  unchanged. This is a "refactor inside a reviewed surface" per
+  `review-policy.md` "Review not required", noted here for the diff
+  boundary; the const move itself introduces no new behavior.
+- **No new credential or secret path.** The diff adds no credential
+  provider, no env passthrough, no mount, no file write outside the
+  existing `refresh_identity_evidence` TOML rewrite (already the
+  probe's sanctioned evidence write), and no diagnostic echoes a
+  credential reference — the new diagnostics name roles, capability
+  names, and config keys only.
+
+## Findings and dispositions
+
+- **Self-review round — `probe_question_set` deduplicated by raw
+  string, so alias spellings (`mark_ready`/`ready`) could double-ask
+  one logical capability** (`preflight.rs`). **Resolved** — the
+  question set dedupes on the resolved `HostCapability` and reports
+  the canonical spelling, matching the `floor_mismatch` comparison's
+  normalization; test `probe_question_set_dedupes_alias_spellings`
+  pins it.
+- **Self-review round — missing per-change review record** (this
+  file). **Resolved** — this record.
+- **Self-review round — the negative `probe_unix_seconds` refusal had
+  no dedicated test** (`profile.rs:835`). **Resolved** —
+  `a_negative_probe_time_refuses_at_load` pins the load refusal.
+
+## Accepted residues
+
+- **`capability.unsatisfiable` is a configuration defect, not a probe
+  outcome** — a required capability naming a contract operation with
+  no `HostAction` variant (HC-OPT-01/03/04: `approve`,
+  `request_changes`, `inline_comment`) can never be satisfied by any
+  transport, so it refuses at stage 1 without consulting the adapter.
+  The disposition and the operator-facing requirement change it
+  implies are recorded in
+  `docs/required-capability-reconciliation.md` §D-6 and carried as the
+  operator sign-off in the PR description.
+- **The final cross-component acceptance criterion remains deferred**
+  to the follow-up pass after #835/#836 land — out of scope for this
+  branch by the issue's own dependency note; no new risk is accepted,
+  the verification simply has not run.
+- **A record floor entry for a role keying an unknown capability is
+  `config.invalid`, not `capability.unknown`** — consistent with the
+  record read's own refusal at `workloop_config()`; the check never
+  reaches the probe over an unparseable requirement.
+
+## Verdict
+
+**PASS** — the diff adds refusals at the correct boundaries, preserves
+the support/grant axis separation, records readiness evidence only on
+a passing probe, and introduces no new credential, mount, env, or
+file-write surface. All findings are resolved in the same change.

@@ -107,15 +107,34 @@ struct Setup {
     state: PathBuf,
 }
 
-/// A clean setup: the credential files exist and `init` published a
-/// complete config at the given observation time.
-fn clean_setup(tag: &str, observed_unix_seconds: i64) -> Setup {
+/// An init-only setup: `init` published a complete config at the given
+/// observation time — no probe has run, so `identity_evidence` carries
+/// no readiness marker (#837).
+fn init_setup(tag: &str, observed_unix_seconds: i64) -> Setup {
     let dir = temp_root(tag);
     review_token(&dir);
     let config = dir.join("config.toml");
     let state = dir.join("state");
     init(&config, &spec(&dir, observed_unix_seconds)).expect("init publishes a clean setup");
     Setup { dir, config, state }
+}
+
+/// A clean setup: the credential files exist, `init` published a
+/// complete config at the given observation time, and a passing
+/// scripted `--probe` recorded its readiness evidence — the state a
+/// deployment reaches after `init` + `check --probe` (#837).
+fn clean_setup(tag: &str, observed_unix_seconds: i64) -> Setup {
+    let setup = init_setup(tag, observed_unix_seconds);
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = observed_unix_seconds;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "the scripted probe run passes: {report:?}");
+    setup
 }
 
 /// An environment carrying the publication credential slot.
@@ -139,6 +158,9 @@ struct ScriptedProbe {
     denied: BTreeSet<(String, String)>,
     unsupported: BTreeSet<(String, String)>,
     unanswered: BTreeSet<(String, String)>,
+    /// The capability names each role's read was asked — the
+    /// launch-gate question-set parity assertions inspect it (#837).
+    requested: BTreeMap<String, Vec<String>>,
     calls: Vec<String>,
 }
 
@@ -163,6 +185,7 @@ impl ScriptedProbe {
             denied: BTreeSet::new(),
             unsupported: BTreeSet::new(),
             unanswered: BTreeSet::new(),
+            requested: BTreeMap::new(),
             calls: Vec::new(),
         }
     }
@@ -185,6 +208,8 @@ impl ProbePort for ScriptedProbe {
         read: &CapabilityRead,
     ) -> Result<CapabilityObservation, String> {
         self.calls.push(format!("capabilities:{}", read.role));
+        self.requested
+            .insert(read.role.clone(), read.capabilities.clone());
         if self.capability_errors.contains(&read.role) {
             return Err("probe timed out".into());
         }
@@ -348,7 +373,17 @@ fn host_instance_identity_compares_in_canonical_form() {
     );
 
     // Plain check: the identity stage compares canonical forms, so
-    // canonical evidence against the endpoint declaration passes.
+    // canonical evidence against the endpoint declaration passes. The
+    // scripted probe first records the readiness marker stage 2
+    // requires (#837).
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(report.success, "the probe run passes: {report:?}");
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
@@ -882,6 +917,7 @@ login = "{PUBLISHER}"
 host_instance = "{ENDPOINT}"
 repository = "0123456789"
 observed_unix_seconds = 1763000000
+probe_unix_seconds = 1763000000
 "#
         ),
     )
@@ -938,6 +974,17 @@ fn probe_refresh_persists_observed_identity_evidence() {
     assert_eq!(
         profile.identity_evidence["review"].observed_unix_seconds,
         2_222_222_222
+    );
+    // The passing probe records the readiness marker a plain check
+    // requires of every bound role (#837).
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(2_222_222_222),
+        "the readiness marker is persisted"
+    );
+    assert_eq!(
+        profile.identity_evidence["review"].probe_unix_seconds,
+        Some(2_222_222_222)
     );
     // The refreshed values are still the observed identities.
     assert_eq!(profile.identity_evidence["publication"].login, PUBLISHER);
@@ -1450,6 +1497,25 @@ fn command_provider_slots_resolve_by_exit_status() {
     init(&config, &spec).expect("init with a command: slot");
     let state = dir.join("state");
 
+    // A passing scripted probe records the readiness marker stage 2
+    // requires of a plain check (#837).
+    let mut probe = ScriptedProbe::matching();
+    probe.logins.insert(
+        "discussion".into(),
+        ObservedIdentity {
+            login: "taisan-discussant".into(),
+            host_instance: ENDPOINT.into(),
+            repository: PUBLICATION_REPO.into(),
+        },
+    );
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(report.success, "the probe run passes: {report:?}");
+
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
@@ -1908,8 +1974,9 @@ fn relative_or_non_directory_roots_fail_the_paths_stage() {
 }
 
 /// Stage (8): an unreachable identity read is `capability.unknown`
-/// (never denied) with the role scoped — and the attempted read is
-/// still logged as a read.
+/// (never denied) with the role scoped — and under the coverage
+/// contract (#837) the failure collects rather than stopping the
+/// stage: every other bound role is still probed.
 #[test]
 fn an_unreachable_probe_identity_read_fails_with_capability_unknown() {
     let setup = clean_setup("probe-identity-unreachable", 1_763_000_000);
@@ -1927,10 +1994,31 @@ fn an_unreachable_probe_identity_read_fails_with_capability_unknown() {
     let diagnostics = failed(&report, CheckStage::ProbeCapabilities);
     assert_eq!(diagnostics[0].code, "capability.unknown");
     assert_eq!(diagnostics[0].key, "identity_evidence.publication");
-    // The attempted read is logged; nothing after it ran remotely.
-    assert_eq!(report.probe_operations.len(), 1);
-    assert_eq!(report.probe_operations[0].kind, ProbeOperationKind::Read);
-    assert_eq!(report.probe_operations[0].call, "identity");
+    // The failed read collects: every bound role is still probed on
+    // both axes — the stage accounts for every production binding,
+    // not just the ones that answer.
+    let logged: Vec<(&str, &str)> = report
+        .probe_operations
+        .iter()
+        .map(|operation| (operation.call.as_str(), operation.role.as_str()))
+        .collect();
+    assert_eq!(
+        logged,
+        vec![
+            ("identity", "publication"),
+            ("identity", "review"),
+            ("capabilities", "publication"),
+            ("capabilities", "review"),
+        ],
+        "every bound role's reads are attempted and logged"
+    );
+    assert!(
+        report
+            .probe_operations
+            .iter()
+            .all(|operation| operation.kind == ProbeOperationKind::Read),
+        "every logged operation is a read"
+    );
     assert_eq!(report.remote_writes, 0);
     let _ = std::fs::remove_dir_all(&setup.dir);
 }
@@ -2114,5 +2202,508 @@ fn directories_without_effective_access_fail_the_paths_stage() {
             .any(|diagnostic| diagnostic.code == "paths.not_creatable"),
         "a missing root under a non-searchable parent is not creatable: {diagnostics:?}"
     );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+// ---------------------------------------------------------------------------
+// #837: required-capability reconciliation and probe-evidence readiness
+// ---------------------------------------------------------------------------
+
+/// #837: deploy readiness requires a recorded passing `--probe` —
+/// init-seeded `identity_evidence` alone fails a plain `check` at the
+/// identity stage (`identity.probe_evidence_absent`), `check --probe`
+/// exempts the marker it is there to write, and a passing probe's
+/// refresh satisfies the next plain check.
+#[test]
+fn plain_check_requires_recorded_probe_evidence() {
+    let setup = init_setup("probe-evidence", 1_763_000_000);
+
+    // Init-seeded evidence is observation, not readiness: the plain
+    // check refuses at the identity stage, per bound role.
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        !report.success,
+        "init-time observation alone is not readiness"
+    );
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_absent"
+                    && diagnostic.key == format!("identity_evidence.{role}")
+            }),
+            "the absent probe marker is named for {role}: {diagnostics:?}"
+        );
+    }
+    for stage in [
+        CheckStage::CredentialRefs,
+        CheckStage::Paths,
+        CheckStage::WorkerRuntime,
+        CheckStage::IsolationPrimitives,
+        CheckStage::Store,
+        CheckStage::ProbeCapabilities,
+    ] {
+        assert_stage(&report, stage, StageStatus::NotRun);
+    }
+
+    // `check --probe` exempts the marker it exists to produce: the
+    // passing run records it into the identity evidence.
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_800_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "the probe run passes: {report:?}");
+    let profile = parse_profile(&std::fs::read_to_string(&setup.config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_800_000_000)
+    );
+    assert_eq!(
+        profile.identity_evidence["review"].probe_unix_seconds,
+        Some(1_800_000_000)
+    );
+
+    // The recorded evidence satisfies the next plain check.
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        report.success,
+        "recorded probe evidence satisfies readiness: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: a required capability naming a contract operation with no
+/// `HostAction` variant is `capability.unsatisfiable` at stage 1 — a
+/// static configuration defect named before any adapter or credential
+/// is consulted, in either configured floor.
+#[test]
+fn a_required_capability_with_no_implementing_operation_is_unsatisfiable() {
+    let setup = clean_setup("cap-unsatisfiable", 1_763_000_000);
+    let base = std::fs::read_to_string(&setup.config).unwrap();
+
+    // The profile's [capabilities.required] floor.
+    for (capability, operation) in [
+        ("inline_comment", "post_inline_comment"),
+        ("approve", "approve_change"),
+        ("request_changes", "request_changes"),
+    ] {
+        let text = base.replacen("review = [", &format!("review = [\"{capability}\", "), 1);
+        std::fs::write(&setup.config, text).unwrap();
+        let mut probe = ScriptedProbe::matching();
+        let report = {
+            let mut options = CheckOptions::new(&setup.state);
+            options.env_lookup = &env_present;
+            // Even with the probe opted in, the defect is static: it
+            // fails stage 1 and the probe is never consulted.
+            options.probe = ProbeMode::Enabled(&mut probe);
+            check(&setup.config, &mut options)
+        };
+        assert!(!report.success, "{capability} must fail check");
+        let diagnostics = failed(&report, CheckStage::ConfigParse);
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "capability.unsatisfiable"
+                    && diagnostic.key == "capabilities.required.review"
+                    && diagnostic.message.contains(capability)
+                    && diagnostic.message.contains(operation)
+            }),
+            "{capability} names {operation}: {diagnostics:?}"
+        );
+        assert!(
+            probe.calls.is_empty(),
+            "{capability}: a static defect never reaches the probe"
+        );
+        for stage in workloop_config::preflight::STAGE_ORDER.iter().skip(1) {
+            assert_stage(&report, *stage, StageStatus::NotRun);
+        }
+    }
+    std::fs::write(&setup.config, &base).unwrap();
+
+    // The record's capabilities_required floor reports the same class
+    // under its own key.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert("review".to_string(), vec!["inline_comment".to_string()]);
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "capability.unsatisfiable"
+                && diagnostic.key == "capabilities_required.review"
+                && diagnostic.message.contains("post_inline_comment")
+        }),
+        "the record floor names the same defect: {diagnostics:?}"
+    );
+
+    // Record-floor names outside the closed vocabulary — or keys
+    // outside the closed role set — are the same `config.invalid`
+    // refusal the record's own read applies.
+    for (floor, expected) in [
+        (
+            ("review".to_string(), vec!["reddy".to_string()]),
+            "capabilities_required.review: unknown 'reddy'",
+        ),
+        (
+            ("manager".to_string(), vec!["push_ref".to_string()]),
+            "capabilities_required: unknown role 'manager'",
+        ),
+    ] {
+        let mut record_floor = BTreeMap::new();
+        record_floor.insert(floor.0, floor.1);
+        let report = {
+            let mut options = CheckOptions::new(&setup.state);
+            options.env_lookup = &env_present;
+            options.capabilities_required = Some(record_floor);
+            check(&setup.config, &mut options)
+        };
+        assert!(!report.success);
+        let diagnostics = failed(&report, CheckStage::ConfigParse);
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "config.invalid" && diagnostic.message.contains(expected)
+            }),
+            "{expected}: {diagnostics:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: a record floor entry diverging from the profile floor is
+/// `capability.floor_mismatch` — `check --probe` validates the profile
+/// while the launch gate composes the record, so the two must agree.
+/// An absent record — or a role without a record floor entry — is not
+/// a divergence.
+#[test]
+fn a_diverged_record_floor_is_a_floor_mismatch() {
+    let setup = clean_setup("cap-floor-mismatch", 1_763_000_000);
+
+    // Record-only: the record floor names a capability the profile
+    // never declared.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert(
+        "review".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "review_feedback",
+            "thread_reply",
+            "thread_resolve",
+            "push_ref",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        // Even opted in, the divergent floor holds at stage 1 — the
+        // probe is never consulted over a disagreement.
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    let mismatch = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "capability.floor_mismatch")
+        .expect("the divergence is named");
+    assert_eq!(mismatch.key, "capabilities.required.review");
+    assert!(
+        mismatch.message.contains("push_ref") && mismatch.message.contains("record-only"),
+        "the record's excess is named: {}",
+        mismatch.message
+    );
+    assert!(
+        probe.calls.is_empty(),
+        "a divergent floor never reaches the probe"
+    );
+
+    // Profile-only: the record floor drops a capability the profile
+    // requires — the reverse divergence is named the same way.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert(
+        "review".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "review_feedback",
+            "thread_reply",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    let mismatch = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "capability.floor_mismatch")
+        .expect("the reverse divergence is named");
+    assert!(
+        mismatch.message.contains("thread_resolve") && mismatch.message.contains("profile-only"),
+        "the profile's excess is named: {}",
+        mismatch.message
+    );
+
+    // Agreement — including the vocabulary alias spellings — is not a
+    // divergence: `mark_ready`/`ready` name the same capability.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert(
+        "review".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "review_feedback",
+            "thread_reply",
+            "thread_resolve",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    record_floor.insert(
+        "publication".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "push_ref",
+            "change_request_read",
+            "change_request_create",
+            "change_request_update",
+            "comment_write",
+            "mark_ready",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        report.success,
+        "agreeing floors pass — aliases included: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: the probe asks every bound role the union the launch gate
+/// composes — the review lane's structural floor plus both configured
+/// floors — and a failure on one role collects rather than suppressing
+/// the others' reads. `publication` composes no structural floor.
+#[test]
+fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
+    let setup = clean_setup("probe-question-set", 1_763_000_000);
+    // A consistent record floor: agreement means the record's list
+    // mirrors the profile's for the roles it keys.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert(
+        "review".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "review_feedback",
+            "thread_reply",
+            "thread_resolve",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "{report:?}");
+
+    // The review role's question set is the union the launch gate
+    // composes: the structural floor (all five lane requirements)
+    // joined with the configured floors.
+    let review: BTreeSet<&str> = probe.requested["review"]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let expected_review: BTreeSet<&str> = [
+        "repository_read",
+        "branch_read",
+        "review_feedback",
+        "thread_reply",
+        "thread_resolve",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        review, expected_review,
+        "the probe asks the launch gate's question set"
+    );
+
+    // `publication` composes no structural floor — its configured
+    // floor alone is asked.
+    let publication: BTreeSet<&str> = probe.requested["publication"]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let expected_publication: BTreeSet<&str> = [
+        "repository_read",
+        "branch_read",
+        "push_ref",
+        "change_request_read",
+        "change_request_create",
+        "change_request_update",
+        "comment_write",
+        "mark_ready",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(publication, expected_publication);
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: support and grant evaluate independently — one capability
+/// failing both axes reports `capability.unsupported` AND
+/// `capability.denied`, and sibling failures collect in one run.
+#[test]
+fn probe_reports_support_and_grant_axes_independently() {
+    let setup = clean_setup("probe-axes", 1_763_000_000);
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .unsupported
+        .insert(("review".into(), "thread_reply".into()));
+    probe
+        .denied
+        .insert(("review".into(), "thread_reply".into()));
+    probe
+        .denied
+        .insert(("review".into(), "thread_resolve".into()));
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ProbeCapabilities);
+    for code in ["capability.unsupported", "capability.denied"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == code && diagnostic.message.contains("thread_reply")
+            }),
+            "{code} is reported for thread_reply: {diagnostics:?}"
+        );
+    }
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "capability.denied" && diagnostic.message.contains("thread_resolve")
+        }),
+        "the sibling failure collects: {diagnostics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: a negative `probe_unix_seconds` is refused at load exactly
+/// like a negative `observed_unix_seconds` — the readiness marker
+/// follows the evidence field's rules.
+#[test]
+fn a_negative_probe_time_refuses_at_load() {
+    let setup = clean_setup("negative-probe-time", 1_763_000_000);
+    let text = std::fs::read_to_string(&setup.config).unwrap();
+    assert!(text.contains("probe_unix_seconds = 1763000000"));
+    std::fs::write(
+        &setup.config,
+        text.replace("probe_unix_seconds = 1763000000", "probe_unix_seconds = -1"),
+    )
+    .unwrap();
+    let mut options = CheckOptions::new(&setup.state);
+    options.env_lookup = &env_present;
+    let report = check(&setup.config, &mut options);
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("negative probe time")),
+        "the negative marker is refused: {diagnostics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837: the probe question set dedupes on the resolved capability,
+/// not the spelling — an alias-equivalent record floor asks each
+/// capability once under its canonical name.
+#[test]
+fn probe_question_set_dedupes_alias_spellings() {
+    let setup = clean_setup("probe-alias-dedup", 1_763_000_000);
+    // The record floor agrees with the profile's publication floor but
+    // spells `ready` as its `mark_ready` alias — no floor_mismatch,
+    // and the question set asks the capability exactly once.
+    let mut record_floor = BTreeMap::new();
+    record_floor.insert(
+        "publication".to_string(),
+        vec![
+            "repository_read",
+            "branch_read",
+            "push_ref",
+            "change_request_read",
+            "change_request_create",
+            "change_request_update",
+            "comment_write",
+            "mark_ready",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.capabilities_required = Some(record_floor);
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "{report:?}");
+    let asked = &probe.requested["publication"];
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|name| name.as_str() == "ready" || name.as_str() == "mark_ready")
+            .count(),
+        1,
+        "the alias pair asks once: {asked:?}"
+    );
+    assert!(asked.iter().any(|name| name == "mark_ready"));
     let _ = std::fs::remove_dir_all(&setup.dir);
 }

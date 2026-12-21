@@ -2826,6 +2826,11 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
             };
             options.verification_toolchain = boundary.toolchain;
             options.verification_cache_paths = boundary.cache_paths;
+            // The record's capability floor is check's runtime
+            // counterpart (#837): stage 1 reconciles it against the
+            // profile's [capabilities.required] and stage 8 probes the
+            // union the launch gate composes.
+            options.capabilities_required = Some(installation.capabilities_required.clone());
         }
         Ok(None) => {}
         Err(e) => {
