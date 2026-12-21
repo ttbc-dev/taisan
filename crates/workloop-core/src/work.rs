@@ -8364,7 +8364,12 @@ fn assess_artifact(
     match state {
         // Required evidence missing after a confirmed exit → bounded
         // recovery. The deadline is durable from the first transition in.
-        ArtifactFact::Missing | ArtifactFact::Corrupt { .. }
+        // `ManifestDebris` shares the recoverable verdict (#826): a
+        // tracked manifest bound to another producer is supersede-able
+        // shim debris, so recovery may still promote the bound copy.
+        ArtifactFact::Missing
+        | ArtifactFact::Corrupt { .. }
+        | ArtifactFact::ManifestDebris { .. }
             if execution.state == ExecutionState::Waiting
                 || execution.state == ExecutionState::Running =>
         {
@@ -8381,13 +8386,13 @@ fn assess_artifact(
             })
         }
         // A structurally impossible artifact never improves on retry:
-        // a tracked workspace-root `artifact.json` is repository
-        // content the worker shim never rewrites, so it can never
-        // become this Invocation's bound manifest. The finish path
-        // reports artifact facts before the terminal process fact, so
-        // the failure is settled by `assess_completion` once the
-        // writer is proven done — never by charging the bounded
-        // recovery budget for the collision.
+        // a tracked workspace-root `artifact.json` holding non-manifest
+        // bytes is repository content the worker shim never rewrites,
+        // so it can never become this Invocation's bound manifest. The
+        // finish path reports artifact facts before the terminal
+        // process fact, so the failure is settled by `assess_completion`
+        // once the writer is proven done — never by charging the
+        // bounded recovery budget for the collision.
         ArtifactFact::Unfulfillable { .. } => Ok(()),
         ArtifactFact::Present { .. }
             if execution.state == ExecutionState::Waiting
@@ -8465,6 +8470,24 @@ fn check_report_classification(
         }
     }
     Ok(None)
+}
+
+/// Whether the producing writer is a v2 dispatch whose collected
+/// `WorkerReport` fact has not yet landed — the only window in which
+/// secondary artifact evidence must not settle the request, because
+/// only the report proves whether the run refused the request or
+/// never reached custody finalize (#826 class A). A v2 dispatch
+/// always owes the fact — a stranded collection is retried by the
+/// deferred-report sweep and eventually records `absent` — so a
+/// pending report is a wait, never a wedge. A legacy v1 dispatch owes
+/// no report and answers `false` immediately.
+fn producer_report_pending(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    writer: &Invocation,
+) -> Result<bool, StoreError> {
+    Ok(tx.worker_request_body(&writer.request_id)?.is_some()
+        && check_report_classification(tx, execution_id, writer)?.is_none())
 }
 
 /// The subject the check's bound request judged, classified against
@@ -11373,18 +11396,20 @@ fn terminal_report_outcome(
 }
 
 /// Apply the producing writer's accepted terminal report disposition
-/// over the `waiting|reconciliation` park: `failure` settles `failed`
-/// (any delivery-bound intent drains first, never landing under an
-/// already-recorded failure), and `unavailable` pauses for
-/// environment repair with an operator prerequisite over the already
-/// resolved writer's stop proof. `assess_completion` and
-/// `maybe_publish` both consult this helper so the same world state
-/// earns the same disposition whichever level-triggered pass observes
-/// the wedge first (#641) — the sweep runs `maybe_publish` ahead of
-/// `assess_completion`, so the empty-produce requeue must never
-/// outrun the report's own verdict. Returns `true` when the
-/// Execution's outcome was decided — a deferral included, since the
-/// outstanding intent still owns the wait.
+/// over the produce-pending parks — `waiting|reconciliation` and the
+/// bounded artifact-recovery wait a `missing`/debris verdict enters:
+/// `failure` settles `failed` (any delivery-bound intent drains
+/// first, never landing under an already-recorded failure), and
+/// `unavailable` pauses for environment repair with an operator
+/// prerequisite over the already resolved writer's stop proof.
+/// `assess_completion` and `maybe_publish` both consult this helper
+/// so the same world state earns the same disposition whichever
+/// level-triggered pass observes the wedge first (#641) — the sweep
+/// runs `maybe_publish` ahead of `assess_completion`, so the
+/// empty-produce requeue must never outrun the report's own verdict.
+/// Returns `true` when the Execution's outcome was decided — a
+/// deferral included, since the outstanding intent still owns the
+/// wait.
 /// A `Done` review Invocation whose accepted `WorkerReport`
 /// classified `Invalid` solely for `limit_exceeded` — the durable
 /// permanent collection refusal every lane settles `failed` under
@@ -11823,7 +11848,16 @@ fn settle_terminal_report(
     writer: &Invocation,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    if execution.waiting_reason != Some(WaitingReason::Reconciliation) {
+    // Both produce-pending parks are the same unproduced world: the
+    // `waiting|reconciliation` wedge #641 names and the bounded
+    // artifact-recovery park a `missing`/debris verdict enters. The
+    // report's own disposition is the request-level outcome (#826) —
+    // a secondary artifact verdict never masks it whichever wait the
+    // evidence left the Execution on.
+    if !matches!(
+        execution.waiting_reason,
+        Some(WaitingReason::Reconciliation | WaitingReason::ArtifactRecovery)
+    ) {
         return Ok(false);
     }
     match terminal_report_outcome(tx, &execution.id, writer)? {
@@ -12303,48 +12337,75 @@ fn assess_completion(
         matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
             && i.state == InvocationState::Done
     });
-    // A recorded artifact collision is structural for the Invocation
-    // that produced it: the declared artifact can never become
-    // `Present` under that Invocation, so bounded recovery would only
-    // burn its budget. The refusal reads the latest producing writer's
-    // own current evidence — a collision recorded under a superseded
-    // Invocation is stale fact, never this writer's outcome. The
-    // writer is resolved above, so settle the request now with the
-    // collision spelled out instead of retrying it.
-    if let Some(writer) = producing_done.map(|i| &invocations[i])
-        && let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)?
-    {
-        // The terminal-settle rule every other failure path applies:
-        // a pending or unknown delivery-bound intent may still be
-        // drained, and it must not land under an already-recorded
-        // failure. The reconciling `host_action_result` — or the
-        // sweep's level-triggered re-assessment — re-runs this check
-        // once the outbox settles.
-        if defer_terminal_while_outstanding(
-            tx,
-            &execution.work_id,
-            &execution.id,
-            "artifact_unfulfillable",
-        )? {
-            // The deferred settle is decided, not recovering: an
-            // Execution still parked on `artifact_recovery` would keep
-            // being selected by the recovery pass — charging attempts —
-            // and could be settled by the sweep as
-            // `artifact_recovery_exhausted` ahead of the outbox. The
-            // refused slot never consumes the bounded-recovery policy,
-            // so the wait re-reasons to the outbox like every other
-            // deferred terminal outcome.
-            if execution.waiting_reason == Some(WaitingReason::ArtifactRecovery) {
-                let mut next = execution.clone();
-                next.waiting_reason = Some(WaitingReason::Reconciliation);
-                tx.apply(&Effect::UpdateExecution {
-                    execution: next,
-                    expected_state: execution.state.clone(),
-                })?;
-            }
+    if let Some(writer) = producing_done.map(|i| &invocations[i]) {
+        // The producing writer's accepted terminal report is the
+        // request-level outcome — primary over secondary artifact
+        // state (#826): an Invocation refused at request parse
+        // (`invalid_request`) or stopped before custody finalize
+        // settles its own report classification, never
+        // `artifact_unfulfillable` or `artifact_recovery_exhausted`.
+        // The consult applies while the produce evidence has not
+        // landed — the `waiting|reconciliation` wedge and the bounded
+        // recovery park are the same pending-produce world; a
+        // complete `Present` set keeps the publish lane's own reading.
+        if artifact_digests(tx, &execution.id, writer)?.is_empty()
+            && settle_terminal_report(tx, config, execution, writer, now_unix_seconds)?
+        {
             return Ok(());
         }
-        return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+        // A recorded artifact collision is structural for the
+        // Invocation that produced it: the declared artifact can
+        // never become `Present` under that Invocation, so bounded
+        // recovery would only burn its budget. The refusal reads the
+        // latest producing writer's own current evidence — a
+        // collision recorded under a superseded Invocation is stale
+        // fact, never this writer's outcome. The writer is resolved
+        // above, so settle the request now with the collision spelled
+        // out instead of retrying it.
+        if let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)? {
+            // Artifact facts record before the report collection in
+            // the same finish pass, so the collision can be current
+            // while the writer's report fact is still owed. Settling
+            // here would let the secondary collision mask the
+            // request-level outcome the report records one commit
+            // later (#826) — the settle waits on the fact a v2
+            // dispatch always produces; a legacy v1 dispatch owes no
+            // report and settles the collision directly.
+            if producer_report_pending(tx, &execution.id, writer)? {
+                return Ok(());
+            }
+            // The terminal-settle rule every other failure path applies:
+            // a pending or unknown delivery-bound intent may still be
+            // drained, and it must not land under an already-recorded
+            // failure. The reconciling `host_action_result` — or the
+            // sweep's level-triggered re-assessment — re-runs this check
+            // once the outbox settles.
+            if defer_terminal_while_outstanding(
+                tx,
+                &execution.work_id,
+                &execution.id,
+                "artifact_unfulfillable",
+            )? {
+                // The deferred settle is decided, not recovering: an
+                // Execution still parked on `artifact_recovery` would keep
+                // being selected by the recovery pass — charging attempts —
+                // and could be settled by the sweep as
+                // `artifact_recovery_exhausted` ahead of the outbox. The
+                // refused slot never consumes the bounded-recovery policy,
+                // so the wait re-reasons to the outbox like every other
+                // deferred terminal outcome.
+                if execution.waiting_reason == Some(WaitingReason::ArtifactRecovery) {
+                    let mut next = execution.clone();
+                    next.waiting_reason = Some(WaitingReason::Reconciliation);
+                    tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: execution.state.clone(),
+                    })?;
+                }
+                return Ok(());
+            }
+            return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+        }
     }
     if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
         return Ok(());
@@ -12376,34 +12437,28 @@ fn assess_completion(
     // The producing writer's collected terminal report is the produce
     // lane's own verdict that this Invocation's declared set can never
     // be satisfied: `failure`/`unavailable` are the report contract's
-    // no-retry classes (v0.3 §6.1), so parked at
-    // `waiting|reconciliation` the Execution would hold until the
-    // runtime bound with no lane in flight (#641). The protocol's
-    // failure mapping splits the two: `failure` is permanent — settle
-    // `failed` so the confirmed-failure attention carries the
-    // retry/repair decision — while `unavailable` is environment
-    // repair, so the Execution pauses with an operator prerequisite
-    // over the writer's already-recorded stop proof. A writer whose
-    // produce evidence already landed is left to the publish lane;
-    // any other waiting reason keeps its own bound;
-    // `success`/`negative`/`invalid`/`absent` reports stay the lane's
-    // own evidence question — an absent report's deliberate park
-    // included — except that a terminally-empty produce is the #577
-    // requeue wedge whatever a non-terminal report carries.
+    // no-retry classes (v0.3 §6.1), so parked on a produce-pending
+    // wait the Execution would hold until the runtime bound with no
+    // lane in flight (#641). The protocol's failure mapping splits
+    // the two: `failure` is permanent — settle `failed` so the
+    // confirmed-failure attention carries the retry/repair decision —
+    // while `unavailable` is environment repair, so the Execution
+    // pauses with an operator prerequisite over the writer's
+    // already-recorded stop proof. The consult above already applied
+    // that disposition ahead of the artifact gates — it is the
+    // request-level outcome, never masked by secondary artifact state
+    // (#826), and `maybe_publish` consults the same helper so the
+    // outcome is identical whichever level-triggered pass observes
+    // the wedge first. A writer whose produce evidence already landed
+    // is left to the publish lane; `success`/`negative`/`invalid`/
+    // `absent` reports stay the lane's own evidence question — an
+    // absent report's deliberate park included — except that a
+    // terminally-empty produce is the #577 requeue wedge whatever a
+    // non-terminal report carries.
     if execution.waiting_reason == Some(WaitingReason::Reconciliation)
         && let Some(writer) = producing_done.map(|i| &invocations[i])
         && artifact_digests(tx, &execution.id, writer)?.is_empty()
     {
-        // The report's own disposition applies first (v0.3 §6: a
-        // `failure` authorizes no automatic outer retry, and the
-        // failure mapping's `unavailable` is environment repair
-        // paused after stop proof) — a terminal class settles or
-        // pauses whatever the produce evidence says. `maybe_publish`
-        // consults the same helper, so the outcome is identical
-        // whichever level-triggered pass observes the wedge first.
-        if settle_terminal_report(tx, config, execution, writer, now_unix_seconds)? {
-            return Ok(());
-        }
         // No terminal disposition in the accepted report: a clean
         // empty produce — every durable produce record settled
         // `nothing_produced` — is the bounded-requeue wedge #577
@@ -13428,6 +13483,30 @@ fn sweep_one(
                         .recovery_deadline_unix_seconds
                         .is_some_and(|d| now_unix_seconds > d);
                 if exhausted {
+                    // The same report-pending rule the collision
+                    // settle applies (#826): while a v2 producing
+                    // writer's report fact is still owed, exhaustion
+                    // would mask the request-level outcome the report
+                    // carries — a stranded collection is retried by
+                    // the deferred-report sweep, so the wait outlives
+                    // the deadline rather than settling a masked
+                    // failure. A legacy v1 writer owes no report and
+                    // exhausts directly. Unlike `assess_completion`'s
+                    // consult this hold does not gate on empty
+                    // produce digests: it can only defer
+                    // `artifact_recovery_exhausted`, never settle
+                    // anything else, so a landed `Present` set loses
+                    // nothing by one extra assessment tick.
+                    let invocations = tx.invocations_for_execution(&execution.id)?;
+                    let producing_done = invocations.iter().rev().find(|i| {
+                        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                            && i.state == InvocationState::Done
+                    });
+                    if let Some(writer) = producing_done
+                        && producer_report_pending(tx, &execution.id, writer)?
+                    {
+                        return Ok(SweepOutcome::Unchanged);
+                    }
                     fail_terminal(
                         tx,
                         &execution,

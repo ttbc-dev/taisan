@@ -13542,14 +13542,13 @@ fn an_absent_tracked_artifact_json_stays_on_the_recovery_path() {
 }
 
 /// A store copy bound to another producer, promoted onto a tracked
-/// slot, is the same structural refusal the finish path reports: the
-/// slot can never hold this invocation's bound manifest, so the
-/// recovery pass reports `Unfulfillable` instead of dropping it —
-/// the Execution settles `artifact_unfulfillable` at once rather
-/// than charging the bounded-recovery bound into
-/// `artifact_recovery_exhausted`.
+/// slot, is superseded shim debris — never the non-manifest
+/// collision (#826 class D). The recovery pass reports
+/// `ManifestDebris` so the record keeps the foreign binding, the
+/// Execution stays on the bounded-recovery path, and a later pass
+/// may still promote this invocation's bound manifest over it.
 #[test]
-fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
+fn a_promoted_foreign_copy_on_a_tracked_slot_reports_manifest_debris() {
     let root = tmp_root("tracked-artifact-foreign");
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
@@ -13565,8 +13564,8 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
     // The tracked worktree entry is absent while the index still
     // tracks it, and the runtime's artifact store holds a manifest
     // bound to a DIFFERENT producer — the stale copy recovery
-    // promotes onto the tracked slot, where it can never become this
-    // invocation's bound evidence.
+    // promotes onto the tracked slot, where this invocation's bound
+    // manifest may still supersede it.
     let ws = sup.workspace_of(&w);
     std::fs::remove_file(ws.join("artifact.json")).unwrap();
     let store_dir = ws.join(".artifact-store");
@@ -13588,17 +13587,13 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
     let exec = execution(&store, &e);
     assert_eq!(
         exec.state,
-        ExecutionState::Failed,
-        "the structural refusal settles at once: {exec:?}"
+        ExecutionState::Waiting,
+        "debris is recoverable — the wait is bounded recovery, not a refusal: {exec:?}"
     );
     assert_eq!(
-        exec.terminal_code.as_deref(),
-        Some("artifact_unfulfillable"),
-        "the collision code is recorded, never recovery-exhausted: {exec:?}"
-    );
-    assert_eq!(
-        exec.recovery_attempts_used, 0,
-        "a pass that decides a refused slot never consumes the bound: {exec:?}"
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the debris verdict keeps the recovery lane: {exec:?}"
     );
     let invocation = invocation_for(&store, &rid).expect("invocation recorded");
     assert!(
@@ -13611,12 +13606,293 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
                     &o.fact,
                     ObservationFact::Artifact {
                         invocation_id,
-                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        state: workloop_core::observation::ArtifactFact::ManifestDebris { .. },
                         ..
                     } if invocation_id == &invocation.id
                 )
             }),
-        "the recovery pass reported the structural refusal to Core"
+        "the recovery pass reported the promoted copy as manifest debris"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        ..
+                    }
+                )
+            }),
+        "debris never records the structural refusal"
+    );
+}
+
+/// A tracked `artifact.json` whose bytes are a manifest bound to
+/// another producer is superseded shim debris at the finish itself
+/// (#826 class D): the finish reports `ManifestDebris` — the
+/// `missing`/recoverable path with the foreign binding retained —
+/// and bounded recovery then promotes this invocation's bound copy
+/// over it exactly like an absent slot.
+#[test]
+fn a_tracked_foreign_manifest_at_finish_is_recoverable_debris() {
+    let root = tmp_root("tracked-artifact-debris");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    // The source repository tracks a manifest bound to a previous
+    // invocation — the shape a merged produced commit re-seeds onto
+    // `main` while the custody contracts disagree (#826).
+    std::fs::write(
+        src.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "predecessor:inv:0",
+            "invocation_id": "inv-predecessor",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track predecessor manifest"]);
+    let (w, e, rid) = admit(&store, "v2-tracked-debris", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "exit-no-artifact", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    // The runtime's artifact store holds this invocation's bound
+    // manifest — the copy bounded recovery promotes over the debris.
+    let ws = sup.workspace_of(&w);
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        store_dir.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": rid,
+            "invocation_id": invocation.id.0,
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "debris is recoverable — the wait is bounded recovery, not a refusal: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the debris verdict keeps the recovery lane: {exec:?}"
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    assert!(
+        observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    invocation_id,
+                    state: workloop_core::observation::ArtifactFact::ManifestDebris { reason },
+                    ..
+                } if invocation_id == &invocation.id && reason.contains("inv-predecessor")
+            )
+        }),
+        "the finish recorded the debris class with the foreign binding"
+    );
+    assert!(
+        !observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                    ..
+                }
+            )
+        }),
+        "debris never records the structural refusal"
+    );
+
+    // The debris is supersede-able in fact: once the worktree entry
+    // is gone — the custody hygiene the lane moved to — the same
+    // bounded pass promotes this invocation's bound store copy over
+    // it and reports `Present`, exactly like an absent slot.
+    std::fs::remove_file(ws.join("artifact.json")).unwrap();
+    sup.run_recovery(&store, NOW + 1).unwrap();
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    assert!(
+        observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    invocation_id,
+                    state: workloop_core::observation::ArtifactFact::Present { .. },
+                    ..
+                } if invocation_id == &invocation.id
+            )
+        }),
+        "recovery promoted the bound copy over the debris"
+    );
+    assert_eq!(
+        execution(&store, &e).recovery_attempts_used,
+        2,
+        "the finish-pass read and the promotion each consumed one bounded attempt"
+    );
+}
+
+/// A tracked non-manifest `artifact.json` keeps the structural
+/// `Unfulfillable` verdict (#826 class E) — but it never masks the
+/// request-level outcome: a writer that refused the request records
+/// its own report classification, and that terminal report settles
+/// the Execution before the artifact collision is read (#826 class
+/// A). The collision evidence stays on the record for diagnosis.
+#[test]
+fn a_refused_run_over_a_tracked_collision_reports_its_own_failure() {
+    let root = tmp_root("tracked-artifact-refused");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    std::fs::write(src.join("artifact.json"), "repository content\n").unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track artifact.json"]);
+    let (_w, e, rid) = admit(&store, "v2-tracked-refused", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv(
+            "exit-no-artifact",
+            &["--report-mode", "failed:invalid_request"],
+        ),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "the refused run settles the request-level outcome: {exec:?}"
+    );
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the primary failure is the refused request, never the secondary \
+         artifact collision: {exec:?}"
+    );
+    let outcome = exec.outcome.as_ref().expect("failed terminal outcome");
+    assert!(
+        outcome
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("invalid_request")),
+        "the request-level refusal keeps its closed code: {outcome:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        ..
+                    }
+                )
+            }),
+        "the collision stays recorded as diagnostic evidence"
+    );
+}
+
+/// The same precedence holds while the Execution is parked on bounded
+/// artifact recovery: tracked manifest debris records `ManifestDebris`
+/// and keeps the recovery lane, but a refused run's terminal report
+/// still settles the request-level outcome — never a masked
+/// `artifact_recovery_exhausted` (#826 classes A and D).
+#[test]
+fn a_refused_run_over_manifest_debris_reports_its_own_failure() {
+    let root = tmp_root("tracked-debris-refused");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    std::fs::write(
+        src.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "predecessor:inv:0",
+            "invocation_id": "inv-predecessor",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track predecessor manifest"]);
+    let (_w, e, rid) = admit(&store, "v2-debris-refused", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv(
+            "exit-no-artifact",
+            &["--report-mode", "failed:invalid_request"],
+        ),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "the refused run settles the request-level outcome: {exec:?}"
+    );
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the report classification owns the outcome, never recovery \
+         exhaustion: {exec:?}"
+    );
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: workloop_core::observation::ArtifactFact::ManifestDebris { .. },
+                        ..
+                    } if invocation_id == &invocation.id
+                )
+            }),
+        "the debris class stays recorded as diagnostic evidence"
+    );
+    assert_eq!(
+        exec.recovery_attempts_used, 0,
+        "the decided request burns no recovery attempt: {exec:?}"
     );
 }
 
@@ -15613,12 +15889,12 @@ fn save_v2_request_body(
 
 /// The recovery-detected half of the refused slot's zero-burn rule:
 /// when the bounded-recovery pass itself uncovers the collision — a
-/// foreign store copy promoted onto a tracked slot — the refusal
-/// takes the Execution off the lane exactly like a finish-detected
-/// one. The discovering pass charges no attempt: the settle defers
-/// onto the outstanding write as outbox reconciliation, no further
-/// pass selects the Execution, and the reconciling receipt lands
-/// `artifact_unfulfillable`.
+/// non-manifest store copy promoted onto a tracked slot — the
+/// refusal takes the Execution off the lane exactly like a
+/// finish-detected one. The discovering pass charges no attempt: the
+/// settle defers onto the outstanding write as outbox
+/// reconciliation, no further pass selects the Execution, and the
+/// reconciling receipt lands `artifact_unfulfillable`.
 #[test]
 fn a_recovery_detected_refusal_charges_no_attempt() {
     let root = tmp_root("unfulfillable-recovery-defer");
@@ -15645,6 +15921,18 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     // commit the pending push intent carries.
     save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    // A v2 dispatch always owes the collected report fact — the
+    // `absent` classification the deferred sweep would record — and
+    // the collision settle reads it before the secondary artifact
+    // evidence (#826): a non-terminal report lets the refusal stand
+    // on its own.
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Absent,
+    );
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;
@@ -15700,8 +15988,9 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     );
 
     // A real workspace whose index still tracks `artifact.json` while
-    // the worktree entry is absent, and a foreign bound manifest the
-    // recovery pass promotes onto the slot.
+    // the worktree entry is absent, and a non-manifest store copy the
+    // recovery pass promotes onto the slot — tracked *content*, never
+    // supersede-able manifest debris (#826 class E).
     let sup = Supervisor::new(
         PosixProcessControl,
         root.join("workspaces"),
@@ -15719,21 +16008,10 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     std::fs::remove_file(ws.join("artifact.json")).unwrap();
     let store_dir = ws.join(".artifact-store");
     std::fs::create_dir_all(&store_dir).unwrap();
-    std::fs::write(
-        store_dir.join("artifact.json"),
-        serde_json::json!({
-            "format_version": "taisan.worker.artifact/1",
-            "worker": "taisan-worker-claude",
-            "request_id": "other-execution:inv:0",
-            "invocation_id": "inv-foreign",
-            "status": "success",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    std::fs::write(store_dir.join("artifact.json"), "foreign bytes\n").unwrap();
 
-    // The discovering pass: the promoted foreign copy reports the
-    // structural refusal, the settle defers onto the outstanding
+    // The discovering pass: the promoted non-manifest copy reports
+    // the structural refusal, the settle defers onto the outstanding
     // write, and the refused slot never consumes the policy — no
     // attempt is charged.
     sup.run_recovery(&store, NOW + 3).unwrap();
@@ -15809,16 +16087,16 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     );
 }
 
-/// The bound keeps pricing a refusal that does not end the wait: a
-/// collision recorded under a superseded Invocation is stale
-/// evidence — the producing writer's own record carries no refusal,
+/// The bound keeps pricing a verdict that does not end the wait:
+/// manifest debris recorded under a superseded Invocation is stale
+/// evidence — the producing writer's own record carries no verdict,
 /// so `assess_completion` cannot settle and the Execution stays on
 /// the lane. That pass is still bounded recovery, charged after its
 /// reports prove the wait continued, and every later pass that
-/// re-finds the stale collision is charged again — the attempt
-/// bound, not only the deadline, prices the loop.
+/// re-finds the stale debris is charged again — the attempt bound,
+/// not only the deadline, prices the loop.
 #[test]
-fn a_lane_bound_refusal_still_charges_an_attempt() {
+fn a_lane_bound_debris_verdict_still_charges_an_attempt() {
     let root = tmp_root("lane-bound-refusal");
     let store = SqliteStore::in_memory(1).unwrap();
     let (w, e, rid) = admit(&store, "v2-lane-bound-refusal", vec![]);
@@ -15826,9 +16104,10 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     let inv_current = InvocationId("inv-current".into());
     // Two resolved writers share the `artifact.json` requirement, but
     // only the superseded one's request carries the durable v2 body —
-    // the tracked-slot collision rule reads it — so the promoted
-    // foreign manifest is a structural refusal under `inv-stale` and
-    // an opaque foreign file under the producing `inv-current`.
+    // the tracked-slot rule reads it — so the promoted foreign
+    // manifest is superseded shim debris under `inv-stale` (#826
+    // class D) and an opaque foreign file under the producing
+    // `inv-current`.
     insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     insert_request(
@@ -15849,7 +16128,9 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     );
 
     // A tracked slot whose worktree entry is absent, and a foreign
-    // bound manifest the pass promotes onto it.
+    // bound manifest the pass promotes onto it — supersede-able
+    // debris under the v2 slot rule, never the class E collision
+    // (#826).
     let sup = Supervisor::new(
         PosixProcessControl,
         root.join("workspaces"),
@@ -15880,7 +16161,7 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     )
     .unwrap();
 
-    // The pass reports the refusal under the superseded Invocation;
+    // The pass reports the debris under the superseded Invocation;
     // the producing writer's record decides nothing, the Execution
     // stays on the lane, and the attempt is charged after the
     // reports — in-flight recovery like any other.
@@ -15889,7 +16170,7 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     assert_eq!(
         exec.state,
         ExecutionState::Waiting,
-        "a stale refusal settles nothing for the producing writer: {exec:?}"
+        "a stale verdict settles nothing for the producing writer: {exec:?}"
     );
     assert_eq!(
         exec.waiting_reason,
@@ -15898,7 +16179,7 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     );
     assert_eq!(
         exec.recovery_attempts_used, 1,
-        "a refusal that leaves the Execution on the lane is charged: {exec:?}"
+        "a verdict that leaves the Execution on the lane is charged: {exec:?}"
     );
     assert!(
         store
@@ -15910,22 +16191,22 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
                     &o.fact,
                     ObservationFact::Artifact {
                         invocation_id,
-                        state: ArtifactFact::Unfulfillable { .. },
+                        state: ArtifactFact::ManifestDebris { .. },
                         ..
                     } if invocation_id.0 == "inv-stale"
                 )
             }),
-        "the refusal was recorded under the superseded Invocation"
+        "the debris verdict was recorded under the superseded Invocation"
     );
 
-    // The stale collision is re-found on every pass; the attempt
-    // bound keeps applying until it — not the deadline — prices the
-    // loop out.
+    // The stale debris is re-found on every pass; the attempt bound
+    // keeps applying until it — not the deadline — prices the loop
+    // out.
     sup.run_recovery(&store, NOW + 2).unwrap();
     assert_eq!(
         execution(&store, &e).recovery_attempts_used,
         2,
-        "each lane-bound refusal pass keeps consuming the bound"
+        "each lane-bound debris pass keeps consuming the bound"
     );
 }
 

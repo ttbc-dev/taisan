@@ -6682,11 +6682,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // `Unfulfillable` lets Core settle the collision
                     // instead of charging the bounded-recovery bound
                     // for a slot that can never hold the bound
-                    // manifest. Thinner states stay unreported —
-                    // recovery is still in flight for them.
+                    // manifest, and a `ManifestDebris` verdict keeps
+                    // the promoted foreign copy's binding on the
+                    // record — the debris class the finish path may
+                    // never have observed (#826). Thinner states stay
+                    // unreported — recovery is still in flight for
+                    // them.
                     let state = match artifact_fact(&workspace, required, &invocation, v2_manifest)
                     {
                         fact @ (ArtifactFact::Present { .. }
+                        | ArtifactFact::ManifestDebris { .. }
                         | ArtifactFact::Unfulfillable { .. }) => fact,
                         _ => continue,
                     };
@@ -7038,8 +7043,10 @@ fn path_has_symlink_component(root: &Path, rel_path: &Path) -> bool {
 pub(crate) enum ManifestBinding {
     /// `taisan.worker.artifact/1` naming this invocation and request.
     Bound,
-    /// The manifest format naming another producer.
-    Foreign,
+    /// The manifest format naming another producer — `producer` keeps
+    /// the manifest's declared `invocation_id` when it names one, so a
+    /// debris verdict retains whose evidence the slot carries (#826).
+    Foreign { producer: Option<String> },
     /// Not the manifest format — an opaque artifact payload.
     Opaque,
 }
@@ -7056,7 +7063,12 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
     {
         ManifestBinding::Bound
     } else {
-        ManifestBinding::Foreign
+        ManifestBinding::Foreign {
+            producer: value
+                .get("invocation_id")
+                .and_then(|v| v.as_str())
+                .map(workloop_core::mergeability::bound_reason_text),
+        }
     }
 }
 
@@ -7073,15 +7085,21 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
 /// require the manifest contract — a v1 artifact stays opaque.
 ///
 /// A tracked `artifact.json` is one exception to that degradation,
-/// but only while the slot holds provable bytes: a present tracked
-/// file that is not the bound manifest is repository content the
-/// shim never rewrites, so under a v2 dispatch it can never become
-/// `Present` and is reported `Unfulfillable` — Core fails the
-/// request at once instead of spending the artifact-recovery budget.
-/// An absent or empty worktree entry is different: nothing at the
-/// slot proves different bytes, and `.checkpoints/`/`.artifact-store`
-/// may still hold the bound manifest recovery promotes into the
-/// root, so it stays `missing` on the recovery path.
+/// but only while the slot holds provable bytes — and the verdict
+/// splits on what those bytes are (#826). Bytes that parse as
+/// `taisan.worker.artifact/1` bound to another producer are
+/// superseded shim debris, not repository content: the run's own
+/// bound manifest may still replace them, so the slot is reported
+/// `ManifestDebris` and stays on the bounded-recovery path exactly
+/// like `missing`. A present tracked file that is *not* the manifest
+/// format — opaque repository content the shim never rewrites — can
+/// never become `Present` under a v2 dispatch and is reported
+/// `Unfulfillable`: Core fails the request at once instead of
+/// spending the artifact-recovery budget. An absent or empty
+/// worktree entry is different: nothing at the slot proves
+/// different bytes, and `.checkpoints/`/`.artifact-store` may still
+/// hold the bound manifest recovery promotes into the root, so it
+/// stays `missing` on the recovery path.
 fn artifact_fact(
     workspace: &Path,
     required: &RequiredArtifact,
@@ -7145,16 +7163,39 @@ fn artifact_fact(
     }
     let binding = manifest_binding(&bytes, invocation);
     if artifact_slot {
-        if !matches!(binding, ManifestBinding::Bound) {
+        match binding {
+            ManifestBinding::Bound => {}
+            // A tracked manifest bound to another producer is
+            // superseded shim debris, never repository content — the
+            // run's own bound manifest may still replace it, so the
+            // slot reads as recoverable debris on the `missing` path
+            // while the verdict retains the foreign binding for
+            // diagnosis (#826 class D). An untracked stale manifest
+            // keeps the ordinary `missing` verdict instead.
+            ManifestBinding::Foreign { producer } if tracked => {
+                return ArtifactFact::ManifestDebris {
+                    reason: format!(
+                        "workspace-root {} is tracked and holds a \
+                         taisan.worker.artifact/1 manifest bound to {} \
+                         — superseded shim evidence the bound manifest \
+                         replaces, never repository content",
+                        required.path,
+                        producer.as_deref().unwrap_or("an unnamed producer")
+                    ),
+                };
+            }
             // An untracked stale or malformed file is output recovery
-            // may still replace; only the tracked collision is final.
-            return if tracked {
-                unfulfillable()
-            } else {
-                ArtifactFact::Missing
-            };
+            // may still replace; only the tracked *non-manifest*
+            // collision is final (#826 class E).
+            _ => {
+                return if tracked {
+                    unfulfillable()
+                } else {
+                    ArtifactFact::Missing
+                };
+            }
         }
-    } else if matches!(binding, ManifestBinding::Foreign) {
+    } else if matches!(binding, ManifestBinding::Foreign { .. }) {
         return ArtifactFact::Missing;
     }
     let digest = sha256_hex("artifact-v1", &bytes);
@@ -7175,8 +7216,10 @@ fn artifact_fact(
 
 /// Whether the workspace repository tracks `path` — staged or
 /// committed. Outside a git repository nothing is tracked. A tracked
-/// path is repository content the shim's manifest write path refuses
-/// to rewrite; it is not stale manifest debris. The probe runs
+/// path is content the shim's manifest write path refuses to rewrite:
+/// tracked *non-manifest* bytes are repository content, while tracked
+/// manifest-shaped bytes are superseded shim debris — the caller's
+/// binding check, not this probe, decides which (#826). The probe runs
 /// through `workspace::git`'s scrubbed environment — the same
 /// hardened settings workspace preparation uses — so an ambient
 /// `GIT_DIR`, planted config, or transport override can never
@@ -7601,15 +7644,16 @@ mod tests {
         ));
     }
 
-    /// A tracked `artifact.json` is repository content the shim never
-    /// rewrites: under a v2 dispatch an untracked stale or opaque file
-    /// stays `missing` for recovery, and a *present* tracked file that
-    /// is not the bound manifest is a structural `Unfulfillable`. An
-    /// absent or empty worktree entry is only recoverable absence —
-    /// `.artifact-store` may still hold the bound copy — so it stays
-    /// `missing` too. A bound manifest is `Present` whatever the
-    /// index says, and the untracked rule returns once the path
-    /// leaves the index.
+    /// A tracked `artifact.json` splits on what the bytes are (#826):
+    /// under a v2 dispatch an untracked stale or opaque file stays
+    /// `missing` for recovery, a *present* tracked manifest bound to
+    /// another producer is supersede-able `ManifestDebris`, and a
+    /// present tracked file that is not the manifest format is a
+    /// structural `Unfulfillable`. An absent or empty worktree entry
+    /// is only recoverable absence — `.artifact-store` may still hold
+    /// the bound copy — so it stays `missing` too. A bound manifest
+    /// is `Present` whatever the index says, and the untracked rule
+    /// returns once the path leaves the index.
     #[test]
     fn a_tracked_artifact_json_is_unfulfillable_under_a_v2_dispatch() {
         let dir = std::env::temp_dir().join(format!(
@@ -7701,8 +7745,10 @@ mod tests {
             ArtifactFact::Missing
         ));
 
-        // A tracked manifest naming another producer is the same
-        // collision, not the ordinary stale-manifest `missing`.
+        // A tracked manifest naming another producer is superseded
+        // shim debris — recoverable like `missing`, never the
+        // non-manifest collision, and the verdict retains the foreign
+        // binding for diagnosis (#826 class D).
         write(
             &serde_json::json!({
                 "format_version": "taisan.worker.artifact/1",
@@ -7711,10 +7757,15 @@ mod tests {
             })
             .to_string(),
         );
-        assert!(matches!(
-            artifact_fact(&dir, &required, &invocation, true),
-            ArtifactFact::Unfulfillable { .. }
-        ));
+        let ArtifactFact::ManifestDebris { reason } =
+            artifact_fact(&dir, &required, &invocation, true)
+        else {
+            panic!("tracked foreign manifest is manifest debris");
+        };
+        assert!(
+            reason.contains("inv-other"),
+            "the debris verdict names the foreign producer: {reason}"
+        );
 
         // A manifest bound to this invocation is evidence regardless of
         // the index.
