@@ -5,10 +5,11 @@
   exercised-slice re-stamp and this record file itself are the only
   content not covered by the pin.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`, plus ten independent
+  `docs/security/audit-checklist.md`, plus eleven independent
   shadow-review rounds (verdicts `41b3ca7669b6`, `7ad5561819c7`,
   `2f6cdd19d9ca`, `d6703c9747e3`, `4d075cf2fbcf`, `ca33046bde9a`,
-  `1c6a217d5476`, `f98cde0a9733`, `1bd18e0668c4`, `cee01552d4e3`) —
+  `1c6a217d5476`, `f98cde0a9733`, `1bd18e0668c4`, `cee01552d4e3`,
+  `96edb6ae59f1`) —
   every finding's disposition is recorded below or in its review
   thread.
 - **Scope**: `crates/workloop-exec/src/supervisor.rs`,
@@ -47,7 +48,12 @@
   `thread_resolve` — the operations the lane's effects can mint)
   on the bound repository, composed with that
   role's configured floor (`supervisor.rs:3182-3282`, gate at
-  `supervisor.rs:3362`). A discussion-bound identity is never a
+  `supervisor.rs:3362`). The structural set is lane-wide on
+  purpose: `review`/`discussion` are the one lane's dedicated
+  identities and either can carry any review-lane action kind, so
+  a discussion-bound identity proves the same five — never a
+  reduced set — while its `capabilities_required.discussion`
+  names compose on top. A discussion-bound identity is never a
   skipped question: its own binding is probed and proven or the
   launch refuses. Any unconfirmed grant refuses
   `reviewer_permission_unavailable` naming the first missing
@@ -78,11 +84,18 @@
   supported/unsupported/unknown; authorization —
   allowed/denied/unknown). Both production wirings pass
   `GitHubAdapter::declared_capabilities()` — `check --probe`
-  (`main.rs check_probe_backend`) and the reviewer launch probe
-  (`main.rs`, behind `HostRoutingProbe` keyed on the bound host's
-  canonical instance, github.com or GHE alike) — so the launch gate
-  and the diagnostic judge implementation support from the same
-  basis. Consequence: a capability the host could perform but the
+  (`main.rs check_probe_backend`, which does serve each bound github
+  host's canonical instance, GHE included) and the reviewer launch
+  probe (`main.rs`, behind `HostRoutingProbe` keyed on the bound
+  host's canonical instance) — so the launch gate and the diagnostic
+  judge implementation support from the same basis. The launch
+  probe's GHE keying is forward-compatible wiring, not reachable
+  behavior today: `run` composes the host adapter through
+  `RunHost::from_config_with_transport`, which refuses any
+  non-`github.com` host `driver.host_unsupported` before the
+  dispatch loop exists — GHE-bound installs currently get the
+  preflight only through `check --probe`. Consequence: a capability
+  the host could perform but the
   adapter does not implement reports `unsupported` and the gate
   refuses `reviewer_permission_unavailable` — fail-closed truth about
   publishability, never a vocabulary pass. Names outside the closed
@@ -187,8 +200,11 @@
   vocabulary) rather than the adapter's implemented surface**
   (`main.rs`, `supervisor.rs`, `lib.rs`, `probe.rs`). **Resolved** —
   the reviewer probe is a `HostRoutingProbe` serving the bound host's
-  canonical instance exactly like `check --probe`, so GHE installs
-  get the same probe and a host-mismatched read answers all-unknown;
+  canonical instance exactly like `check --probe`, so a host-mismatched
+  read answers all-unknown (note: that wiring is GHE-capable, but
+  `run` still refuses a non-`github.com` host
+  `driver.host_unsupported` at `RunHost::from_config_with_transport`
+  — see verdict `96edb6ae59f1` below);
   `reviewer_preflight` iterates every `Review`|`Discussion` binding,
   each probed under its own actor, credential slot, and role floor
   (`with_discussion_capability_floor` wired in `run`); the record's
@@ -241,6 +257,32 @@
   failure-class paragraph, the reviewer literal example, and CF-20;
   and this record's current-state claims now match the shipped
   code.
+- **Verdict `96edb6ae59f1` — the preflight asks a discussion-bound
+  identity the review-role structural set instead of the discussion
+  role's own `comment_read`/`comment_write`, letting a
+  discussion-only Work pass unproven; and this record claimed the
+  launch-gate probe serves GHE installs while `run` refuses
+  non-`github.com` hosts `driver.host_unsupported` at transport
+  composition** (`supervisor.rs`, this record). **First: no defect —
+  adjudicated design.** The `review`/`discussion` bindings are the
+  one review lane's dedicated identities and the lane's structural
+  floor (`REVIEW_REQUIRED_CAPABILITIES`) is the operations any
+  review-lane intent can mint under either — along the lane's
+  mintable action kinds the shared set is strictly more demanding
+  than a reduced per-role set (comment-class coverage at launch
+  rests on the configured floor plus the mint-time gate, not the
+  structural floor); the role's
+  documented `capabilities_required.discussion` floor composes on
+  top via `discussion_capability_floor` when configured
+  (`a_configured_discussion_floor_reaches_the_launch_gate`), and
+  comment-class effects still gate at mint through `capability_held`
+  plus the actor proof, so no unproven effect can publish. Whether
+  the floor should become per-role is a contract change for the
+  owner. **Second: resolved** — the support-axis paragraph and the
+  `1c6a217d5476` disposition now record that the probe routing is
+  GHE-capable wiring reached today only through `check --probe`,
+  because `RunHost::from_config_with_transport` refuses a
+  non-`github.com` host before the dispatch loop runs.
 
 ## Accepted residues
 
