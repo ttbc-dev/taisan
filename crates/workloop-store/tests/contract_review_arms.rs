@@ -1866,6 +1866,85 @@ fn an_applied_open_receipt_with_earlier_observation_time_does_not_fold_negative_
     );
 }
 
+/// #831: a wait re-check carrying an older caller timestamp must not
+/// move an already-open marker backwards — the existing anchor stays
+/// put while the dropped arm's re-check runs.
+#[test]
+fn an_older_recheck_never_moves_the_wait_marker_backwards() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-older-recheck");
+    let anchor_at = NOW + 1000;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-older-recheck-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        anchor_at,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(anchor_at),
+        "the marker anchors at the terminal settle"
+    );
+
+    // Link the Work to an arm set after the marker opened: the spent
+    // bound will drop the pending arm at a service pass whose clock is
+    // older than the marker anchor.
+    let owned = change("cr-older-recheck", 16);
+    bind_change(&store, &work, &owned);
+    insert_arm(
+        &store,
+        arm_row("arm-spent-old", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open-old", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let older = NOW + 400;
+    service(&store, &config, older);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(anchor_at),
+        "the older re-check keeps the existing marker anchor"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "a non-positive re-check span folds zero"
+    );
+}
+
 /// #831: an arm skipped *before* binding resolution still holds
 /// `bound_work_id = None` — the death re-check must reach the linked
 /// Work through the change binding, not only through the bound slot.

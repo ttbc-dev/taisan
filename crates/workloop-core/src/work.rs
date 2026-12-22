@@ -3866,7 +3866,8 @@ fn wait_ledger_effects(
     // clears (#831): a successor is being minted, a pause exit
     // re-entered a live Execution, or the re-check ran under a Work
     // that already holds one.
-    if let Some(since) = usage.human_wait_open_since_unix_seconds.take() {
+    let previous_open = usage.human_wait_open_since_unix_seconds.take();
+    if let Some(since) = previous_open {
         usage.human_wait_seconds_total = usage
             .human_wait_seconds_total
             .saturating_add((now_unix_seconds - since).max(0) as u64);
@@ -3876,7 +3877,10 @@ fn wait_ledger_effects(
         && usage.human_wait_open_since_unix_seconds.is_none()
         && execution_less_wait_opens(tx, work_id, settling)?
     {
-        usage.human_wait_open_since_unix_seconds = Some(now_unix_seconds);
+        // A re-check carrying an older caller timestamp must never
+        // move an existing anchor backwards; keep the prior anchor.
+        usage.human_wait_open_since_unix_seconds =
+            Some(previous_open.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)));
         touched = true;
     }
     if touched {
@@ -6344,6 +6348,12 @@ fn pause_for_repair(
     )
 }
 
+/// The human-wait anchor for a pause transition: never move an
+/// existing anchor backwards when a caller supplies an older time.
+fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
+    Some(previous.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)))
+}
+
 /// The continuation a `pause_for_repair` authorizes beyond the hold
 /// itself: `role` records the role the pause's authorized requeue
 /// admits — the same `next_role` an arm or a judgment records on the
@@ -6374,7 +6384,8 @@ fn pause_for_repair_continuation(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
@@ -6532,6 +6543,10 @@ pub enum IngestReceipt {
 /// the required stage effects applied (ref published, change request
 /// opened), and check + review + lane evidence covering the same current
 /// target produce `succeeded`.
+/// `now_unix_seconds` is the authoritative processing time for state
+/// transitions and human-wait accounting; `obs.observed_unix_seconds`
+/// ranks evidence and must not be substituted for it — a delayed event
+/// processed now cannot backdate a wait or pause anchor.
 pub fn handle_observation(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -6870,7 +6885,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -7018,7 +7034,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -7792,7 +7809,8 @@ fn escalate_conflict(
     paused.state = ExecutionState::Paused;
     paused.pause_reason = Some(reason.clone());
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-    paused.paused_since_unix_seconds = Some(now_unix_seconds);
+    paused.paused_since_unix_seconds =
+        pause_anchor(paused.paused_since_unix_seconds, now_unix_seconds);
     // A successor inherits nothing from the dead lineage: a `pending`
     // intent that outlived its owning Execution is tombstoned with this
     // commit, never fired under the new Execution's identity (#576).
@@ -9103,7 +9121,8 @@ fn settle_after_writer_gone(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some("recoverable_stop".into());
             next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
         DesiredAction::Pause => {
@@ -9117,7 +9136,8 @@ fn settle_after_writer_gone(
             if next.repair_prerequisites.is_empty() {
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
             }
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
     };
@@ -15476,6 +15496,15 @@ mod lifecycle_tests {
             output: format!("deferred ({class})"),
             recorded_seq: 1,
         }
+    }
+
+    /// #831: the pause anchor helper keeps an existing anchor when a
+    /// caller supplies an older timestamp and anchors at now otherwise.
+    #[test]
+    fn pause_anchor_keeps_existing_anchor_when_now_is_older() {
+        assert_eq!(pause_anchor(None, 100), Some(100));
+        assert_eq!(pause_anchor(Some(200), 100), Some(200));
+        assert_eq!(pause_anchor(Some(100), 200), Some(200));
     }
 
     /// A terminal-but-retryable run refines its owed retry through the

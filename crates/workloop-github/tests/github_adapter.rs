@@ -934,6 +934,120 @@ fn the_fixture_and_the_real_adapter_run_the_same_integration_port() {
     drives_the_port(&mut Adapter::new(InMemoryGitHub::new()), "port-adapter");
 }
 
+/// #831: a delayed webhook keeps the event's older timestamp as
+/// evidence rank (`observed_unix_seconds`) but anchors human-wait
+/// state at the processing/delivery time — a delayed check failure
+/// pauses with `paused_since` = delivery time, never `emitted_at`.
+#[test]
+fn a_delayed_webhook_anchors_human_wait_at_processing_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "wh-late-wait");
+    adapter
+        .refresh_change(&store, &config, &change, NOW)
+        .unwrap();
+
+    for (index, delivered) in [(1, NOW + 100), (2, NOW + 101)] {
+        let event_id = format!("late-check-{index}");
+        let delivery = WebhookDelivery {
+            event_id: event_id.clone(),
+            emitted_at: NOW + 10,
+            fact: WebhookFact::Check {
+                change: change.clone(),
+                head: head.clone(),
+                check_id: "ci".into(),
+                producer: publisher(),
+                conclusion: CheckConclusion::Failure,
+            },
+        };
+        let receipt = adapter
+            .deliver_webhook(&store, &config, &delivery, delivered)
+            .unwrap();
+        assert_eq!(receipt, IngestReceipt::Recorded);
+        let recorded = observations(&store, &work_id);
+        let webhook = recorded
+            .iter()
+            .find(|o| {
+                o.delivery
+                    .as_ref()
+                    .is_some_and(|d| d.source == "github.webhook" && d.event_id == event_id)
+            })
+            .expect("webhook observation recorded");
+        assert_eq!(
+            webhook.observed_unix_seconds,
+            NOW + 10,
+            "evidence still ranks by the clamped event time"
+        );
+    }
+    let execution = store
+        .transact(|tx| {
+            let execution = tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .expect("execution exists");
+            Ok(execution)
+        })
+        .unwrap();
+    assert_eq!(execution.state, ExecutionState::Paused);
+    assert_eq!(
+        execution.paused_since_unix_seconds,
+        Some(NOW + 101),
+        "human-wait accounting anchors at processing time, not emitted_at"
+    );
+}
+
+/// #831: out-of-order webhook deliveries must not move an existing
+/// pause anchor backwards either — after a later delivery pauses the
+/// Execution, an older delivery leaves `paused_since` where it was.
+#[test]
+fn an_out_of_order_delivery_never_backdates_paused_since() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "wh-ooo-wait");
+    adapter
+        .refresh_change(&store, &config, &change, NOW)
+        .unwrap();
+    let delivery = |event_id: &str| WebhookDelivery {
+        event_id: event_id.into(),
+        emitted_at: NOW + 10,
+        fact: WebhookFact::Check {
+            change: change.clone(),
+            head: head.clone(),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Failure,
+        },
+    };
+    for (event_id, delivered) in [
+        ("ooo-check-1", NOW + 100),
+        ("ooo-check-2", NOW + 101),
+        ("ooo-check-3", NOW + 90),
+    ] {
+        let receipt = adapter
+            .deliver_webhook(&store, &config, &delivery(event_id), delivered)
+            .unwrap();
+        assert_eq!(receipt, IngestReceipt::Recorded);
+    }
+    let execution = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .expect("execution exists"))
+        })
+        .unwrap();
+    assert_eq!(execution.state, ExecutionState::Paused);
+    assert_eq!(
+        execution.paused_since_unix_seconds,
+        Some(NOW + 101),
+        "the older delivery does not move the pause anchor backwards"
+    );
+}
+
 #[test]
 fn webhook_deliveries_deduplicate_on_source_event_id() {
     let store = SqliteStore::in_memory(1).unwrap();

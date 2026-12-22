@@ -804,7 +804,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         };
         // Evidence ranks by the time GitHub stamped on the event,
         // clamped to the delivery time — a delayed delivery cannot
-        // post-date a read taken before it arrived.
+        // post-date a read taken before it arrived. State transitions
+        // and human-wait accounting still anchor at the processing
+        // (delivery) time, never the event's older timestamp.
         let observed_at = delivery.emitted_at.min(now_unix_seconds);
         let receipt = self.ingest(
             store,
@@ -822,7 +824,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 fact,
                 observed_unix_seconds: observed_at,
             },
-            observed_at,
+            now_unix_seconds,
         )?;
         if matches!(&receipt, IngestReceipt::Rejected(_)) {
             return Ok(receipt);
