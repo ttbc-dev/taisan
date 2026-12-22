@@ -13193,6 +13193,278 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831 follow-up: the backfill's change_bindings↔review_arms JOIN
+/// compares repository ids, not the whole RepositoryRef JSON text — a
+/// pre-unification change_bindings row carrying the raw endpoint
+/// spelling (`api.github.com`) still matches an open arm stored with
+/// the canonical `github.com` spelling, so the dead Work's marker stays
+/// un-anchored.
+#[test]
+fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-raw-binding-arm-join");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-join"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-join-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-join', \
+                     '{\"host\":\"github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling binding joins the canonical open arm — the marker stays off"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 41, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `repository` columns are TEXT without a JSON CHECK;
+/// the repo-id JOIN and runtime fallbacks must not turn a malformed
+/// legacy repository row into a v41 upgrade failure or a lookup error —
+/// the guarded json_extract skips it.
+#[test]
+fn a_v40_store_tolerates_malformed_repository_json() {
+    let root = temp_root("upgrade-malformed-repository-json");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-malformed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-malformed-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"malformed-repo\"}', \
+                     'cr-malformed', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-malformed', 'not-json', 'cr-malformed', '\"h-1\"', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-malformed-binding', ?1, 'lane', 2)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding='not-json' WHERE id=?1",
+            [&dead_work.0],
+        )
+        .unwrap();
+    }
+    let store =
+        SqliteStore::open(&db, 3).expect("malformed repository JSON does not block upgrade");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert!(
+        usage.human_wait_open_since_unix_seconds.is_some(),
+        "the malformed arm is skipped by the JOIN, so the dead Work anchors"
+    );
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("malformed-repo"),
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        arm.is_none(),
+        "the malformed arm row is skipped by the open_arm fallback"
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-malformed-binding"))
+        .unwrap();
+    assert!(
+        binding.is_none(),
+        "the malformed binding row is skipped by the change_binding fallback"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 41, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `json_valid` only proves JSON syntax, not the
+/// `RepositoryRef` shape. A structurally malformed legacy row (missing
+/// host, or missing repository) must still be skipped by the tolerant
+/// fallbacks instead of turning a lookup into a decode error.
+#[test]
+fn a_store_skips_structurally_invalid_repository_json_rows() {
+    let root = temp_root("structurally-invalid-repository-json");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-missing-host"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-missing-host', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\"}', 'cr-missing-repo', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-host', '{\"repository\":\"local-repo\"}', \
+                     'cr-missing-host', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-repo', '{\"host\":\"github.com\"}', \
+                     'cr-missing-repo', '\"h-1\"', 'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    for change_request in ["cr-missing-host", "cr-missing-repo"] {
+        let binding = store
+            .transact(|tx| tx.change_binding(&repo, change_request))
+            .unwrap();
+        assert!(
+            binding.is_none(),
+            "the structurally invalid binding row is skipped: {change_request}"
+        );
+        let arm = store
+            .transact(|tx| tx.open_arm(&repo, change_request))
+            .unwrap();
+        assert!(
+            arm.is_none(),
+            "the structurally invalid arm row is skipped: {change_request}"
+        );
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// #831 follow-up: the adoption-record direction of the backfill's
 /// open-arm check must compare repository ids, not the stored
 /// `RepositoryRef` JSON text — a `works.change_binding` persisted with

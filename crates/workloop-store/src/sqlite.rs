@@ -159,7 +159,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// open anchor of the execution-less wait — a Work whose last
 /// nonterminal Execution settled with no open arm able to mint a
 /// successor waits on a human Command, and the derivation charges
-/// that span as human-decision waiting, not automatic usage (#831).
+/// that span as human-decision waiting, not automatic usage — and
+/// `work_usage.human_wait_seconds_at_first_dispatch`, the recorded
+/// human-wait baseline at the first-dispatch anchor (#831).
 /// Older files upgrade additively at open.
 pub(crate) const FORMAT_VERSION: i64 = 41;
 
@@ -1949,13 +1951,14 @@ impl SqliteStore {
                 // nothing nonterminal left, no open arm bound to the
                 // Work (bound_work_id), bound through the change's live
                 // row (change_bindings), or reachable through the Work's
-                // own adoption record (works.change_binding JSON). The
-                // adoption direction compares repository ids, not the
-                // whole RepositoryRef JSON — a pre-unification record
-                // may carry a raw host spelling that deserializes to
-                // the canonical ref the runtime side sees; a cross-host
-                // id collision errs toward holding the marker off, the
-                // conservative direction for the spend bound.
+                // own adoption record (works.change_binding JSON). Both
+                // JSON directions compare repository ids, not the whole
+                // RepositoryRef JSON — a pre-unification change_bindings
+                // or adoption record may carry a raw host spelling that
+                // deserializes to the canonical ref the runtime side
+                // sees; a cross-host id collision errs toward holding
+                // the marker off, the conservative direction for the
+                // spend bound.
                 tx.execute(
                     "UPDATE work_usage \
                      SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
@@ -1971,7 +1974,10 @@ impl SqliteStore {
                      AND NOT EXISTS ( \
                          SELECT 1 FROM review_arms a \
                          JOIN change_bindings b \
-                           ON b.repository = a.repository \
+                           ON json_extract(CASE WHEN json_valid(b.repository) \
+                                THEN b.repository END, '$.repository') \
+                              = json_extract(CASE WHEN json_valid(a.repository) \
+                                THEN a.repository END, '$.repository') \
                           AND b.change_request = a.change_request \
                          WHERE b.work_id = work_usage.work_id \
                          AND a.state IN ('pending','deferred')) \
@@ -1979,9 +1985,13 @@ impl SqliteStore {
                          SELECT 1 FROM review_arms a \
                          JOIN works w ON w.id = work_usage.work_id \
                          WHERE a.state IN ('pending','deferred') \
-                         AND json_extract(a.repository, '$.repository') \
-                             = json_extract(w.change_binding, '$.change.repository.repository') \
-                         AND a.change_request = json_extract(w.change_binding, '$.change.change_request'))",
+                         AND json_extract(CASE WHEN json_valid(a.repository) \
+                             THEN a.repository END, '$.repository') \
+                             = json_extract(CASE WHEN json_valid(w.change_binding) \
+                                 THEN w.change_binding END, '$.change.repository.repository') \
+                         AND a.change_request = json_extract( \
+                             CASE WHEN json_valid(w.change_binding) \
+                                 THEN w.change_binding END, '$.change.change_request'))",
                     [],
                 )
                 .map_err(internal)?;
@@ -2550,6 +2560,30 @@ impl Tx<'_> {
         let mut stmt = self.tx.prepare(sql).map_err(internal)?;
         let rows = stmt.query_map(p, f).map_err(map_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(map_err)
+    }
+
+    /// Collect rows while skipping per-row decode failures — a
+    /// structurally malformed legacy row (valid JSON but missing a
+    /// required `RepositoryRef` field) must not turn a tolerant
+    /// fallback lookup into an error. SQLite-level failures still
+    /// propagate.
+    fn query_all_skipping_row_errors<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnMut(&rusqlite::Row<'_>) -> Result<T, rusqlite::Error>,
+    ) -> Result<Vec<T>, StoreError> {
+        let mut stmt = self.tx.prepare(sql).map_err(internal)?;
+        let rows = stmt.query_map(p, f).map_err(map_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok(v) => out.push(v),
+                Err(e @ rusqlite::Error::SqliteFailure(..)) => return Err(map_err(e)),
+                Err(_) => {}
+            }
+        }
+        Ok(out)
     }
 
     /// The decision a candidate may link: the command row must belong
@@ -4930,14 +4964,36 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        self.query_opt(
+        if let Some(binding) = self.query_opt(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE repository=?1 AND change_request=?2"
             ),
             params![json(repository)?, change_request],
             binding_from_row,
-        )
+        )? {
+            return Ok(Some(binding));
+        }
+        // Pre-unification rows may carry a raw host spelling in the
+        // stored RepositoryRef JSON; narrow on the host-insensitive
+        // repository id and confirm the canonical ref after
+        // deserialization, matching works_bound_to_change. `json_valid`
+        // only proves syntax, so structurally malformed rows are skipped
+        // rather than failing the lookup.
+        let candidates = self.query_all_skipping_row_errors(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq"
+            ),
+            params![repository.repository.as_str(), change_request],
+            binding_from_row,
+        )?;
+        Ok(candidates
+            .into_iter()
+            .find(|b| b.repository == *repository && b.change_request == change_request))
     }
 
     fn change_binding_for_work(
@@ -4970,7 +5026,7 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ReviewArm>, StoreError> {
-        self.query_opt(
+        if let Some(arm) = self.query_opt(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE repository=?1 AND change_request=?2 \
@@ -4978,7 +5034,30 @@ impl ReadView for Tx<'_> {
             ),
             params![json(repository)?, change_request],
             arm_from_row,
-        )
+        )? {
+            return Ok(Some(arm));
+        }
+        // Pre-unification rows may carry a raw host spelling in the
+        // stored RepositoryRef JSON; narrow on the host-insensitive
+        // repository id and confirm the canonical ref after
+        // deserialization. `json_valid` only proves syntax, so
+        // structurally malformed rows are skipped rather than failing
+        // the lookup.
+        let candidates = self.query_all_skipping_row_errors(
+            &format!(
+                "SELECT {ARM_COLS} FROM review_arms \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                   AND state IN ('pending','deferred') \
+                 ORDER BY recorded_seq"
+            ),
+            params![repository.repository.as_str(), change_request],
+            arm_from_row,
+        )?;
+        Ok(candidates.into_iter().find(|a| {
+            a.change.repository == *repository && a.change.change_request.as_str() == change_request
+        }))
     }
 
     fn arms_for_change(

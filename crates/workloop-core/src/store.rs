@@ -1440,7 +1440,10 @@ pub trait ReadView {
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
     /// The durable change→Work binding for `(repository, change_request)`,
-    /// if one is recorded (review-arming.md §4).
+    /// if one is recorded (review-arming.md §4). A stored row whose
+    /// repository JSON carries a pre-unification raw host spelling still
+    /// matches on the host-insensitive repository id and canonicalized
+    /// ref.
     fn change_binding(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1460,7 +1463,10 @@ pub trait ReadView {
     ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
-    /// enforced by the `one_open_arm_per_change` index.
+    /// enforced by the `one_open_arm_per_change` index. A stored row
+    /// whose repository JSON carries a pre-unification raw host spelling
+    /// still matches on the host-insensitive repository id and
+    /// canonicalized ref.
     fn open_arm(
         &self,
         repository: &crate::identity::RepositoryRef,

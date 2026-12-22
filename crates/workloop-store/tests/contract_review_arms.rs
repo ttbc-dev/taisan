@@ -1401,6 +1401,230 @@ fn a_raw_spelling_adoption_record_still_links_the_arm() {
     );
 }
 
+/// #831: a `change_bindings` row persisted before host-instance
+/// unification carries the raw endpoint spelling (`api.github.com`) —
+/// Serialize emits the stored fields verbatim while Deserialize
+/// canonicalizes the host. The arm open transition must still find the
+/// linked Work through that raw-spelling binding row and close its
+/// execution-less wait.
+#[test]
+fn a_raw_spelling_binding_still_links_the_arm_to_the_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw-bind");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw-bind"),
+        display_number: Some(7),
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: raw_repo,
+                    change_request: "cr-raw-bind".into(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-bind-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    let head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &head), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling binding still links the arm — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
+/// #831: a `review_arms` row persisted with a raw host spelling
+/// (`api.github.com`) still counts as an open arm for the Work's
+/// execution-less wait predicate, so the last Execution settling does
+/// not open the wait marker while the machinery can still mint.
+#[test]
+fn a_raw_spelling_open_arm_holds_the_works_wait_closed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw-arm");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw-arm"),
+        display_number: Some(8),
+    };
+    bind_change(&store, &work, &owned);
+    let raw_change = ChangeRequestRef {
+        repository: raw_repo,
+        change_request: ChangeRequestId::trusted("cr-raw-arm"),
+        display_number: Some(8),
+    };
+    let head = CommitRevision::new(canonical_repo, "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-raw-open", &raw_change, &head, ArmState::Pending),
+    );
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-arm-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling open arm can still mint — the wait is the machinery's"
+    );
+}
+
+/// #831: the repository-id fallback narrows candidates but the
+/// deserialized canonical `RepositoryRef` confirm rejects a different
+/// host sharing the same repository id — no false linkage.
+#[test]
+fn a_cross_host_repository_id_collision_is_not_linked() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cross-host");
+    let github_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let gitlab_repo = RepositoryRef::new(
+        HostInstanceId::trusted("gitlab.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let gitlab_change = ChangeRequestRef {
+        repository: gitlab_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-collide"),
+        display_number: Some(12),
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: gitlab_repo,
+                    change_request: "cr-collide".into(),
+                    work_id: work,
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let head = CommitRevision::new(github_repo.clone(), "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-gitlab", &gitlab_change, &head, ArmState::Pending),
+    );
+
+    let binding = store
+        .transact(|tx| tx.change_binding(&github_repo, "cr-collide"))
+        .unwrap();
+    assert!(
+        binding.is_none(),
+        "same repository id on another host is not a binding match"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&github_repo, "cr-collide"))
+        .unwrap();
+    assert!(
+        arm.is_none(),
+        "same repository id on another host is not an open-arm match"
+    );
+}
+
 /// #831: an arm skipped *before* binding resolution still holds
 /// `bound_work_id = None` — the death re-check must reach the linked
 /// Work through the change binding, not only through the bound slot.

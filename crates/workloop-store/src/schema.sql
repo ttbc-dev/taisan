@@ -81,9 +81,11 @@
 -- docs/review-publication.md); v40 adds the review_signals durable
 -- head-signal ledger and the review_signal_decisions append-only log
 -- (#334, docs/review-signals.md); v41 adds
--- work_usage.human_wait_open_since_unix_seconds, the open anchor
--- of the execution-less wait a Work holds once its last nonterminal
--- Execution settled with no open arm able to mint a successor (#831).
+-- work_usage.human_wait_open_since_unix_seconds, the open anchor of
+-- the execution-less wait a Work holds once its last nonterminal
+-- Execution settled with no open arm able to mint a successor, and
+-- work_usage.human_wait_seconds_at_first_dispatch, the recorded
+-- human-wait baseline at the first-dispatch anchor (#831).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
