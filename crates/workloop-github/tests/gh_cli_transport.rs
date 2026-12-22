@@ -1709,7 +1709,7 @@ fn installation_stub(dir: &Path, name: &str, login: &str) -> PathBuf {
 case "$2" in
   graphql) echo '{{"data":{{"viewer":{{"login":"{login}"}}}}}}' ;;
   repos/owner/repo) echo '{{"id":1,"full_name":"owner/repo"}}' ;;
-  repos/owner/repo/contents) echo '[]' ;;
+  repos/owner/repo/git/matching-refs/heads) echo '[]' ;;
   repos/owner/repo/pulls) echo '[]' ;;
   repos/owner/repo/issues) echo '[]' ;;
   *) echo "unexpected gh api $@" >&2; exit 1 ;;
@@ -1799,7 +1799,7 @@ fn a_refused_domain_read_drops_the_asserted_grant() {
         r#"
 case "$2" in
   repos/owner/repo) echo '{"id":1,"full_name":"owner/repo"}' ;;
-  repos/owner/repo/contents) echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
+  repos/owner/repo/git/matching-refs/heads) echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
   repos/owner/repo/pulls) echo '[]' ;;
   repos/owner/repo/issues) echo '[]' ;;
   *) echo "unexpected gh api $@" >&2; exit 1 ;;
@@ -1851,7 +1851,7 @@ fn a_transient_domain_read_answers_unknown_not_a_dropped_grant() {
                 r#"
 case "$2" in
   repos/owner/repo) echo '{{"id":1,"full_name":"owner/repo"}}' ;;
-  repos/owner/repo/contents) echo '[]' ;;
+  repos/owner/repo/git/matching-refs/heads) echo '[]' ;;
   repos/owner/repo/pulls) echo '{stderr}' >&2; exit 1 ;;
   repos/owner/repo/issues) echo '[]' ;;
   *) echo "unexpected gh api $@" >&2; exit 1 ;;
@@ -1873,6 +1873,93 @@ esac
             "{name}: a transient status is never revocation evidence, never a dropped domain: {err:?}"
         );
     }
+}
+
+/// An empty repository still verifies a held `contents` domain: the
+/// contents proof is the refs listing, which answers `[]` where the
+/// tree read (`GET /contents`) answers 404 "This repository is
+/// empty" — a tree-dependent proof would read a held grant as
+/// revoked and deny the initial push to a new repository (shadow
+/// review on #838).
+#[test]
+fn an_empty_repository_still_proves_the_contents_domain() {
+    let dir = tempdir("app-empty-repo");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo) echo '{"id":1,"full_name":"owner/repo","default_branch":null}' ;;
+  repos/owner/repo/contents) echo 'gh: This repository is empty. (HTTP 404)' >&2; exit 1 ;;
+  repos/owner/repo/git/matching-refs/heads) echo '[]' ;;
+  repos/owner/repo/pulls) echo '[]' ;;
+  repos/owner/repo/issues) echo '[]' ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#,
+    );
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write","pull_requests":"write","issues":"read"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+
+    let permissions = api.read_permissions(&repository()).unwrap();
+    assert!(
+        permissions.push,
+        "an empty repository never revokes a held contents:write: {permissions:?}"
+    );
+    match &permissions.evidence {
+        PermissionEvidence::Installation(domains) => {
+            assert_eq!(domains.get("contents"), Some(&AccessLevel::Write));
+        }
+        other => panic!("expected installation evidence: {other:?}"),
+    }
+    assert!(
+        !calls(&dir)
+            .lines()
+            .any(|line| line.starts_with("api repos/owner/repo/contents")),
+        "the tree read is never the contents proof: {}",
+        calls(&dir)
+    );
+}
+
+/// A 401 is a credential-wide authentication failure, never
+/// domain-specific revocation evidence: the whole grant read fails
+/// closed, so no asserted domain — including ones with no live
+/// verifying read — survives on the mint's claim alone (shadow
+/// review on #838).
+#[test]
+fn an_authentication_failure_fails_the_whole_grant_axis() {
+    let dir = tempdir("app-unauthorized");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  repos/owner/repo) echo '{"id":1,"full_name":"owner/repo"}' ;;
+  repos/owner/repo/git/matching-refs/heads) echo '[]' ;;
+  repos/owner/repo/pulls) echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1 ;;
+  repos/owner/repo/issues) echo '[]' ;;
+  *) echo "unexpected gh api $@" >&2; exit 1 ;;
+esac
+"#,
+    );
+    let credential = file_credential(
+        &dir,
+        "app-token",
+        r#"{"kind":"github_app_installation","token":"ghs_minted","actor":"taisan-review[bot]","permissions":{"contents":"write","pull_requests":"write","issues":"read","checks":"write"}}"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+
+    let err = api.read_permissions(&repository()).unwrap_err();
+    assert!(
+        matches!(err, ApiError::Refused { .. }),
+        "a 401 fails the whole grant axis closed, never a one-domain drop: {err:?}"
+    );
 }
 
 /// A repository outside the installation's selection refuses the

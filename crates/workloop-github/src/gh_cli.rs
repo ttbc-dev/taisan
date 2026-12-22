@@ -895,25 +895,28 @@ impl GhCliApi {
         self.api("GET", &format!("repos/{slug}"), None)?;
         let mut domains = BTreeMap::new();
         for (domain, level) in &assertion.permissions {
-            let endpoint = match domain.as_str() {
-                "contents" => Some(format!("repos/{slug}/contents")),
-                "pull_requests" => Some(format!("repos/{slug}/pulls")),
-                "issues" => Some(format!("repos/{slug}/issues")),
-                _ => None,
+            // The verifying read for a domain: a cheap no-side-effect
+            // GET the domain's read level is required to answer.
+            // `contents` proves through the refs database, never the
+            // tree — `GET /contents` answers 404 for an empty
+            // repository, which would read a held grant as revoked and
+            // deny the initial push to a new repository, while a refs
+            // listing answers `[]` there and still requires Contents
+            // (shadow review on #838).
+            let (endpoint, list_state) = match domain.as_str() {
+                "contents" => (format!("repos/{slug}/git/matching-refs/heads"), false),
+                "pull_requests" => (format!("repos/{slug}/pulls"), true),
+                "issues" => (format!("repos/{slug}/issues"), true),
+                _ => {
+                    domains.insert(domain.clone(), *level);
+                    continue;
+                }
             };
-            let Some(endpoint) = endpoint else {
-                domains.insert(domain.clone(), *level);
-                continue;
-            };
-            let args = vec![
-                endpoint.clone(),
-                "--method".to_string(),
-                "GET".to_string(),
-                "-f".to_string(),
-                "state=all".to_string(),
-                "-f".to_string(),
-                "per_page=1".to_string(),
-            ];
+            let mut args = vec![endpoint.clone(), "--method".to_string(), "GET".to_string()];
+            if list_state {
+                args.extend(["-f".to_string(), "state=all".to_string()]);
+            }
+            args.extend(["-f".to_string(), "per_page=1".to_string()]);
             let output = self.run_as(&args, None, None)?;
             if output.success {
                 domains.insert(domain.clone(), *level);
@@ -926,15 +929,21 @@ impl GhCliApi {
             };
             match output.http_status {
                 // A definite refusal is revocation evidence — the
-                // domain drops out of the verified map. A transient
-                // status (408, 429, a rate-limited 403) never reached
-                // a verdict, so it is never revocation evidence: it
-                // propagates `Unknown` through `classify_err` like
-                // every other read and the capability axis answers
-                // unknown grants, never a silently dropped domain's
-                // definite deny (#455, shadow review on #838).
+                // domain drops out of the verified map — except a 401:
+                // an authentication failure is credential-wide, never
+                // domain-specific, so the whole grant read fails
+                // closed and no asserted domain (including ones with
+                // no live read) survives on the mint's claim alone.
+                // A transient status (408, 429, a rate-limited 403)
+                // never reached a verdict either: it propagates
+                // `Unknown` through `classify_err` like every other
+                // read and the capability axis answers unknown grants,
+                // never a silently dropped domain's definite deny
+                // (#455, shadow review on #838).
                 Some(status)
-                    if (400..500).contains(&status) && !transient_http_status(status, &detail) => {}
+                    if (400..500).contains(&status)
+                        && status != 401
+                        && !transient_http_status(status, &detail) => {}
                 _ => return Err(self.classify_err(&endpoint, &output)),
             }
         }
